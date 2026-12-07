@@ -46,15 +46,20 @@ offers the same actions as the command line:
     **Load older events**.
   - **Tasks**: the project's tickets, paged and filtered as on the
     Tickets page.
-  - **Settings**: every setting of the project file.
-- **Projects**: every setting of each project file, defaults included, in
-  the file's sections (agent, repository, Jira, intake, checks, review,
-  workspace), each with its key in the file, such as `intake.skip_labels`.
-  For a Jira project it also says whether the token's environment variable
-  is set. **Agent** picks the agent profile or runtime that new tickets of
-  the project get, as `amaru default-agent` does, and shows the profile's
-  role, runtime, model and account; the rest is read only: edit the files
-  and restart the daemon to change it.
+  - **Settings**: every setting of the project file, defaults included, in
+    the file's sections (agent, repository, Jira, intake, checks, review,
+    workspace), each with its key in the file, such as `intake.skip_labels`.
+    For a Jira project it also says whether the token's environment variable
+    is set. **Agent** picks the agent profile or runtime that new tickets of
+    the project get, as `amaru default-agent` does, and shows the profile's
+    role, runtime, model and account; the rest is read only: edit the files
+    and restart the daemon to change it.
+- **Projects**: one row per project with where its tickets come from, how
+  many are in progress, awaiting review or finished, a badge for those that
+  need you, and the **Default agent** new tickets start with, which can be
+  changed in place. Search by repository, fork or Jira project, filter by
+  agent and page through them 10, 25 or 50 at a time; all of it is kept in
+  the address. A row opens the project.
 - **Agents** has four tabs; see [Agents](#agents).
 - **Disk**: how long each project keeps the worktrees of blocked tickets
   (`workspace.keep_blocked`), and every ticket worktree with its size, its ticket and whether it is

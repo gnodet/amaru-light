@@ -1,9 +1,8 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { FolderGit2, GitFork, Hand } from 'lucide-react'
+import { ChevronRight, FolderGit2, Hand } from 'lucide-react'
 import { errorText } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { toast } from '@/components/ui/toast'
 import { infoQuery, ticketCountsQuery, useDefaultAgent } from '@/lib/api/queries'
 import type { AgentOption, CheckSettings, Project } from '@/lib/api/types'
@@ -23,28 +22,68 @@ export function ProjectLink({ repo, className }: { repo: string; className?: str
   )
 }
 
-/** "3 in progress · 1 blocked · 12 finished", from the daemon's counts. */
-function CountLine({ repo }: { repo: string }) {
+/** "3 in progress · 12 finished" and a badge for tickets that need you, from the daemon's counts. */
+function ProjectStatus({ repo }: { repo: string }) {
   const { data: counts } = useQuery(ticketCountsQuery(repo))
   const { data: info } = useQuery(infoQuery)
-  if (!counts) return null
+  if (!counts) return <span className="text-label font-normal text-muted-foreground">…</span>
   const g = countsToGroups(counts.by_state, info?.states)
   const parts = [
     g.active ? `${g.active} in progress` : null,
     g.review ? `${g.review} awaiting review` : null,
-    g.blocked ? `${g.blocked} need you` : null,
     g.done ? `${g.done} finished` : null,
   ].filter(Boolean)
   return (
-    <p className="text-label text-muted-foreground">
-      {parts.length ? parts.join(' · ') : 'No tickets yet'}
-    </p>
+    <span className="flex flex-wrap items-center gap-2">
+      <span className="text-label font-normal text-muted-foreground">
+        {parts.length ? parts.join(' · ') : g.blocked ? null : 'No tickets yet'}
+      </span>
+      {g.blocked ? (
+        <Badge tone="warning">
+          <Hand aria-hidden="true" />
+          {g.blocked} {g.blocked === 1 ? 'needs' : 'need'} you
+        </Badge>
+      ) : null}
+    </span>
+  )
+}
+
+/** The select of the agent new tickets of a project get, or its name when there is no choice. */
+function AgentChoice({ project: p, options }: { project: Project; options: AgentOption[] }) {
+  const choose = useDefaultAgent()
+  if (options.length < 2) return <span>{optionLabel(options, p.agent)}</span>
+  return (
+    <AgentSelect
+      options={options}
+      value={p.agent}
+      label={`Default agent of ${p.repo}`}
+      disabled={choose.isPending}
+      onChange={(agent) =>
+        choose.mutate(
+          { repo: p.repo, agent },
+          {
+            onSuccess: (r) =>
+              toast.success(`New tickets of ${p.repo} get ${optionLabel(options, r.agent)}`),
+            onError: (e) => toast.error('Could not change the agent', errorText(e)),
+          },
+        )
+      }
+    />
+  )
+}
+
+function SignInWarning({ project: p }: { project: Project }) {
+  if (!p.waiting_for_sign_in.length) return null
+  return (
+    <Badge tone="warning">
+      <Hand aria-hidden="true" />
+      {p.waiting_for_sign_in.join(', ')} not signed in
+    </Badge>
   )
 }
 
 /** The agent new tickets of a project get; tickets that started keep theirs. */
 function DefaultAgent({ project: p, options }: { project: Project; options: AgentOption[] }) {
-  const choose = useDefaultAgent()
   const configured = p.configured_agent || p.agent
   const note =
     p.agent === configured
@@ -53,36 +92,10 @@ function DefaultAgent({ project: p, options }: { project: Project; options: Agen
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        {options.length < 2 ? (
-          <span>{optionLabel(options, p.agent)}</span>
-        ) : (
-          <div className="w-56">
-            <AgentSelect
-              options={options}
-              value={p.agent}
-              label={`Agent for new tickets of ${p.repo}`}
-              disabled={choose.isPending}
-              onChange={(agent) =>
-                choose.mutate(
-                  { repo: p.repo, agent },
-                  {
-                    onSuccess: (r) =>
-                      toast.success(
-                        `New tickets of ${p.repo} get ${optionLabel(options, r.agent)}`,
-                      ),
-                    onError: (e) => toast.error('Could not change the agent', errorText(e)),
-                  },
-                )
-              }
-            />
-          </div>
-        )}
-        {p.waiting_for_sign_in.length ? (
-          <Badge tone="warning">
-            <Hand aria-hidden="true" />
-            {p.waiting_for_sign_in.join(', ')} not signed in
-          </Badge>
-        ) : null}
+        <div className="w-56">
+          <AgentChoice project={p} options={options} />
+        </div>
+        <SignInWarning project={p} />
       </div>
       <p className="text-body-sm text-muted-foreground">{optionSummary(p.agent_detail)}</p>
       <p className="text-label font-normal text-muted-foreground">{note}</p>
@@ -269,25 +282,41 @@ function Workspace({ project: p }: { project: Project }) {
   )
 }
 
-export function ProjectCard({ project: p, options }: { project: Project; options: AgentOption[] }) {
+/** A project in the list: where its tickets come from, how they are doing, and its default agent. */
+export function ProjectRow({ project: p, options }: { project: Project; options: AgentOption[] }) {
+  const [owner = '', name = ''] = p.repo.split('/')
+  const source = p.settings.jira
+    ? `Jira ${p.settings.jira.project}`
+    : p.settings.tickets_from
+      ? `Issues of ${p.settings.tickets_from}`
+      : null
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2 font-mono text-body-lg">
-          <FolderGit2 className="size-5 text-primary" aria-hidden="true" />
-          <ProjectLink repo={p.repo} className="hover:underline" />
-          {p.settings.jira ? <Badge tone="info">Jira {p.settings.jira.project}</Badge> : null}
-        </CardTitle>
-        <CardDescription className="flex items-center gap-1.5">
-          {p.fork ? <GitFork className="size-3.5" aria-hidden="true" /> : null}
-          {p.fork ? `Pushes to the fork ${p.fork}` : 'Pushes to the repository'}
-        </CardDescription>
-        <CountLine repo={p.repo} />
-      </CardHeader>
-      <CardContent className="flex flex-col pt-3">
-        <ProjectSettingsSections project={p} options={options} />
-      </CardContent>
-    </Card>
+    <li className="relative flex flex-col gap-3 border-b border-border px-5 py-4 last:border-b-0 md:flex-row md:items-center md:gap-6">
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5 pr-10 md:pr-0">
+        <span className="flex min-w-0 flex-wrap items-center gap-2">
+          <FolderGit2 className="size-4 shrink-0 text-primary" aria-hidden="true" />
+          <ProjectLink repo={p.repo} className="truncate font-mono text-control hover:underline" />
+          {source ? <Badge tone="info">{source}</Badge> : null}
+        </span>
+        <ProjectStatus repo={p.repo} />
+      </div>
+      <div className="flex min-w-0 flex-col gap-1 md:w-80">
+        <span className="text-label">Default agent</span>
+        <AgentChoice project={p} options={options} />
+        <span className="truncate text-label font-normal text-muted-foreground">
+          {optionSummary(p.agent_detail)}
+        </span>
+        <SignInWarning project={p} />
+      </div>
+      <Link
+        to="/projects/$owner/$name"
+        params={{ owner, name }}
+        aria-label={`Open ${p.repo}`}
+        className="absolute top-4 right-3 flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary md:static md:shrink-0"
+      >
+        <ChevronRight className="size-4" aria-hidden="true" />
+      </Link>
+    </li>
   )
 }
 
