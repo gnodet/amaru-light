@@ -29,6 +29,7 @@ impl Resolved {
             runtime: self.runtime.clone(),
             account: self.profile.as_ref().and_then(|p| p.account.clone()),
             model: self.settings.model.clone(),
+            ..SessionPin::default()
         }
     }
 }
@@ -57,6 +58,7 @@ impl Services {
             runtime: profile.runtime.clone(),
             account: profile.account.clone(),
             model: profile.model.clone(),
+            ..SessionPin::default()
         };
         let settings = self.pinned_settings(&pin)?;
         Ok(Resolved {

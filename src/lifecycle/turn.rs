@@ -233,7 +233,7 @@ impl Job<'_> {
                 || self.ticket.session_agent.as_deref() != Some(agent)
                 || self.ticket.session_pin.is_none();
             if fresh {
-                self.ticket.session_pin = Some(Box::new(self.svc.resolve(agent)?.pin()));
+                self.ticket.session_pin = Some(Box::new(self.new_pin(agent)?));
             }
             self.ticket.session_id.clone_from(&result.session_id);
             self.ticket.session_agent = Some(agent.to_owned());

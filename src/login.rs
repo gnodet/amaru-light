@@ -50,6 +50,8 @@ struct Progress {
     output: Vec<u8>,
     exit: Option<String>,
     started_at: String,
+    /// The API key passed to the sign-in, masked wherever the CLI echoes it.
+    secret: Option<String>,
 }
 
 #[derive(Debug)]
@@ -75,10 +77,14 @@ impl Login {
 
     pub(crate) fn view(&self) -> LoginView {
         let p = self.progress();
+        let hide = |text: String| match p.secret.as_deref().filter(|s| !s.is_empty()) {
+            Some(secret) => text.replace(secret, "[key hidden]"),
+            None => text,
+        };
         LoginView {
             running: p.exit.is_none(),
-            output: clean(&String::from_utf8_lossy(&p.output)),
-            exit: p.exit.clone(),
+            output: hide(clean(&String::from_utf8_lossy(&p.output))),
+            exit: p.exit.clone().map(hide),
             started_at: p.started_at.clone(),
         }
     }
@@ -177,6 +183,7 @@ impl Logins {
 
 /// Write the key and close stdin, so that the CLI sees the end of input.
 async fn send_key(login: &Login, key: &str) -> Result<()> {
+    login.progress().secret = Some(key.trim().to_owned());
     let pipe = login.stdin.lock().await.take();
     let mut pipe = pipe.context("the sign-in has no input")?;
     let line = format!("{}\n", key.trim());
@@ -309,6 +316,7 @@ fn watch(mut child: Child, then: Option<Then>) -> Arc<Login> {
             output: Vec::new(),
             exit: None,
             started_at: crate::db::now(),
+            secret: None,
         }),
         stdin: tokio::sync::Mutex::new(child.stdin.take()),
         stop: Notify::new(),

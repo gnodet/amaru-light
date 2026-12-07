@@ -58,14 +58,41 @@ async fn create_role(State(web): State<Web>, Json(spec): Json<RoleSpec>) -> ApiR
     Ok(Json(web.svc.store.create_role(&spec)?))
 }
 
+/// A role's spec alone, or with the resources it makes available, saved
+/// together.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RoleUpdate {
+    WithResources(RoleWithResources),
+    Spec(RoleSpec),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleWithResources {
+    spec: RoleSpec,
+    resources: Vec<String>,
+}
+
 async fn update_role(
     State(web): State<Web>,
     Path(id): Path<String>,
-    Json(spec): Json<RoleSpec>,
+    Json(body): Json<RoleUpdate>,
 ) -> ApiResult<Role> {
     found_role(&web, &id)?;
+    let (spec, resources) = match body {
+        RoleUpdate::WithResources(b) => (b.spec, Some(b.resources)),
+        RoleUpdate::Spec(spec) => (spec, None),
+    };
     let spec = cleaned(spec.clean())?;
-    Ok(Json(web.svc.store.update_role(&id, &spec)?))
+    for r in resources.iter().flatten() {
+        found_resource(&web, r)?;
+    }
+    web.svc
+        .store
+        .save_role(&id, Some(&spec), resources.as_deref())
+        .map(Json)
+        .map_err(|e| ApiError::rejected(&e))
 }
 
 async fn delete_role(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<Value> {

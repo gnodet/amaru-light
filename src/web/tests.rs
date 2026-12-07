@@ -350,6 +350,37 @@ async fn adds_renames_and_deletes_accounts() {
 }
 
 #[tokio::test]
+async fn refuses_to_delete_an_account_a_running_session_uses() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    let mut ticket = fake.claim(4).await;
+    ticket.session_pin = Some(Box::new(crate::ticket::SessionPin {
+        runtime: "claude".into(),
+        account: Some("work".into()),
+        ..Default::default()
+    }));
+    fake.svc.store.save(&ticket).unwrap();
+    let (status, body) = call(&app, delete("/api/accounts/work")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("#{}", ticket.id))
+    );
+    ticket.state = crate::ticket::State::Cancelled;
+    fake.svc.store.save(&ticket).unwrap();
+    let (status, _) = call(&app, delete("/api/accounts/work")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn signs_each_account_in_its_own_directory() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);
@@ -379,7 +410,13 @@ async fn signs_each_account_in_its_own_directory() {
 async fn new_routes_need_the_token_and_the_action_header() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), Some("secret".into()));
-    for path in ["/api/runtimes", "/api/accounts"] {
+    for path in [
+        "/api/runtimes",
+        "/api/accounts",
+        "/api/roles",
+        "/api/resources",
+        "/api/profiles",
+    ] {
         let (status, _) = call(&app, get(path)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -730,6 +767,39 @@ async fn versions_resources_and_links_them_to_roles() {
         .await
         .0;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn saves_a_role_and_its_resources_together() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/resources",
+        r#"{"kind":"skill","name":"Review","content":"a"}"#,
+    )
+    .await;
+    // An unknown resource refuses the whole save: the name is not changed.
+    let bad = r#"{"spec":{"name":"QA Lead"},"resources":["nope"]}"#;
+    let (status, _) = call(&app, put("/api/roles/qa-engineer", bad)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, role) = call(&app, get("/api/roles/qa-engineer")).await;
+    assert_eq!(role["name"], "QA Engineer");
+    let good = r#"{"spec":{"name":"QA Lead"},"resources":["review"]}"#;
+    let (status, role) = call(&app, put("/api/roles/qa-engineer", good)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(role["name"], "QA Lead");
+    assert_eq!(role["resources"], json!(["review"]));
+    // A spec alone leaves the links as they are.
+    let (status, role) = call(&app, put("/api/roles/qa-engineer", r#"{"name":"QA"}"#)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(role["resources"], json!(["review"]));
+    // A blank name refuses the save, links included.
+    let blank = r#"{"spec":{"name":" "},"resources":[]}"#;
+    let (status, _) = call(&app, put("/api/roles/qa-engineer", blank)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, role) = call(&app, get("/api/roles/qa-engineer")).await;
+    assert_eq!(role["resources"], json!(["review"]));
 }
 
 #[tokio::test]

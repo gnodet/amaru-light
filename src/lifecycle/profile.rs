@@ -6,8 +6,11 @@
 //! role, then the project's resources, then the repository's AGENTS.md or
 //! CLAUDE.md, then the runtime's user-wide instructions file.
 
-use super::{Job, Resolved, turn::Session};
-use crate::agents::{Resource, ResourceKind, active_resources, role_prompt};
+use super::{Job, ProfileUsed, Resolved, turn::Session};
+use crate::{
+    agents::{Resource, ResourceKind, active_resources, role_prompt},
+    ticket::{PinnedResource, SessionPin},
+};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -19,8 +22,13 @@ impl Job<'_> {
     /// The prompt with the profile's role and resources before it, when
     /// `agent` is a profile; the context files are written and the
     /// `PROFILE_APPLIED` event records what the turn used.
+    ///
+    /// A turn of a session that started under the profile gets the role text
+    /// and resource versions the session started with, so editing the role
+    /// or a resource does not change a ticket already running; a new session
+    /// gets the current ones, and remembers them for its pin.
     pub(super) fn with_profile(
-        &self,
+        &mut self,
         agent: &str,
         prompt: &str,
         mode: Session,
@@ -34,19 +42,95 @@ impl Job<'_> {
         let (Some(profile), Some(role)) = (&resolved.profile, &resolved.role) else {
             return Ok(prompt.to_owned());
         };
-        let ids = active_resources(&role.resources, &profile.resources, &self.project.repo);
-        let mut resources = Vec::new();
-        for id in &ids {
-            if let Some(r) = self.svc.store.resource(id)? {
-                resources.push(r);
+        let (role_text, resources) = if let Some(pin) = self.own_pin(agent, mode) {
+            (
+                pin.role.clone().unwrap_or_default(),
+                self.pinned_resources(pin)?,
+            )
+        } else {
+            let ids = active_resources(&role.resources, &profile.resources, &self.project.repo);
+            let current = (role_prompt(&role.spec), self.current_resources(&ids)?);
+            if mode == Session::Ticket {
+                self.profile_used = Some(Box::new(ProfileUsed {
+                    role: current.0.clone(),
+                    resources: current.1.iter().map(pinned).collect(),
+                }));
             }
-        }
+            current
+        };
         write_context(worktree, &resources)?;
         self.event("PROFILE_APPLIED", &applied(&resolved, &resources))?;
         Ok(format!(
             "{}\n\n---\n\n{prompt}",
-            profile_block(&role_prompt(&role.spec), &resources)
+            profile_block(&role_text, &resources)
         ))
+    }
+
+    /// The resources `ids` name, at their current versions.
+    fn current_resources(&self, ids: &[String]) -> Result<Vec<Resource>> {
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = self.svc.store.resource(id)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The pin of the ticket's session when the turn resumes it under
+    /// `agent` and the pin holds what the session started with.
+    fn own_pin(&self, agent: &str, mode: Session) -> Option<&SessionPin> {
+        let t = &self.ticket;
+        let resumes = mode == Session::Ticket
+            && t.session_id.is_some()
+            && t.session_agent.as_deref() == Some(agent);
+        t.session_pin
+            .as_deref()
+            .filter(|p| resumes && p.role.is_some())
+    }
+
+    /// The pinned resources at their pinned versions; one deleted since is
+    /// left out, and the log says so.
+    fn pinned_resources(&self, pin: &SessionPin) -> Result<Vec<Resource>> {
+        let mut out = Vec::new();
+        for p in &pin.resources {
+            match self.svc.store.resource_at(&p.id, p.version)? {
+                Some(r) => out.push(r),
+                None => self.log(&format!(
+                    "resource {} v{} is gone: the session goes on without it",
+                    p.id, p.version
+                )),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The session pin for a new session of `agent`: its runtime, account
+    /// and model, and the role text and resource versions its first turn
+    /// used.
+    pub(super) fn new_pin(&mut self, agent: &str) -> Result<SessionPin> {
+        let mut pin = self.svc.resolve(agent)?.pin();
+        if let Some(used) = self.profile_used.take() {
+            pin.role = Some(used.role);
+            pin.resources = used.resources;
+        } else if let Some(old) = self
+            .ticket
+            .session_pin
+            .as_deref()
+            .filter(|_| self.ticket.session_agent.as_deref() == Some(agent))
+        {
+            // A lost session started again: keep what the old one used.
+            pin.role.clone_from(&old.role);
+            pin.resources.clone_from(&old.resources);
+        }
+        Ok(pin)
+    }
+}
+
+fn pinned(r: &Resource) -> PinnedResource {
+    PinnedResource {
+        id: r.id.clone(),
+        version: r.version,
     }
 }
 

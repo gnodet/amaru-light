@@ -78,6 +78,25 @@ async fn passes_the_key_and_closes_stdin() {
 }
 
 #[tokio::test]
+async fn login_output_never_shows_the_key() {
+    let logins = Logins::default();
+    let mut agent = shell("true", "true");
+    // A CLI that echoes what it read, and fails with it.
+    agent.login_with_key = Some(vec![
+        "-c".to_owned(),
+        "key=$(cat); echo \"got $key\"; echo \"bad key $key\" >&2; exit 1".to_owned(),
+    ]);
+    logins
+        .start("codex", &agent, Some("sk-echoed-456"))
+        .await
+        .unwrap();
+    let view = ended(&logins, "codex").await;
+    assert!(view.output.contains("got [key hidden]"), "{}", view.output);
+    assert!(!view.output.contains("sk-echoed"), "{}", view.output);
+    assert!(!view.exit.unwrap_or_default().contains("sk-echoed"));
+}
+
+#[tokio::test]
 async fn stops_a_sign_in() {
     let logins = Logins::default();
     logins

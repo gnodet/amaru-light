@@ -159,28 +159,40 @@ impl Store {
     }
 
     pub fn update_role(&self, id: &str, spec: &RoleSpec) -> Result<Role> {
-        self.with(|c| {
-            let changed = c.execute(
-                "UPDATE roles SET name = ?2, data = ?3, updated_at = ?4 WHERE id = ?1",
-                params![id, spec.name, json(spec)?, now()],
-            )?;
-            found(changed, "role", id)
-        })?;
-        self.role(id)?.context("the role was not saved")
+        self.save_role(id, Some(spec), None)
     }
 
     /// Make exactly `resources` available to the role.
     pub fn set_role_resources(&self, id: &str, resources: &[String]) -> Result<Role> {
+        self.save_role(id, None, Some(resources))
+    }
+
+    /// Save a role's spec, the resources it makes available, or both, in one
+    /// transaction: nothing is saved when any part is refused.
+    pub fn save_role(
+        &self,
+        id: &str,
+        spec: Option<&RoleSpec>,
+        resources: Option<&[String]>,
+    ) -> Result<Role> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             exists(&tx, Table::Roles, id)?;
-            tx.execute("DELETE FROM role_resources WHERE role_id = ?1", [id])?;
-            for r in resources {
-                exists(&tx, Table::Resources, r)?;
+            if let Some(spec) = spec {
                 tx.execute(
-                    "INSERT OR IGNORE INTO role_resources (role_id, resource_id) VALUES (?1, ?2)",
-                    params![id, r],
+                    "UPDATE roles SET name = ?2, data = ?3 WHERE id = ?1",
+                    params![id, spec.name, json(spec)?],
                 )?;
+            }
+            if let Some(resources) = resources {
+                tx.execute("DELETE FROM role_resources WHERE role_id = ?1", [id])?;
+                for r in resources {
+                    exists(&tx, Table::Resources, r)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO role_resources (role_id, resource_id) VALUES (?1, ?2)",
+                        params![id, r],
+                    )?;
+                }
             }
             tx.execute(
                 "UPDATE roles SET updated_at = ?2 WHERE id = ?1",
@@ -280,6 +292,23 @@ impl Store {
                 c.query_row(&format!("{RESOURCE} WHERE r.id = ?1"), [id], resource_row)
                     .optional()?,
             )
+        })?;
+        row.map(with_kind).transpose()
+    }
+
+    /// A resource with the content and source of one of its versions; `None`
+    /// when the resource or that version is gone.
+    pub fn resource_at(&self, id: &str, version: i64) -> Result<Option<Resource>> {
+        let row = self.with(|c| {
+            Ok(c.query_row(
+                "SELECT r.id, r.kind, r.name, r.description, v.version, v.content, v.source,
+                        r.created_at, v.at
+                   FROM resources r JOIN resource_versions v ON v.resource_id = r.id
+                  WHERE r.id = ?1 AND v.version = ?2",
+                params![id, version],
+                resource_row,
+            )
+            .optional()?)
         })?;
         row.map(with_kind).transpose()
     }

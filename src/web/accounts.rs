@@ -191,9 +191,30 @@ fn stored(web: &Web, id: &str) -> Result<Account, ApiError> {
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no account {id}")))
 }
 
-/// Delete an account no profile uses, with its directory and credentials.
+/// Delete an account no profile uses and no unfinished ticket's session
+/// runs on, with its directory and credentials.
 async fn remove(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<Value> {
     stored(&web, &id)?;
+    let busy: Vec<String> = web
+        .svc
+        .store
+        .unfinished()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+        .into_iter()
+        .filter(|t| {
+            t.session_pin.as_deref().and_then(|p| p.account.as_deref()) == Some(id.as_str())
+        })
+        .map(|t| format!("#{}", t.id))
+        .collect();
+    if !busy.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "unfinished tickets have sessions on this account: {}; finish or cancel them first",
+                busy.join(", ")
+            ),
+        ));
+    }
     web.svc
         .store
         .delete_account(&id)

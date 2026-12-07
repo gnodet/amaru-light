@@ -149,6 +149,15 @@ pub struct Job<'a> {
     /// Whether the job holds a worker slot, when the scheduler runs it. It
     /// stops where the ticket starts or stops needing one.
     worker: Option<bool>,
+    /// The role text and resource versions the last turn of a new profile
+    /// session used, for the session's pin.
+    profile_used: Option<Box<ProfileUsed>>,
+}
+
+/// The role text and resource versions a profile's turn used.
+struct ProfileUsed {
+    role: String,
+    resources: Vec<crate::ticket::PinnedResource>,
 }
 
 impl<'a> Job<'a> {
@@ -163,6 +172,7 @@ impl<'a> Job<'a> {
             ticket,
             cancel,
             worker: None,
+            profile_used: None,
         })
     }
 

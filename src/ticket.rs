@@ -131,6 +131,20 @@ pub struct SessionPin {
     pub account: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// The role text a profile's session started with: later turns of the
+    /// session get it again, whatever was edited since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The resources, each at its version, a profile's session started with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<PinnedResource>,
+}
+
+/// A resource at the version a session uses.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PinnedResource {
+    pub id: String,
+    pub version: i64,
 }
 
 /// One issue being worked on: a GitHub issue of `repo`, or a Jira issue of

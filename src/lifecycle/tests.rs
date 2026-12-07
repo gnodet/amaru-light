@@ -1306,6 +1306,71 @@ async fn a_profile_puts_its_role_and_active_resources_before_the_prompt() {
     assert_eq!(applied.payload["resources"].as_array().unwrap().len(), 2);
 }
 
+/// Edit the engineer role's responsibilities and the Ship It playbook.
+fn edit_role_and_playbook(fake: &Fake) {
+    use crate::agents::{ResourceSpec, RoleSpec};
+    let store = &fake.svc.store;
+    let role = store.role("senior-software-engineer").unwrap().unwrap();
+    let edited = RoleSpec {
+        responsibilities: vec!["Rewrite everything".into()],
+        ..role.spec
+    };
+    store.update_role(&role.id, &edited).unwrap();
+    let playbook = store.resource("ship-it").unwrap().unwrap();
+    let spec = ResourceSpec {
+        name: playbook.name,
+        description: playbook.description,
+        content: "Ship It v2 body".into(),
+        ..Default::default()
+    };
+    assert_eq!(store.update_resource("ship-it", &spec).unwrap().version, 2);
+}
+
+#[tokio::test]
+async fn a_running_ticket_keeps_the_role_and_resource_versions_it_started_with() {
+    let fake = Fake::new("test -f guided.txt").await;
+    profile_with_resources(&fake);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let pin = ticket.session_pin.clone().unwrap();
+    let pinned_role = pin.role.clone().unwrap();
+    assert!(pinned_role.contains("- Own the pull request"));
+    assert_eq!(pin.resources.len(), 2);
+    edit_role_and_playbook(&fake);
+
+    // The next turn of the same session gets what the session started with.
+    let first = fake.prompts().len();
+    let guided = crate::actions::guide(&fake.svc, ticket.id, "Add guided.txt", "web")
+        .await
+        .unwrap();
+    let ticket = drive(&fake, guided).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let later = &fake.prompts()[first];
+    assert!(later.contains("- Own the pull request"));
+    assert!(!later.contains("Rewrite everything"));
+    assert!(later.contains("### Playbook: Ship It (v1)\n\nShip It body"));
+    assert_eq!(ticket.session_pin.as_ref(), Some(&pin));
+}
+
+#[tokio::test]
+async fn a_new_ticket_gets_the_edited_role_and_resource_versions() {
+    let fake = Fake::new("").await;
+    profile_with_resources(&fake);
+    drive(&fake, fake.claim(1).await).await;
+    edit_role_and_playbook(&fake);
+    let other = drive(&fake, fake.claim(2).await).await;
+    let fresh = fake
+        .prompts()
+        .into_iter()
+        .rev()
+        .find(|p| p.contains("## Your role:"))
+        .unwrap();
+    assert!(fresh.contains("Rewrite everything"));
+    assert!(fresh.contains("### Playbook: Ship It (v2)\n\nShip It v2 body"));
+    let pin = other.session_pin.unwrap();
+    assert!(pin.resources.iter().any(|r| r.version == 2));
+}
+
 #[tokio::test]
 async fn a_runtime_agent_gets_no_profile_block() {
     let fake = Fake::new("").await;
