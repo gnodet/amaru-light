@@ -11,9 +11,12 @@ use serde_json::Value;
 use std::{path::Path, sync::Mutex, time::Duration};
 
 mod agents;
+mod migrate;
 mod page;
+mod workflows;
 
 pub use page::{ProjectEvent, SortBy, TicketQuery};
+pub use workflows::{Finish, RunQuery};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS tickets (
@@ -162,6 +165,9 @@ pub struct Event {
     pub at: String,
     pub kind: String,
     pub payload: Value,
+    /// The workflow run and step it belongs to, if any.
+    pub run_id: Option<i64>,
+    pub step_id: Option<i64>,
 }
 
 /// A ticket with the times its row was created and last saved.
@@ -205,10 +211,12 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate::migrate(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
         };
         store.seed_roles()?;
+        store.seed_workflows()?;
         Ok(store)
     }
 
@@ -524,25 +532,33 @@ impl Store {
 
     /// Events of a ticket with an id greater than `after`, oldest first.
     pub fn events(&self, ticket: i64, after: i64) -> Result<Vec<Event>> {
-        let rows: Vec<(i64, String, String, String)> = self.with(|c| {
+        self.events_where(ticket, after, None)
+    }
+
+    /// Events of a ticket after `after`, only those of a run when given.
+    pub fn events_where(&self, ticket: i64, after: i64, run: Option<i64>) -> Result<Vec<Event>> {
+        let rows: Vec<(Event, String)> = self.with(|c| {
             let mut stmt = c.prepare(
-                "SELECT id, at, kind, payload FROM events
-                 WHERE ticket_id = ?1 AND id > ?2 ORDER BY id",
+                "SELECT id, at, kind, payload, run_id, step_id FROM events
+                 WHERE ticket_id = ?1 AND id > ?2 AND (?3 IS NULL OR run_id = ?3) ORDER BY id",
             )?;
-            let rows = stmt.query_map(params![ticket, after], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            let rows = stmt.query_map(params![ticket, after, run], |r| {
+                let event = Event {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    kind: r.get(2)?,
+                    payload: Value::Null,
+                    run_id: r.get(4)?,
+                    step_id: r.get(5)?,
+                };
+                Ok((event, r.get(3)?))
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         rows.into_iter()
-            .map(|(id, at, kind, payload)| {
-                let payload = serde_json::from_str(&payload)?;
-                Ok(Event {
-                    id,
-                    at,
-                    kind,
-                    payload,
-                })
+            .map(|(mut event, payload)| {
+                event.payload = serde_json::from_str(&payload)?;
+                Ok(event)
             })
             .collect()
     }

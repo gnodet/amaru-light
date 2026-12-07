@@ -1,0 +1,275 @@
+use super::*;
+use serde_json::{Value, json};
+
+fn graph(v: Value) -> Graph {
+    serde_json::from_value(v).unwrap()
+}
+
+fn agent(id: &str, extra: &Value) -> Value {
+    let mut node =
+        json!({"id": id, "name": id, "kind": "agent", "contract": {"objective": "Do it"}});
+    if let (Some(n), Some(e)) = (node.as_object_mut(), extra.as_object()) {
+        n.extend(e.clone());
+    }
+    node
+}
+
+fn end(id: &str, result: &str) -> Value {
+    json!({"id": id, "name": id, "kind": "terminal", "result": result})
+}
+
+fn edge(from: &str, to: &str) -> Value {
+    json!({"id": format!("{from}-{to}"), "from": from, "to": to})
+}
+
+/// A tiny store: applies each advance and gives created steps ids.
+struct Run {
+    graph: Graph,
+    steps: Vec<Step>,
+    finished: Option<(RunStatus, Option<String>)>,
+    suspended: bool,
+}
+
+impl Run {
+    fn new(graph: Graph) -> Self {
+        let mut run = Self {
+            graph,
+            steps: Vec::new(),
+            finished: None,
+            suspended: false,
+        };
+        let adv = start(&run.graph);
+        run.apply(adv);
+        run
+    }
+
+    fn apply(&mut self, adv: Advance) {
+        for c in adv.create {
+            let id = i64::try_from(self.steps.len()).unwrap() + 1;
+            self.steps.push(Step {
+                id,
+                node: c.node,
+                visit: c.visit,
+                attempt: c.attempt,
+                status: c.status,
+                outcome: c.outcome,
+                from_step: c.from_step,
+            });
+        }
+        for (id, status, outcome) in adv.update {
+            let s = self.steps.iter_mut().find(|s| s.id == id).unwrap();
+            s.status = status;
+            s.outcome = Some(outcome);
+        }
+        for id in adv.cancel {
+            self.steps.iter_mut().find(|s| s.id == id).unwrap().status = StepStatus::Cancelled;
+        }
+        self.finished = self.finished.clone().or(adv.finish);
+        self.suspended = adv.suspend;
+    }
+
+    /// End the oldest pending or waiting step of `node` with `outcome`.
+    fn end(&mut self, node: &str, outcome: Outcome) {
+        let index = self
+            .steps
+            .iter()
+            .position(|s| {
+                s.node == node && matches!(s.status, StepStatus::Pending | StepStatus::Waiting)
+            })
+            .expect("an active step of the node");
+        let step = &mut self.steps[index];
+        step.status = if outcome.kind == OutcomeKind::Failed {
+            StepStatus::Failed
+        } else {
+            StepStatus::Done
+        };
+        step.outcome = Some(outcome);
+        let step = step.clone();
+        let adv = advance(&self.graph, &self.steps, &step);
+        self.apply(adv);
+    }
+
+    fn active(&self) -> Vec<&str> {
+        self.steps
+            .iter()
+            .filter(|s| s.status.is_active())
+            .map(|s| s.node.as_str())
+            .collect()
+    }
+}
+
+fn completed(outputs: &Value) -> Outcome {
+    Outcome {
+        outputs: outputs.as_object().cloned().unwrap_or_default(),
+        ..Outcome::of(OutcomeKind::Completed)
+    }
+}
+
+#[test]
+fn walks_a_line_to_its_end() {
+    let mut run = Run::new(graph(json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), agent("b", &json!({})), end("done", "success")],
+        "edges": [edge("a", "b"), edge("b", "done")]
+    })));
+    assert_eq!(run.active(), ["a"]);
+    assert_eq!(eligible(&run.steps).len(), 1);
+    run.end("a", completed(&json!({})));
+    assert_eq!(run.active(), ["b"]);
+    assert_eq!(run.steps[1].from_step, Some(1));
+    run.end("b", completed(&json!({})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+    assert!(run.active().is_empty());
+}
+
+fn branching() -> Graph {
+    graph(json!({
+        "start": "review",
+        "nodes": [
+            agent("review", &json!({"outputs": [{"name": "verdict"}]})),
+            {"id": "ok", "name": "ok?", "kind": "condition"},
+            agent("fix", &json!({"max_visits": 2})),
+            end("done", "success")
+        ],
+        "edges": [
+            edge("review", "ok"),
+            {"id": "bad", "from": "ok", "to": "fix",
+             "when": {"test": {"path": "review.verdict", "op": "eq", "value": "changes"}}},
+            edge("ok", "done"),
+            edge("fix", "review")
+        ]
+    }))
+}
+
+#[test]
+fn a_condition_branches_on_outputs_and_a_loop_stops_at_its_limit() {
+    let mut run = Run::new(branching());
+    run.end("review", completed(&json!({"verdict": "Changes"})));
+    assert_eq!(run.active(), ["fix"]);
+    let cond = run.steps.iter().find(|s| s.node == "ok").unwrap();
+    assert_eq!(cond.outcome.as_ref().unwrap().outputs["edge"], "bad");
+    run.end("fix", completed(&json!({})));
+    run.end("review", completed(&json!({"verdict": "changes"})));
+    run.end("fix", completed(&json!({})));
+    assert_eq!(run.steps.iter().filter(|s| s.node == "fix").count(), 2);
+    run.end("review", completed(&json!({"verdict": "changes"})));
+    let (status, why) = run.finished.clone().unwrap();
+    assert_eq!(status, RunStatus::Failed);
+    assert!(why.unwrap().contains("its limit"));
+}
+
+#[test]
+fn the_default_branch_applies_when_no_condition_holds() {
+    let mut run = Run::new(branching());
+    run.end("review", completed(&json!({"verdict": "approve"})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+}
+
+#[test]
+fn retries_a_failed_step_then_takes_its_failed_edge() {
+    let mut run = Run::new(graph(json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({"max_attempts": 2})), end("done", "success"), end("broken", "failure")],
+        "edges": [edge("a", "done"), {"id": "f", "from": "a", "to": "broken", "on": "failed"}]
+    })));
+    run.end("a", Outcome::failed("tests do not build"));
+    let retry = run.steps.last().unwrap();
+    assert_eq!(
+        (retry.node.as_str(), retry.visit, retry.attempt),
+        ("a", 1, 2)
+    );
+    run.end("a", Outcome::failed("still"));
+    assert_eq!(run.finished, Some((RunStatus::Failed, None)));
+}
+
+#[test]
+fn a_failure_without_an_edge_fails_the_run_and_a_block_suspends() {
+    let line = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), end("done", "success")],
+        "edges": [edge("a", "done")]
+    });
+    let mut run = Run::new(graph(line.clone()));
+    run.end("a", Outcome::failed("no way"));
+    assert_eq!(
+        run.finished,
+        Some((RunStatus::Failed, Some("no way".into())))
+    );
+    let mut run = Run::new(graph(line));
+    run.end("a", Outcome::of(OutcomeKind::Blocked));
+    assert!(run.suspended);
+    assert!(run.finished.is_none());
+}
+
+#[test]
+fn a_handover_follows_only_its_declared_target() {
+    let mut run = Run::new(graph(json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), agent("sec", &json!({})), agent("qa", &json!({})), end("done", "success")],
+        "edges": [
+            edge("a", "done"), edge("sec", "done"), edge("qa", "done"),
+            {"id": "h1", "from": "a", "to": "sec", "on": "handover"},
+            {"id": "h2", "from": "a", "to": "qa", "on": "handover"}
+        ]
+    })));
+    let handover = Outcome {
+        handover: Some(Handover {
+            to: "qa".into(),
+            reason: "needs tests".into(),
+            context: "the parser changed".into(),
+        }),
+        ..Outcome::of(OutcomeKind::Handover)
+    };
+    run.end("a", handover);
+    assert_eq!(run.active(), ["qa"]);
+    assert_eq!(run.steps.last().unwrap().from_step, Some(1));
+}
+
+fn parallel(policy: &str) -> Graph {
+    graph(json!({
+        "start": "f",
+        "nodes": [
+            {"id": "f", "name": "f", "kind": "fork"},
+            agent("a", &json!({})), agent("b", &json!({})),
+            {"id": "j", "name": "j", "kind": "join", "policy": policy},
+            end("done", "success")
+        ],
+        "edges": [edge("f", "a"), edge("f", "b"), edge("a", "j"), edge("b", "j"), edge("j", "done")]
+    }))
+}
+
+#[test]
+fn a_join_waits_for_every_branch() {
+    let mut run = Run::new(parallel("all"));
+    assert_eq!(run.active(), ["a", "b"]);
+    run.end("b", completed(&json!({})));
+    assert_eq!(run.active(), ["a", "j"]);
+    assert!(run.finished.is_none());
+    run.end("a", completed(&json!({})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+    assert_eq!(run.steps.iter().filter(|s| s.node == "j").count(), 1);
+}
+
+#[test]
+fn a_join_on_any_cancels_the_other_branches() {
+    let mut run = Run::new(parallel("any"));
+    run.end("a", completed(&json!({})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+    let b = run.steps.iter().find(|s| s.node == "b").unwrap();
+    assert_eq!(b.status, StepStatus::Cancelled);
+}
+
+#[test]
+fn reads_the_latest_outputs_and_the_outcome() {
+    let mut run = Run::new(branching());
+    run.end("review", completed(&json!({"verdict": "changes"})));
+    assert_eq!(
+        lookup(&run.steps, "review", "verdict"),
+        Some(json!("changes"))
+    );
+    assert_eq!(
+        lookup(&run.steps, "review", "outcome"),
+        Some(json!("completed"))
+    );
+    assert_eq!(lookup(&run.steps, "fix", "x"), None);
+}

@@ -226,6 +226,8 @@ fn project_event(row: EventRow) -> Result<ProjectEvent> {
             at,
             kind,
             payload: serde_json::from_str(&payload)?,
+            run_id: None,
+            step_id: None,
         },
         ticket_id,
         reference: key.unwrap_or_else(|| format!("{repo}#{number}")),

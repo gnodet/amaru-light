@@ -1,0 +1,292 @@
+use super::*;
+use crate::{
+    ticket::Origin,
+    workflow::{
+        plan::{self, OutcomeKind},
+        validate::validate,
+    },
+};
+use serde_json::json;
+
+fn store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+    (dir, store)
+}
+
+fn spec(name: &str) -> WorkflowSpec {
+    WorkflowSpec {
+        name: name.into(),
+        description: String::new(),
+    }
+}
+
+#[test]
+fn seeds_the_default_workflow_once() {
+    let (dir, store) = store();
+    let all = store.workflows(None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].builtin);
+    assert_eq!(all[0].published, Some(1));
+    assert_eq!(all[0].draft, None);
+    drop(store);
+    let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+    assert_eq!(again.workflows(None).unwrap().len(), 1);
+    assert!(again.archive_workflow(builtin::DEFAULT_ID).is_err());
+}
+
+#[test]
+fn migrates_a_database_made_before_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::super::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO tickets (repo, number, state, data, created_at, updated_at)
+             VALUES ('me/a', 1, 'QUEUED', '{}', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (ticket_id, at, kind, payload) VALUES (1, 'x', 'CLAIMED', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let version: usize = store
+        .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(version, super::super::migrate::latest());
+    let events = store.events(1, 0).unwrap();
+    assert_eq!(events[0].run_id, None);
+}
+
+#[test]
+fn a_published_version_is_frozen_and_edits_go_to_a_new_draft() {
+    let (_dir, store) = store();
+    let graph = builtin::default_graph();
+    let flow = store
+        .create_workflow("me/app", &spec("Ship it"), &graph)
+        .unwrap();
+    assert_eq!(
+        (flow.id.as_str(), flow.draft, flow.published),
+        ("ship-it", Some(1), None)
+    );
+    let issues = vec![Issue {
+        node: None,
+        edge: None,
+        message: "broken".into(),
+    }];
+    store.save_draft(&flow.id, &graph, &issues, "").unwrap();
+    assert!(store.publish(&flow.id, 1).is_err());
+    store.save_draft(&flow.id, &graph, &[], "first").unwrap();
+    let v1 = store.publish(&flow.id, 1).unwrap();
+    assert!(v1.published_at.is_some());
+    assert!(store.publish(&flow.id, 1).unwrap_err().is::<InUse>());
+    let mut changed = graph.clone();
+    changed.nodes[0].name = "Build".into();
+    let v2 = store.save_draft(&flow.id, &changed, &[], "rename").unwrap();
+    assert_eq!(v2.version, 2);
+    assert_eq!(store.version(&flow.id, 1).unwrap().unwrap().graph, graph);
+    let flow = store.workflow(&flow.id).unwrap().unwrap();
+    assert_eq!((flow.published, flow.draft), (Some(1), Some(2)));
+    assert_eq!(store.versions(&flow.id).unwrap().len(), 2);
+}
+
+#[test]
+fn lists_a_projects_own_and_shared_workflows() {
+    let (_dir, store) = store();
+    let graph = builtin::default_graph();
+    store
+        .create_workflow("me/app", &spec("Mine"), &graph)
+        .unwrap();
+    store
+        .create_workflow("me/other", &spec("Theirs"), &graph)
+        .unwrap();
+    let names: Vec<_> = store
+        .workflows(Some("ME/app"))
+        .unwrap()
+        .into_iter()
+        .map(|w| w.name)
+        .collect();
+    assert_eq!(names, ["Default", "Mine"]);
+}
+
+#[test]
+fn maps_labels_to_workflows_with_a_default() {
+    let (_dir, store) = store();
+    let graph = builtin::default_graph();
+    let flow = store
+        .create_workflow("me/app", &spec("Docs"), &graph)
+        .unwrap();
+    let docs = Mapping {
+        label: "docs".into(),
+        workflow_id: flow.id.clone(),
+    };
+    assert!(
+        store
+            .set_mappings("me/app", std::slice::from_ref(&docs))
+            .is_err()
+    );
+    store.save_draft(&flow.id, &graph, &[], "").unwrap();
+    store.publish(&flow.id, 1).unwrap();
+    let default = Mapping {
+        label: String::new(),
+        workflow_id: builtin::DEFAULT_ID.into(),
+    };
+    store.set_mappings("me/app", &[docs, default]).unwrap();
+    let pick = |labels: &[&str]| {
+        let labels: Vec<String> = labels.iter().map(|&l| l.to_owned()).collect();
+        store.workflow_for("Me/App", &labels).unwrap()
+    };
+    assert_eq!(pick(&["bug", "Docs"]).as_deref(), Some("docs"));
+    assert_eq!(pick(&["bug"]).as_deref(), Some("default"));
+    assert_eq!(store.workflow_for("me/none", &[]).unwrap(), None);
+    assert!(store.archive_workflow(&flow.id).unwrap_err().is::<InUse>());
+}
+
+fn running(store: &Store) -> (i64, Run) {
+    let ticket = store
+        .claim("me/app", 3, "Fix", Origin::Manual)
+        .unwrap()
+        .unwrap();
+    let graph = builtin::default_graph();
+    assert!(validate(&graph, &|_| true).is_empty());
+    let run = store
+        .start_run(ticket.id, builtin::DEFAULT_ID, 1, &plan::start(&graph))
+        .unwrap();
+    (ticket.id, run)
+}
+
+#[test]
+fn a_ticket_has_one_active_run() {
+    let (_dir, store) = store();
+    let (ticket, run) = running(&store);
+    assert_eq!(run.status, RunStatus::Running);
+    assert_eq!((run.title.as_str(), run.number), ("Fix", 3));
+    let again = store.start_run(ticket, builtin::DEFAULT_ID, 1, &Advance::default());
+    assert!(again.unwrap_err().is::<InUse>());
+    assert_eq!(store.active_run(ticket).unwrap().unwrap().id, run.id);
+    let steps = store.steps(run.id).unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(
+        (steps[0].node.as_str(), steps[0].status),
+        ("implement", StepStatus::Pending)
+    );
+}
+
+#[test]
+fn a_step_settles_once() {
+    let (_dir, store) = store();
+    let (_, run) = running(&store);
+    let first = store.steps(run.id).unwrap().remove(0);
+    assert!(store.begin_step(first.id, Some("claude")).unwrap());
+    assert!(!store.begin_step(first.id, None).unwrap());
+    let outcome = Outcome::of(OutcomeKind::Completed);
+    let mut ended = first.plan();
+    ended.status = StepStatus::Done;
+    ended.outcome = Some(outcome.clone());
+    let graph = builtin::default_graph();
+    let next = plan::advance(&graph, &[ended.clone()], &ended);
+    let finish = Finish {
+        step: first.id,
+        expected: StepStatus::Running,
+        status: StepStatus::Done,
+        outcome: &outcome,
+    };
+    assert!(store.finish_step(run.id, &finish, &next).unwrap());
+    assert!(!store.finish_step(run.id, &finish, &next).unwrap());
+    let steps = store.steps(run.id).unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].agent.as_deref(), Some("claude"));
+    assert_eq!(steps[1].from_step, Some(first.id));
+}
+
+#[test]
+fn cancelling_a_run_closes_its_steps_and_interventions() {
+    let (_dir, store) = store();
+    let (ticket, run) = running(&store);
+    let step = store.steps(run.id).unwrap()[0].id;
+    let asked = store
+        .open_intervention(
+            run.id,
+            step,
+            InterventionKind::Question,
+            &json!({"questions": ["Which API?"]}),
+        )
+        .unwrap();
+    let open = store.interventions(Some("me/app"), None, true).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].ticket_id, ticket);
+    store.cancel_run(run.id, "the operator cancelled").unwrap();
+    let run = store.run(run.id).unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(run.finished_at.is_some());
+    assert_eq!(
+        store.steps(run.id).unwrap()[0].status,
+        StepStatus::Cancelled
+    );
+    let i = store.intervention(asked).unwrap().unwrap();
+    assert_eq!(i.status, InterventionStatus::Cancelled);
+    assert!(
+        !store
+            .answer_intervention(asked, &json!("REST"), "web")
+            .unwrap()
+    );
+    assert!(store.active_run(ticket).unwrap().is_none());
+}
+
+#[test]
+fn answers_an_intervention_once_and_requeues_running_steps() {
+    let (_dir, store) = store();
+    let (_, run) = running(&store);
+    let step = store.steps(run.id).unwrap()[0].id;
+    let asked = store
+        .open_intervention(
+            run.id,
+            step,
+            InterventionKind::Approval,
+            &json!({"prompt": "Ship?"}),
+        )
+        .unwrap();
+    assert!(
+        store
+            .answer_intervention(asked, &json!({"approved": true}), "web")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .answer_intervention(asked, &json!({"approved": false}), "web")
+            .unwrap()
+    );
+    store.begin_step(step, None).unwrap();
+    assert_eq!(store.requeue_running(run.id).unwrap(), vec![step]);
+    assert_eq!(
+        store.step(step).unwrap().unwrap().status,
+        StepStatus::Pending
+    );
+}
+
+#[test]
+fn keeps_run_events_and_lists_runs() {
+    let (_dir, store) = store();
+    let (ticket, run) = running(&store);
+    let step = store.steps(run.id).unwrap()[0].id;
+    store
+        .run_event(ticket, (run.id, Some(step)), "STEP_STARTED", &json!({}))
+        .unwrap();
+    let events = store.events_where(ticket, 0, Some(run.id)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].step_id, Some(step));
+    let (runs, total) = store
+        .runs(&RunQuery {
+            repo: Some("me/app".into()),
+            active: Some(true),
+            limit: 10,
+            ..RunQuery::default()
+        })
+        .unwrap();
+    assert_eq!((runs.len(), total), (1, 1));
+}
