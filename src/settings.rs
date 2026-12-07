@@ -4,6 +4,10 @@
 //! project file per repository. Both reject unknown keys, so a typo is an
 //! error instead of a silent default.
 
+mod stored;
+
+pub use stored::{Policy, Sources, Stored};
+
 use crate::forge::Reaction;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -109,7 +113,7 @@ impl<'de> Deserialize<'de> for Retention {
 
 /// One agent CLI the daemon can drive: a runtime. The model is not part of
 /// it; an agent profile picks the runtime and the model.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSettings {
     /// Which driver understands this CLI's output.
@@ -117,51 +121,51 @@ pub struct AgentSettings {
     /// The executable, for example `claude`.
     pub command: String,
     /// Extra arguments, for example the permission mode.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// The model passed to the CLI, set from the agent profile that runs
     /// it. The daemon file may not set it: `validate_agent` refuses it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Extra environment variables for the agent process.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Arguments that sign the CLI in, run from the web page. Each driver
     /// has a default; an empty list turns signing in from the page off.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<Vec<String>>,
     /// Arguments that sign the CLI in with an API key read from stdin, for
     /// example `[login, --with-api-key]` for Codex. The page sends the key,
     /// then closes stdin. An empty list turns this off.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_with_key: Option<Vec<String>>,
     /// Arguments that tell whether the CLI is signed in: exit code 0 means
     /// it is. Each driver has a default.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_status: Option<Vec<String>>,
     /// Argument lists for `command`, run in order before the daemon starts
     /// work: for example `[plugin, install, name@marketplace]`. They run at
     /// every start, so each must be safe to repeat.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<Vec<String>>,
     /// A file, relative to the daemon file, that becomes the CLI's own
     /// instructions for every project: `~/.claude/CLAUDE.md` for Claude Code,
     /// `~/.codex/AGENTS.md` for Codex, `~/.bob/rules/amaru.md` for Bob.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<PathBuf>,
     /// The command line that installs or updates the CLI from the web page,
     /// program first. Each driver has a default (`npm install --global` of
     /// its package); an empty list turns the Install button off.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<Vec<String>>,
     /// The command line that uninstalls the CLI from the web page, program
     /// first. Each driver has a default (`npm uninstall --global` of its
     /// package); an empty list turns the Uninstall button off.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uninstall: Option<Vec<String>>,
     /// Arguments that sign the CLI out of an account. Each driver has a
     /// default; an empty list leaves the account's directory to be removed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logout: Option<Vec<String>>,
 }
 
@@ -299,8 +303,12 @@ pub struct DaemonSettings {
     /// The bot account, used by the assignee selector.
     #[serde(default)]
     pub bot_login: Option<String>,
+    /// The runtimes declared in this file; more can be added on the web page.
+    #[serde(default)]
     pub agents: BTreeMap<String, AgentSettings>,
-    /// Project files, relative to this file.
+    /// Project files, relative to this file; more projects can be added on
+    /// the web page.
+    #[serde(default)]
     pub projects: Vec<PathBuf>,
     /// The web interface that `amaru serve` starts.
     #[serde(default)]
@@ -308,6 +316,22 @@ pub struct DaemonSettings {
     /// The prompt injection guard; on unless `enabled: false`.
     #[serde(default)]
     pub guard: GuardSettings,
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        Self {
+            state_dir: default_state_dir(),
+            poll_interval: default_poll(),
+            max_parallel: default_parallel(),
+            gh: default_gh(),
+            bot_login: None,
+            agents: BTreeMap::new(),
+            projects: Vec::new(),
+            web: WebSettings::default(),
+            guard: GuardSettings::default(),
+        }
+    }
 }
 
 /// Untrusted text the guard checks before an agent reads it.
@@ -725,17 +749,29 @@ const fn default_fix_rounds() -> u32 {
     3
 }
 
-/// The daemon file with every project it lists, loaded and checked.
+/// The daemon's settings: the daemon file with every project it lists, and
+/// the runtimes, projects and policy stored from the web page.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub daemon: DaemonSettings,
     pub projects: Vec<ProjectSettings>,
     /// Directory of the daemon file; relative paths resolve against it.
     pub base_dir: PathBuf,
+    /// Which settings come from the daemon file, and what was left out.
+    pub sources: Sources,
 }
 
 /// The most tickets the daemon will work on at once.
 pub const MAX_PARALLEL: usize = 2;
+
+/// The daemon file read when none is named.
+pub const DEFAULT_FILE: &str = "amaru.yaml";
+/// The environment variable naming the daemon file.
+pub const CONFIG_ENV: &str = "AMARU_CONFIG";
+/// The environment variable that overrides `state_dir`.
+pub const STATE_DIR_ENV: &str = "AMARU_STATE_DIR";
+/// The environment variable that overrides `web.listen`.
+pub const LISTEN_ENV: &str = "AMARU_LISTEN";
 
 fn read_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let text =
@@ -776,21 +812,78 @@ fn validate_repos(project: &ProjectSettings) -> Result<()> {
 }
 
 impl Settings {
+    /// Read and check a daemon file and its project files.
     pub fn load(path: &Path) -> Result<Self> {
-        let daemon: DaemonSettings = read_yaml(path)?;
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let daemon: DaemonSettings =
+            serde_yaml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
         let base_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let projects = daemon
             .projects
             .iter()
             .map(|p| read_yaml(&base_dir.join(p)))
             .collect::<Result<Vec<ProjectSettings>>>()?;
+        let sources = Sources::of_file(path, &text, &daemon, &projects);
         let settings = Self {
             daemon,
             projects,
             base_dir,
+            sources,
         };
         settings.validate()?;
         Ok(settings)
+    }
+
+    /// The settings without a daemon file: every default, with the state in
+    /// `home`. Runtimes and projects come from the web page.
+    pub fn empty(home: &Path) -> Self {
+        let daemon = DaemonSettings {
+            state_dir: PathBuf::from("."),
+            ..DaemonSettings::default()
+        };
+        Self {
+            daemon,
+            projects: Vec::new(),
+            base_dir: home.to_path_buf(),
+            sources: Sources::default(),
+        }
+    }
+
+    /// Read the daemon file at `path`, or, without one, the `amaru.yaml` of
+    /// the working directory when it exists, else start from the defaults
+    /// with the state in `home`. `env` overrides the bootstrap settings.
+    pub fn bootstrap(
+        path: Option<&Path>,
+        home: &Path,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let fallback = Path::new(DEFAULT_FILE);
+        let mut settings = match path {
+            Some(path) => Self::load(path)?,
+            None if fallback.is_file() => Self::load(fallback)?,
+            None => Self::empty(home),
+        };
+        settings.override_from(env)?;
+        Ok(settings)
+    }
+
+    /// Apply `AMARU_STATE_DIR` and `AMARU_LISTEN`.
+    fn override_from(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(dir) = env(STATE_DIR_ENV) {
+            let dir = PathBuf::from(dir);
+            self.daemon.state_dir = if dir.is_absolute() {
+                dir
+            } else {
+                std::env::current_dir()?.join(dir)
+            };
+            self.sources.overridden.push(STATE_DIR_ENV.into());
+        }
+        if let Some(listen) = env(LISTEN_ENV) {
+            self.daemon.web.listen = listen;
+            self.sources.overridden.push(LISTEN_ENV.into());
+        }
+        self.validate_daemon()
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -828,6 +921,17 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<()> {
+        self.validate_daemon()?;
+        for (name, agent) in &self.daemon.agents {
+            self.validate_agent(name, agent)?;
+        }
+        for project in &self.projects {
+            self.validate_project(project)?;
+        }
+        Ok(())
+    }
+
+    fn validate_daemon(&self) -> Result<()> {
         if !(1..=MAX_PARALLEL).contains(&self.daemon.max_parallel) {
             bail!("max_parallel must be between 1 and {MAX_PARALLEL}");
         }
@@ -843,16 +947,11 @@ impl Settings {
                 self.daemon.web.listen
             );
         }
-        for (name, agent) in &self.daemon.agents {
-            self.validate_agent(name, agent)?;
-        }
-        for project in &self.projects {
-            self.validate_project(project)?;
-        }
         Ok(())
     }
 
-    fn validate_agent(&self, name: &str, agent: &AgentSettings) -> Result<()> {
+    /// Check a runtime as these settings would run it.
+    pub fn validate_agent(&self, name: &str, agent: &AgentSettings) -> Result<()> {
         if agent.model.is_some() {
             bail!(
                 "agent '{name}': model is no longer a runtime setting; set it on an agent profile (a role's Profiles tab)"
@@ -873,7 +972,8 @@ impl Settings {
         Ok(())
     }
 
-    fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
+    /// Check a project against these settings' runtimes.
+    pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         let repo = &project.repo;
         validate_repos(project)?;
         self.agent(&project.agent)?;

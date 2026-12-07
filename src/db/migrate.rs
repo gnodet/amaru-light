@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
 /// that shipped: add another.
-const MIGRATIONS: &[&str] = &[WORKFLOWS];
+const MIGRATIONS: &[&str] = &[WORKFLOWS, CONFIGURATION];
 
 /// Project workflows: definitions, versions, runs, steps and the people
 /// they wait for.
@@ -85,6 +85,34 @@ CREATE TABLE interventions (
 CREATE INDEX interventions_run ON interventions (run_id, status);
 ALTER TABLE events ADD COLUMN run_id INTEGER;
 ALTER TABLE events ADD COLUMN step_id INTEGER;
+";
+
+/// Settings changed on the web page: runtimes, projects, daemon-wide values
+/// (the policy and the setup state) and secrets. What the daemon file
+/// declares is never stored here.
+const CONFIGURATION: &str = "
+CREATE TABLE runtimes (
+    name TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE projects (
+    repo TEXT PRIMARY KEY COLLATE NOCASE,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE secrets (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    set_at TEXT NOT NULL
+);
 ";
 
 /// Bring the schema up to date.

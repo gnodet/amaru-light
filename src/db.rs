@@ -11,10 +11,12 @@ use serde_json::Value;
 use std::{path::Path, sync::Mutex, time::Duration};
 
 mod agents;
+mod config;
 mod migrate;
 mod page;
 mod workflows;
 
+pub use config::{SecretInfo, SetupState};
 pub use page::{ProjectEvent, SortBy, TicketQuery};
 pub use workflows::{Finish, RunQuery};
 
@@ -208,6 +210,10 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // It holds the secrets set on the web page: only the daemon's user
+        // may read it.
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .with_context(|| format!("cannot make {} private", path.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;

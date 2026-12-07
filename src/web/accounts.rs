@@ -225,8 +225,7 @@ async fn remove(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<Val
 }
 
 fn forget_dir(web: &Web, id: &str) -> Result<(), ApiError> {
-    let dir =
-        account_dir(&web.svc.settings.state_dir(), id).map_err(|e| ApiError::rejected(&e))?;
+    let dir = account_dir(&web.svc.settings.state_dir(), id).map_err(|e| ApiError::rejected(&e))?;
     match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
