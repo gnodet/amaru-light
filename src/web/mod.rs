@@ -12,6 +12,7 @@ mod disk;
 mod profiles;
 mod roles;
 mod runtimes;
+mod workflows;
 
 use crate::{lifecycle::Services, login::Logins, scheduler::log};
 use anyhow::{Context, Result};
@@ -55,6 +56,7 @@ pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
         .merge(accounts::routes())
         .merge(roles::routes())
         .merge(profiles::routes())
+        .merge(workflows::routes())
         .merge(disk::routes())
         .merge(browse::routes())
         .layer(middleware::from_fn_with_state(web.clone(), guard));

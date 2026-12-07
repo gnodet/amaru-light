@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::{fmt, path::PathBuf, sync::Arc};
 
-pub use graph::{answer, start as start_run, sync_run};
+pub use graph::{answer, run_graph, start as start_run, sync_run};
 pub use resolve::Resolved;
 pub use review::{finish, poll_review};
 pub use steps::waiting_for;

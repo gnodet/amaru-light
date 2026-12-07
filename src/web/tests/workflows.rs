@@ -1,0 +1,177 @@
+//! The workflow API: definitions, versions, mappings, runs and requests.
+
+use super::{call, delete, get, patch, post, put};
+use crate::{testing::Fake, web::router};
+use axum::{Router, http::StatusCode};
+use serde_json::json;
+use std::sync::Arc;
+
+fn line(agent: &str) -> String {
+    json!({"graph": {
+        "start": "a",
+        "nodes": [{"id": "a", "name": "A", "kind": "agent", "agent": agent,
+                   "contract": {"objective": "Do it"}},
+                  {"id": "done", "name": "Done", "kind": "terminal", "result": "success"}],
+        "edges": [{"id": "a-done", "from": "a", "to": "done"}]
+    }})
+    .to_string()
+}
+
+fn gate() -> String {
+    json!({"name": "Gate", "repo": "me/app", "graph": {
+        "start": "approve",
+        "nodes": [{"id": "approve", "name": "Approve", "kind": "human",
+                   "request": "approval", "prompt": "Go?"},
+                  {"id": "done", "name": "Done", "kind": "terminal", "result": "success"}],
+        "edges": [{"id": "e", "from": "approve", "to": "done"}]
+    }})
+    .to_string()
+}
+
+async fn app() -> (Fake, Router) {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    (fake, app)
+}
+
+const DRAFT: &str = "/api/workflows/review-flow/draft";
+const PUBLISH: &str = "/api/workflows/review-flow/versions/1/publish";
+
+/// An app with the project's workflow `review-flow`, as a first draft.
+async fn with_draft() -> (Fake, Router) {
+    let (fake, app) = app().await;
+    let body = r#"{"name":"Review flow","repo":"me/app"}"#;
+    let (status, body) = call(&app, post("/api/workflows", body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workflow"]["id"], "review-flow");
+    assert_eq!(body["version"]["issues"], json!([]));
+    (fake, app)
+}
+
+#[tokio::test]
+async fn publishes_only_a_draft_without_problems() {
+    let (_fake, app) = with_draft().await;
+    let broken = json!({"graph": {"start": "x", "nodes": [], "edges": []}});
+    let (status, body) = call(&app, put(DRAFT, &broken.to_string())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body["issues"].as_array().unwrap().is_empty());
+    let (status, body) = call(&app, post(PUBLISH, "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("fix the workflow"));
+    let (_, body) = call(&app, put(DRAFT, &line(""))).await;
+    assert_eq!(body["issues"], json!([]));
+    let (status, body) = call(&app, post(PUBLISH, "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["published_at"].is_string());
+}
+
+#[tokio::test]
+async fn checks_graphs_and_keeps_the_built_in_workflow() {
+    let (_fake, app) = with_draft().await;
+    let builtin = put("/api/workflows/default/draft", &line(""));
+    assert_eq!(call(&app, builtin).await.0, StatusCode::CONFLICT);
+    let check = post("/api/workflows/validate", &line("nobody"));
+    assert_eq!(call(&app, check).await.1["valid"], false);
+    let (_, list) = call(&app, get("/api/workflows?repo=me/app")).await;
+    let list = list.as_array().unwrap();
+    let ids: Vec<&str> = list.iter().filter_map(|w| w["id"].as_str()).collect();
+    assert_eq!(ids, ["default", "review-flow"]);
+}
+
+#[tokio::test]
+async fn renames_and_archives_a_workflow_no_label_uses() {
+    let (_fake, app) = with_draft().await;
+    let rename = patch("/api/workflows/review-flow", r#"{"name":"Better flow"}"#);
+    let (status, body) = call(&app, rename).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "Better flow");
+    let (status, _) = call(&app, delete("/api/workflows/default")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, delete("/api/workflows/review-flow")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, get("/api/workflows/nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn maps_labels_to_workflows_of_known_projects() {
+    let (_fake, app) = app().await;
+    let mapping = r#"{"repo":"me/app","mappings":[{"label":"","workflow_id":"default"}]}"#;
+    let (status, _) = call(&app, put("/api/projects/workflows", mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, mapped) = call(&app, get("/api/projects/workflows?repo=me/app")).await;
+    assert_eq!(mapped[0]["workflow_id"], "default");
+    let unknown = put(
+        "/api/projects/workflows",
+        r#"{"repo":"no/pe","mappings":[]}"#,
+    );
+    assert_eq!(
+        call(&app, unknown).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+/// Start the Default workflow on issue #5; the run's and ticket's ids.
+async fn start(app: &Router) -> (i64, i64) {
+    let body = r#"{"issue":"me/app#5","workflow":"default"}"#;
+    let (status, run) = call(app, post("/api/runs", body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    (
+        run["id"].as_i64().unwrap(),
+        run["ticket_id"].as_i64().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn shows_a_run_with_its_graph_steps_and_events() {
+    let (_fake, app) = app().await;
+    let (id, ticket) = start(&app).await;
+    let (_, list) = call(&app, get("/api/runs?repo=me/app&active=true")).await;
+    assert_eq!(list["total"], 1);
+    let (_, detail) = call(&app, get(&format!("/api/runs/{id}"))).await;
+    assert_eq!(detail["graph"]["start"], "implement");
+    let step = detail["steps"][0]["id"].as_i64().unwrap();
+    let (_, step) = call(&app, get(&format!("/api/runs/{id}/steps/{step}"))).await;
+    assert_eq!(step["attempts"].as_array().unwrap().len(), 1);
+    let events = get(&format!("/api/tickets/{ticket}/events?run={id}"));
+    assert_eq!(call(&app, events).await.1[0]["kind"], "RUN_STARTED");
+    let (_, runs) = call(&app, get(&format!("/api/tickets/{ticket}/runs"))).await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cancels_a_run_once() {
+    let (_fake, app) = app().await;
+    let (id, _) = start(&app).await;
+    let cancel = format!("/api/runs/{id}/cancel");
+    let (status, body) = call(&app, post(&cancel, "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "cancelled");
+    assert_eq!(call(&app, post(&cancel, "")).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn answers_what_a_run_asks_of_people() {
+    let (fake, app) = app().await;
+    call(&app, post("/api/workflows", &gate())).await;
+    call(&app, post("/api/workflows/gate/versions/1/publish", "")).await;
+    let body = r#"{"issue":"me/app#6","workflow":"gate"}"#;
+    let (status, run) = call(&app, post("/api/runs", body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    let (_, open) = call(&app, get("/api/interventions?repo=me/app")).await;
+    assert_eq!(open[0]["kind"], "approval");
+    let answer = format!("/api/interventions/{}/answer", open[0]["id"]);
+    let (status, body) = call(&app, post(&answer, "{}")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("approve"));
+    let (status, body) = call(&app, post(&answer, r#"{"approved":true}"#)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "answered");
+    let again = post(&answer, r#"{"approved":true}"#);
+    assert_eq!(call(&app, again).await.0, StatusCode::CONFLICT);
+    let run = fake.svc.store.run(run["id"].as_i64().unwrap()).unwrap();
+    assert_eq!(
+        run.unwrap().status,
+        crate::workflow::plan::RunStatus::Succeeded
+    );
+}

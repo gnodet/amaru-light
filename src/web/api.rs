@@ -250,6 +250,8 @@ async fn ticket(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticket
 #[derive(Debug, Deserialize)]
 struct EventQuery {
     after: Option<i64>,
+    /// Only the events of this workflow run.
+    run: Option<i64>,
 }
 
 async fn events(
@@ -258,7 +260,10 @@ async fn events(
     Query(q): Query<EventQuery>,
 ) -> ApiResult<Vec<Event>> {
     load(&web, id)?;
-    let mut all = web.svc.store.events(id, q.after.unwrap_or(0))?;
+    let mut all = web
+        .svc
+        .store
+        .events_where(id, q.after.unwrap_or(0), q.run)?;
     all.truncate(MAX_EVENTS);
     Ok(Json(all))
 }
