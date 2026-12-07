@@ -1,11 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { BookOpen, FileText, Library, ListChecks, Plus, Sparkles } from 'lucide-react'
+import { BookOpen, FileText, Library, ListChecks, Plus, Search, Sparkles } from 'lucide-react'
 import { useState } from 'react'
 import { EmptyState, ErrorState } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { resourcesQuery } from '@/lib/api/queries'
 import type { Resource, ResourceKind } from '@/lib/api/types'
@@ -47,39 +48,66 @@ function Row({ resource: r }: { resource: Resource }) {
 
 export function ResourcesPage({
   kind,
+  query,
   onKind,
+  onQuery,
 }: {
   kind?: ResourceKind
+  query: string
   onKind: (kind?: ResourceKind) => void
+  onQuery: (query: string) => void
 }) {
   const resources = useQuery(resourcesQuery(kind))
+  const needle = query.trim().toLowerCase()
+  const shown = resources.data?.filter(
+    (r) =>
+      !needle ||
+      r.name.toLowerCase().includes(needle) ||
+      r.description.toLowerCase().includes(needle),
+  )
   const [open, setOpen] = useState(false)
   const label = kind ? RESOURCE_KINDS.find((k) => k.kind === kind)?.plural : 'resources'
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <fieldset className="flex flex-wrap gap-1">
-          <legend className="sr-only">Kind</legend>
-          <Button
-            size="sm"
-            variant={kind ? 'ghost' : 'secondary'}
-            aria-pressed={!kind}
-            onClick={() => onKind(undefined)}
-          >
-            All
-          </Button>
-          {RESOURCE_KINDS.map((k) => (
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative w-64">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <Input
+              type="search"
+              className="pl-9"
+              value={query}
+              placeholder="Search by name"
+              aria-label="Search resources by name or description"
+              onChange={(e) => onQuery(e.target.value)}
+            />
+          </div>
+          <fieldset className="flex flex-wrap gap-1">
+            <legend className="sr-only">Kind</legend>
             <Button
-              key={k.kind}
               size="sm"
-              variant={kind === k.kind ? 'secondary' : 'ghost'}
-              aria-pressed={kind === k.kind}
-              onClick={() => onKind(k.kind)}
+              variant={kind ? 'ghost' : 'secondary'}
+              aria-pressed={!kind}
+              onClick={() => onKind(undefined)}
             >
-              {k.plural}
+              All
             </Button>
-          ))}
-        </fieldset>
+            {RESOURCE_KINDS.map((k) => (
+              <Button
+                key={k.kind}
+                size="sm"
+                variant={kind === k.kind ? 'secondary' : 'ghost'}
+                aria-pressed={kind === k.kind}
+                onClick={() => onKind(k.kind)}
+              >
+                {k.plural}
+              </Button>
+            ))}
+          </fieldset>
+        </div>
         <Button variant="primary" onClick={() => setOpen(true)}>
           <Plus />
           New resource
@@ -89,17 +117,24 @@ export function ResourcesPage({
         <Skeleton className="h-48" />
       ) : !resources.data ? (
         <ErrorState error={resources.error} retry={() => void resources.refetch()} />
-      ) : resources.data.length ? (
+      ) : shown?.length ? (
         <Card className="overflow-hidden p-0">
           <ul>
-            {resources.data.map((r) => (
+            {shown.map((r) => (
               <Row key={r.id} resource={r} />
             ))}
           </ul>
         </Card>
       ) : (
         <Card>
-          <EmptyState icon={Library} title={`No ${label?.toLowerCase()} yet`}>
+          <EmptyState
+            icon={Library}
+            title={
+              needle
+                ? `No ${label?.toLowerCase()} match “${query.trim()}”`
+                : `No ${label?.toLowerCase()} yet`
+            }
+          >
             <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
               <Plus />
               New resource

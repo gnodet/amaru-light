@@ -338,6 +338,14 @@ function ResourcesPanel({
       wide
       title="Resources"
       description="Resources linked to the role. Search to link one; each profile can switch a linked one off, or add more."
+      action={
+        <Button asChild variant="outline">
+          <Link to="/agents/resources">
+            <Library />
+            Manage resources
+          </Link>
+        </Button>
+      }
     >
       <RoleResources resources={resources} linked={linked} onChange={onLinked} />
     </Panel>
