@@ -53,6 +53,10 @@ if [ -f "$dir/tamper" ]; then
 fi
 mkdir -p .amaru
 case "$prompt" in
+  *'"contract": 2'*) echo step >> feature.txt; c add feature.txt; c commit -qm step
+    next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
+    if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
+    else echo '{"contract":2,"outcome":"completed","summary":"Did the step"}' > .amaru/result.json; fi ;;
   *"did not accept your report"*) if [ -f "$dir/insist" ]; then cp "$dir/block" .amaru/result.json
     else echo '{"status":"done","summary":"Continued"}' > .amaru/result.json; fi ;;
   *"cannot push the branch"*) if [ ! -f "$dir/stubborn" ]; then c rebase --abort 2>/dev/null; c merge --abort 2>/dev/null
@@ -487,6 +491,14 @@ impl Fake {
             .take_while(|p| p.exists())
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect()
+    }
+
+    /// Queue the result files of the next workflow step turns, in order.
+    pub fn step_results(&self, results: &[&str]) {
+        for (n, result) in results.iter().enumerate() {
+            let path = self.dir.path().join(format!("agent/step-{n:02}"));
+            std::fs::write(path, result).unwrap();
+        }
     }
 
     pub fn prompts(&self) -> Vec<String> {

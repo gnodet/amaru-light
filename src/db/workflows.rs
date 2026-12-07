@@ -730,6 +730,18 @@ impl Store {
         })
     }
 
+    /// Move a step from one status to another, nothing else; false when it
+    /// no longer had the `from` status.
+    pub fn move_step(&self, id: i64, from: StepStatus, to: StepStatus) -> Result<bool> {
+        self.with(|c| {
+            let changed = c.execute(
+                "UPDATE step_runs SET status = ?3 WHERE id = ?1 AND status = ?2",
+                params![id, name(from)?, name(to)?],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     /// Put steps a stopped job left running back in the queue.
     pub fn requeue_running(&self, run: i64) -> Result<Vec<i64>> {
         self.with(|c| {
@@ -748,6 +760,12 @@ impl Store {
 
     /// Cancel a run, its active steps and open interventions.
     pub fn cancel_run(&self, run: i64, why: &str) -> Result<()> {
+        self.end_run(run, RunStatus::Cancelled, Some(why))
+    }
+
+    /// End a run with `status`: its active steps are cancelled and its open
+    /// interventions closed.
+    pub fn end_run(&self, run: i64, status: RunStatus, why: Option<&str>) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute(
@@ -760,7 +778,7 @@ impl Store {
                  WHERE run_id = ?1 AND status = 'open'",
                 [run],
             )?;
-            set_status(&tx, run, RunStatus::Cancelled, Some(why))?;
+            set_status(&tx, run, status, why)?;
             Ok(tx.commit()?)
         })
     }

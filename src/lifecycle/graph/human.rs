@@ -1,0 +1,358 @@
+//! Where a run waits for people: human steps, essential questions, and
+//! steps that stopped with no edge for their outcome. Also where a run
+//! learns what happened to its pull request.
+
+use super::{plan_steps, run_graph};
+use crate::{
+    db::Finish,
+    lifecycle::{BLOCKED_LABEL, Services, unblock},
+    ticket::{State, Ticket},
+    workflow::{
+        model::{EdgeOn, Graph, HumanKind, NodeKind, SystemAction},
+        plan::{self, Advance, NewStep, Outcome, OutcomeKind, RunStatus, StepStatus},
+        records::{Intervention, InterventionKind, Run, StepRun},
+    },
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+/// Ask a person about a step that stopped with no edge for its outcome.
+pub(super) fn suspend(
+    svc: &Services,
+    run: &Run,
+    step: &plan::Step,
+    outcome: &Outcome,
+) -> Result<()> {
+    let (kind, request) = if outcome.kind == OutcomeKind::NeedsInput {
+        let questions: Vec<&str> = outcome
+            .questions
+            .iter()
+            .filter(|q| q.essential)
+            .map(|q| q.text.as_str())
+            .collect();
+        let request = json!({ "summary": outcome.summary, "questions": questions });
+        (InterventionKind::Question, request)
+    } else {
+        let why = outcome
+            .error
+            .clone()
+            .unwrap_or_else(|| outcome.summary.clone());
+        (
+            InterventionKind::Unblock,
+            json!({ "summary": outcome.summary, "reason": why }),
+        )
+    };
+    let id = svc
+        .store
+        .open_intervention(run.id, step.id, kind, &request)?;
+    let payload = json!({ "id": id, "kind": kind, "node": step.node });
+    svc.store.run_event(
+        run.ticket_id,
+        (run.id, Some(step.id)),
+        "INTERVENTION_OPENED",
+        &payload,
+    )
+}
+
+/// Ask a person for every human step that waits without a request.
+pub(super) fn open_for_new_steps(svc: &Services, run: &Run, graph: &Graph) -> Result<()> {
+    let asked: Vec<i64> = svc
+        .store
+        .interventions(None, Some(run.id), false)?
+        .iter()
+        .map(|i| i.step_id)
+        .collect();
+    for step in svc.store.steps(run.id)? {
+        let Some(NodeKind::Human(h)) = graph.node(&step.node).map(|n| &n.kind) else {
+            continue;
+        };
+        if step.status != StepStatus::Waiting || asked.contains(&step.id) {
+            continue;
+        }
+        let kind = match h.ask {
+            HumanKind::Approval => InterventionKind::Approval,
+            HumanKind::Input => InterventionKind::Input,
+        };
+        let request = json!({ "prompt": h.prompt, "fields": h.fields });
+        let id = svc
+            .store
+            .open_intervention(run.id, step.id, kind, &request)?;
+        let payload = json!({ "id": id, "kind": kind, "node": step.node });
+        svc.store.run_event(
+            run.ticket_id,
+            (run.id, Some(step.id)),
+            "INTERVENTION_OPENED",
+            &payload,
+        )?;
+    }
+    Ok(())
+}
+
+/// What the issue comment says when the run waits for a person.
+pub(super) fn reason(i: &Intervention) -> String {
+    let text = |key: &str| {
+        i.request[key]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    match i.kind {
+        InterventionKind::Approval => {
+            format!("the workflow waits for an approval: {}", text("prompt"))
+        }
+        InterventionKind::Input => format!("the workflow waits for input: {}", text("prompt")),
+        InterventionKind::Question => {
+            let questions: Vec<&str> = i.request["questions"]
+                .as_array()
+                .map(|q| q.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            format!("waiting for an answer: {}", questions.join(" "))
+        }
+        InterventionKind::Unblock => text("reason"),
+    }
+}
+
+/// A person unblocked the ticket: settle what the run waited for, as far
+/// as unblocking answers it. An input form with required fields waits for
+/// its answer on the web page.
+pub(super) fn resume(svc: &Services, run: &Run, graph: &Graph) -> Result<()> {
+    for i in svc.store.interventions(None, Some(run.id), true)? {
+        let needs_form = i.kind == InterventionKind::Input && has_required(&i.request);
+        if needs_form {
+            continue;
+        }
+        let response = json!({ "approved": true, "resumed": true });
+        if svc.store.answer_intervention(i.id, &response, "unblock")? {
+            resolve(svc, run, graph, &i, &response)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_required(request: &Value) -> bool {
+    request["fields"]
+        .as_array()
+        .is_some_and(|f| f.iter().any(|f| f["required"].as_bool() == Some(true)))
+}
+
+/// Answer an intervention from the web page, then let the ticket go on.
+pub async fn answer(svc: &Services, id: i64, response: &Value, by: &str) -> Result<Ticket> {
+    let i = svc
+        .store
+        .intervention(id)?
+        .with_context(|| format!("no intervention {id}"))?;
+    let run = svc.store.run(i.run_id)?.context("the run is gone")?;
+    let graph = run_graph(svc, &run)?;
+    check_answer(&graph, &i, response)?;
+    if !svc.store.answer_intervention(id, response, by)? {
+        bail!(crate::agents::InUse(
+            "this request was already answered or closed".into()
+        ));
+    }
+    resolve(svc, &run, &graph, &i, response)?;
+    let mut ticket = svc.store.get(run.ticket_id)?.context("no such ticket")?;
+    if ticket.state == State::Blocked {
+        svc.source
+            .remove_label(&ticket.repo, ticket.number, BLOCKED_LABEL)
+            .await?;
+        unblock(&mut ticket);
+        svc.store.save(&ticket)?;
+        svc.store.event(
+            ticket.id,
+            "UNBLOCKED",
+            &json!({ "to": ticket.state, "by": by }),
+        )?;
+    }
+    Ok(ticket)
+}
+
+/// An input form's required fields are filled in.
+fn check_answer(graph: &Graph, i: &Intervention, response: &Value) -> Result<()> {
+    let Some(NodeKind::Human(h)) = graph.node(&i.node).map(|n| &n.kind) else {
+        return Ok(());
+    };
+    if h.ask == HumanKind::Approval && response["approved"].as_bool().is_none() {
+        bail!("say whether you approve");
+    }
+    for f in h.fields.iter().filter(|f| f.required) {
+        let given = &response["values"][&f.name];
+        if given.is_null() || given.as_str().is_some_and(|s| s.trim().is_empty()) {
+            bail!("fill in {}", f.name);
+        }
+    }
+    Ok(())
+}
+
+/// Act on an answer: a human step completes; a stopped step runs again.
+fn resolve(
+    svc: &Services,
+    run: &Run,
+    graph: &Graph,
+    i: &Intervention,
+    response: &Value,
+) -> Result<()> {
+    let step = svc.store.step(i.step_id)?.context("the step is gone")?;
+    let payload = json!({ "id": i.id, "kind": i.kind, "response": response });
+    svc.store.run_event(
+        run.ticket_id,
+        (run.id, Some(step.id)),
+        "INTERVENTION_ANSWERED",
+        &payload,
+    )?;
+    match i.kind {
+        InterventionKind::Approval | InterventionKind::Input => {
+            complete_human(svc, run, graph, &step, response)
+        }
+        InterventionKind::Question | InterventionKind::Unblock => retry(svc, run, &step),
+    }
+}
+
+fn complete_human(
+    svc: &Services,
+    run: &Run,
+    graph: &Graph,
+    step: &StepRun,
+    response: &Value,
+) -> Result<()> {
+    let approved = response["approved"].as_bool().unwrap_or(true);
+    let mut outputs: Map<String, Value> =
+        response["values"].as_object().cloned().unwrap_or_default();
+    outputs.insert("approved".into(), json!(approved));
+    if let Some(comment) = response["comment"].as_str() {
+        outputs.insert("comment".into(), json!(comment));
+    }
+    let rejected_edge = graph.outgoing(&step.node).any(|e| e.on == EdgeOn::Failed);
+    if !approved && !rejected_edge {
+        return svc
+            .store
+            .end_run(run.id, RunStatus::Cancelled, Some("rejected by a person"));
+    }
+    let kind = if approved {
+        OutcomeKind::Completed
+    } else {
+        OutcomeKind::Failed
+    };
+    let outcome = Outcome {
+        outputs,
+        summary: response["comment"].as_str().unwrap_or_default().to_owned(),
+        ..Outcome::of(kind)
+    };
+    settle_waiting(svc, run, graph, step, &outcome)
+}
+
+/// End a waiting step with `outcome` and apply what follows.
+fn settle_waiting(
+    svc: &Services,
+    run: &Run,
+    graph: &Graph,
+    step: &StepRun,
+    outcome: &Outcome,
+) -> Result<()> {
+    let mut planned = plan_steps(&svc.store.steps(run.id)?);
+    let mut ended = step.plan();
+    ended.status = StepStatus::Done;
+    ended.outcome = Some(outcome.clone());
+    if let Some(s) = planned.iter_mut().find(|s| s.id == step.id) {
+        *s = ended.clone();
+    }
+    let next = plan::advance(graph, &planned, &ended);
+    let status = if outcome.kind == OutcomeKind::Failed {
+        StepStatus::Failed
+    } else {
+        StepStatus::Done
+    };
+    let finish = Finish {
+        step: step.id,
+        expected: StepStatus::Waiting,
+        status,
+        outcome,
+    };
+    svc.store.finish_step(run.id, &finish, &next)?;
+    open_for_new_steps(svc, run, graph)
+}
+
+/// Run a stopped step again, as a new attempt that follows from it.
+fn retry(svc: &Services, run: &Run, step: &StepRun) -> Result<()> {
+    let attempts = svc.store.steps(run.id)?;
+    let last = attempts
+        .iter()
+        .filter(|s| s.node == step.node && s.visit == step.visit)
+        .map(|s| s.attempt)
+        .max()
+        .unwrap_or(step.attempt);
+    let next = Advance {
+        create: vec![NewStep {
+            node: step.node.clone(),
+            visit: step.visit,
+            attempt: last + 1,
+            status: StepStatus::Pending,
+            outcome: None,
+            from_step: Some(step.id),
+        }],
+        ..Advance::default()
+    };
+    let outcome = step.outcome.clone().unwrap_or_default();
+    let finish = Finish {
+        step: step.id,
+        expected: StepStatus::Waiting,
+        status: StepStatus::Failed,
+        outcome: &outcome,
+    };
+    svc.store.finish_step(run.id, &finish, &next)?;
+    Ok(())
+}
+
+/// What the review wait of a run turned into, by the ticket's state.
+const fn review_result(state: State) -> Option<&'static str> {
+    match state {
+        State::Done => Some("merged"),
+        State::Cancelled => Some("closed"),
+        // New feedback, or the operator's guidance.
+        State::AddressingReview | State::Checking => Some("changes"),
+        _ => None,
+    }
+}
+
+/// Keep a ticket's run in step with what happened outside it: a review
+/// wait ends when the ticket left `AWAITING_REVIEW`, and a ticket that
+/// ended ends its run.
+pub fn sync_run(svc: &Services, ticket: &Ticket) -> Result<()> {
+    let Some(run) = svc.store.active_run(ticket.id)? else {
+        return Ok(());
+    };
+    let graph = run_graph(svc, &run)?;
+    if let Some(result) = review_result(ticket.state) {
+        for step in svc.store.steps(run.id)? {
+            let awaiting = matches!(graph.node(&step.node).map(|n| &n.kind),
+                Some(NodeKind::System(s)) if s.action == SystemAction::AwaitReview);
+            if awaiting && step.status == StepStatus::Waiting {
+                let mut outcome = Outcome::of(OutcomeKind::Completed);
+                outcome.outputs.insert("result".into(), json!(result));
+                settle_waiting(svc, &run, &graph, &step, &outcome)?;
+            }
+        }
+    }
+    end_with_ticket(svc, ticket, &run)
+}
+
+/// A ticket that is done or cancelled ends its run the same way.
+fn end_with_ticket(svc: &Services, ticket: &Ticket, run: &Run) -> Result<()> {
+    let status = match ticket.state {
+        State::Done => RunStatus::Succeeded,
+        State::Cancelled => RunStatus::Cancelled,
+        _ => return Ok(()),
+    };
+    let still = svc.store.run(run.id)?.is_some_and(|r| r.status.is_active());
+    if still {
+        let why = format!("the ticket is {}", ticket.state);
+        svc.store.end_run(run.id, status, Some(&why))?;
+        svc.store.run_event(
+            ticket.id,
+            (run.id, None),
+            "RUN_FINISHED",
+            &json!({ "status": status, "why": why }),
+        )?;
+    }
+    Ok(())
+}

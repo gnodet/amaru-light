@@ -3,7 +3,7 @@
 use super::{Scheduler, has_label, lock, log};
 use crate::{
     forge::IssueComment,
-    lifecycle::{BLOCKED_LABEL, finish, poll_review, unblock, waiting_for},
+    lifecycle::{BLOCKED_LABEL, finish, poll_review, sync_run, unblock, waiting_for},
     settings::Retention,
     ticket::{State, Ticket},
 };
@@ -33,7 +33,10 @@ impl Scheduler {
             State::Blocked => self.clean_up(ticket).await,
             State::Waiting => self.wake(ticket, &issue.blocked_by),
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
-            State::AwaitingReview => poll_review(&self.svc, ticket).await.map(|_| ()),
+            State::AwaitingReview => {
+                let ticket = poll_review(&self.svc, ticket).await?;
+                sync_run(&self.svc, &ticket)
+            }
             _ => Ok(()),
         }
     }
@@ -108,11 +111,12 @@ impl Scheduler {
                 "{}: pull request merged; done",
                 ticket.reference()
             ));
-            return Ok(());
+            return sync_run(&self.svc, &ticket);
         }
         ticket.state = State::Cancelled;
         log(&format!("{} was closed; cancelled", ticket.reference()));
-        self.svc.store.save(&ticket)
+        self.svc.store.save(&ticket)?;
+        sync_run(&self.svc, &ticket)
     }
 
     /// Tests written for another repository's issue or pull request
@@ -136,7 +140,8 @@ impl Scheduler {
         log(&format!("{}: guidance for the agent", ticket.reference()));
         self.svc.store.save(&ticket)?;
         let payload = serde_json::json!({ "from": State::AwaitingReview, "to": State::Checking });
-        self.svc.store.event(ticket.id, "STATE", &payload)
+        self.svc.store.event(ticket.id, "STATE", &payload)?;
+        sync_run(&self.svc, &ticket)
     }
 
     /// Stop a running ticket that was cancelled, whose agent has new

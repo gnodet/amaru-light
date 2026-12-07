@@ -202,7 +202,8 @@ pub struct Advance {
     pub cancel: Vec<i64>,
     /// The run ends, with a reason when it fails.
     pub finish: Option<(RunStatus, Option<String>)>,
-    /// The step that ended waits for a person: no edge takes its outcome.
+    /// The step that ended waits for a person: no edge takes its outcome
+    /// (blocked, failed after its attempts, or an essential question).
     pub suspend: bool,
 }
 
@@ -289,17 +290,13 @@ impl Work<'_> {
             return;
         };
         let targets = self.targets(step, on, &outcome);
-        if !targets.is_empty() {
-            for to in targets {
-                self.enter(&to, Some(&step.node));
-            }
-        } else if outcome.kind == OutcomeKind::Failed {
-            let why = outcome
-                .error
-                .unwrap_or_else(|| format!("{} failed", step.node));
-            self.finish(RunStatus::Failed, Some(why));
-        } else {
+        if targets.is_empty() {
+            // No edge takes the outcome: a person decides, and unblocking
+            // tries the step again.
             self.adv.suspend = true;
+        }
+        for to in targets {
+            self.enter(&to, Some(&step.node));
         }
     }
 

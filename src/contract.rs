@@ -74,7 +74,7 @@ pub struct Reply {
 /// Why the agent stopped, when it says a person has to act. The kind is
 /// kept as written: the daemon judges it, so an unknown kind is challenged
 /// rather than making the whole result file invalid.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Blocker {
     #[serde(default)]
@@ -103,6 +103,151 @@ pub struct Report {
     pub question: Option<String>,
     #[serde(default)]
     pub replies: Vec<Reply>,
+}
+
+/// Appended to the prompt of a workflow's agent step: the result shape
+/// that tells the engine how the step ended. `{{outputs}}` and
+/// `{{handover}}` are filled in for the step.
+pub const INSTRUCTIONS_V2: &str = r#"When you finish this step, write the file `.amaru/result.json` in the repository
+root (create the directory if needed; it is ignored by git) with exactly this JSON shape:
+
+{
+  "contract": 2,
+  "outcome": "completed" | "needs_input" | "blocked" | "failed" | "handover",
+  "summary": "what you did and why, in a few sentences",
+  "outputs": {{outputs}},
+  "artifacts": [{"kind": "file" | "report" | "commit" | "other", "path": "where it is", "description": "what it is"}],
+  "assumptions": ["each decision you made that the step left open"],
+  "files": ["every file of the change: each path the branch adds, changes or deletes"],
+  "questions": [{"text": "a question for a person", "essential": true or false}],
+  "blocker": {"kind": "decision" | "access" | "external" | "unsafe", "detail": "what a person must do", "tried": ["what you tried"]},
+  "handover": {"to": "the id of the step that takes over", "reason": "why", "context": "what it needs to know"},
+  "replies": [{"thread_id": "id from the feedback list", "body": "how you addressed it"}]
+}
+
+- "completed": the objective is met and the completion criteria hold. Commit your work on the
+  current branch; Amaru runs the checks, pushes and opens the pull request when the workflow
+  says so.
+- "needs_input": you have questions. Mark a question "essential" only when no reasonable
+  assumption lets you go on: the step then waits for a person. Otherwise make the assumption,
+  list it in "assumptions", finish the step and report "completed" with the question marked
+  not essential; it is posted on the issue for later.
+- "blocked": only when a person has to act, with "blocker" saying why (see its kinds above).
+  Pushing, pull requests, rebases, conflicts, failing checks and tools you can install are
+  never a reason: Amaru handles them, or you do.
+- "failed": you tried and cannot reach the objective within the scope; say why in "summary".
+- "handover": the work belongs to another step: {{handover}}
+- "outputs": the values this step reports; the workflow's conditions read them.
+- "files": the paths of every file that belongs to the change. Amaru commits only these files.
+
+You decide how to reach the objective: inspect, plan, implement, test, debug and refactor as
+you see fit, within the scope and constraints. Do not push, open or update pull requests,
+merge, switch branches, or create or change issues: Amaru does that."#;
+
+/// How a step ended, as an agent reports it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    Completed,
+    NeedsInput,
+    Blocked,
+    Failed,
+    Handover,
+}
+
+/// A question in a step report.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StepQuestion {
+    pub text: String,
+    pub essential: bool,
+}
+
+/// Something a step produced.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StepArtifact {
+    pub kind: String,
+    pub path: String,
+    pub description: String,
+}
+
+/// An agent passing its work to another step.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StepHandover {
+    pub to: String,
+    pub reason: String,
+    pub context: String,
+}
+
+/// The result file of a workflow's agent step: `"contract": 2`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StepReport {
+    pub contract: u8,
+    pub outcome: StepOutcome,
+    pub summary: String,
+    #[serde(default)]
+    pub outputs: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    pub artifacts: Vec<StepArtifact>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub questions: Vec<StepQuestion>,
+    #[serde(default)]
+    pub blocker: Option<Blocker>,
+    #[serde(default)]
+    pub handover: Option<StepHandover>,
+    #[serde(default)]
+    pub replies: Vec<Reply>,
+}
+
+impl StepReport {
+    /// The legacy report it amounts to, to judge a block as for any step.
+    pub fn legacy(&self) -> Report {
+        let status = match self.outcome {
+            StepOutcome::Blocked => Status::Blocked,
+            StepOutcome::NeedsInput if self.questions.iter().any(|q| q.essential) => {
+                Status::NeedsClarification
+            }
+            _ => Status::Done,
+        };
+        let question = self
+            .questions
+            .iter()
+            .find(|q| q.essential)
+            .map(|q| q.text.clone());
+        Report {
+            status,
+            summary: self.summary.clone(),
+            complete: self.outcome == StepOutcome::Completed,
+            assumptions: self.assumptions.clone(),
+            files: self.files.clone(),
+            blocker: self.blocker.clone(),
+            question,
+            replies: self.replies.clone(),
+        }
+    }
+}
+
+/// Read and validate a workflow step's result file.
+pub fn read_step(worktree: &Path) -> Result<StepReport> {
+    let file = path(worktree);
+    let text = std::fs::read_to_string(&file)
+        .with_context(|| format!("the agent did not write {RESULT_FILE}"))?;
+    let report: StepReport =
+        serde_json::from_str(&text).with_context(|| format!("{RESULT_FILE} is not valid"))?;
+    if report.contract != 2 {
+        anyhow::bail!("{RESULT_FILE} must say \"contract\": 2");
+    }
+    if report.summary.trim().is_empty() {
+        anyhow::bail!("{RESULT_FILE} has an empty summary");
+    }
+    Ok(report)
 }
 
 pub fn path(worktree: &Path) -> PathBuf {
@@ -162,6 +307,34 @@ mod tests {
         assert!(read(dir.path()).is_err());
         write(dir.path(), r#"{"status":"done","summary":" "}"#);
         assert!(read(dir.path()).is_err());
+    }
+
+    #[test]
+    fn reads_a_step_report_and_its_legacy_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            r#"{"contract":2,"outcome":"needs_input","summary":"Asked","outputs":{"risk":"low"},
+                "questions":[{"text":"Which API?","essential":true}]}"#,
+        );
+        let report = read_step(dir.path()).unwrap();
+        assert_eq!(report.outcome, StepOutcome::NeedsInput);
+        assert_eq!(report.outputs["risk"], "low");
+        let legacy = report.legacy();
+        assert_eq!(legacy.status, Status::NeedsClarification);
+        assert_eq!(legacy.question.as_deref(), Some("Which API?"));
+        write(dir.path(), r#"{"status":"done","summary":"x"}"#);
+        assert!(read_step(dir.path()).is_err());
+        write(
+            dir.path(),
+            r#"{"contract":1,"outcome":"completed","summary":"x"}"#,
+        );
+        assert!(read_step(dir.path()).is_err());
+        write(
+            dir.path(),
+            r#"{"status":"done","summary":"legacy still reads"}"#,
+        );
+        assert!(read(dir.path()).is_ok());
     }
 
     #[test]

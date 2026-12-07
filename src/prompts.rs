@@ -6,7 +6,7 @@
 use crate::contract;
 use std::path::PathBuf;
 
-const BUILT_IN: [(&str, &str); 18] = [
+const BUILT_IN: [(&str, &str); 20] = [
     ("role", include_str!("../prompts/role.md")),
     ("challenge", include_str!("../prompts/challenge.md")),
     ("rebase", include_str!("../prompts/rebase.md")),
@@ -33,6 +33,11 @@ const BUILT_IN: [(&str, &str); 18] = [
         include_str!("../prompts/address_review.md"),
     ),
     ("context", include_str!("../prompts/context.md")),
+    ("step", include_str!("../prompts/step.md")),
+    (
+        "step_challenge",
+        include_str!("../prompts/step_challenge.md"),
+    ),
     (
         "missing_result",
         include_str!("../prompts/missing_result.md"),
@@ -72,6 +77,26 @@ impl Prompts {
     /// A template with its placeholders filled in, without the contract.
     pub fn text(&self, name: &str, vars: &[(&str, &str)]) -> String {
         fill(&self.template(name), vars)
+    }
+
+    /// A workflow step's prompt: the filled template followed by the step
+    /// result contract, with the step's outputs and handover targets.
+    pub fn render_step(&self, vars: &[(&str, &str)], outputs: &str, handover: &str) -> String {
+        self.with_step_contract("step", vars, outputs, handover)
+    }
+
+    /// A template followed by the step result contract.
+    pub fn with_step_contract(
+        &self,
+        name: &str,
+        vars: &[(&str, &str)],
+        outputs: &str,
+        handover: &str,
+    ) -> String {
+        let instructions = contract::INSTRUCTIONS_V2
+            .replace("{{outputs}}", outputs)
+            .replace("{{handover}}", handover);
+        format!("{}\n\n{instructions}\n", self.text(name, vars).trim_end())
     }
 
     /// A full prompt: the filled template followed by the result contract.

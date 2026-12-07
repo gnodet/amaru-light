@@ -3,7 +3,7 @@
 use super::{Cancelled, Job, Resolved, blocked};
 use crate::{
     agent::{Agent, AgentEvent, Turn, TurnResult, Workplace},
-    contract::{self, Report},
+    contract::{self, Report, StepReport},
     login,
     process::Exit,
     process::tail,
@@ -73,7 +73,7 @@ impl Job<'_> {
         let cwd = self.worktree()?;
         let place = Workplace {
             cwd: &cwd,
-            timeout: self.project.step_timeout.0,
+            timeout: self.timeout.unwrap_or(self.project.step_timeout.0),
             idle: Some(self.project.idle_timeout.0).filter(|d| !d.is_zero()),
             cancel: self.cancel.clone(),
         };
@@ -103,7 +103,7 @@ impl Job<'_> {
         }
         if let Some((kind, payload)) = event_payload(event) {
             // The event log is best effort; the turn result is what counts.
-            let _ = self.svc.store.event(self.ticket.id, kind, &payload);
+            let _ = self.event(kind, &payload);
         }
     }
 
@@ -306,14 +306,44 @@ impl Job<'_> {
         prompt: &str,
         mode: Session,
     ) -> Result<Report> {
+        let prompt = self.with_role(prompt, mode);
+        let report = self
+            .turn_reading(agent, &prompt, mode, contract::read)
+            .await?;
+        Ok(self.with_files(report))
+    }
+
+    /// Run a workflow step's turn and return its validated step report.
+    /// The role comes from the step's profile, not the engineer's prompt.
+    pub(super) async fn step_turn(
+        &mut self,
+        agent: &str,
+        prompt: &str,
+        mode: Session,
+    ) -> Result<StepReport> {
+        let report = self
+            .turn_reading(agent, prompt, mode, contract::read_step)
+            .await?;
+        self.remember_files(&report.files);
+        Ok(report)
+    }
+
+    /// Run a turn and read its result file with `read`, asking the agent
+    /// again when the file is missing or invalid.
+    async fn turn_reading<T>(
+        &mut self,
+        agent: &str,
+        prompt: &str,
+        mode: Session,
+        read: fn(&std::path::Path) -> Result<T>,
+    ) -> Result<T> {
         let worktree = self.worktree()?;
         self.ensure_remotes().await?;
         contract::clear(&worktree)?;
         let prompt = self.with_profile(agent, prompt, mode, &worktree)?;
-        let prompt = self.with_role(&prompt, mode);
         let first = self.attempt(agent, &prompt, mode).await?;
-        let mut error = match contract::read(&worktree) {
-            Ok(report) => return Ok(self.with_files(report)),
+        let mut error = match read(&worktree) {
+            Ok(report) => return Ok(report),
             Err(error) => error,
         };
         let session = first.session_id.clone();
@@ -324,8 +354,8 @@ impl Job<'_> {
                 .render("missing_result", &[("error", &format!("{error:#}"))]);
             let retry = self.run_agent(agent, &ask, session.as_deref()).await?;
             self.signed_in(agent, &retry).await?;
-            match contract::read(&worktree) {
-                Ok(report) => return Ok(self.with_files(report)),
+            match read(&worktree) {
+                Ok(report) => return Ok(report),
                 Err(e) => error = e,
             }
         }

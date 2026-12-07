@@ -290,6 +290,7 @@ pub fn cancel(svc: &Services, id: i64) -> Result<Ticket> {
     svc.store.save(&ticket)?;
     svc.store
         .event(id, "CANCELLED", &serde_json::json!({ "by": "operator" }))?;
+    crate::lifecycle::sync_run(svc, &ticket)?;
     Ok(ticket)
 }
 

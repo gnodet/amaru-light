@@ -46,13 +46,18 @@ impl Unlisted {
 impl Job<'_> {
     /// Remember the files the agent says belong to the change.
     pub(super) fn with_files(&mut self, report: Report) -> Report {
-        for file in &report.files {
+        self.remember_files(&report.files);
+        report
+    }
+
+    /// Add the files an agent listed to the change's.
+    pub(super) fn remember_files(&mut self, files: &[String]) {
+        for file in files {
             let file = file.trim().trim_start_matches("./");
             if !file.is_empty() && !self.ticket.scope.files.iter().any(|f| f == file) {
                 self.ticket.scope.files.push(file.to_owned());
             }
         }
-        report
     }
 
     /// Commit what the agent left uncommitted that belongs to the change:

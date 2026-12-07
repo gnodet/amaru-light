@@ -18,10 +18,7 @@ impl Job<'_> {
         if !issue.open {
             return Ok(State::Cancelled);
         }
-        let label = self.project.intake.analyze_label.as_deref();
-        if label.is_some_and(|a| issue.labels.iter().any(|l| l.eq_ignore_ascii_case(a))) {
-            self.ticket.goal = Goal::Analyze;
-        }
+        self.choose_goal(&issue.labels);
         self.ticket.title = issue.title;
         self.ticket.body = issue.body;
         self.ticket.key = issue.key;
@@ -32,6 +29,7 @@ impl Job<'_> {
             return Ok(State::Waiting);
         }
         self.choose_base(&issue.blocked_by)?;
+        self.start_mapped(&issue.labels)?;
         try_label(self.svc, &mut self.ticket, WORKING_LABEL).await;
         let branch = self.ticket.branch.clone().unwrap_or_default();
         let note = if self.ticket.goal == Goal::Analyze {
@@ -41,6 +39,31 @@ impl Job<'_> {
         };
         self.svc.source.comment(&repo, number, &note).await?;
         Ok(State::Preparing)
+    }
+
+    /// Analyze the issue instead of implementing it, when its labels say so.
+    fn choose_goal(&mut self, labels: &[String]) {
+        let label = self.project.intake.analyze_label.as_deref();
+        if label.is_some_and(|a| labels.iter().any(|l| l.eq_ignore_ascii_case(a))) {
+            self.ticket.goal = Goal::Analyze;
+        }
+    }
+
+    /// Start the workflow the project maps to the issue's labels, once.
+    fn start_mapped(&self, labels: &[String]) -> Result<()> {
+        let store = &self.svc.store;
+        let query = crate::db::RunQuery {
+            ticket: Some(self.ticket.id),
+            limit: 1,
+            ..crate::db::RunQuery::default()
+        };
+        if self.ticket.goal != Goal::Implement || store.runs(&query)?.1 > 0 {
+            return Ok(());
+        }
+        if let Some(workflow) = store.workflow_for(&self.ticket.repo, labels)? {
+            self.start_run(&workflow)?;
+        }
+        Ok(())
     }
 
     fn branch_name(&self) -> String {

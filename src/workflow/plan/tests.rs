@@ -183,22 +183,17 @@ fn retries_a_failed_step_then_takes_its_failed_edge() {
 }
 
 #[test]
-fn a_failure_without_an_edge_fails_the_run_and_a_block_suspends() {
-    let line = json!({
-        "start": "a",
-        "nodes": [agent("a", &json!({})), end("done", "success")],
-        "edges": [edge("a", "done")]
-    });
-    let mut run = Run::new(graph(line.clone()));
-    run.end("a", Outcome::failed("no way"));
-    assert_eq!(
-        run.finished,
-        Some((RunStatus::Failed, Some("no way".into())))
-    );
-    let mut run = Run::new(graph(line));
-    run.end("a", Outcome::of(OutcomeKind::Blocked));
-    assert!(run.suspended);
-    assert!(run.finished.is_none());
+fn a_failure_or_a_block_without_an_edge_suspends() {
+    for outcome in [Outcome::failed("no way"), Outcome::of(OutcomeKind::Blocked)] {
+        let mut run = Run::new(graph(json!({
+            "start": "a",
+            "nodes": [agent("a", &json!({})), end("done", "success")],
+            "edges": [edge("a", "done")]
+        })));
+        run.end("a", outcome);
+        assert!(run.suspended);
+        assert!(run.finished.is_none());
+    }
 }
 
 #[test]

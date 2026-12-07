@@ -2,6 +2,7 @@
 //! human merges, with review feedback handled in the same agent session.
 
 mod analyze;
+mod graph;
 mod guide;
 mod history;
 mod opinion;
@@ -28,6 +29,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::{fmt, path::PathBuf, sync::Arc};
 
+pub use graph::{answer, start as start_run, sync_run};
 pub use resolve::Resolved;
 pub use review::{finish, poll_review};
 pub use steps::waiting_for;
@@ -152,6 +154,10 @@ pub struct Job<'a> {
     /// The role text and resource versions the last turn of a new profile
     /// session used, for the session's pin.
     profile_used: Option<Box<ProfileUsed>>,
+    /// The workflow run and step being worked on: their events carry them.
+    step: Option<(i64, i64)>,
+    /// A workflow step's own limit for one agent turn.
+    timeout: Option<std::time::Duration>,
 }
 
 /// The role text and resource versions a profile's turn used.
@@ -173,6 +179,8 @@ impl<'a> Job<'a> {
             cancel,
             worker: None,
             profile_used: None,
+            step: None,
+            timeout: None,
         })
     }
 
@@ -255,7 +263,14 @@ impl<'a> Job<'a> {
     }
 
     fn event(&self, kind: &str, payload: &serde_json::Value) -> Result<()> {
-        self.svc.store.event(self.ticket.id, kind, payload)
+        match self.step {
+            Some((run, step)) => {
+                self.svc
+                    .store
+                    .run_event(self.ticket.id, (run, Some(step)), kind, payload)
+            }
+            None => self.svc.store.event(self.ticket.id, kind, payload),
+        }
     }
 
     /// Write a progress line to the daemon log.
@@ -289,6 +304,9 @@ impl<'a> Job<'a> {
             if self.is_cancelled() {
                 return self.halt();
             }
+            if Box::pin(self.drive_workflow()).await? {
+                return Ok(());
+            }
             if let Err(e) = self.ensure_worktree().await {
                 return self.stop(e).await;
             }
@@ -304,6 +322,23 @@ impl<'a> Job<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Drive the ticket's workflow run, when a workflow drives the ticket;
+    /// false when none does and the built-in pipeline goes on.
+    async fn drive_workflow(&mut self) -> Result<bool> {
+        if matches!(self.ticket.state, State::Queued | State::Preparing) {
+            return Ok(false);
+        }
+        let Some(run) = self.graph_run()? else {
+            return Ok(false);
+        };
+        match Box::pin(self.drive_graph(run)).await {
+            Ok(()) => {}
+            Err(_) if self.is_cancelled() => self.halt()?,
+            Err(e) => self.stop(e).await?,
+        }
+        Ok(true)
     }
 
     /// The job was told to stop. Either the ticket was cancelled, or new
@@ -322,7 +357,8 @@ impl<'a> Job<'a> {
             self.log("stopped the checks, which the operator skipped");
             return self.event("INTERRUPTED", &json!({ "for": "skipped checks" }));
         }
-        self.transition(State::Cancelled)
+        self.transition(State::Cancelled)?;
+        sync_run(self.svc, &self.ticket)
     }
 
     /// Recreate a missing worktree (after cleanup or on a new machine).
