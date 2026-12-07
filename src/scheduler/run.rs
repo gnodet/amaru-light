@@ -133,7 +133,8 @@ impl Scheduler {
         worker: bool,
     ) -> Result<crate::ticket::State> {
         let id = ticket.id;
-        let mut job = Job::new(&self.svc, ticket, Some(cancel))?.on_worker(worker);
+        // Boxed: a job is large, and this future holds two.
+        let mut job = Box::new(Job::new(&self.svc, ticket, Some(cancel))?.on_worker(worker));
         let Err(error) = Box::pin(job.drive()).await else {
             return Ok(job.into_ticket().state);
         };
@@ -151,7 +152,8 @@ impl Scheduler {
         if pause.is_none() {
             // Start from the stored ticket: the job may have saved progress.
             let stored = self.svc.store.get(id)?.unwrap_or_else(|| job.into_ticket());
-            Box::pin(Job::new(&self.svc, stored, None)?.fail(&error)).await?;
+            let mut fresh = Box::new(Job::new(&self.svc, stored, None)?);
+            Box::pin(fresh.fail(&error)).await?;
             lock(&self.errors)?.remove(&id);
         }
         Err(error)
