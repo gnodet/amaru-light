@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { AgentOption, ProfileResource } from './api/types'
+import type { AgentOption, ProfileResource, Resource } from './api/types'
 import {
   cleanList,
   diagnosisTitle,
@@ -9,6 +9,8 @@ import {
   inPrompt,
   isResourceKind,
   isRoleTab,
+  filterLinked,
+  searchUnlinked,
   optionLabel,
   optionSummary,
   roleResourceOn,
@@ -101,5 +103,49 @@ describe('isRoleTab', () => {
     expect(isRoleTab('profiles')).toBe(true)
     expect(isRoleTab('skills')).toBe(false)
     expect(isRoleTab(undefined)).toBe(false)
+  })
+})
+
+const res = (id: string, name: string, kind: Resource['kind']): Resource => ({
+  id,
+  kind,
+  name,
+  description: '',
+  version: 1,
+  content: '',
+  source: null,
+  used_by: [],
+  created_at: '',
+  updated_at: '',
+})
+const pool = [
+  res('review', 'Code Review', 'skill'),
+  res('release', 'Release Checklist', 'playbook'),
+  res('rust', 'Rust Style', 'instructions'),
+  res('adr', 'Architecture decisions', 'knowledge'),
+]
+
+describe('searchUnlinked', () => {
+  it('offers unlinked resources whose name has the query', () => {
+    expect(searchUnlinked(pool, ['review'], 're').map((r) => r.id)).toEqual(['adr', 'release'])
+    expect(searchUnlinked(pool, [], 'RUST').map((r) => r.id)).toEqual(['rust'])
+  })
+  it('offers nothing for a blank query', () => {
+    expect(searchUnlinked(pool, [], '  ')).toEqual([])
+  })
+})
+
+describe('filterLinked', () => {
+  it('keeps linked resources by name and kind, ordered by kind', () => {
+    const linked = ['review', 'rust', 'adr']
+    expect(filterLinked(pool, linked, { name: '' }).map((r) => r.id)).toEqual([
+      'review',
+      'rust',
+      'adr',
+    ])
+    expect(filterLinked(pool, linked, { name: 'style' }).map((r) => r.id)).toEqual(['rust'])
+    expect(filterLinked(pool, linked, { name: '', kind: 'knowledge' }).map((r) => r.id)).toEqual([
+      'adr',
+    ])
   })
 })

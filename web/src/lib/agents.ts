@@ -1,7 +1,14 @@
 // Pure helpers for the Agents pages: roles, resources, profiles, runtimes
 // and accounts.
 
-import type { AgentOption, Diagnosis, ProfileResource, ResourceKind, RoleSpec } from './api/types'
+import type {
+  AgentOption,
+  Diagnosis,
+  ProfileResource,
+  Resource,
+  ResourceKind,
+  RoleSpec,
+} from './api/types'
 
 export const RESOURCE_KINDS: { kind: ResourceKind; label: string; plural: string }[] = [
   { kind: 'skill', label: 'Skill', plural: 'Skills' },
@@ -153,4 +160,40 @@ export type RoleTab = (typeof ROLE_TABS)[number]
 
 export function isRoleTab(value: unknown): value is RoleTab {
   return ROLE_TABS.includes(value as RoleTab)
+}
+
+const matches = (r: Resource, query: string) =>
+  r.name.toLowerCase().includes(query.trim().toLowerCase())
+
+/** The resources not linked yet whose name has `query`, by name; none for a blank query. */
+export function searchUnlinked(
+  resources: Resource[],
+  linked: string[],
+  query: string,
+  limit = 8,
+): Resource[] {
+  if (!query.trim()) return []
+  return resources
+    .filter((r) => !linked.includes(r.id) && matches(r, query))
+    .toSorted((a, b) => a.name.localeCompare(b.name))
+    .slice(0, limit)
+}
+
+/** The linked resources, narrowed by name and kind, by kind then name. */
+export function filterLinked(
+  resources: Resource[],
+  linked: string[],
+  filter: { name: string; kind?: ResourceKind },
+): Resource[] {
+  const order = RESOURCE_KINDS.map((k) => k.kind)
+  return resources
+    .filter(
+      (r) =>
+        linked.includes(r.id) &&
+        (!filter.kind || r.kind === filter.kind) &&
+        (!filter.name.trim() || matches(r, filter.name)),
+    )
+    .toSorted(
+      (a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.name.localeCompare(b.name),
+    )
 }

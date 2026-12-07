@@ -31,9 +31,11 @@ function Versions({ id, current }: { id: string; current: number }) {
           {versions.data.map((v) => (
             <li key={v.version} className="border-b border-border py-2 last:border-b-0">
               <div className="flex items-center gap-3">
-                <Badge tone={v.version === current ? 'primary' : 'neutral'}>v{v.version}</Badge>
+                <span className="flex w-10 shrink-0">
+                  <Badge tone={v.version === current ? 'primary' : 'neutral'}>v{v.version}</Badge>
+                </span>
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="text-body-sm">{v.note || 'No note'}</span>
+                  <span className="text-body-sm break-words">{v.note || 'No note'}</span>
                   <span className="text-label font-normal text-muted-foreground">
                     {relative(v.at)}
                   </span>

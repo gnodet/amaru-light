@@ -21,7 +21,6 @@ import { EmptyState, ErrorState, PageHeader, errorText } from '@/components/app/
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Input, Textarea } from '@/components/ui/input'
 import {
   Select,
@@ -41,18 +40,12 @@ import {
   useDeleteRole,
   useSaveRole,
 } from '@/lib/api/queries'
-import type {
-  CommandAccess,
-  FileAccess,
-  Profile,
-  Resource,
-  ResourceKind,
-  Role,
-  RoleSpec,
-} from '@/lib/api/types'
+import type { CommandAccess, FileAccess, Profile, Resource, Role, RoleSpec } from '@/lib/api/types'
 import { cleanList, optionSummary, roleSpec, type RoleTab } from '@/lib/agents'
 import { Field } from './field'
 import { ListEditor } from './list-editor'
+import { RoleResources } from './role-resources'
+import { cn } from '@/lib/utils'
 import { ProfileDialog } from './profile-dialog'
 
 /** A tab's panel: heading, then its fields in one readable column. */
@@ -60,11 +53,13 @@ function Panel({
   title,
   description,
   action,
+  wide,
   children,
 }: {
   title: string
   description: string
   action?: ReactNode
+  wide?: boolean
   children: ReactNode
 }) {
   return (
@@ -76,89 +71,8 @@ function Panel({
         </div>
         {action}
       </div>
-      <div className="flex max-w-3xl flex-col gap-6">{children}</div>
+      <div className={cn('flex flex-col gap-6', !wide && 'max-w-3xl')}>{children}</div>
     </Card>
-  )
-}
-
-/** A titled group of resource links inside a panel. */
-function Group({
-  title,
-  description,
-  children,
-}: {
-  title: string
-  description: string
-  children: ReactNode
-}) {
-  return (
-    <section className="flex flex-col gap-2.5" aria-label={title}>
-      <div className="flex flex-col gap-0.5">
-        <h3 className="text-control">{title}</h3>
-        <p className="text-label font-normal text-muted-foreground">{description}</p>
-      </div>
-      {children}
-    </section>
-  )
-}
-
-/** Resources of some kinds, each with a checkbox: linked to the role or not. */
-function ResourceLinks({
-  kinds,
-  resources,
-  linked,
-  onChange,
-}: {
-  kinds: ResourceKind[]
-  resources: Resource[]
-  linked: string[]
-  onChange: (ids: string[]) => void
-}) {
-  const list = resources.filter((r) => kinds.includes(r.kind))
-  if (!list.length) {
-    return (
-      <p className="text-body-sm text-muted-foreground">
-        None yet.{' '}
-        <Link to="/agents/resources" search={{ kind: kinds[0] }} className="text-primary underline">
-          Create one on the Resources tab
-        </Link>
-        .
-      </p>
-    )
-  }
-  return (
-    <ul className="flex flex-col gap-2">
-      {list.map((r) => {
-        const on = linked.includes(r.id)
-        return (
-          <li key={r.id}>
-            <div className="flex items-center gap-3 rounded-md border border-border p-2.5">
-              <Checkbox
-                id={`link-${r.id}`}
-                checked={on}
-                onCheckedChange={(v) =>
-                  onChange(v === true ? [...linked, r.id] : linked.filter((id) => id !== r.id))
-                }
-              />
-              <label htmlFor={`link-${r.id}`} className="flex min-w-0 flex-1 flex-col">
-                <span className="text-control">{r.name}</span>
-                <span className="text-label font-normal text-muted-foreground">
-                  {on ? 'Linked' : 'Not linked'} · v{r.version}
-                  {r.source ? ` · ${r.source}` : ''}
-                </span>
-              </label>
-              <Link
-                to="/agents/resources/$id"
-                params={{ id: r.id }}
-                className="text-label text-primary hover:underline"
-              >
-                Open
-              </Link>
-            </div>
-          </li>
-        )
-      })}
-    </ul>
   )
 }
 
@@ -385,19 +299,7 @@ const TEXTS = [
   },
 ] as const
 
-function InstructionsPanel({
-  spec,
-  set,
-  resources,
-  linked,
-  onLinked,
-}: {
-  spec: RoleSpec
-  set: Set
-  resources: Resource[]
-  linked: string[]
-  onLinked: (ids: string[]) => void
-}) {
+function InstructionsPanel({ spec, set }: { spec: RoleSpec; set: Set }) {
   return (
     <Panel
       title="Instructions"
@@ -415,17 +317,9 @@ function InstructionsPanel({
           />
         </Field>
       ))}
-      <Group
-        title="Agent instructions"
-        description="Shared instructions from the Resources tab. Linked ones follow the text above."
-      >
-        <ResourceLinks
-          kinds={['instructions']}
-          resources={resources}
-          linked={linked}
-          onChange={onLinked}
-        />
-      </Group>
+      <p className="text-body-sm text-muted-foreground">
+        Linked agent instructions from the Resources tab follow this text in the prompt.
+      </p>
     </Panel>
   )
 }
@@ -439,25 +333,13 @@ function ResourcesPanel({
   linked: string[]
   onLinked: (ids: string[]) => void
 }) {
-  const groups: [ResourceKind, string, string][] = [
-    [
-      'skill',
-      'Skills',
-      'Written to .amaru/context/skills/; the agent reads one when a task needs it.',
-    ],
-    ['playbook', 'Playbooks', 'Step-by-step procedures, put into the prompt.'],
-    ['knowledge', 'Knowledge bases', 'Reference material written to .amaru/context/knowledge/.'],
-  ]
   return (
     <Panel
+      wide
       title="Resources"
-      description="Link shared resources to the role. Each profile can switch a linked one off, or add more."
+      description="Resources linked to the role. Search to link one; each profile can switch a linked one off, or add more."
     >
-      {groups.map(([kind, title, description]) => (
-        <Group key={kind} title={title} description={description}>
-          <ResourceLinks kinds={[kind]} resources={resources} linked={linked} onChange={onLinked} />
-        </Group>
-      ))}
+      <RoleResources resources={resources} linked={linked} onChange={onLinked} />
     </Panel>
   )
 }
@@ -663,13 +545,7 @@ function RoleEditor({
           <OverviewPanel spec={spec} set={set} nameError={nameError} />
         </TabsContent>
         <TabsContent value="instructions">
-          <InstructionsPanel
-            spec={spec}
-            set={set}
-            resources={resources}
-            linked={linked}
-            onLinked={setLinked}
-          />
+          <InstructionsPanel spec={spec} set={set} />
         </TabsContent>
         <TabsContent value="resources">
           <ResourcesPanel resources={resources} linked={linked} onLinked={setLinked} />
