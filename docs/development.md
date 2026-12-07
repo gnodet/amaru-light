@@ -62,8 +62,8 @@ The crates follow the lint configuration of
 - `src/testing.rs` holds the shared test doubles: an in-memory forge, a
   scripted agent CLI and local Git remotes. The tests need no credentials
   and no network.
-- `examples/daemon.yaml` and `examples/project.yaml` are loaded by the tests;
-  a new setting needs an entry there.
+- `examples/amaru.yaml`, `examples/daemon.yaml` and `examples/project.yaml`
+  are loaded by the tests; a new setting needs an entry there.
 - `cargo test -p amaru-guard` runs a stand-in model through ONNX Runtime;
   `cargo test -p amaru-guard -- --ignored` downloads the real model and checks
   an issue and an attack.
@@ -75,12 +75,14 @@ session's own agent settings.
 ## Run it locally
 
 ```sh
-mkdir -p ~/amaru && cp examples/daemon.yaml ~/amaru/amaru.yaml && cp examples/project.yaml ~/amaru/
-# Edit both files, then:
-export GH_TOKEN=...      # a bot account's token
-make doctor CONFIG=~/amaru/amaru.yaml
-make serve CONFIG=~/amaru/amaru.yaml
+mkdir -p ~/amaru && cp examples/amaru.yaml ~/amaru/amaru.yaml
+make serve CONFIG=~/amaru/amaru.yaml   # then open http://127.0.0.1:8765 for the setup
 ```
+
+For a throwaway daemon, skip the file:
+`AMARU_STATE_DIR=/tmp/amaru AMARU_LISTEN=127.0.0.1:8799 target/debug/amaru serve`.
+Settings declared in a daemon file (`examples/daemon.yaml`) are read only on
+the page.
 
 ## The web page
 

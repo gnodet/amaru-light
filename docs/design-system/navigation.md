@@ -33,6 +33,7 @@ Everything is **Observed** unless tagged.
 | `/agents/resources/$id` | `routes/agents.resources.$id.tsx` | `ResourcePage` | none |
 | `/disk` | `routes/disk.tsx` | `DiskPage` | none |
 | `/settings` | `routes/settings.tsx` | `SettingsPage` | none |
+| `/setup` | `routes/setup.tsx` | `SetupPage`, drawn over the app shell | none; the page goes there once per visit while `info.setup_needed` |
 
 ### Ticket search parameters
 

@@ -74,12 +74,21 @@ lifecycle, one ticket at a time.
 | Agent drivers | Start and resume sessions, stream events, cancel | Claude Code, Codex, IBM Bob and OpenCode (`src/agent/`) |
 | Workspace | Mirror clone, one worktree per ticket, retention | Git worktrees (`src/worktree.rs`, `src/cleanup.rs`) |
 | Checks | The project's commands, with timeouts | `sh -c` (`src/checks.rs`) |
-| Store | Tickets, states, session IDs and the event log | SQLite (`src/db.rs`) |
+| Store | Tickets, states, session IDs, the event log, and the settings set on the web page | SQLite (`src/db.rs`) |
+| Settings | The optional daemon file composed with stored runtimes, projects, policy and secrets; rebuilt live | `src/settings.rs`, `src/settings/stored.rs`, `src/live.rs`, `src/configure.rs` |
 | Web interface | The pages and JSON API served by `amaru serve` | `src/web/`, assets in `web/` |
 | Prompt guard | Screens untrusted text before the agent reads it | `src/guard.rs`, `src/lifecycle/screen.rs`, crate `guard/` |
 
 The daemon acts as a separate bot GitHub account; its token comes from
-`GH_TOKEN`.
+`GH_TOKEN`, either in the daemon's environment or stored as a secret.
+
+Settings have one owner each. The daemon file (optional) declares bootstrap
+keys and, for installations managed as code, runtimes, projects and policy
+keys; those are read only on the web page. Everything else is set on the web
+page, stored in SQLite and applied at once: a change rebuilds the services
+snapshot (`Live`), which the scheduler and requests take afresh while a
+running job keeps the one it started with. `SIGHUP` reads the file again. See
+[configuration-architecture.md](configuration-architecture.md).
 
 ### Agent drivers
 
@@ -194,9 +203,11 @@ project's Workflows tab, and a live monitor for each run.
 | `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
 | `checks.rs`, `process.rs` | Project checks and child processes |
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
+| `settings/stored.rs`, `db/config.rs`, `configure.rs`, `live.rs` | Settings set on the web page: provenance, storage, validated changes and the live snapshot |
+| `diagnostics.rs` | The checks `amaru doctor` prints and the setup shows |
 | `guard.rs` | Running the prompt guard on untrusted text |
 | `agents.rs`, `db/agents.rs`, `lifecycle/profile.rs` | Roles, versioned resources, agent profiles and accounts; what a profile adds to a turn |
-| `web/` | The web page and its JSON API: runtimes, accounts, roles, resources, profiles, workflows, runs and requests under `/api/...`, the disk page |
+| `web/` | The web page and its JSON API: the setup (`/api/setup`), projects, runtimes, policy, secrets, accounts, roles, resources, profiles, workflows, runs and requests under `/api/...`, the disk page; the first-start token (`web/token.rs`) |
 | `login.rs`, `setup.rs`, `install.rs` | Signing agent CLIs in, running their setup steps, installing them |
 | `init.rs` | Process 1 in a container: reaping orphaned processes |
 | `testing.rs` | Test doubles: an in-memory forge, a scripted agent CLI and local Git remotes |
@@ -204,7 +215,9 @@ project's Workflows tab, and a live monitor for each run.
 
 The prompts in `prompts/` are compiled into the binary. An installation can
 override one by putting a file with the same name in a `prompts/` directory
-next to the daemon file.
+next to the daemon file (or in the daemon's home directory when there is no
+file).
 
-Configuration lives in `src/settings.rs`; `examples/daemon.yaml` and
-`examples/project.yaml` are loaded by the tests, so they stay valid.
+Configuration lives in `src/settings.rs`; `examples/amaru.yaml`,
+`examples/daemon.yaml` and `examples/project.yaml` are loaded by the tests, so
+they stay valid.

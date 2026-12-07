@@ -1,6 +1,7 @@
 # Amaru Light — Configuration Architecture Review & Installation Wizard Proposal
 
-> Investigation and proposal; no implementation yet.
+> Investigation and proposal. Implemented on branch `feat/configuration-wizard`; see §12 for the
+> decisions taken and how the implementation differs from the proposal.
 > Legend: **[C]** confirmed in code · **[R]** recommendation · **[A]** assumption.
 ---
 
@@ -538,3 +539,45 @@ Each phase ships independently and leaves the product working.
 7. **Guard default in the wizard**: keep on by default (300 MB download) or ask?
 8. **Legacy `review.*` vs workflows**: is the fixed state machine planned for removal? If so, skip
    migrating `review.*` into UI editors.
+
+---
+
+## 12. Decisions and implementation status
+
+The open questions were decided as follows.
+
+1. **Secrets at rest**: plaintext in the SQLite file, which is created `0600`. No crypto
+   dependency; the boundary is the state directory, as for the CLI credential directories.
+2. **GitHub token**: may be stored, as the secret `GH_TOKEN`. A `GH_TOKEN` in the daemon's own
+   environment wins, and `gh auth login` on the host keeps working without any secret.
+3. **Auth model**: unchanged, one shared web token. A daemon listening beyond loopback without
+   `AMARU_WEB_TOKEN` generates one at its first start, keeps it in `<state>/web-token` (`0600`)
+   and logs where it is.
+4. **File-managed entities**: strictly read only on the web page. "Detach" is deferred.
+5. **Long-term YAML**: per-project files stay supported. `amaru config export|apply` is deferred.
+6. **`max_parallel`**: stays capped at 2.
+7. **Guard default**: on. A guard that cannot start no longer stops the daemon: it warns, and
+   tickets that need screening block as `on_error` says.
+8. **`review.*`**: not given editors; the project editor covers repository, intake, agent and
+   checks, and keeps every other key as stored.
+
+How the implementation differs from §6–§10:
+
+| Proposal | Implemented |
+| --- | --- |
+| `watch` channel (`ConfigHandle`) | `Live` (`src/live.rs`): an `RwLock<Arc<Services>>` snapshot. The scheduler and every request take the current one; a job keeps the snapshot it started with. |
+| Sync file entities into the store with a `source` column | No sync. Settings are composed at load: file entries first, then stored ones (`Settings::compose`). A stored entry that clashes with the file is left out and reported in `sources.problems`. Ownership is computed (`Sources`), not stored. |
+| `install_state` table | Key `setup` in the `settings` table: `completed_at` and `how` (`finished`, `skipped` or `existing`). |
+| `secret:NAME` references | Secrets are environment variables given to every child process (`process::share_env`); the daemon's environment wins. Reserved names (`PATH`, `HOME`, `AMARU_*`…) are refused. |
+| `GET /api/setup/status` | `GET /api/setup`, `GET /api/setup/checks` (the `doctor` checks, from `src/diagnostics.rs`), `POST /api/setup/complete`, `GET /api/setup/repo?name=`. |
+| `GET|PUT /api/settings` | `GET|PUT /api/settings/policy`, answering `{effective, stored, file_keys}`. |
+| Reload from the file only at restart | `SIGHUP` reads the daemon file and the stored settings again; `state_dir` and `web.listen` keep their values until a restart. |
+
+Migration 2 adds the tables `runtimes`, `projects`, `settings` and `secrets`. The daemon file is
+optional: without `-c`/`AMARU_CONFIG` the daemon reads `./amaru.yaml` when it exists, else starts
+empty; `AMARU_STATE_DIR` and `AMARU_LISTEN` override the file. The container image starts with no
+file at all (state in `/data`, listening on `0.0.0.0:8765`).
+
+Deferred: detaching file entities, `amaru config export|apply`, `GET /api/runtimes/detect`,
+moving runtime `instructions` into resources, a `setup_version` banner, and folding the
+`agent_choices` project scope into stored projects.

@@ -37,12 +37,19 @@ The user documentation is on the
 
 ```sh
 make install                     # web/dist, then target/release/amaru and amaru-guard
-mkdir -p ~/amaru && cp examples/daemon.yaml ~/amaru/amaru.yaml && cp examples/project.yaml ~/amaru/
-# Edit ~/amaru/amaru.yaml (the agent) and ~/amaru/project.yaml (the repository).
-export GH_TOKEN=...              # the bot account's token
-target/release/amaru -c ~/amaru/amaru.yaml doctor
-target/release/amaru -c ~/amaru/amaru.yaml serve
+target/release/amaru serve       # state in ~/.local/share/amaru, page on 127.0.0.1:8765
 ```
+
+Open the page: the setup checks the machine, stores the bot's GitHub token,
+installs and signs in an agent CLI, and adds the first project. Everything it
+sets can be changed later on the page, without a restart.
+
+To manage the installation as code instead, write a daemon file
+(`examples/daemon.yaml`, with `examples/project.yaml`) and start
+`amaru -c amaru.yaml serve`; what the file declares is read only on the
+page, and `kill -HUP` reads it again. `AMARU_CONFIG`, `AMARU_STATE_DIR` and
+`AMARU_LISTEN` set the file, the state directory and the address.
+`amaru doctor` prints the same checks as the setup.
 
 Building from source needs Rust (see `rust-toolchain.toml`) and Node.js 22
 or later, for the web page.

@@ -25,17 +25,23 @@ No sudo is needed. The installer refuses to overwrite a nonempty directory.
 The `amaru` launcher in the installation uses `config/amaru.yaml` unless you
 pass `--config`.
 
-1. Edit `config/project.yaml`: the repository, an optional fork, the intake
-   labels or assignee, the check commands and the review settings.
-2. Edit `config/amaru.yaml`: the agent CLIs and their arguments. The state
-   (`config/data/` by default) holds the database, a mirror clone of each
-   repository and the ticket worktrees.
-3. Export the bot account's token as `GH_TOKEN`, then:
+`config/amaru.yaml` only says where the state lives (`config/data/`: the
+database, a mirror clone of each repository and the ticket worktrees) and
+where the web page listens. Start the daemon and open the page:
 
 ```sh
-./amaru doctor
 ./amaru serve
 ```
 
-`doctor` checks the settings, Git, `gh auth status` and each agent CLI.
+The setup on the page checks the machine, stores the bot account's GitHub
+token, installs and signs in an agent CLI and adds the first project. All of
+it can be changed later on the page, without a restart.
+
+To manage the installation as code instead, declare runtimes and projects in
+`config/amaru.yaml` (every key is in `config/examples/daemon.yaml` and
+`config/examples/project.yaml`); the page then shows them read only, and
+`kill -HUP` makes the daemon read the file again.
+
+`./amaru doctor` checks Git, `gh auth status`, each agent CLI, the projects
+and the prompt guard, as the setup does.
 `./amaru status` lists the tickets.

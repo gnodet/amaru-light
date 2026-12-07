@@ -36,7 +36,10 @@ To build on a local base image instead, run `make image` first and add
 `--build-arg BASE_IMAGE=localhost/amaru-light:latest`.
 
 The settings are copied into the image, so rebuild after you change
-`coding-bot/amaru.yaml` or `coding-bot/project.yaml`.
+`coding-bot/amaru.yaml` or `coding-bot/project.yaml`. What those files
+declare is read only on the web page; runtimes, projects, the policy and
+secrets that the files leave out can be added on the page and apply at once,
+and they are kept in the volume.
 
 Keep `RUST_TOOLCHAIN` in `coding-bot/Containerfile` on the release in
 `rust-toolchain.toml` (and the Rust stage of the base `Containerfile`). If
