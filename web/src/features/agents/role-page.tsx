@@ -1,6 +1,20 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { LoaderCircle, Pencil, Plus, Save, Trash2, Users } from 'lucide-react'
+import {
+  Bot,
+  ClipboardCheck,
+  FileText,
+  Library,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  Save,
+  ScrollText,
+  ShieldCheck,
+  Trash2,
+  Users,
+  type LucideIcon,
+} from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { Confirm } from '@/components/app/confirm-button'
 import { EmptyState, ErrorState, PageHeader, errorText } from '@/components/app/page'
@@ -17,6 +31,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toast } from '@/components/ui/toast'
 import {
   profilesQuery,
@@ -35,41 +50,55 @@ import type {
   Role,
   RoleSpec,
 } from '@/lib/api/types'
-import { cleanList, optionSummary, roleSpec } from '@/lib/agents'
+import { cleanList, optionSummary, roleSpec, type RoleTab } from '@/lib/agents'
 import { Field } from './field'
 import { ListEditor } from './list-editor'
 import { ProfileDialog } from './profile-dialog'
 
-const SECTIONS = [
-  ['overview', 'Overview'],
-  ['instructions', 'Instructions'],
-  ['skills', 'Skills'],
-  ['playbooks', 'Playbooks'],
-  ['knowledge', 'Knowledge Bases'],
-  ['permissions', 'Capabilities and Permissions'],
-  ['evaluation', 'Evaluation Criteria'],
-  ['profiles', 'Agent Profiles'],
-] as const
+/** A tab's panel: heading, then its fields in one readable column. */
+function Panel({
+  title,
+  description,
+  action,
+  children,
+}: {
+  title: string
+  description: string
+  action?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <Card className="flex flex-col gap-6 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex max-w-3xl flex-col gap-1">
+          <h2 className="text-subheading">{title}</h2>
+          <p className="text-body-sm text-muted-foreground">{description}</p>
+        </div>
+        {action}
+      </div>
+      <div className="flex max-w-3xl flex-col gap-6">{children}</div>
+    </Card>
+  )
+}
 
-function Section({
-  id,
+/** A titled group of resource links inside a panel. */
+function Group({
   title,
   description,
   children,
 }: {
-  id: string
   title: string
-  description?: string
+  description: string
   children: ReactNode
 }) {
   return (
-    <Card id={`role-${id}`} className="flex scroll-mt-4 flex-col gap-4 p-5">
-      <div className="flex flex-col gap-1">
-        <h2 className="text-subheading">{title}</h2>
-        {description ? <p className="text-body-sm text-muted-foreground">{description}</p> : null}
+    <section className="flex flex-col gap-2.5" aria-label={title}>
+      <div className="flex flex-col gap-0.5">
+        <h3 className="text-control">{title}</h3>
+        <p className="text-label font-normal text-muted-foreground">{description}</p>
       </div>
       {children}
-    </Card>
+    </section>
   )
 }
 
@@ -203,20 +232,22 @@ const COMMANDS: [CommandAccess, string][] = [
 function Choice<T extends string>({
   id,
   label,
+  hint,
   value,
   options,
   onChange,
 }: {
   id: string
   label: string
+  hint: string
   value: T
   options: [T, string][]
   onChange: (v: T) => void
 }) {
   return (
-    <Field id={id} label={label}>
+    <Field id={id} label={label} hint={hint}>
       <Select value={value} onValueChange={(v) => onChange(v as T)}>
-        <SelectTrigger id={id}>
+        <SelectTrigger id={id} aria-describedby={`${id}-hint`}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -229,10 +260,6 @@ function Choice<T extends string>({
       </Select>
     </Field>
   )
-}
-
-function scrollTo(id: string) {
-  document.getElementById(`role-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 function clean(spec: RoleSpec): RoleSpec {
@@ -254,7 +281,282 @@ function clean(spec: RoleSpec): RoleSpec {
   }
 }
 
-function RoleEditor({ role }: { role: Role }) {
+type Set = (patch: Partial<RoleSpec>) => void
+
+const TABS: { value: RoleTab; label: string; icon: LucideIcon }[] = [
+  { value: 'overview', label: 'Overview', icon: FileText },
+  { value: 'instructions', label: 'Instructions', icon: ScrollText },
+  { value: 'resources', label: 'Resources', icon: Library },
+  { value: 'permissions', label: 'Permissions', icon: ShieldCheck },
+  { value: 'evaluation', label: 'Evaluation', icon: ClipboardCheck },
+  { value: 'profiles', label: 'Profiles', icon: Bot },
+]
+
+function OverviewPanel({
+  spec,
+  set,
+  nameError,
+}: {
+  spec: RoleSpec
+  set: Set
+  nameError: string | null
+}) {
+  return (
+    <Panel title="Overview" description="Who this role is and what it is accountable for.">
+      <Field
+        id="role-name"
+        label="Name"
+        hint="Shown in agent pickers and on profiles. Up to 80 characters."
+        error={nameError}
+      >
+        <Input
+          id="role-name"
+          className="max-w-md"
+          value={spec.name}
+          maxLength={80}
+          placeholder="e.g. Code Reviewer"
+          onChange={(e) => set({ name: e.target.value })}
+          aria-invalid={Boolean(nameError)}
+          aria-describedby={nameError ? 'role-name-error' : 'role-name-hint'}
+        />
+      </Field>
+      <Field
+        id="role-description"
+        label="Description"
+        hint="One sentence on what the role is for. Shown on the role card."
+      >
+        <Textarea
+          id="role-description"
+          rows={2}
+          className="min-h-16"
+          value={spec.description}
+          placeholder="e.g. Reviews changes for correctness, clarity and risk."
+          onChange={(e) => set({ description: e.target.value })}
+          aria-describedby="role-description-hint"
+        />
+      </Field>
+      <ListEditor
+        label="Responsibilities"
+        hint="What this role owns. One item each, starting with a verb."
+        placeholder="e.g. Check that new code has tests"
+        items={spec.responsibilities}
+        onChange={(v) => set({ responsibilities: v })}
+      />
+      <ListEditor
+        label="Expected outcomes"
+        hint="What a good run leaves behind."
+        placeholder="e.g. A review with no open questions"
+        items={spec.outcomes}
+        onChange={(v) => set({ outcomes: v })}
+      />
+      <ListEditor
+        label="Decision boundaries"
+        hint="What the role decides alone, and what it leaves to people."
+        placeholder="e.g. Never approves its own changes"
+        items={spec.boundaries}
+        onChange={(v) => set({ boundaries: v })}
+      />
+    </Panel>
+  )
+}
+
+const TEXTS = [
+  {
+    key: 'instructions',
+    label: 'Instructions',
+    hint: 'How the role works, step by step.',
+    placeholder:
+      "e.g. Read the issue and the whole diff before commenting.\nRun the project's checks.",
+    rows: 6,
+  },
+  {
+    key: 'guidelines',
+    label: 'Behavioral guidelines',
+    hint: 'How it communicates and behaves.',
+    placeholder: 'e.g. Be direct and kind. Quote the line you mean.',
+    rows: 4,
+  },
+  {
+    key: 'principles',
+    label: 'Engineering principles',
+    hint: 'What it values when trade-offs come up.',
+    placeholder: 'e.g. Correctness before style. Prefer small, reversible changes.',
+    rows: 4,
+  },
+] as const
+
+function InstructionsPanel({
+  spec,
+  set,
+  resources,
+  linked,
+  onLinked,
+}: {
+  spec: RoleSpec
+  set: Set
+  resources: Resource[]
+  linked: string[]
+  onLinked: (ids: string[]) => void
+}) {
+  return (
+    <Panel
+      title="Instructions"
+      description="Written into the prompt after Amaru's own rules, in this order. Markdown works."
+    >
+      {TEXTS.map(({ key, label, hint, placeholder, rows }) => (
+        <Field key={key} id={`role-${key}-text`} label={label} hint={hint}>
+          <Textarea
+            id={`role-${key}-text`}
+            rows={rows}
+            value={spec[key]}
+            placeholder={placeholder}
+            onChange={(e) => set({ [key]: e.target.value })}
+            aria-describedby={`role-${key}-text-hint`}
+          />
+        </Field>
+      ))}
+      <Group
+        title="Agent instructions"
+        description="Shared instructions from the Resources tab. Linked ones follow the text above."
+      >
+        <ResourceLinks
+          kinds={['instructions']}
+          resources={resources}
+          linked={linked}
+          onChange={onLinked}
+        />
+      </Group>
+    </Panel>
+  )
+}
+
+function ResourcesPanel({
+  resources,
+  linked,
+  onLinked,
+}: {
+  resources: Resource[]
+  linked: string[]
+  onLinked: (ids: string[]) => void
+}) {
+  const groups: [ResourceKind, string, string][] = [
+    [
+      'skill',
+      'Skills',
+      'Written to .amaru/context/skills/; the agent reads one when a task needs it.',
+    ],
+    ['playbook', 'Playbooks', 'Step-by-step procedures, put into the prompt.'],
+    ['knowledge', 'Knowledge bases', 'Reference material written to .amaru/context/knowledge/.'],
+  ]
+  return (
+    <Panel
+      title="Resources"
+      description="Link shared resources to the role. Each profile can switch a linked one off, or add more."
+    >
+      {groups.map(([kind, title, description]) => (
+        <Group key={kind} title={title} description={description}>
+          <ResourceLinks kinds={[kind]} resources={resources} linked={linked} onChange={onLinked} />
+        </Group>
+      ))}
+    </Panel>
+  )
+}
+
+function PermissionsPanel({ spec, set }: { spec: RoleSpec; set: Set }) {
+  return (
+    <Panel
+      title="Permissions"
+      description="What the role may do. Amaru's own rules and the project's checks always apply."
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Choice
+          id="role-files"
+          label="Files"
+          hint="Whether the agent may change files in the worktree."
+          value={spec.files}
+          options={FILES}
+          onChange={(files) => set({ files })}
+        />
+        <Choice
+          id="role-commands"
+          label="Commands"
+          hint="Which commands it may run."
+          value={spec.commands}
+          options={COMMANDS}
+          onChange={(commands) => set({ commands })}
+        />
+      </div>
+      <ListEditor
+        label="Capabilities"
+        hint="What the role is able to do."
+        placeholder="e.g. Read the CI logs"
+        items={spec.capabilities}
+        onChange={(v) => set({ capabilities: v })}
+      />
+      <ListEditor
+        label="Constraints"
+        hint="Limits it must respect."
+        placeholder="e.g. Keep the public API unchanged"
+        items={spec.constraints}
+        onChange={(v) => set({ constraints: v })}
+      />
+      <ListEditor
+        label="Ask for approval before"
+        hint="Actions that need a person's OK first."
+        placeholder="e.g. Deleting a branch"
+        items={spec.approvals}
+        onChange={(v) => set({ approvals: v })}
+      />
+    </Panel>
+  )
+}
+
+const CRITERIA = [
+  [
+    'quality',
+    'Quality standards',
+    'The bar every change must meet.',
+    'e.g. Tests cover the change',
+  ],
+  ['deliverables', 'Expected deliverables', 'What the role hands over.', 'e.g. A summary comment'],
+  [
+    'review',
+    'Review criteria',
+    'What a reviewer checks before accepting.',
+    'e.g. Findings are reproducible',
+  ],
+  ['success', 'Success conditions', 'When the work counts as done.', 'e.g. No open findings'],
+] as const
+
+function EvaluationPanel({ spec, set }: { spec: RoleSpec; set: Set }) {
+  return (
+    <Panel
+      title="Evaluation"
+      description="How the work is judged. Used in the prompt and in self-review."
+    >
+      {CRITERIA.map(([key, label, hint, placeholder]) => (
+        <ListEditor
+          key={key}
+          label={label}
+          hint={hint}
+          placeholder={placeholder}
+          items={spec.evaluation[key]}
+          onChange={(v) => set({ evaluation: { ...spec.evaluation, [key]: v } })}
+        />
+      ))}
+    </Panel>
+  )
+}
+
+function RoleEditor({
+  role,
+  tab,
+  onTab,
+}: {
+  role: Role
+  tab: RoleTab
+  onTab: (tab: RoleTab) => void
+}) {
   const navigate = useNavigate()
   const resources = useQuery(resourcesQuery()).data ?? []
   const profiles = (useQuery(profilesQuery).data ?? []).filter((p) => p.role === role.id)
@@ -271,8 +573,6 @@ function RoleEditor({ role }: { role: Role }) {
     setRefused(null)
     setSpec((s) => ({ ...s, ...patch }))
   }
-  const setEval = (patch: Partial<RoleSpec['evaluation']>) =>
-    set({ evaluation: { ...spec.evaluation, ...patch } })
   const nameError = !spec.name.trim()
     ? 'Enter a name.'
     : spec.name.trim().length > 80
@@ -341,197 +641,55 @@ function RoleEditor({ role }: { role: Role }) {
           {refused}
         </p>
       ) : null}
-      <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
-        <nav
-          aria-label="Role sections"
-          className="flex [scrollbar-width:none] gap-1 overflow-x-auto lg:sticky lg:top-4 lg:w-56 lg:shrink-0 lg:flex-col"
-        >
-          {SECTIONS.map(([id, label]) => (
-            <Button
-              key={id}
-              variant="ghost"
-              size="sm"
-              className="justify-start whitespace-nowrap"
-              onClick={() => scrollTo(id)}
-            >
+      <Tabs value={tab} onValueChange={(v) => onTab(v as RoleTab)} activationMode="manual">
+        <TabsList aria-label="Role">
+          {TABS.map(({ value, label, icon: Icon }) => (
+            <TabsTrigger key={value} value={value}>
+              <Icon aria-hidden="true" />
               {label}
-            </Button>
+              {value === 'overview' && nameError ? (
+                <span className="size-1.5 rounded-full bg-destructive" aria-label="has an error" />
+              ) : null}
+              {value === 'resources' && linked.length ? (
+                <Badge tone="muted">{linked.length}</Badge>
+              ) : null}
+              {value === 'profiles' && profiles.length ? (
+                <Badge tone="muted">{profiles.length}</Badge>
+              ) : null}
+            </TabsTrigger>
           ))}
-        </nav>
-        <div className="flex min-w-0 flex-1 flex-col gap-4">
-          <Section id="overview" title="Overview">
-            <div className="flex flex-col gap-4 md:flex-row">
-              <Field id="role-name" label="Name" error={nameError}>
-                <Input
-                  id="role-name"
-                  value={spec.name}
-                  onChange={(e) => set({ name: e.target.value })}
-                  aria-invalid={Boolean(nameError)}
-                />
-              </Field>
-              <Field id="role-description" label="Description">
-                <Input
-                  id="role-description"
-                  value={spec.description}
-                  onChange={(e) => set({ description: e.target.value })}
-                />
-              </Field>
-            </div>
-            <div className="flex flex-col gap-4 xl:flex-row">
-              <ListEditor
-                label="Responsibilities"
-                items={spec.responsibilities}
-                onChange={(v) => set({ responsibilities: v })}
-              />
-              <ListEditor
-                label="Expected outcomes"
-                items={spec.outcomes}
-                onChange={(v) => set({ outcomes: v })}
-              />
-              <ListEditor
-                label="Decision boundaries"
-                items={spec.boundaries}
-                onChange={(v) => set({ boundaries: v })}
-              />
-            </div>
-          </Section>
-          <Section
-            id="instructions"
-            title="Instructions"
-            description="Behaviour, guidelines and principles, written into the prompt after Amaru's own rules. Linked agent instructions follow them."
-          >
-            <div className="flex flex-col gap-4 xl:flex-row">
-              {(
-                [
-                  ['instructions', 'Instructions'],
-                  ['guidelines', 'Behavioral guidelines'],
-                  ['principles', 'Engineering principles'],
-                ] as const
-              ).map(([key, label]) => (
-                <Field key={key} id={`role-${key}-text`} label={label}>
-                  <Textarea
-                    id={`role-${key}-text`}
-                    rows={5}
-                    value={spec[key]}
-                    onChange={(e) => set({ [key]: e.target.value })}
-                  />
-                </Field>
-              ))}
-            </div>
-            <ResourceLinks
-              kinds={['instructions']}
-              resources={resources}
-              linked={linked}
-              onChange={setLinked}
-            />
-          </Section>
-          <Section
-            id="skills"
-            title="Skills"
-            description="Written to .amaru/context/skills/ and read when a task needs them."
-          >
-            <ResourceLinks
-              kinds={['skill']}
-              resources={resources}
-              linked={linked}
-              onChange={setLinked}
-            />
-          </Section>
-          <Section
-            id="playbooks"
-            title="Playbooks"
-            description="Step-by-step procedures, put into the prompt."
-          >
-            <ResourceLinks
-              kinds={['playbook']}
-              resources={resources}
-              linked={linked}
-              onChange={setLinked}
-            />
-          </Section>
-          <Section
-            id="knowledge"
-            title="Knowledge Bases"
-            description="Reference material written to .amaru/context/knowledge/ and read when relevant."
-          >
-            <ResourceLinks
-              kinds={['knowledge']}
-              resources={resources}
-              linked={linked}
-              onChange={setLinked}
-            />
-          </Section>
-          <Section
-            id="permissions"
-            title="Capabilities and Permissions"
-            description="What the role may do. Amaru's rules and the project's checks still apply."
-          >
-            <div className="flex flex-col gap-4 md:flex-row">
-              <Choice
-                id="role-files"
-                label="Files"
-                value={spec.files}
-                options={FILES}
-                onChange={(files) => set({ files })}
-              />
-              <Choice
-                id="role-commands"
-                label="Commands"
-                value={spec.commands}
-                options={COMMANDS}
-                onChange={(commands) => set({ commands })}
-              />
-            </div>
-            <div className="flex flex-col gap-4 xl:flex-row">
-              <ListEditor
-                label="Capabilities"
-                items={spec.capabilities}
-                onChange={(v) => set({ capabilities: v })}
-              />
-              <ListEditor
-                label="Constraints"
-                items={spec.constraints}
-                onChange={(v) => set({ constraints: v })}
-              />
-              <ListEditor
-                label="Ask for approval before"
-                items={spec.approvals}
-                onChange={(v) => set({ approvals: v })}
-              />
-            </div>
-          </Section>
-          <Section
-            id="evaluation"
-            title="Evaluation Criteria"
-            description="How the work is judged: quality bars, deliverables, review requirements and success conditions."
-          >
-            <div className="grid gap-4 md:grid-cols-2">
-              <ListEditor
-                label="Quality standards"
-                items={spec.evaluation.quality}
-                onChange={(v) => setEval({ quality: v })}
-              />
-              <ListEditor
-                label="Expected deliverables"
-                items={spec.evaluation.deliverables}
-                onChange={(v) => setEval({ deliverables: v })}
-              />
-              <ListEditor
-                label="Review criteria"
-                items={spec.evaluation.review}
-                onChange={(v) => setEval({ review: v })}
-              />
-              <ListEditor
-                label="Success conditions"
-                items={spec.evaluation.success}
-                onChange={(v) => setEval({ success: v })}
-              />
-            </div>
-          </Section>
-          <Section
-            id="profiles"
-            title="Agent Profiles"
-            description="Profiles run this role on a runtime, with a model and an account. Projects and tickets choose a profile."
+        </TabsList>
+        <TabsContent value="overview">
+          <OverviewPanel spec={spec} set={set} nameError={nameError} />
+        </TabsContent>
+        <TabsContent value="instructions">
+          <InstructionsPanel
+            spec={spec}
+            set={set}
+            resources={resources}
+            linked={linked}
+            onLinked={setLinked}
+          />
+        </TabsContent>
+        <TabsContent value="resources">
+          <ResourcesPanel resources={resources} linked={linked} onLinked={setLinked} />
+        </TabsContent>
+        <TabsContent value="permissions">
+          <PermissionsPanel spec={spec} set={set} />
+        </TabsContent>
+        <TabsContent value="evaluation">
+          <EvaluationPanel spec={spec} set={set} />
+        </TabsContent>
+        <TabsContent value="profiles">
+          <Panel
+            title="Agent profiles"
+            description="Each profile runs this role on a runtime, with a model and an account. Projects and tickets choose a profile. Profiles save on their own."
+            action={
+              <Button variant="outline" onClick={() => setCreating(true)}>
+                <Plus />
+                New profile
+              </Button>
+            }
           >
             {profiles.length ? (
               <div className="grid gap-3 md:grid-cols-2">
@@ -542,21 +700,23 @@ function RoleEditor({ role }: { role: Role }) {
             ) : (
               <p className="text-body-sm text-muted-foreground">No profile runs this role yet.</p>
             )}
-            <div>
-              <Button variant="outline" onClick={() => setCreating(true)}>
-                <Plus />
-                New profile
-              </Button>
-            </div>
-            {creating ? <ProfileDialog role={role} open onOpenChange={setCreating} /> : null}
-          </Section>
-        </div>
-      </div>
+          </Panel>
+          {creating ? <ProfileDialog role={role} open onOpenChange={setCreating} /> : null}
+        </TabsContent>
+      </Tabs>
     </>
   )
 }
 
-export function RolePage({ id }: { id: string }) {
+export function RolePage({
+  id,
+  tab,
+  onTab,
+}: {
+  id: string
+  tab: RoleTab
+  onTab: (tab: RoleTab) => void
+}) {
   const role = useQuery(roleQuery(id))
   if (role.isPending) {
     return (
@@ -585,5 +745,5 @@ export function RolePage({ id }: { id: string }) {
       </>
     )
   }
-  return <RoleEditor key={role.data.updated_at} role={role.data} />
+  return <RoleEditor key={role.data.updated_at} role={role.data} tab={tab} onTab={onTab} />
 }

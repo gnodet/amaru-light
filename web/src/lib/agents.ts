@@ -138,3 +138,19 @@ export function sourceProblem(source: string): string | null {
   const bad = s.startsWith('/') || s.includes(':') || s.split('/').some((p) => p === '..')
   return bad ? 'Use a path inside the repository or an https:// address.' : null
 }
+
+/** The tabs of a role's page, in order, as the address names them. */
+export const ROLE_TABS = [
+  'overview',
+  'instructions',
+  'resources',
+  'permissions',
+  'evaluation',
+  'profiles',
+] as const
+
+export type RoleTab = (typeof ROLE_TABS)[number]
+
+export function isRoleTab(value: unknown): value is RoleTab {
+  return ROLE_TABS.includes(value as RoleTab)
+}

@@ -8,6 +8,7 @@ import {
   groupOptions,
   inPrompt,
   isResourceKind,
+  isRoleTab,
   optionLabel,
   optionSummary,
   roleResourceOn,
@@ -91,5 +92,14 @@ describe('knowledge sources', () => {
     for (const ok of ['', 'docs/adr', 'https://example.com/x']) expect(sourceProblem(ok)).toBeNull()
     for (const bad of ['/etc/passwd', '../x', 'docs/../../x', 'http://x', 'C:/x'])
       expect(sourceProblem(bad)).not.toBeNull()
+  })
+})
+
+describe('isRoleTab', () => {
+  it('accepts the tabs of a role page only', () => {
+    expect(isRoleTab('overview')).toBe(true)
+    expect(isRoleTab('profiles')).toBe(true)
+    expect(isRoleTab('skills')).toBe(false)
+    expect(isRoleTab(undefined)).toBe(false)
   })
 })
