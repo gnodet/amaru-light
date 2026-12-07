@@ -133,14 +133,15 @@ impl Scheduler {
         worker: bool,
     ) -> Result<crate::ticket::State> {
         let id = ticket.id;
-        // Boxed: a job is large, and this future holds two.
-        let mut job = Box::new(Job::new(&self.svc, ticket, Some(cancel))?.on_worker(worker));
+        // Boxed, and built outside this future: a job is large, and this
+        // future holds two.
+        let mut job = self.job(ticket, Some(cancel), Some(worker))?;
         let Err(error) = Box::pin(job.drive()).await else {
             return Ok(job.into_ticket().state);
         };
         // An agent signed out mid-run is not the ticket's fault: do not count
         // the error, and start the ticket again once the agent is signed in.
-        if !self.still_signed_in(job.ticket()).await {
+        if !Box::pin(self.still_signed_in(job.ticket())).await {
             self.svc.store.event(
                 id,
                 "WAITING_FOR_SIGN_IN",
@@ -152,11 +153,25 @@ impl Scheduler {
         if pause.is_none() {
             // Start from the stored ticket: the job may have saved progress.
             let stored = self.svc.store.get(id)?.unwrap_or_else(|| job.into_ticket());
-            let mut fresh = Box::new(Job::new(&self.svc, stored, None)?);
+            let mut fresh = self.job(stored, None, None)?;
             Box::pin(fresh.fail(&error)).await?;
             lock(&self.errors)?.remove(&id);
         }
         Err(error)
+    }
+
+    /// A job for `ticket`, on the heap.
+    fn job(
+        &self,
+        ticket: Ticket,
+        cancel: Option<watch::Receiver<bool>>,
+        worker: Option<bool>,
+    ) -> Result<Box<Job<'_>>> {
+        let job = Job::new(&self.svc, ticket, cancel)?;
+        Ok(Box::new(match worker {
+            Some(held) => job.on_worker(held),
+            None => job,
+        }))
     }
 
     /// Count one more error in a row for the ticket, record it, and set when

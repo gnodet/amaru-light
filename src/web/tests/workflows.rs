@@ -175,3 +175,28 @@ async fn answers_what_a_run_asks_of_people() {
         crate::workflow::plan::RunStatus::Succeeded
     );
 }
+
+#[tokio::test]
+async fn keeps_a_profile_a_workflow_step_names() {
+    let (_fake, app) = with_draft().await;
+    let spec = r#"{"name":"Rev","role":"code-reviewer","runtime":"claude"}"#;
+    assert_eq!(
+        call(&app, post("/api/profiles", spec)).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = call(&app, put(DRAFT, &line("profile:rev"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app, delete("/api/profiles/rev")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("workflow Review flow")
+    );
+    call(&app, put(DRAFT, &line(""))).await;
+    assert_eq!(
+        call(&app, delete("/api/profiles/rev")).await.0,
+        StatusCode::OK
+    );
+}
