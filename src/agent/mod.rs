@@ -166,6 +166,8 @@ mod tests {
             setup: Vec::new(),
             instructions: None,
             install: None,
+            uninstall: None,
+            logout: None,
         })
     }
 

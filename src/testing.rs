@@ -33,6 +33,7 @@ prompt=$(cat)
 n=$(( $(ls "$dir"/prompt-* 2>/dev/null | wc -l) ))
 printf '%s' "$prompt" > "$dir/prompt-$n"
 echo "${FAKE_AGENT:-claude} $*" > "$dir/args-$n"
+printf '%s' "${CLAUDE_CONFIG_DIR:-}" > "$dir/config-$n"
 if [ -f "$dir/sign-out-now" ]; then
   rm "$dir/sign-out-now"; touch "$dir/signed-out"
   echo "Not logged in" >&2; exit 1
@@ -490,6 +491,11 @@ impl Fake {
 
     pub fn prompts(&self) -> Vec<String> {
         self.agent_files("prompt")
+    }
+
+    /// Each turn's `CLAUDE_CONFIG_DIR`, empty when it was not set.
+    pub fn config_dirs(&self) -> Vec<String> {
+        self.agent_files("config")
     }
 
     /// Each turn's agent name and arguments.

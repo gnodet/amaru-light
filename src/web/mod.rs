@@ -4,11 +4,14 @@
 //! so an action taken on the page is the same as the one on the command
 //! line. Set `AMARU_WEB_TOKEN` to require a token for the API.
 
-mod agents;
+mod accounts;
 mod api;
 mod assets;
 mod browse;
 mod disk;
+mod profiles;
+mod roles;
+mod runtimes;
 
 use crate::{lifecycle::Services, login::Logins, scheduler::log};
 use anyhow::{Context, Result};
@@ -33,8 +36,9 @@ const ACTION_HEADER: &str = "x-amaru-action";
 struct Web {
     svc: Arc<Services>,
     token: Option<String>,
+    /// Account sign-ins started from the page, by account id.
     logins: Arc<Logins>,
-    /// Agent CLI installs started from the page.
+    /// Runtime installs and uninstalls started from the page, by runtime.
     installs: Arc<Logins>,
 }
 
@@ -47,7 +51,10 @@ pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
         installs: Arc::default(),
     };
     let api = api::routes()
-        .merge(agents::routes())
+        .merge(runtimes::routes())
+        .merge(accounts::routes())
+        .merge(roles::routes())
+        .merge(profiles::routes())
         .merge(disk::routes())
         .merge(browse::routes())
         .layer(middleware::from_fn_with_state(web.clone(), guard));

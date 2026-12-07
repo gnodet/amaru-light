@@ -1,6 +1,6 @@
 //! One agent turn: run, keep the session, and read the result file.
 
-use super::{Cancelled, Job, blocked};
+use super::{Cancelled, Job, Resolved, blocked};
 use crate::{
     agent::{Agent, AgentEvent, Turn, TurnResult, Workplace},
     contract::{self, Report},
@@ -69,7 +69,7 @@ impl Job<'_> {
         session: Option<&str>,
     ) -> Result<TurnResult> {
         let agent_name = agent;
-        let agent = Agent::new(self.svc.settings.agent(agent)?.clone());
+        let agent = Agent::new(self.resolved(agent, session)?.settings);
         let cwd = self.worktree()?;
         let place = Workplace {
             cwd: &cwd,
@@ -151,7 +151,10 @@ impl Job<'_> {
         if result.succeeded() || result.exit == Some(Exit::Cancelled) {
             return Ok(());
         }
-        let found = login::readiness(self.svc.settings.agent(agent)?).await;
+        let settings = self
+            .resolved(agent, self.ticket.session_id.as_deref())?
+            .settings;
+        let found = login::readiness(&settings).await;
         if found.ready {
             return Ok(());
         }
@@ -162,6 +165,14 @@ impl Job<'_> {
             &json!({ "agent": agent, "detail": detail }),
         )?;
         anyhow::bail!("agent {agent} is not signed in: {detail}")
+    }
+
+    /// What `agent` runs with. The ticket's own session keeps the runtime,
+    /// account and model it started with.
+    pub(super) fn resolved(&self, agent: &str, session: Option<&str>) -> Result<Resolved> {
+        let own = session.is_some() && self.ticket.session_agent.as_deref() == Some(agent);
+        let pin = self.ticket.session_pin.as_deref().filter(|_| own);
+        self.svc.resolve_pinned(agent, pin)
     }
 
     /// The agent whose session the ticket has: a session from before
@@ -218,6 +229,12 @@ impl Job<'_> {
         // Keep the session even when the turn failed: whatever runs next,
         // a retry or a human unblock, resumes the session the agent was in.
         if mode == Session::Ticket && result.session_id.is_some() {
+            let fresh = self.ticket.session_id != result.session_id
+                || self.ticket.session_agent.as_deref() != Some(agent)
+                || self.ticket.session_pin.is_none();
+            if fresh {
+                self.ticket.session_pin = Some(Box::new(self.svc.resolve(agent)?.pin()));
+            }
             self.ticket.session_id.clone_from(&result.session_id);
             self.ticket.session_agent = Some(agent.to_owned());
             self.save()?;
@@ -292,7 +309,8 @@ impl Job<'_> {
         let worktree = self.worktree()?;
         self.ensure_remotes().await?;
         contract::clear(&worktree)?;
-        let prompt = self.with_role(prompt, mode);
+        let prompt = self.with_profile(agent, prompt, mode, &worktree)?;
+        let prompt = self.with_role(&prompt, mode);
         let first = self.attempt(agent, &prompt, mode).await?;
         let mut error = match contract::read(&worktree) {
             Ok(report) => return Ok(self.with_files(report)),

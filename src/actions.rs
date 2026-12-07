@@ -222,10 +222,11 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     Ok(ticket)
 }
 
-/// `name` when the daemon file defines an agent by that name.
+/// `name` when the daemon file defines a runtime by that name, or it names
+/// an agent profile whose runtime it defines.
 fn known_agent<'a>(svc: &Services, name: &'a str) -> Result<&'a str> {
     let name = name.trim();
-    if svc.settings.daemon.agents.contains_key(name) {
+    if svc.knows_agent(name) {
         return Ok(name);
     }
     let known: Vec<&str> = svc
@@ -236,7 +237,7 @@ fn known_agent<'a>(svc: &Services, name: &'a str) -> Result<&'a str> {
         .map(String::as_str)
         .collect();
     bail!(
-        "no agent {name}: the daemon file defines {}",
+        "no agent {name}: the daemon file defines {}, and agent profiles are named profile:<id>",
         known.join(", ")
     )
 }

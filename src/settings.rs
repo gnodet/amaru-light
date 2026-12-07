@@ -151,25 +151,73 @@ pub struct AgentSettings {
     /// its package); an empty list turns the Install button off.
     #[serde(default)]
     pub install: Option<Vec<String>>,
+    /// The command line that uninstalls the CLI from the web page, program
+    /// first. Each driver has a default (`npm uninstall --global` of its
+    /// package); an empty list turns the Uninstall button off.
+    #[serde(default)]
+    pub uninstall: Option<Vec<String>>,
+    /// Arguments that sign the CLI out of an account. Each driver has a
+    /// default; an empty list leaves the account's directory to be removed.
+    #[serde(default)]
+    pub logout: Option<Vec<String>>,
 }
 
 impl AgentSettings {
+    /// A CLI with every setting at its default.
+    pub fn bare(driver: DriverKind, command: &str) -> Self {
+        Self {
+            driver,
+            command: command.to_owned(),
+            args: Vec::new(),
+            model: None,
+            env: BTreeMap::new(),
+            login: None,
+            login_with_key: None,
+            login_status: None,
+            setup: Vec::new(),
+            instructions: None,
+            install: None,
+            uninstall: None,
+            logout: None,
+        }
+    }
+
+    /// The npm package of the driver's official CLI.
+    pub const fn package(&self) -> &'static str {
+        match self.driver {
+            DriverKind::Claude => "@anthropic-ai/claude-code",
+            DriverKind::Codex => "@openai/codex",
+            DriverKind::Bob => "@ibm/bob",
+        }
+    }
+
     /// The command line that installs or updates the CLI, program first.
     pub fn install_command(&self) -> Vec<String> {
         self.install.clone().unwrap_or_else(|| {
-            let package = match self.driver {
-                DriverKind::Claude => "@anthropic-ai/claude-code",
-                DriverKind::Codex => "@openai/codex",
-                DriverKind::Bob => "@ibm/bob",
-            };
             strings(&[
                 "npm",
                 "install",
                 "--global",
                 "--no-audit",
                 "--no-fund",
-                package,
+                self.package(),
             ])
+        })
+    }
+
+    /// The command line that uninstalls the CLI, program first.
+    pub fn uninstall_command(&self) -> Vec<String> {
+        self.uninstall
+            .clone()
+            .unwrap_or_else(|| strings(&["npm", "uninstall", "--global", self.package()]))
+    }
+
+    /// The arguments that sign the CLI out.
+    pub fn logout_args(&self) -> Vec<String> {
+        self.logout.clone().unwrap_or_else(|| match self.driver {
+            DriverKind::Claude => strings(&["auth", "logout"]),
+            DriverKind::Codex => strings(&["logout"]),
+            DriverKind::Bob => Vec::new(),
         })
     }
 

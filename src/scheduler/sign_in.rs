@@ -32,10 +32,10 @@ impl Scheduler {
     /// Check one agent again; true when it can take work.
     async fn check_agent(&self, name: &str) -> bool {
         // Loading the settings already checked that every agent is defined.
-        let Ok(agent) = self.svc.settings.agent(name) else {
+        let Ok(resolved) = self.svc.resolve(name) else {
             return true;
         };
-        let found = crate::login::readiness(agent).await;
+        let found = crate::login::readiness(&resolved.settings).await;
         let ready = found.ready;
         let detail = found.detail.lines().next().unwrap_or_default().to_owned();
         if self.svc.sign_ins.record(name, found) {

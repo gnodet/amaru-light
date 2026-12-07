@@ -19,6 +19,21 @@ fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
 
+fn patch(path: &str, body: &str) -> Request<Body> {
+    Request::patch(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(ACTION_HEADER, "1")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+fn delete(path: &str) -> Request<Body> {
+    Request::delete(path)
+        .header(ACTION_HEADER, "1")
+        .body(Body::empty())
+        .unwrap()
+}
+
 fn post(path: &str, body: &str) -> Request<Body> {
     Request::post(path)
         .header(header::CONTENT_TYPE, "application/json")
@@ -104,8 +119,6 @@ async fn chooses_agents_for_tickets_and_projects() {
     assert_eq!(body["agent"], "other");
     assert_eq!(body["project"]["agent"], "other");
     assert_eq!(body["project"]["configured_agent"], "claude");
-    let (_, agents) = call(&app, get("/api/agents")).await;
-    assert_eq!(agents[1]["used_by"], json!(["me/app"]));
     let (_, body) = call(&app, post("/api/projects/agent", r#"{"repo":"me/app"}"#)).await;
     assert_eq!(body["agent"], "claude");
 }
@@ -133,7 +146,8 @@ async fn shows_the_settings_files_without_secrets() {
     let text = info.to_string();
     assert!(text.contains("FAKE_AGENT"));
     assert!(!text.contains("\"FAKE_AGENT\":"));
-    assert!(!text.contains(":\"other\"}"));
+    // Agent options name the runtime "other" too; the settings must not.
+    assert!(!daemon.to_string().contains(":\"other\"}"));
 }
 
 #[tokio::test]
@@ -208,54 +222,168 @@ fn compares_tokens_fully() {
 }
 
 #[tokio::test]
-async fn lists_agents_and_their_sign_in() {
+async fn lists_runtimes_apart_from_their_sign_in() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);
-    let (status, list) = call(&app, get("/api/agents")).await;
+    let (status, list) = call(&app, get("/api/runtimes")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(list[0]["name"], "claude");
-    assert_eq!(list[0]["driver"], "claude");
-    assert!(
-        list[0]["login_command"]
-            .as_str()
-            .unwrap()
-            .ends_with(" auth login")
-    );
-    assert_eq!(list[0]["used_by"][0], "me/app");
-    assert!(list[0]["login"].is_null());
-    let (status, _) = call(&app, get("/api/agents/claude/login")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(&app, get("/api/agents/nope/status")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(&app, post("/api/agents/claude/login/cancel", "")).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-}
-
-#[tokio::test]
-async fn refuses_a_key_sign_in_the_agent_lacks() {
-    let fake = Fake::new("").await;
-    let app = router(Arc::clone(&fake.svc), None);
-    let (_, list) = call(&app, get("/api/agents")).await;
-    assert!(list[0]["key_login_command"].is_null());
-    let (status, body) = call(&app, post("/api/agents/claude/login", r#"{"key":"sk-1"}"#)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(!body.to_string().contains("sk-1"));
-}
-
-#[tokio::test]
-async fn lists_how_each_agent_is_installed() {
-    let fake = Fake::new("").await;
-    let app = router(Arc::clone(&fake.svc), None);
-    let (_, list) = call(&app, get("/api/agents")).await;
-    let command = list[0]["install_command"].as_str().unwrap();
+    let claude = &list["configured"][0];
+    assert_eq!(claude["name"], "claude");
+    assert_eq!(claude["provider"], "Anthropic");
+    assert_eq!(claude["installed"], true);
+    assert!(claude["path"].is_string());
+    assert!(claude.get("login_command").is_none());
+    assert_eq!(claude["used_by"]["projects"], json!(["me/app"]));
+    let command = claude["install_command"].as_str().unwrap();
     assert!(command.starts_with("npm install --global"));
     assert!(command.ends_with("@anthropic-ai/claude-code"));
-    assert!(list[0]["install"].is_null());
-    assert!(list[0]["installed"].is_boolean());
-    let (status, _) = call(&app, get("/api/agents/claude/install")).await;
+    assert!(
+        claude["uninstall_command"]
+            .as_str()
+            .unwrap()
+            .starts_with("npm uninstall --global")
+    );
+    assert!(claude["install"].is_null());
+}
+
+#[tokio::test]
+async fn discovers_known_runtimes_and_reports_missing_ones() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (_, list) = call(&app, get("/api/runtimes")).await;
+    // Codex and Bob are known but not in the daemon file.
+    let available = list["available"].as_array().unwrap();
+    assert_eq!(available.len(), 2);
+    assert!(
+        available[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("driver: codex")
+    );
+    let (status, _) = call(&app, get("/api/runtimes/nope")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(&app, post("/api/agents/claude/install/cancel", "")).await;
+    let (status, _) = call(&app, get("/api/runtimes/claude/install")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, post("/api/runtimes/claude/install/cancel", "")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn refuses_to_uninstall_a_runtime_tickets_need() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let id = fake.claim(4).await.id;
+    let (status, body) = call(&app, post("/api/runtimes/claude/uninstall", "")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains(&format!("#{id}")));
+}
+
+/// Post `body` to `path` and return the status and the answer.
+async fn send(app: &Router, path: &str, body: &str) -> (StatusCode, Value) {
+    call(app, post(path, body)).await
+}
+
+#[tokio::test]
+async fn lists_a_default_account_per_runtime() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, list) = call(&app, get("/api/accounts")).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = &list[0];
+    assert_eq!(
+        (first["id"].as_str(), first["builtin"].as_bool()),
+        (Some("default:claude"), Some(true))
+    );
+    let line = |key: &str| first[key].as_str().unwrap().to_owned();
+    assert!(line("login_command").ends_with(" auth login"));
+    assert!(line("logout_command").ends_with(" auth logout"));
+    let (status, _) = call(
+        &app,
+        patch("/api/accounts/default:claude", r#"{"name":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let blank = r#"{"name":" ","driver":"claude"}"#;
+    let (status, _) = send(&app, "/api/accounts", blank).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = call(&app, get("/api/accounts/nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn adds_renames_and_deletes_accounts() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, work) = send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Claude Work","driver":"claude"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(work["id"], "claude-work");
+    assert_eq!(work["variable"], "CLAUDE_CONFIG_DIR");
+    assert_eq!(work["method"], "browser");
+    let (_, second) = send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Claude Personal","driver":"claude"}"#,
+    )
+    .await;
+    assert_eq!(second["id"], "claude-personal");
+    let rename = patch("/api/accounts/claude-work", r#"{"name":"Claude Job"}"#);
+    let (status, body) = call(&app, rename).await;
+    assert_eq!(
+        (status, body["name"].as_str()),
+        (StatusCode::OK, Some("Claude Job"))
+    );
+    let (status, _) = call(&app, delete("/api/accounts/claude-personal")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = call(&app, get("/api/accounts")).await;
+    assert_eq!(list.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn signs_each_account_in_its_own_directory() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    call(
+        &app,
+        post("/api/accounts", r#"{"name":"Work","driver":"claude"}"#),
+    )
+    .await;
+    let (status, body) = call(&app, get("/api/accounts/work/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["signed_in"], true);
+    let dir = fake.svc.settings.daemon.state_dir.join("accounts/work");
+    assert!(dir.is_dir());
+    let (status, _) = call(&app, get("/api/accounts/work/login")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = call(&app, post("/api/accounts/work/login", r#"{"key":"sk-1"}"#)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!body.to_string().contains("sk-1"));
+    let (status, _) = call(&app, post("/api/accounts/work/login/cancel", "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = call(&app, delete("/api/accounts/work")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn new_routes_need_the_token_and_the_action_header() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), Some("secret".into()));
+    for path in ["/api/runtimes", "/api/accounts"] {
+        let (status, _) = call(&app, get(path)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let open = router(Arc::clone(&fake.svc), None);
+    let bare = Request::post("/api/accounts")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"x","driver":"claude"}"#))
+        .unwrap();
+    let (status, _) = call(&open, bare).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -513,4 +641,143 @@ async fn lists_a_projects_activity_newest_first() {
     assert_eq!(rest["next_before"], json!(null));
     let (status, _) = call(&app, get("/api/projects/events?repo=nobody/here")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn put(path: &str, body: &str) -> Request<Body> {
+    Request::put(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(ACTION_HEADER, "1")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn creates_edits_and_deletes_roles() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (_, roles) = call(&app, get("/api/roles")).await;
+    assert_eq!(roles.as_array().unwrap().len(), 7);
+    let (status, _) = send(&app, "/api/roles", r#"{"name":"  "}"#).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, role) = send(&app, "/api/roles", r#"{"name":"Release Manager"}"#).await;
+    assert_eq!(
+        (status, role["id"].as_str()),
+        (StatusCode::OK, Some("release-manager"))
+    );
+    let body = r#"{"name":"Release Manager","responsibilities":["Tag", " "],"files":"read_only"}"#;
+    let (status, role) = call(&app, put("/api/roles/release-manager", body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(role["responsibilities"], json!(["Tag"]));
+    let (status, _) = call(&app, get("/api/roles/nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, delete("/api/roles/code-reviewer")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, delete("/api/roles/release-manager")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn refuses_bad_resources() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    for bad in [
+        r#"{"kind":"knowledge","name":"ADRs","source":"/etc/passwd"}"#,
+        r#"{"name":"X"}"#,
+        r#"{"kind":"skill","name":"X","source":"docs"}"#,
+        r#"{"kind":"skill","name":""}"#,
+    ] {
+        let status = send(&app, "/api/resources", bad).await.0;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let status = call(&app, get("/api/resources?kind=x")).await.0;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        call(&app, get("/api/resources/nope")).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn versions_resources_and_links_them_to_roles() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let skill = r#"{"kind":"skill","name":"Review","content":"a"}"#;
+    assert_eq!(send(&app, "/api/resources", skill).await.1["version"], 1);
+    let edit = r#"{"name":"Review","content":"b","note":"tighter"}"#;
+    assert_eq!(
+        call(&app, put("/api/resources/review", edit)).await.1["version"],
+        2
+    );
+    let (_, versions) = call(&app, get("/api/resources/review/versions")).await;
+    assert_eq!(versions[0]["note"], "tighter");
+    let (_, list) = call(&app, get("/api/resources?kind=skill")).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let link = r#"{"resources":["review"]}"#;
+    let (_, role) = call(&app, put("/api/roles/qa-engineer/resources", link)).await;
+    assert_eq!(role["resources"], json!(["review"]));
+    assert_eq!(
+        call(&app, delete("/api/resources/review")).await.0,
+        StatusCode::CONFLICT
+    );
+    let missing = r#"{"resources":["nope"]}"#;
+    let status = call(&app, put("/api/roles/qa-engineer/resources", missing))
+        .await
+        .0;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn profiles_need_a_runtime_and_a_matching_account() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let codex = r#"{"name":"Codex","driver":"codex","method":"api_key"}"#;
+    send(&app, "/api/accounts", codex).await;
+    let spec = |extra: &str| {
+        format!(r#"{{"name":"Rev","role":"code-reviewer","runtime":"claude"{extra}}}"#)
+    };
+    for (extra, status) in [
+        (r#","account":"codex""#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#","runtime":"nope""#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#","role":"nope""#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#","model":"--yolo""#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#","model":"opus""#, StatusCode::OK),
+    ] {
+        let got = send(&app, "/api/profiles", &spec(extra)).await.0;
+        assert_eq!(got, status, "{extra}");
+    }
+    assert_eq!(
+        call(&app, get("/api/profiles/nope")).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn profiles_are_offered_as_agents_and_kept_while_used() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let spec = r#"{"name":"Rev","role":"code-reviewer","runtime":"claude"}"#;
+    send(&app, "/api/profiles", spec).await;
+    let (_, info) = call(&app, get("/api/info")).await;
+    let first = &info["agent_options"][0];
+    assert_eq!(
+        (first["key"].as_str(), first["kind"].as_str()),
+        (Some("profile:rev"), Some("profile"))
+    );
+    assert_eq!(first["role"], "Code Reviewer");
+    let choose = r#"{"repo":"me/app","agent":"profile:rev"}"#;
+    assert_eq!(
+        send(&app, "/api/projects/agent", choose).await.0,
+        StatusCode::OK
+    );
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["projects"][0]["agent_detail"]["label"], "Rev");
+    assert_eq!(
+        call(&app, delete("/api/profiles/rev")).await.0,
+        StatusCode::CONFLICT
+    );
+    send(&app, "/api/projects/agent", r#"{"repo":"me/app"}"#).await;
+    assert_eq!(
+        call(&app, delete("/api/profiles/rev")).await.0,
+        StatusCode::OK
+    );
 }

@@ -109,12 +109,143 @@ pub const fn notice(agent: &AgentSettings) -> Option<&'static str> {
 /// Whether the agent's `command` can be found: as a path, or on the `PATH`
 /// the CLI sees.
 pub fn installed(agent: &AgentSettings) -> bool {
+    path(agent).is_some()
+}
+
+/// Where the agent's `command` is: itself when it is a path, else the first
+/// match on the `PATH` the CLI sees.
+pub fn path(agent: &AgentSettings) -> Option<PathBuf> {
     let command = Path::new(&agent.command);
     if command.components().count() > 1 {
-        return executable(command);
+        return executable(command).then(|| command.to_path_buf());
     }
-    variable(agent, "PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(command))))
+    let search = variable(agent, "PATH")?;
+    std::env::split_paths(&search)
+        .map(|dir| dir.join(command))
+        .find(|p| executable(p))
+}
+
+/// How long `--version` may take.
+const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The first line `command --version` prints, when the CLI is installed.
+pub async fn version(agent: &AgentSettings) -> Option<String> {
+    let program = path(agent)?;
+    let mut cmd = login::program(
+        &program.display().to_string(),
+        &["--version".to_owned()],
+        &agent.env,
+    );
+    cmd.stdin(Stdio::null());
+    let out = tokio::time::timeout(VERSION_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.chars().take(120).collect())
+}
+
+/// Start uninstalling `name`, stopping an install already running for it.
+/// It shares the install's log, so the page shows one at a time.
+pub fn uninstall(installs: &Logins, name: &str, agent: &AgentSettings) -> Result<LoginView> {
+    let line = agent.uninstall_command();
+    let Some((program, args)) = line.split_first() else {
+        bail!("uninstalling from the page is turned off for agent {name}");
+    };
+    let mut cmd = login::program(program, args, &agent.env);
+    cmd.stdin(Stdio::null());
+    if let Some(prefix) = npm_prefix(agent) {
+        cmd.env("NPM_CONFIG_PREFIX", prefix);
+    }
+    Ok(installs.run(name, &mut cmd)?.view())
+}
+
+/// What went wrong with an install, and what to do about it.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct Diagnosis {
+    /// `permission`, `network`, `npm_missing`, `not_on_path` or `failed`.
+    pub kind: &'static str,
+    pub summary: String,
+    pub hint: String,
+}
+
+/// Read a finished install's log. `None` while it runs or when it went well
+/// and the command can be found.
+pub fn diagnose(agent: &AgentSettings, view: &LoginView) -> Option<Diagnosis> {
+    let exit = view.exit.as_deref()?;
+    let found = installed(agent);
+    if exit.starts_with("finished") {
+        return (!found).then(|| not_on_path(agent));
+    }
+    Some(classify(agent, &view.output.to_lowercase(), exit))
+}
+
+fn classify(agent: &AgentSettings, log: &str, exit: &str) -> Diagnosis {
+    let has = |words: &[&str]| words.iter().any(|w| log.contains(w));
+    if has(&["eacces", "eperm", "permission denied"]) {
+        return denied(agent);
+    }
+    if has(&[
+        "enotfound",
+        "etimedout",
+        "econnreset",
+        "eai_again",
+        "network",
+    ]) {
+        return Diagnosis {
+            kind: "network",
+            summary: "npm could not reach the package registry.".to_owned(),
+            hint: "Check the network and any proxy settings (HTTPS_PROXY, npm's registry), then install again.".to_owned(),
+        };
+    }
+    Diagnosis {
+        kind: "failed",
+        summary: format!("The install {exit}."),
+        hint: "Read the log above for the first error; run the install command in a terminal as the daemon's user to see more.".to_owned(),
+    }
+}
+
+/// npm could not write: an installation problem, never a sign-in one.
+fn denied(agent: &AgentSettings) -> Diagnosis {
+    let prefix = npm_prefix(agent).map_or_else(
+        || "the npm prefix that is set".to_owned(),
+        |p| p.display().to_string(),
+    );
+    Diagnosis {
+        kind: "permission",
+        summary: "npm could not write where it installs: this is an installation problem, not a sign-in problem.".to_owned(),
+        hint: format!(
+            "Let the user that runs the daemon write to {prefix}, or set NPM_CONFIG_PREFIX in the runtime's env to a directory it owns, then install again."
+        ),
+    }
+}
+
+fn not_on_path(agent: &AgentSettings) -> Diagnosis {
+    Diagnosis {
+        kind: "not_on_path",
+        summary: format!(
+            "The install finished, but {} is not on the PATH the daemon gives the CLI.",
+            agent.command
+        ),
+        hint: format!(
+            "Add npm's bin directory ({}/bin) to PATH, or set the runtime's command to the full path.",
+            npm_prefix(agent)
+                .map_or_else(|| "the npm prefix".to_owned(), |p| p.display().to_string())
+        ),
+    }
+}
+
+/// When the install command could not even start, such as npm missing.
+pub fn diagnose_start(agent: &AgentSettings, error: &anyhow::Error) -> Diagnosis {
+    let program = agent.install_command().first().cloned().unwrap_or_default();
+    Diagnosis {
+        kind: "npm_missing",
+        summary: format!("{program} could not run: {error:#}."),
+        hint: format!(
+            "Install {program} (Node.js) for the daemon's user, or set the runtime's install command in the daemon file."
+        ),
+    }
 }
 
 fn executable(path: &Path) -> bool {
@@ -146,6 +277,8 @@ mod tests {
             setup: Vec::new(),
             instructions: None,
             install,
+            uninstall: None,
+            logout: None,
         }
     }
 
@@ -207,5 +340,86 @@ mod tests {
         assert_eq!(npm_prefix(&a), Some(dir.path().join(".local")));
         a.env.insert("NPM_CONFIG_PREFIX".into(), "/opt/npm".into());
         assert_eq!(npm_prefix(&a), None);
+    }
+
+    fn view(output: &str, exit: &str) -> LoginView {
+        LoginView {
+            running: false,
+            output: output.into(),
+            exit: Some(exit.into()),
+            started_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn tells_install_problems_apart_from_sign_in_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(dir.path(), None);
+        let denied = view(
+            "npm ERR! code EACCES\nnpm ERR! permission denied, mkdir '/usr/lib/node_modules'",
+            "failed with exit code 243",
+        );
+        let d = diagnose(&a, &denied).unwrap();
+        assert_eq!(d.kind, "permission");
+        assert!(d.summary.contains("not a sign-in problem"));
+        assert!(d.hint.contains(".local"));
+        let offline = view("npm ERR! code ENOTFOUND", "failed with exit code 1");
+        assert_eq!(diagnose(&a, &offline).unwrap().kind, "network");
+        let other = view("boom", "failed with exit code 2");
+        assert_eq!(diagnose(&a, &other).unwrap().kind, "failed");
+        // Finished, but the command is not on the PATH.
+        assert_eq!(
+            diagnose(&a, &view("", "finished")).unwrap().kind,
+            "not_on_path"
+        );
+        let running = LoginView {
+            running: true,
+            exit: None,
+            ..view("", "")
+        };
+        assert!(diagnose(&a, &running).is_none());
+        let missing = diagnose_start(&a, &anyhow::anyhow!("No such file"));
+        assert_eq!(missing.kind, "npm_missing");
+    }
+
+    /// The version, retried: a script just written can be "busy" while
+    /// another test forks.
+    async fn settled_version(a: &AgentSettings) -> Option<String> {
+        for _ in 0..20 {
+            if let Some(v) = version(a).await {
+                return Some(v);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn finds_the_path_and_version_and_uninstalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli = bin.join("fake-bob");
+        std::fs::write(&cli, "#!/bin/sh\necho 'fake-bob 1.2.3'\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&cli, mode).unwrap();
+        let mut a = agent(dir.path(), None);
+        assert_eq!(path(&a), Some(cli.clone()));
+        assert_eq!(settled_version(&a).await.as_deref(), Some("fake-bob 1.2.3"));
+        assert_eq!(a.uninstall_command()[..3], ["npm", "uninstall", "--global"]);
+        let removal = format!("rm {}", cli.display());
+        a.uninstall = Some(vec!["sh".into(), "-c".into(), removal]);
+        let installs = Logins::default();
+        uninstall(&installs, "bob", &a).unwrap();
+        for _ in 0..100 {
+            if !installs.get("bob").unwrap().running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!installed(&a));
+        assert_eq!(version(&a).await, None);
+        a.uninstall = Some(vec![]);
+        assert!(uninstall(&installs, "bob", &a).is_err());
     }
 }

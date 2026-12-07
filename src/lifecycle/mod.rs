@@ -5,6 +5,8 @@ mod analyze;
 mod guide;
 mod history;
 mod opinion;
+mod profile;
+mod resolve;
 mod review;
 mod scope;
 mod screen;
@@ -26,6 +28,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::{fmt, path::PathBuf, sync::Arc};
 
+pub use resolve::Resolved;
 pub use review::{finish, poll_review};
 pub use steps::waiting_for;
 
@@ -90,10 +93,10 @@ impl Services {
         Ok(with_reviewer(project, self.ticket_agent(project, ticket)?))
     }
 
-    /// `name` when the daemon file still defines it: a choice stored before
-    /// the agent was removed from the settings is ignored.
+    /// `name` when the daemon file still defines it, or the profile still
+    /// exists: a choice stored before it was removed is ignored.
     fn defined(&self, name: Option<String>) -> Option<String> {
-        name.filter(|n| self.settings.daemon.agents.contains_key(n))
+        name.filter(|n| self.knows_agent(n))
     }
 }
 

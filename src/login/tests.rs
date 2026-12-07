@@ -14,6 +14,8 @@ fn shell(login: &str, status: &str) -> AgentSettings {
         setup: Vec::new(),
         instructions: None,
         install: None,
+        uninstall: None,
+        logout: None,
     }
 }
 

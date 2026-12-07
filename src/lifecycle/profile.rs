@@ -1,0 +1,138 @@
+//! What a profile adds to a turn: its role and its active instructions and
+//! playbooks in the prompt, and its skills and knowledge bases as files in
+//! `.amaru/context/` for the agent to read when it needs them.
+//!
+//! The order of precedence the agent is told: Amaru's own rules, then the
+//! role, then the project's resources, then the repository's AGENTS.md or
+//! CLAUDE.md, then the runtime's user-wide instructions file.
+
+use super::{Job, Resolved, turn::Session};
+use crate::agents::{Resource, ResourceKind, active_resources, role_prompt};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// Where the files for the agent go, under the worktree.
+pub(super) const CONTEXT_DIR: &str = ".amaru/context";
+
+impl Job<'_> {
+    /// The prompt with the profile's role and resources before it, when
+    /// `agent` is a profile; the context files are written and the
+    /// `PROFILE_APPLIED` event records what the turn used.
+    pub(super) fn with_profile(
+        &self,
+        agent: &str,
+        prompt: &str,
+        mode: Session,
+        worktree: &Path,
+    ) -> Result<String> {
+        let session = match mode {
+            Session::Ticket => self.ticket.session_id.as_deref(),
+            Session::Separate => None,
+        };
+        let resolved = self.resolved(agent, session)?;
+        let (Some(profile), Some(role)) = (&resolved.profile, &resolved.role) else {
+            return Ok(prompt.to_owned());
+        };
+        let ids = active_resources(&role.resources, &profile.resources, &self.project.repo);
+        let mut resources = Vec::new();
+        for id in &ids {
+            if let Some(r) = self.svc.store.resource(id)? {
+                resources.push(r);
+            }
+        }
+        write_context(worktree, &resources)?;
+        self.event("PROFILE_APPLIED", &applied(&resolved, &resources))?;
+        Ok(format!(
+            "{}\n\n---\n\n{prompt}",
+            profile_block(&role_prompt(&role.spec), &resources)
+        ))
+    }
+}
+
+/// What a turn used, for the event log: which profile, role, runtime,
+/// model and account, and each resource at its version.
+fn applied(resolved: &Resolved, resources: &[Resource]) -> Value {
+    let profile = resolved.profile.as_ref();
+    json!({
+        "profile": profile.map(|p| &p.id),
+        "name": profile.map(|p| &p.name),
+        "role": resolved.role.as_ref().map(|r| &r.id),
+        "runtime": resolved.runtime,
+        "model": resolved.settings.model,
+        "account": resolved.pin().account,
+        "resources": resources.iter().map(|r| json!({
+            "id": r.id, "kind": r.kind, "version": r.version,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The role, the resources that go into the prompt, and where the others are.
+fn profile_block(role: &str, resources: &[Resource]) -> String {
+    let mut out = role.trim_end().to_owned();
+    for r in resources.iter().filter(|r| r.kind.in_prompt()) {
+        let title = match r.kind {
+            ResourceKind::Playbook => "Playbook",
+            _ => "Instructions",
+        };
+        out.push_str(&format!(
+            "\n\n### {title}: {} (v{})\n\n{}",
+            r.name,
+            r.version,
+            r.content.trim_end()
+        ));
+    }
+    if resources.iter().any(|r| !r.kind.in_prompt()) {
+        out.push_str(&format!(
+            "\n\nSkills and knowledge bases for this work are in `{CONTEXT_DIR}/`: \
+             read `{CONTEXT_DIR}/INDEX.md` when a task needs one."
+        ));
+    }
+    out.push_str(
+        "\n\nPrecedence: Amaru's rules above come first, then this role, then these \
+         resources, then the repository's AGENTS.md or CLAUDE.md.",
+    );
+    out
+}
+
+/// Write the skills and knowledge bases, and an index of them, replacing
+/// what an earlier turn wrote. The directory is excluded from git.
+fn write_context(worktree: &Path, resources: &[Resource]) -> Result<()> {
+    let dir = worktree.join(CONTEXT_DIR);
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("cannot clear {}", dir.display()));
+        }
+        _ => {}
+    }
+    let files: Vec<&Resource> = resources.iter().filter(|r| !r.kind.in_prompt()).collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut index = String::from("# Context for this work\n\n");
+    for r in files {
+        let path = write_one(&dir, r)?;
+        index.push_str(&format!("- [{}]({path}): {}\n", r.name, r.description));
+    }
+    std::fs::write(dir.join("INDEX.md"), index).context("cannot write the context index")
+}
+
+/// Write one skill or knowledge base; returns its path under `dir`.
+fn write_one(dir: &Path, r: &Resource) -> Result<String> {
+    let sub = match r.kind {
+        ResourceKind::Knowledge => "knowledge",
+        _ => "skills",
+    };
+    std::fs::create_dir_all(dir.join(sub))
+        .with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = format!("{sub}/{}.md", r.id);
+    let source = r
+        .source
+        .as_ref()
+        .map(|s| format!("Source: {s}\n\n"))
+        .unwrap_or_default();
+    let file = dir.join(&path);
+    std::fs::write(&file, format!("# {}\n\n{source}{}\n", r.name, r.content))
+        .with_context(|| format!("cannot write {}", file.display()))?;
+    Ok(path)
+}

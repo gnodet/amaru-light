@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod agent;
+pub mod agents;
 pub mod app;
 pub mod checks;
 pub mod cleanup;

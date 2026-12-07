@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{path::Path, sync::Mutex, time::Duration};
 
+mod agents;
 mod page;
 
 pub use page::{ProjectEvent, SortBy, TicketQuery};
@@ -55,6 +56,61 @@ CREATE TABLE IF NOT EXISTS agent_choices (
     scope TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
     at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS roles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resources (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resource_versions (
+    resource_id TEXT NOT NULL REFERENCES resources (id),
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    source TEXT,
+    note TEXT,
+    at TEXT NOT NULL,
+    PRIMARY KEY (resource_id, version)
+);
+CREATE TABLE IF NOT EXISTS role_resources (
+    role_id TEXT NOT NULL REFERENCES roles (id),
+    resource_id TEXT NOT NULL REFERENCES resources (id),
+    PRIMARY KEY (role_id, resource_id)
+);
+CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role_id TEXT NOT NULL REFERENCES roles (id),
+    runtime TEXT NOT NULL,
+    model TEXT,
+    account_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS profile_resources (
+    profile_id TEXT NOT NULL REFERENCES profiles (id),
+    resource_id TEXT NOT NULL REFERENCES resources (id),
+    project TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, resource_id, project)
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    driver TEXT NOT NULL,
+    method TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 ";
 
@@ -149,9 +205,11 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        store.seed_roles()?;
+        Ok(store)
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     actions::{self, Claimed},
+    agents::InUse,
     db::{CheckSkip, Event, Guidance, Listed},
     lifecycle::Services,
     settings::{AgentSettings, DaemonSettings, ProjectSettings, span_text},
@@ -52,8 +53,18 @@ impl ApiError {
         Self(status, message)
     }
 
+    /// Invalid input, or a conflict when something still uses the item.
     pub(super) fn rejected(error: &anyhow::Error) -> Self {
-        Self(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
+        let status = if error.downcast_ref::<InUse>().is_some() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        Self(status, format!("{error:#}"))
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.1
     }
 
     fn not_found(id: i64) -> Self {
@@ -63,6 +74,9 @@ impl ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
+        if error.downcast_ref::<InUse>().is_some() {
+            return Self::rejected(&error);
+        }
         Self(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
     }
 }
@@ -137,6 +151,7 @@ fn project(svc: &Services, p: &ProjectSettings) -> Value {
         "jira": p.jira.as_ref().map(|j| format!("{} ({})", j.project, j.url)),
         "tickets_from": p.tickets_from,
         "base_branch": p.base_branch,
+        "agent_detail": super::profiles::detail(svc, &agent),
         "agent": agent,
         "configured_agent": p.agent,
         "labels": p.intake.labels,
@@ -204,6 +219,7 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "projects": projects,
         "agents": web.svc.sign_ins.all(),
         "agent_names": settings.daemon.agents.keys().collect::<Vec<_>>(),
+        "agent_options": super::profiles::options(&web.svc),
         "states": states,
         "daemon": daemon(&settings.daemon),
     }))

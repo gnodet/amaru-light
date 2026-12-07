@@ -1180,3 +1180,137 @@ async fn never_takes_out_the_whole_change_of_an_agent_that_lists_no_files() {
     let files = pushed_files(&fake, "amaru/1-add-a-feature").await;
     assert!(files.contains("feature.txt"), "{files}");
 }
+
+/// A profile for the test project, signed in with account "Work"; also
+/// adds an account "Home".
+fn work_profile(fake: &Fake) -> (crate::agents::ProfileSpec, crate::agents::Profile) {
+    use crate::agents::{AccountSpec, ProfileSpec, SignInMethod};
+    let store = &fake.svc.store;
+    for name in ["Work", "Home"] {
+        let spec = AccountSpec {
+            name: name.into(),
+            driver: crate::settings::DriverKind::Claude,
+            method: SignInMethod::Browser,
+        };
+        store.create_account(&spec).unwrap();
+    }
+    let spec = ProfileSpec {
+        name: "Engineer".into(),
+        role: "senior-software-engineer".into(),
+        runtime: "claude".into(),
+        model: Some("opus".into()),
+        account: Some("work".into()),
+        resources: vec![],
+    };
+    let profile = store.create_profile(&spec).unwrap();
+    crate::actions::choose_default_agent(&fake.svc, "me/app", Some(&profile.key)).unwrap();
+    (spec, profile)
+}
+
+#[tokio::test]
+async fn a_profile_runs_its_runtime_with_its_model_and_account() {
+    let fake = Fake::new("").await;
+    let (mut spec, profile) = work_profile(&fake);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(ticket.session_agent.as_deref(), Some("profile:engineer"));
+    assert!(fake.turns()[0].contains("--model opus"));
+    let work_dir = fake.svc.settings.daemon.state_dir.join("accounts/work");
+    assert_eq!(fake.config_dirs()[0], work_dir.display().to_string());
+    let pin = ticket.session_pin.clone().unwrap();
+    assert_eq!(pin.account.as_deref(), Some("work"));
+
+    // Moving the profile to another account leaves the started session where
+    // it lives; new sessions use the new account.
+    spec.account = Some("home".into());
+    fake.svc.store.update_profile(&profile.id, &spec).unwrap();
+    let var = |r: &crate::lifecycle::Resolved| r.settings.env["CLAUDE_CONFIG_DIR"].clone();
+    let pinned = fake.svc.resolve_pinned(&profile.key, Some(&pin)).unwrap();
+    assert_eq!(var(&pinned), work_dir.display().to_string());
+    let fresh = fake.svc.resolve(&profile.key).unwrap();
+    assert!(var(&fresh).ends_with("accounts/home"));
+}
+
+#[tokio::test]
+async fn runtime_names_still_work_without_profiles() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.session_agent.as_deref(), Some("claude"));
+    assert_eq!(fake.config_dirs()[0], "");
+    let pin = ticket.session_pin.unwrap();
+    assert_eq!((pin.runtime.as_str(), pin.account), ("claude", None));
+    // A deleted profile chosen for a project falls back to the project file.
+    let err = crate::actions::choose_default_agent(&fake.svc, "me/app", Some("profile:gone"));
+    assert!(err.is_err());
+}
+
+fn add_resource(fake: &Fake, kind: crate::agents::ResourceKind, name: &str) -> String {
+    let spec = crate::agents::ResourceSpec {
+        kind: Some(kind),
+        name: name.into(),
+        description: format!("{name} notes"),
+        content: format!("{name} body"),
+        ..Default::default()
+    };
+    fake.svc.store.create_resource(&spec).unwrap().id
+}
+
+/// The engineer profile's role with a playbook, a skill and instructions
+/// the profile turns off for `me/app`.
+fn profile_with_resources(fake: &Fake) {
+    use crate::agents::{ProfileResource, ResourceKind, RoleSpec};
+    let (mut spec, profile) = work_profile(fake);
+    let store = &fake.svc.store;
+    let add = |kind, name: &str| add_resource(fake, kind, name);
+    let ids = [
+        add(ResourceKind::Playbook, "Ship It"),
+        add(ResourceKind::Skill, "Code Review"),
+        add(ResourceKind::Instructions, "Old Rules"),
+    ];
+    let role = store.role("senior-software-engineer").unwrap().unwrap();
+    let responsibilities = vec!["Own the pull request".into()];
+    let edited = RoleSpec {
+        responsibilities,
+        ..role.spec
+    };
+    store.update_role(&role.id, &edited).unwrap();
+    store.set_role_resources(&role.id, &ids).unwrap();
+    let off = ProfileResource {
+        resource: ids[2].clone(),
+        project: Some("me/app".into()),
+        active: false,
+    };
+    spec.resources = vec![off];
+    store.update_profile(&profile.id, &spec).unwrap();
+}
+
+#[tokio::test]
+async fn a_profile_puts_its_role_and_active_resources_before_the_prompt() {
+    let fake = Fake::new("").await;
+    profile_with_resources(&fake);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let prompt = &fake.prompts()[0];
+    assert!(prompt.contains("## Your role: Senior Software Engineer"));
+    assert!(prompt.contains("- Own the pull request"));
+    assert!(prompt.contains("### Playbook: Ship It (v1)\n\nShip It body"));
+    assert!(!prompt.contains("Old Rules"));
+    assert!(prompt.contains(".amaru/context/INDEX.md"));
+    let worktree = ticket.worktree.clone().unwrap();
+    let index = file(&worktree, ".amaru/context/INDEX.md");
+    assert!(index.contains("[Code Review](skills/code-review.md)"));
+    assert!(file(&worktree, ".amaru/context/skills/code-review.md").contains("Code Review body"));
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    let applied = events.iter().find(|e| e.kind == "PROFILE_APPLIED").unwrap();
+    assert_eq!(applied.payload["profile"], "engineer");
+    assert_eq!(applied.payload["account"], "work");
+    assert_eq!(applied.payload["resources"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_runtime_agent_gets_no_profile_block() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert!(!fake.prompts()[0].contains("## Your role:"));
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(events.iter().all(|e| e.kind != "PROFILE_APPLIED"));
+}

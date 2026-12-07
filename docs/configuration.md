@@ -71,6 +71,8 @@ projects:
 | `setup` | `[]` | Argument lists for `command`, run in order each time `amaru serve`, `drain` or `claim --now` starts, for example to install plugins. See [Setting the agent CLIs up](#setting-the-agent-clis-up). |
 | `instructions` | none | A file, relative to the daemon file, copied at each start to the CLI's user-wide instructions: `~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENTS.md` for Codex, `~/.bob/rules/amaru.md` for Bob (which reads `AGENTS.md` only from the repository, and every file in `~/.bob/rules` as a user-wide rule). |
 | `install` | by driver | The command line, program first, that installs or updates the CLI from the web page's **Install** button: `[npm, install, --global, --no-audit, --no-fund, <package>]` with `@anthropic-ai/claude-code`, `@openai/codex` or `@ibm/bob`. npm installs into `~/.local` unless `NPM_CONFIG_PREFIX` is set. After a successful install the agent's `instructions` and `setup` run, as at a start. `[]` turns the button off. See [Installing agents](web-ui.md#installing-agents). |
+| `uninstall` | by driver | The command line, program first, that the page's **Uninstall** button runs: `[npm, uninstall, --global, <package>]`. The daemon refuses it while an unfinished ticket uses the agent. Accounts and their sign-ins are kept. `[]` turns the button off. |
+| `logout` | by driver | Arguments to `command` that sign an account out from the page. Claude Code: `[auth, logout]`. Codex: `[logout]`. Bob: none, so signing out removes the account's directory. |
 
 The daemon adds the arguments it needs itself; do not repeat them in
 `args`:
@@ -117,6 +119,15 @@ Sign in to each CLI once as the user that runs the daemon: on the
 [Agents page](web-ui.md#signing-agents-in) of the web interface, or in a
 shell with `claude auth login` or `codex login --device-auth`. The login
 lives in that user's home directory.
+
+The page can also add accounts, so that two accounts of one provider can
+sign in side by side. Each account gets its own directory,
+`<state_dir>/accounts/<id>`, passed to the CLI as `CLAUDE_CONFIG_DIR`,
+`CODEX_HOME` or `HOME`; Amaru stores no credential itself. Agent
+profiles, also made on the page, run a role on one of these agents with a
+model and an account; a project or a ticket chooses a profile as
+`profile:<id>` wherever it takes an agent name. Roles, resources, profiles
+and accounts live in the state database, not in this file.
 
 ### Setting the agent CLIs up
 

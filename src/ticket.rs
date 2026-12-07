@@ -123,6 +123,16 @@ pub enum Origin {
     Autonomous,
 }
 
+/// Where an agent session lives: see `Ticket::session_pin`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionPin {
+    pub runtime: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
 /// One issue being worked on: a GitHub issue of `repo`, or a Jira issue of
 /// the project that `repo` belongs to.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -156,6 +166,11 @@ pub struct Ticket {
     /// before tickets could change agents: it is the project's configured one.
     #[serde(default)]
     pub session_agent: Option<String>,
+    /// The runtime, account and model the session started with. A profile
+    /// edited later does not move a session to another account, where the
+    /// CLI could not find it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_pin: Option<Box<SessionPin>>,
     pub pr_number: Option<u64>,
     pub fix_rounds: u32,
     pub review_rounds: u32,
