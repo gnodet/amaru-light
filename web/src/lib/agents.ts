@@ -112,7 +112,7 @@ export function optionSummary(o: AgentOption): string {
   if (o.kind === 'runtime') {
     return [o.runtime, o.model, 'default sign-in'].filter(Boolean).join(' · ')
   }
-  return [o.role, o.runtime, o.model ?? 'runtime model', o.account ?? 'default sign-in']
+  return [o.role, o.runtime, o.model ?? 'CLI default model', o.account ?? 'default sign-in']
     .filter(Boolean)
     .join(' · ')
 }

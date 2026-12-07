@@ -43,7 +43,7 @@ describe('agent options', () => {
   it('summarises role, runtime, model and account', () => {
     expect(optionSummary(profile)).toBe('Code Reviewer · claude · opus · Work')
     expect(optionSummary({ ...profile, model: null, account: null })).toBe(
-      'Code Reviewer · claude · runtime model · default sign-in',
+      'Code Reviewer · claude · CLI default model · default sign-in',
     )
     expect(optionSummary(runtime)).toBe('codex · default sign-in')
   })
