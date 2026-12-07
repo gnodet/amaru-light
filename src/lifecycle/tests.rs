@@ -1215,7 +1215,7 @@ async fn a_profile_runs_its_runtime_with_its_model_and_account() {
     assert_eq!(ticket.state, State::AwaitingReview);
     assert_eq!(ticket.session_agent.as_deref(), Some("profile:engineer"));
     assert!(fake.turns()[0].contains("--model opus"));
-    let work_dir = fake.svc.settings.daemon.state_dir.join("accounts/work");
+    let work_dir = fake.svc.settings.state_dir().join("accounts/work");
     assert_eq!(fake.config_dirs()[0], work_dir.display().to_string());
     let pin = ticket.session_pin.clone().unwrap();
     assert_eq!(pin.account.as_deref(), Some("work"));

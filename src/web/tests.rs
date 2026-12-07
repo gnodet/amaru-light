@@ -416,7 +416,7 @@ async fn signs_each_account_in_its_own_directory() {
     let (status, body) = call(&app, get("/api/accounts/work/status")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["signed_in"], true);
-    let dir = fake.svc.settings.daemon.state_dir.join("accounts/work");
+    let dir = fake.svc.settings.state_dir().join("accounts/work");
     assert!(dir.is_dir());
     let (status, _) = call(&app, get("/api/accounts/work/login")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

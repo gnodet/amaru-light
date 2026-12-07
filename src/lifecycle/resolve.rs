@@ -105,7 +105,7 @@ impl Services {
                 account.driver
             );
         }
-        let dir = account_dir(&self.settings.daemon.state_dir, id)?;
+        let dir = account_dir(&self.settings.state_dir(), id)?;
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("cannot create {}", dir.display()))?;
         settings.env.insert(
