@@ -14,12 +14,12 @@ pub const DEFAULT_ID: &str = "default";
 pub const DEFAULT_NAME: &str = "Default";
 pub const DEFAULT_DESCRIPTION: &str = "Implement the issue, run the checks, open a pull request and follow its review: the pipeline Amaru runs without a workflow.";
 
-fn node(id: &str, name: &str, x: f64, kind: NodeKind) -> Node {
+fn node(id: &str, name: &str, kind: NodeKind) -> Node {
     Node {
         id: id.into(),
         name: name.into(),
         description: String::new(),
-        position: Position { x, y: 0.0 },
+        position: place(id),
         kind,
     }
 }
@@ -63,7 +63,7 @@ fn implement() -> NodeKind {
     }))
 }
 
-/// The steps after implementing, left to right.
+/// The steps after implementing, in order.
 const fn pipeline() -> [(&'static str, &'static str, NodeKind); 6] {
     use SystemAction::{AddressReview, AwaitReview, Publish, RunChecks, SelfReview};
     [
@@ -80,24 +80,31 @@ const fn pipeline() -> [(&'static str, &'static str, NodeKind); 6] {
     ]
 }
 
+/// Where the designer draws each step: the pipeline left to right, the
+/// review's outcomes stacked after its condition.
+fn place(id: &str) -> Position {
+    let (x, y) = match id {
+        "implement" => (0.0, 0.0),
+        "run_checks" => (300.0, 0.0),
+        "self_review" => (600.0, 0.0),
+        "publish" => (900.0, 0.0),
+        "await_review" => (1200.0, 0.0),
+        "review_result" => (1500.0, 0.0),
+        "merged" => (1800.0, -130.0),
+        "closed" => (1800.0, 0.0),
+        _ => (1800.0, 130.0),
+    };
+    Position { x, y }
+}
+
 fn nodes() -> Vec<Node> {
     let end = |result| NodeKind::Terminal(TerminalStep { result });
-    let mut nodes = vec![node("implement", "Implement", 0.0, implement())];
-    for (x, (id, name, kind)) in (1u8..).zip(pipeline()) {
-        nodes.push(node(id, name, f64::from(x) * 280.0, kind));
+    let mut nodes = vec![node("implement", "Implement", implement())];
+    for (id, name, kind) in pipeline() {
+        nodes.push(node(id, name, kind));
     }
-    nodes.push(node(
-        "merged",
-        "Merged",
-        1680.0,
-        end(TerminalResult::Success),
-    ));
-    nodes.push(node(
-        "closed",
-        "Closed",
-        1680.0,
-        end(TerminalResult::Cancelled),
-    ));
+    nodes.push(node("merged", "Merged", end(TerminalResult::Success)));
+    nodes.push(node("closed", "Closed", end(TerminalResult::Cancelled)));
     nodes
 }
 

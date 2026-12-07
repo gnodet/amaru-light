@@ -87,6 +87,9 @@ export interface TicketEvent {
   at: string
   kind: string
   payload: Record<string, unknown>
+  /** The workflow run and step it belongs to, if any. */
+  run_id?: number | null
+  step_id?: number | null
 }
 
 export interface Guidance {

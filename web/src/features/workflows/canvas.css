@@ -1,0 +1,41 @@
+/* React Flow themed with the semantic tokens, in light and dark alike.
+   Unlayered, so it wins over React Flow's own `xyflow` layer. */
+.react-flow.workflow-canvas {
+  --xy-background-color: var(--canvas);
+  --xy-background-pattern-dots-color: var(--border);
+  --xy-edge-stroke: var(--muted-foreground);
+  --xy-edge-stroke-width: 1.5;
+  --xy-edge-stroke-selected: var(--primary);
+  --xy-connectionline-stroke: var(--primary);
+  --xy-connectionline-stroke-width: 1.5;
+  --xy-edge-label-background-color: var(--card);
+  --xy-edge-label-color: var(--muted-foreground);
+  --xy-handle-background-color: var(--muted-foreground);
+  --xy-handle-border-color: var(--card);
+  --xy-selection-background-color: color-mix(in oklab, var(--primary) 8%, transparent);
+  --xy-selection-border: 1px dotted var(--primary);
+  --xy-controls-button-background-color: var(--card);
+  --xy-controls-button-background-color-hover: var(--secondary);
+  --xy-controls-button-color: var(--foreground);
+  --xy-controls-button-color-hover: var(--foreground);
+  --xy-controls-button-border-color: var(--border);
+  --xy-controls-box-shadow: var(--shadow-sm, 0 1px 2px var(--shadow-color-sm));
+  --xy-minimap-background-color: var(--card);
+  --xy-minimap-node-background-color: var(--muted);
+  --xy-minimap-mask-background-color: color-mix(in oklab, var(--muted) 60%, transparent);
+  --xy-attribution-background-color: transparent;
+  font-family: inherit;
+}
+
+.workflow-canvas .react-flow__edge-textbg {
+  rx: 4px;
+}
+
+.workflow-canvas .react-flow__edge-text {
+  font-size: 11px;
+}
+
+.workflow-canvas .react-flow__handle {
+  width: 8px;
+  height: 8px;
+}

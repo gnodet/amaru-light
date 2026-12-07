@@ -1,6 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, Outlet, useLocation } from '@tanstack/react-router'
-import { ExternalLink, FolderGit2, LayoutDashboard, ListTodo, Settings2 } from 'lucide-react'
+import {
+  ExternalLink,
+  FolderGit2,
+  LayoutDashboard,
+  ListTodo,
+  Settings2,
+  Workflow,
+} from 'lucide-react'
 import { EmptyState, ErrorState, PageHeader } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -15,14 +22,20 @@ import { ProjectContext } from './project-context'
 const TABS = [
   { value: 'overview', label: 'Overview', icon: LayoutDashboard, to: '/projects/$owner/$name' },
   { value: 'tasks', label: 'Tasks', icon: ListTodo, to: '/projects/$owner/$name/tasks' },
+  {
+    value: 'workflows',
+    label: 'Workflows',
+    icon: Workflow,
+    to: '/projects/$owner/$name/workflows',
+  },
   { value: 'settings', label: 'Settings', icon: Settings2, to: '/projects/$owner/$name/settings' },
 ] as const
 
 type Tab = (typeof TABS)[number]['value']
 
-/** The tab the address names: /projects/owner/name/<tab>. */
+/** The tab the address names: /projects/owner/name/<tab>; a run is a workflow's. */
 function tabOf(pathname: string): Tab {
-  const segment = pathname.split('/')[4]
+  const segment = pathname.split('/')[4] === 'runs' ? 'workflows' : pathname.split('/')[4]
   return TABS.find((t) => t.value === segment)?.value ?? 'overview'
 }
 
@@ -57,7 +70,7 @@ function describeProject(p: Project): string {
   return p.fork ? `Pushes to the fork ${p.fork}.` : 'Pushes to the repository.'
 }
 
-/** One project: a header, then its Overview, Tasks and Settings tabs. */
+/** One project: a header, then its Overview, Tasks, Workflows and Settings tabs. */
 export function ProjectTabs({ owner, name }: { owner: string; name: string }) {
   const repo = `${owner}/${name}`
   const info = useQuery(infoQuery)

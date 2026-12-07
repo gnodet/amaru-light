@@ -25,6 +25,9 @@ import { Route as ProjectsOwnerNameRouteImport } from './routes/projects_.$owner
 import { Route as ProjectsOwnerNameIndexRouteImport } from './routes/projects_.$owner.$name.index'
 import { Route as ProjectsOwnerNameSettingsRouteImport } from './routes/projects_.$owner.$name.settings'
 import { Route as ProjectsOwnerNameTasksRouteImport } from './routes/projects_.$owner.$name.tasks'
+import { Route as ProjectsOwnerNameRunsRunIdRouteImport } from './routes/projects_.$owner.$name.runs.$runId'
+import { Route as ProjectsOwnerNameWorkflowsIndexRouteImport } from './routes/projects_.$owner.$name.workflows.index'
+import { Route as ProjectsOwnerNameWorkflowsIdRouteImport } from './routes/projects_.$owner.$name.workflows.$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -107,6 +110,24 @@ const ProjectsOwnerNameTasksRoute = ProjectsOwnerNameTasksRouteImport.update({
   path: '/tasks',
   getParentRoute: () => ProjectsOwnerNameRoute,
 } as any)
+const ProjectsOwnerNameRunsRunIdRoute =
+  ProjectsOwnerNameRunsRunIdRouteImport.update({
+    id: '/runs/$runId',
+    path: '/runs/$runId',
+    getParentRoute: () => ProjectsOwnerNameRoute,
+  } as any)
+const ProjectsOwnerNameWorkflowsIndexRoute =
+  ProjectsOwnerNameWorkflowsIndexRouteImport.update({
+    id: '/workflows/',
+    path: '/workflows/',
+    getParentRoute: () => ProjectsOwnerNameRoute,
+  } as any)
+const ProjectsOwnerNameWorkflowsIdRoute =
+  ProjectsOwnerNameWorkflowsIdRouteImport.update({
+    id: '/workflows/$id',
+    path: '/workflows/$id',
+    getParentRoute: () => ProjectsOwnerNameRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -125,6 +146,9 @@ export interface FileRoutesByFullPath {
   '/projects/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/projects/$owner/$name/': typeof ProjectsOwnerNameIndexRoute
+  '/projects/$owner/$name/runs/$runId': typeof ProjectsOwnerNameRunsRunIdRoute
+  '/projects/$owner/$name/workflows/$id': typeof ProjectsOwnerNameWorkflowsIdRoute
+  '/projects/$owner/$name/workflows/': typeof ProjectsOwnerNameWorkflowsIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -141,6 +165,9 @@ export interface FileRoutesByTo {
   '/projects/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/projects/$owner/$name': typeof ProjectsOwnerNameIndexRoute
+  '/projects/$owner/$name/runs/$runId': typeof ProjectsOwnerNameRunsRunIdRoute
+  '/projects/$owner/$name/workflows/$id': typeof ProjectsOwnerNameWorkflowsIdRoute
+  '/projects/$owner/$name/workflows': typeof ProjectsOwnerNameWorkflowsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -160,6 +187,9 @@ export interface FileRoutesById {
   '/projects_/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects_/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/projects_/$owner/$name/': typeof ProjectsOwnerNameIndexRoute
+  '/projects_/$owner/$name/runs/$runId': typeof ProjectsOwnerNameRunsRunIdRoute
+  '/projects_/$owner/$name/workflows/$id': typeof ProjectsOwnerNameWorkflowsIdRoute
+  '/projects_/$owner/$name/workflows/': typeof ProjectsOwnerNameWorkflowsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -180,6 +210,9 @@ export interface FileRouteTypes {
     | '/projects/$owner/$name/settings'
     | '/projects/$owner/$name/tasks'
     | '/projects/$owner/$name/'
+    | '/projects/$owner/$name/runs/$runId'
+    | '/projects/$owner/$name/workflows/$id'
+    | '/projects/$owner/$name/workflows/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -196,6 +229,9 @@ export interface FileRouteTypes {
     | '/projects/$owner/$name/settings'
     | '/projects/$owner/$name/tasks'
     | '/projects/$owner/$name'
+    | '/projects/$owner/$name/runs/$runId'
+    | '/projects/$owner/$name/workflows/$id'
+    | '/projects/$owner/$name/workflows'
   id:
     | '__root__'
     | '/'
@@ -214,6 +250,9 @@ export interface FileRouteTypes {
     | '/projects_/$owner/$name/settings'
     | '/projects_/$owner/$name/tasks'
     | '/projects_/$owner/$name/'
+    | '/projects_/$owner/$name/runs/$runId'
+    | '/projects_/$owner/$name/workflows/$id'
+    | '/projects_/$owner/$name/workflows/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -340,6 +379,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProjectsOwnerNameTasksRouteImport
       parentRoute: typeof ProjectsOwnerNameRoute
     }
+    '/projects_/$owner/$name/runs/$runId': {
+      id: '/projects_/$owner/$name/runs/$runId'
+      path: '/runs/$runId'
+      fullPath: '/projects/$owner/$name/runs/$runId'
+      preLoaderRoute: typeof ProjectsOwnerNameRunsRunIdRouteImport
+      parentRoute: typeof ProjectsOwnerNameRoute
+    }
+    '/projects_/$owner/$name/workflows/': {
+      id: '/projects_/$owner/$name/workflows/'
+      path: '/workflows'
+      fullPath: '/projects/$owner/$name/workflows/'
+      preLoaderRoute: typeof ProjectsOwnerNameWorkflowsIndexRouteImport
+      parentRoute: typeof ProjectsOwnerNameRoute
+    }
+    '/projects_/$owner/$name/workflows/$id': {
+      id: '/projects_/$owner/$name/workflows/$id'
+      path: '/workflows/$id'
+      fullPath: '/projects/$owner/$name/workflows/$id'
+      preLoaderRoute: typeof ProjectsOwnerNameWorkflowsIdRouteImport
+      parentRoute: typeof ProjectsOwnerNameRoute
+    }
   }
 }
 
@@ -368,12 +428,18 @@ interface ProjectsOwnerNameRouteChildren {
   ProjectsOwnerNameSettingsRoute: typeof ProjectsOwnerNameSettingsRoute
   ProjectsOwnerNameTasksRoute: typeof ProjectsOwnerNameTasksRoute
   ProjectsOwnerNameIndexRoute: typeof ProjectsOwnerNameIndexRoute
+  ProjectsOwnerNameRunsRunIdRoute: typeof ProjectsOwnerNameRunsRunIdRoute
+  ProjectsOwnerNameWorkflowsIdRoute: typeof ProjectsOwnerNameWorkflowsIdRoute
+  ProjectsOwnerNameWorkflowsIndexRoute: typeof ProjectsOwnerNameWorkflowsIndexRoute
 }
 
 const ProjectsOwnerNameRouteChildren: ProjectsOwnerNameRouteChildren = {
   ProjectsOwnerNameSettingsRoute: ProjectsOwnerNameSettingsRoute,
   ProjectsOwnerNameTasksRoute: ProjectsOwnerNameTasksRoute,
   ProjectsOwnerNameIndexRoute: ProjectsOwnerNameIndexRoute,
+  ProjectsOwnerNameRunsRunIdRoute: ProjectsOwnerNameRunsRunIdRoute,
+  ProjectsOwnerNameWorkflowsIdRoute: ProjectsOwnerNameWorkflowsIdRoute,
+  ProjectsOwnerNameWorkflowsIndexRoute: ProjectsOwnerNameWorkflowsIndexRoute,
 }
 
 const ProjectsOwnerNameRouteWithChildren =
