@@ -166,7 +166,6 @@ export interface AgentConfig {
   driver: string
   command: string
   args: string[]
-  model: string | null
   env_names: string[]
   setup: string[][]
   instructions: string | null
@@ -290,20 +289,15 @@ export interface Runtime {
   used_by: { projects: string[]; profiles: string[] }
   config: {
     args: string[]
-    model: string | null
     env_names: string[]
     setup: string[][]
     instructions: string | null
   }
 }
 
-/** A known CLI the daemon file does not define. */
-export interface AvailableRuntime {
-  driver: Driver
-  provider: string
-  command: string
+/** A known CLI the daemon file does not define: it can be installed, but runs no agent until added. */
+export interface AvailableRuntime extends Runtime {
   package: string | null
-  path: string | null
   snippet: string
 }
 

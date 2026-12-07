@@ -8,11 +8,13 @@ bot_login: amaru-bot     # optional; its own comments never count as review feed
 web:
   listen: 127.0.0.1:8765 # the web interface; 0.0.0.0:8765 in a container
 
+# The runtimes: the agent CLIs the daemon can drive. A runtime names no
+# model; an agent profile (a role's Profiles tab on the web page) picks the
+# runtime and the model.
 agents:
   claude:
     driver: claude
     command: claude
-    model: sonnet
     # The agent runs unattended in its own worktree; it must be able to run
     # the project's build and tests without asking.
     args: [--permission-mode, bypassPermissions]

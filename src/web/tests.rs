@@ -275,6 +275,30 @@ async fn discovers_known_runtimes_and_reports_missing_ones() {
 }
 
 #[tokio::test]
+async fn installs_a_known_cli_the_daemon_file_does_not_define() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (_, list) = call(&app, get("/api/runtimes")).await;
+    let available = list["available"].as_array().unwrap();
+    let codex = &available[0];
+    assert_eq!(codex["name"], "codex");
+    assert!(
+        codex["install_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("@openai/codex")
+    );
+    assert!(codex["uninstall_command"].is_string());
+    assert!(codex["config"].get("model").is_none());
+    let (status, _) = call(&app, get("/api/runtimes/codex/install")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no install started yet");
+    let (status, _) = call(&app, get("/api/runtimes/codex")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "not a runtime agents run on");
+    let (status, _) = call(&app, get("/api/runtimes/nope/install")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn refuses_to_uninstall_a_runtime_tickets_need() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);

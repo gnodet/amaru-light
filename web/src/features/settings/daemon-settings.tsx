@@ -90,9 +90,6 @@ function Agent({ name, agent: a, info }: { name: string; agent: AgentConfig; inf
       <Setting name="Command" yaml={`${key}.command`}>
         <Mono value={commandLine([a.command, ...a.args])} />
       </Setting>
-      <Setting name="Model" yaml={`${key}.model`}>
-        {a.model ?? 'the CLI default'}
-      </Setting>
       <Setting name="Environment" yaml={`${key}.env`}>
         <Tags values={a.env_names} />
       </Setting>

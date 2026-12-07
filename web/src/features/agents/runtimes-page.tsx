@@ -16,13 +16,10 @@ function Available({ runtime: r }: { runtime: AvailableRuntime }) {
       .then(() => toast.success('Copied the snippet'))
       .catch(() => toast.error('Could not copy', 'Select the text and copy it instead.'))
   return (
-    <Card className="flex flex-col gap-2 p-5">
-      <h2 className="text-control">
-        {r.command} <span className="text-muted-foreground">· {r.provider}</span>
-      </h2>
-      <p className="text-body-sm text-muted-foreground">
-        {r.path ? `Found at ${r.path}, but` : 'Not found on the PATH, and'} not defined in the
-        daemon file. Add it and restart <code className="text-code">amaru serve</code> to use it.
+    <RuntimeCard runtime={r}>
+      <p className="text-label font-normal text-muted-foreground">
+        Not defined in the daemon file. Add it and restart{' '}
+        <code className="text-code">amaru serve</code> to run agents on it.
       </p>
       <pre className="rounded-md border border-border bg-canvas p-3 text-code">{r.snippet}</pre>
       <div>
@@ -31,7 +28,7 @@ function Available({ runtime: r }: { runtime: AvailableRuntime }) {
           Copy snippet
         </Button>
       </div>
-    </Card>
+    </RuntimeCard>
   )
 }
 
@@ -78,7 +75,7 @@ export function RuntimesPage() {
             Not in the daemon file
           </h2>
           {available.map((r) => (
-            <Available key={r.driver} runtime={r} />
+            <Available key={r.name} runtime={r} />
           ))}
         </section>
       ) : null}

@@ -107,7 +107,8 @@ impl<'de> Deserialize<'de> for Retention {
     }
 }
 
-/// One agent CLI the daemon can drive.
+/// One agent CLI the daemon can drive: a runtime. The model is not part of
+/// it; an agent profile picks the runtime and the model.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSettings {
@@ -118,6 +119,8 @@ pub struct AgentSettings {
     /// Extra arguments, for example the permission mode.
     #[serde(default)]
     pub args: Vec<String>,
+    /// The model passed to the CLI, set from the agent profile that runs
+    /// it. The daemon file may not set it: `validate_agent` refuses it.
     #[serde(default)]
     pub model: Option<String>,
     /// Extra environment variables for the agent process.
@@ -850,6 +853,11 @@ impl Settings {
     }
 
     fn validate_agent(&self, name: &str, agent: &AgentSettings) -> Result<()> {
+        if agent.model.is_some() {
+            bail!(
+                "agent '{name}': model is no longer a runtime setting; set it on an agent profile (a role's Profiles tab)"
+            );
+        }
         if agent.setup.iter().any(Vec::is_empty) {
             bail!("agent '{name}': a setup step needs at least one argument");
         }
@@ -920,6 +928,15 @@ mod tests {
             project.workspace.keep_blocked,
             Retention::For(Duration::from_secs(604_800))
         );
+    }
+
+    #[test]
+    fn a_runtime_names_no_model() {
+        let daemon = DAEMON.replace("command: claude\n", "command: claude\n    model: opus\n");
+        let error = load(&daemon, PROJECT).unwrap_err().to_string();
+        assert!(error.contains("agent profile"), "{error}");
+        let settings = load(DAEMON, PROJECT).unwrap();
+        assert_eq!(settings.agent("claude").unwrap().model, None);
     }
 
     #[test]

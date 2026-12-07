@@ -320,7 +320,7 @@ pub struct ProfileSpec {
     pub role: String,
     /// A runtime of the daemon file.
     pub runtime: String,
-    /// Passed to the runtime as its model; `None` keeps the runtime's.
+    /// Passed to the CLI as its model; `None` uses the CLI's default.
     pub model: Option<String>,
     /// An account id; `None` is the runtime's own sign-in.
     pub account: Option<String>,

@@ -173,7 +173,6 @@ fn agent_settings(a: &AgentSettings) -> Value {
         "driver": a.driver,
         "command": a.command,
         "args": a.args,
-        "model": a.model,
         "env_names": a.env.keys().collect::<Vec<_>>(),
         "setup": a.setup,
         "instructions": a.instructions,

@@ -19,6 +19,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 pub(super) fn routes() -> Router<Web> {
     Router::new()
@@ -49,58 +50,70 @@ const KNOWN: [DriverKind; 4] = [
 ];
 
 async fn runtimes(State(web): State<Web>) -> Json<Value> {
+    let agents = &web.svc.settings.daemon.agents;
     let mut configured = Vec::new();
-    for name in web.svc.settings.daemon.agents.keys() {
-        if let Ok(view) = describe(&web, name).await {
-            configured.push(view);
-        }
+    for (name, a) in agents {
+        configured.push(describe(&web, name, a).await);
     }
-    let used: Vec<DriverKind> = web
-        .svc
-        .settings
-        .daemon
-        .agents
-        .values()
-        .map(|a| a.driver)
-        .collect();
-    let available: Vec<Value> = KNOWN
-        .into_iter()
-        .filter(|d| !used.contains(d))
-        .map(discovered)
-        .collect();
+    let mut available = Vec::new();
+    for (name, probe) in unconfigured(&web) {
+        let mut view = describe(&web, name, &probe).await;
+        view["package"] = json!(probe.package());
+        view["snippet"] = json!(format!(
+            "agents:\n  {name}:\n    driver: {name}\n    command: {name}\n"
+        ));
+        available.push(view);
+    }
     Json(json!({ "configured": configured, "available": available }))
 }
 
-/// A known CLI the daemon file does not define yet, with what to add.
-fn discovered(driver: DriverKind) -> Value {
-    let name = match driver {
+/// The known CLIs the daemon file does not define: no runtime uses their
+/// driver and none has their name. They can still be installed, updated
+/// and uninstalled from the page.
+fn unconfigured(web: &Web) -> Vec<(&'static str, AgentSettings)> {
+    let agents = &web.svc.settings.daemon.agents;
+    KNOWN
+        .into_iter()
+        .filter(|d| !agents.values().any(|a| a.driver == *d))
+        .map(|d| (driver_name(d), d))
+        .filter(|(name, _)| !agents.contains_key(*name))
+        .map(|(name, d)| (name, AgentSettings::bare(d, name)))
+        .collect()
+}
+
+const fn driver_name(driver: DriverKind) -> &'static str {
+    match driver {
         DriverKind::Claude => "claude",
         DriverKind::Codex => "codex",
         DriverKind::Bob => "bob",
         DriverKind::OpenCode => "opencode",
-    };
-    let probe = AgentSettings::bare(driver, name);
-    json!({
-        "driver": driver,
-        "provider": provider(driver),
-        "command": name,
-        "package": probe.package(),
-        "path": install::path(&probe),
-        "snippet": format!("agents:\n  {name}:\n    driver: {name}\n    command: {name}\n"),
-    })
+    }
+}
+
+/// The CLI `name` stands for: a runtime of the daemon file, or a known CLI
+/// it does not define yet, which can only be installed or uninstalled.
+fn cli<'a>(web: &'a Web, name: &str) -> Result<Cow<'a, AgentSettings>, ApiError> {
+    if let Ok(a) = settings(web, name) {
+        return Ok(Cow::Borrowed(a));
+    }
+    unconfigured(web)
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, a)| Cow::Owned(a))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no runtime {name}")))
 }
 
 async fn runtime(State(web): State<Web>, Path(name): Path<String>) -> ApiResult<Value> {
-    Ok(Json(describe(&web, &name).await?))
+    let a = settings(&web, &name)?;
+    Ok(Json(describe(&web, &name, a).await))
 }
 
 /// What the page shows of one runtime.
-async fn describe(web: &Web, name: &str) -> Result<Value, ApiError> {
-    let a = settings(web, name)?;
+async fn describe(web: &Web, name: &str, a: &AgentSettings) -> Value {
     let install = web.installs.get(name);
     let diagnosis = install.as_ref().and_then(|v| install::diagnose(a, v));
     let line = |cmd: Vec<String>| (!cmd.is_empty()).then(|| cmd.join(" "));
-    Ok(json!({
+    json!({
         "name": name,
         "driver": a.driver,
         "provider": provider(a.driver),
@@ -116,12 +129,11 @@ async fn describe(web: &Web, name: &str) -> Result<Value, ApiError> {
         "used_by": users(web, name),
         "config": {
             "args": a.args,
-            "model": a.model,
             "env_names": a.env.keys().collect::<Vec<_>>(),
             "setup": a.setup,
             "instructions": a.instructions,
         },
-    }))
+    })
 }
 
 /// The projects whose default agent runs on `name`, and the profiles that do.
@@ -165,12 +177,12 @@ fn busy_tickets(web: &Web, name: &str) -> Vec<i64> {
 }
 
 async fn install_progress(State(web): State<Web>, Path(name): Path<String>) -> ApiResult<Value> {
-    let a = settings(&web, &name)?;
+    let a = cli(&web, &name)?;
     let view = web
         .installs
         .get(&name)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no install for {name}")))?;
-    Ok(Json(with_diagnosis(a, &view)))
+    Ok(Json(with_diagnosis(&a, &view)))
 }
 
 fn with_diagnosis(a: &AgentSettings, view: &LoginView) -> Value {
@@ -178,10 +190,10 @@ fn with_diagnosis(a: &AgentSettings, view: &LoginView) -> Value {
 }
 
 async fn start_install(State(web): State<Web>, Path(name): Path<String>) -> ApiResult<Value> {
-    let a = settings(&web, &name)?;
-    let view = install::start(&web.installs, &web.svc.settings.base_dir, &name, a)
-        .map_err(|e| start_failed(a, &e))?;
-    Ok(Json(with_diagnosis(a, &view)))
+    let a = cli(&web, &name)?;
+    let view = install::start(&web.installs, &web.svc.settings.base_dir, &name, &a)
+        .map_err(|e| start_failed(&a, &e))?;
+    Ok(Json(with_diagnosis(&a, &view)))
 }
 
 /// An install command that could not start: npm missing, or turned off.
@@ -197,7 +209,7 @@ fn start_failed(a: &AgentSettings, error: &anyhow::Error) -> ApiError {
 }
 
 async fn start_uninstall(State(web): State<Web>, Path(name): Path<String>) -> ApiResult<Value> {
-    let a = settings(&web, &name)?;
+    let a = cli(&web, &name)?;
     let busy = busy_tickets(&web, &name);
     if !busy.is_empty() {
         let ids: Vec<String> = busy.iter().map(|id| format!("#{id}")).collect();
@@ -209,12 +221,12 @@ async fn start_uninstall(State(web): State<Web>, Path(name): Path<String>) -> Ap
             ),
         ));
     }
-    let view = install::uninstall(&web.installs, &name, a).map_err(|e| ApiError::rejected(&e))?;
-    Ok(Json(with_diagnosis(a, &view)))
+    let view = install::uninstall(&web.installs, &name, &a).map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(with_diagnosis(&a, &view)))
 }
 
 async fn cancel_install(State(web): State<Web>, Path(name): Path<String>) -> ApiResult<Value> {
-    settings(&web, &name)?;
+    cli(&web, &name)?;
     web.installs
         .cancel(&name)
         .map_err(|e| ApiError::rejected(&e))?;

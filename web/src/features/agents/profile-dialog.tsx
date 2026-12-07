@@ -222,7 +222,7 @@ export function ProfileDialog({
           <Field
             id="profile-model"
             label="Model"
-            hint="Blank uses the runtime's model."
+            hint="Blank uses the CLI's default model."
             error={errors.model}
           >
             <Input

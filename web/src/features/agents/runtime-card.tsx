@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { CircleCheck, CircleX, Download, LoaderCircle, TriangleAlert, Trash2 } from 'lucide-react'
-import { useEffect, useRef, type ComponentProps } from 'react'
+import { useEffect, useRef, type ComponentProps, type ReactNode } from 'react'
 import { Confirm } from '@/components/app/confirm-button'
 import { Linkified } from '@/components/app/linkified'
 import { Callout, errorText } from '@/components/app/page'
@@ -59,8 +59,11 @@ function useRefreshWhenDone(running: boolean | undefined) {
   }, [running, client])
 }
 
-/** One runtime: install state, version, path, who uses it, and why an install failed. */
-export function RuntimeCard({ runtime: r }: { runtime: Runtime }) {
+/**
+ * One runtime: install state, version, path, who uses it, and why an install failed.
+ * `children` replaces the "used by" line, for a CLI the daemon file does not define.
+ */
+export function RuntimeCard({ runtime: r, children }: { runtime: Runtime; children?: ReactNode }) {
   const initial = r.install ? { view: r.install, diagnosis: r.diagnosis } : null
   const result = useQuery(installQuery(r.name, initial)).data
   const install = useInstall(r.name)
@@ -99,7 +102,7 @@ export function RuntimeCard({ runtime: r }: { runtime: Runtime }) {
               </>
             )}
           </p>
-          <p className="text-label font-normal text-muted-foreground">{usedBy(r)}</p>
+          {children ?? <p className="text-label font-normal text-muted-foreground">{usedBy(r)}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
           {r.install_command ? (
