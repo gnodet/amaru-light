@@ -28,11 +28,11 @@ mkdir -p dist
 stage=$(mktemp -d "${TMPDIR:-/tmp}/amaru-package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
 bundle="$stage/$name"
-mkdir -p "$bundle/bin" "$bundle/config"
+mkdir -p "$bundle/bin" "$bundle/config/examples"
 cp "$binary" "$bundle/bin/amaru"
 cp "$(dirname "$binary")/amaru-guard" "$bundle/bin/amaru-guard"
-cp examples/daemon.yaml "$bundle/config/amaru.yaml"
-cp examples/project.yaml "$bundle/config/project.yaml"
+cp examples/amaru.yaml "$bundle/config/amaru.yaml"
+cp examples/daemon.yaml examples/project.yaml "$bundle/config/examples/"
 cp packaging/launch.sh "$bundle/amaru"
 cp packaging/install.sh "$bundle/install.sh"
 cp packaging/INSTALL.md "$bundle/INSTALL.md"

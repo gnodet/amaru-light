@@ -69,4 +69,19 @@ sleep 3
     printf "GET /api/health HTTP/1.0\r\n\r\n" >&3
     cat <&3' | grep -q '"ok":true' || fail "the web interface does not answer on port 8765"
 
+# Without a settings file the daemon starts on /data, listens on every
+# address and makes an API token, which the API then requires.
+"$RUNTIME" rm -f "$name" >/dev/null
+"$RUNTIME" run -d --name "$name" -e AMARU_RIPWIRE_SKILLS=0 "$image" >/dev/null
+attempt=0
+until "$RUNTIME" exec "$name" test -f /data/web-token 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 30 ] || fail "the daemon without settings did not start in 30 seconds"
+    sleep 1
+done
+"$RUNTIME" exec "$name" bash -c '
+    exec 3<>/dev/tcp/127.0.0.1/8765
+    printf "GET /api/setup HTTP/1.0\r\n\r\n" >&3
+    cat <&3' | grep -q " 401 " || fail "the API answers without the token"
+
 printf 'OK: %s\n' "$image"

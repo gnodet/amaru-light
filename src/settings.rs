@@ -1171,5 +1171,7 @@ mod example_tests {
         let settings = Settings::load(&path).unwrap();
         assert_eq!(settings.projects.len(), 1);
         assert_eq!(settings.projects[0].checks[0].run, "make check");
+        let minimal = Settings::load(&path.with_file_name("amaru.yaml")).unwrap();
+        assert!(minimal.projects.is_empty() && minimal.daemon.agents.is_empty());
     }
 }

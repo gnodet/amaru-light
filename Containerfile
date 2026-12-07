@@ -60,8 +60,10 @@ COPY --from=backend /build/target/release/amaru bin/amaru
 COPY --from=backend /build/target/release/amaru-guard /usr/local/bin/amaru-guard
 COPY examples/ examples/
 COPY packaging/container-entrypoint.sh entrypoint
-# Mount the settings at /config and keep the state (database, mirrors,
-# worktrees) on a volume at /data: set `state_dir: /data` in amaru.yaml.
+# Keep the state (database, mirrors, worktrees) on a volume at /data. With
+# no settings file the daemon uses /data and is set up on the web page; a
+# file mounted at /config/amaru.yaml is read instead (set `state_dir: /data`
+# and `web.listen: 0.0.0.0:8765` in it).
 RUN chmod +x entrypoint \
     && mkdir -p /config /data \
     && chown amaru:amaru /config /data
@@ -72,7 +74,8 @@ ENV HOME=/home/amaru
 ENV PATH=/home/amaru/.local/bin:$PATH
 USER amaru
 VOLUME ["/data"]
-# The web interface, with `web.listen: 0.0.0.0:8765` in amaru.yaml.
+# The web interface. Without AMARU_WEB_TOKEN, the daemon prints a token at
+# the first start and keeps it in /data/web-token.
 EXPOSE 8765
 ENTRYPOINT ["/app/entrypoint"]
-CMD ["--config", "/config/amaru.yaml", "serve"]
+CMD ["serve"]

@@ -19,4 +19,4 @@ if ! (umask 077; : > "$probe"); then
     exit 1
 fi
 rm "$probe"
-printf '\nInstalled in %s\nEdit config/amaru.yaml and config/project.yaml there.\nCheck: "%s/amaru" doctor\nStart: "%s/amaru" serve\n' "$destination" "$destination" "$destination"
+printf '\nInstalled in %s\nStart: "%s/amaru" serve\nThen open http://127.0.0.1:8765 and follow the setup.\nCheck: "%s/amaru" doctor\nconfig/examples/ shows every setting a file can hold.\n' "$destination" "$destination" "$destination"

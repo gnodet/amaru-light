@@ -1,0 +1,8 @@
+# The smallest daemon file: where the state lives and where the web page
+# listens. Runtimes, projects, the daemon-wide policy and secrets are set up
+# on the web page (http://127.0.0.1:8765), which stores them in the
+# database. Anything set in this file is owned by the file: the page shows
+# it and cannot change it. See daemon.yaml and project.yaml for every key.
+state_dir: data          # relative to this file
+web:
+  listen: 127.0.0.1:8765 # 0.0.0.0:8765 in a container
