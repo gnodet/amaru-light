@@ -12,7 +12,7 @@ export function ProjectSettingsTab() {
       title="Project file"
       description="Every setting, defaults included, with its key. Edit the file and restart the daemon to change them."
     >
-      <ProjectSettingsSections project={project} names={info.agent_names} />
+      <ProjectSettingsSections project={project} options={info.agent_options} />
     </Section>
   )
 }

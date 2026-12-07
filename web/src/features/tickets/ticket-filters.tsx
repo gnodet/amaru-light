@@ -68,7 +68,7 @@ export function TicketFilterBar({
     onChange({ ...filters, [key]: value || undefined })
   const active = FILTER_KEYS.some((k) => filters[k] && !(fixedRepo && k === 'repo'))
   const repos = info?.projects.map((p) => p.repo) ?? []
-  const agents = info?.agent_names ?? []
+  const agents = info?.agent_options.map((o) => o.key) ?? info?.agent_names ?? []
 
   return (
     <div className="flex flex-col gap-2 border-b border-border p-3 sm:flex-row sm:flex-wrap sm:items-center">

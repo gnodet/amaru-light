@@ -200,6 +200,8 @@ export interface Project {
   tickets_from: string | null
   base_branch: string
   agent: string
+  /** What `agent` stands for: its role, runtime, model and account. */
+  agent_detail: AgentOption
   configured_agent: string
   labels: string[]
   analyze_label: string | null
@@ -233,6 +235,8 @@ export interface Info {
   projects: Project[]
   agents: Record<string, Readiness>
   agent_names: string[]
+  /** Profiles first, then the runtimes with their default sign-in. */
+  agent_options: AgentOption[]
   states: StateInfo[]
   daemon: DaemonSettings
 }
@@ -260,19 +264,189 @@ export interface LoginStatus {
   detail: string
 }
 
-export interface AgentCard {
+export type Driver = 'claude' | 'codex' | 'bob'
+
+/** Why an install failed, and what to do (`Diagnosis` in src/install.rs). */
+export interface Diagnosis {
+  kind: 'permission' | 'network' | 'npm_missing' | 'not_on_path' | 'failed'
+  summary: string
+  hint: string
+}
+
+/** A runtime of the daemon file (src/web/runtimes.rs). */
+export interface Runtime {
   name: string
-  driver: string
+  driver: Driver
+  provider: string
   command: string
+  path: string | null
+  installed: boolean
+  version: string | null
+  install_command: string | null
+  uninstall_command: string | null
+  install: LoginView | null
+  diagnosis: Diagnosis | null
+  install_notice: string | null
+  used_by: { projects: string[]; profiles: string[] }
+  config: {
+    args: string[]
+    model: string | null
+    env_names: string[]
+    setup: string[][]
+    instructions: string | null
+  }
+}
+
+/** A known CLI the daemon file does not define. */
+export interface AvailableRuntime {
+  driver: Driver
+  provider: string
+  command: string
+  package: string | null
+  path: string | null
+  snippet: string
+}
+
+export interface Runtimes {
+  configured: Runtime[]
+  available: AvailableRuntime[]
+}
+
+export interface InstallResult {
+  view: LoginView
+  diagnosis: Diagnosis | null
+}
+
+export type SignInMethod = 'browser' | 'api_key'
+
+/** A provider account, or a runtime's default sign-in (src/web/accounts.rs). */
+export interface Account {
+  id: string
+  name: string
+  builtin: boolean
+  driver: Driver
+  provider: string
+  method: SignInMethod | null
+  runtime: string
+  variable: string | null
   login_command: string | null
   key_login_command: string | null
-  status_command: string | null
-  used_by: string[]
+  logout_command: string | null
   login: LoginView | null
-  installed: boolean
-  install_command: string | null
-  install: LoginView | null
-  install_notice: string | null
+  used_by: string[]
+  created_at: string | null
+  /** Set instead of the rest when no runtime of its driver is defined. */
+  error?: string
+}
+
+export type FileAccess = 'read_only' | 'read_write'
+export type CommandAccess = 'none' | 'project_checks' | 'any'
+
+export interface Evaluation {
+  quality: string[]
+  deliverables: string[]
+  review: string[]
+  success: string[]
+}
+
+/** What an operator writes about a role (`RoleSpec`). */
+export interface RoleSpec {
+  name: string
+  description: string
+  responsibilities: string[]
+  outcomes: string[]
+  boundaries: string[]
+  instructions: string
+  guidelines: string
+  principles: string
+  capabilities: string[]
+  files: FileAccess
+  commands: CommandAccess
+  constraints: string[]
+  approvals: string[]
+  evaluation: Evaluation
+}
+
+export interface Role extends RoleSpec {
+  id: string
+  builtin: boolean
+  resources: string[]
+  created_at: string
+  updated_at: string
+}
+
+export type ResourceKind = 'skill' | 'instructions' | 'playbook' | 'knowledge'
+
+export interface ResourceSpec {
+  kind?: ResourceKind
+  name: string
+  description: string
+  content: string
+  source?: string | null
+  note?: string | null
+}
+
+export interface Resource {
+  id: string
+  kind: ResourceKind
+  name: string
+  description: string
+  version: number
+  content: string
+  source: string | null
+  used_by: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ResourceVersion {
+  version: number
+  content: string
+  source: string | null
+  note: string | null
+  at: string
+}
+
+export interface ProfileResource {
+  resource: string
+  project: string | null
+  active: boolean
+}
+
+export interface ProfileSpec {
+  name: string
+  role: string
+  runtime: string
+  model: string | null
+  account: string | null
+  resources: ProfileResource[]
+}
+
+export interface Profile extends ProfileSpec {
+  id: string
+  /** `profile:<id>`, what projects and tickets store. */
+  key: string
+  role_name: string | null
+  account_name: string | null
+  /** Projects whose default it is, and unfinished tickets on it. */
+  used_by: string[]
+  created_at: string
+  updated_at: string
+}
+
+/** An agent a project or ticket can choose: a profile or a runtime. */
+export interface AgentOption {
+  key: string
+  label: string
+  kind: 'profile' | 'runtime' | 'unknown'
+  role?: string | null
+  runtime?: string
+  model?: string | null
+  account?: string | null
+}
+
+export interface Deleted {
+  deleted: string
 }
 
 export type WorktreeUsage = 'active' | 'blocked' | 'leftover'

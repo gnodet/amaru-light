@@ -14,7 +14,13 @@ import { Route as AgentsRouteImport } from './routes/agents'
 import { Route as DiskRouteImport } from './routes/disk'
 import { Route as ProjectsRouteImport } from './routes/projects'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as AgentsIndexRouteImport } from './routes/agents.index'
+import { Route as AgentsAccountsRouteImport } from './routes/agents.accounts'
+import { Route as AgentsRuntimesRouteImport } from './routes/agents.runtimes'
 import { Route as TicketsIdRouteImport } from './routes/tickets/$id'
+import { Route as AgentsResourcesIndexRouteImport } from './routes/agents.resources.index'
+import { Route as AgentsResourcesIdRouteImport } from './routes/agents.resources.$id'
+import { Route as AgentsRolesIdRouteImport } from './routes/agents.roles.$id'
 import { Route as ProjectsOwnerNameRouteImport } from './routes/projects_.$owner.$name'
 import { Route as ProjectsOwnerNameIndexRouteImport } from './routes/projects_.$owner.$name.index'
 import { Route as ProjectsOwnerNameSettingsRouteImport } from './routes/projects_.$owner.$name.settings'
@@ -45,10 +51,40 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AgentsIndexRoute = AgentsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AgentsRoute,
+} as any)
+const AgentsAccountsRoute = AgentsAccountsRouteImport.update({
+  id: '/accounts',
+  path: '/accounts',
+  getParentRoute: () => AgentsRoute,
+} as any)
+const AgentsRuntimesRoute = AgentsRuntimesRouteImport.update({
+  id: '/runtimes',
+  path: '/runtimes',
+  getParentRoute: () => AgentsRoute,
+} as any)
 const TicketsIdRoute = TicketsIdRouteImport.update({
   id: '/tickets/$id',
   path: '/tickets/$id',
   getParentRoute: () => rootRouteImport,
+} as any)
+const AgentsResourcesIndexRoute = AgentsResourcesIndexRouteImport.update({
+  id: '/resources/',
+  path: '/resources/',
+  getParentRoute: () => AgentsRoute,
+} as any)
+const AgentsResourcesIdRoute = AgentsResourcesIdRouteImport.update({
+  id: '/resources/$id',
+  path: '/resources/$id',
+  getParentRoute: () => AgentsRoute,
+} as any)
+const AgentsRolesIdRoute = AgentsRolesIdRouteImport.update({
+  id: '/roles/$id',
+  path: '/roles/$id',
+  getParentRoute: () => AgentsRoute,
 } as any)
 const ProjectsOwnerNameRoute = ProjectsOwnerNameRouteImport.update({
   id: '/projects_/$owner/$name',
@@ -74,23 +110,34 @@ const ProjectsOwnerNameTasksRoute = ProjectsOwnerNameTasksRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/agents': typeof AgentsRoute
+  '/agents': typeof AgentsRouteWithChildren
   '/disk': typeof DiskRoute
   '/projects': typeof ProjectsRoute
   '/settings': typeof SettingsRoute
+  '/agents/accounts': typeof AgentsAccountsRoute
+  '/agents/runtimes': typeof AgentsRuntimesRoute
   '/tickets/$id': typeof TicketsIdRoute
+  '/agents/': typeof AgentsIndexRoute
+  '/agents/resources/$id': typeof AgentsResourcesIdRoute
+  '/agents/roles/$id': typeof AgentsRolesIdRoute
   '/projects/$owner/$name': typeof ProjectsOwnerNameRouteWithChildren
+  '/agents/resources/': typeof AgentsResourcesIndexRoute
   '/projects/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/projects/$owner/$name/': typeof ProjectsOwnerNameIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/agents': typeof AgentsRoute
   '/disk': typeof DiskRoute
   '/projects': typeof ProjectsRoute
   '/settings': typeof SettingsRoute
+  '/agents/accounts': typeof AgentsAccountsRoute
+  '/agents/runtimes': typeof AgentsRuntimesRoute
   '/tickets/$id': typeof TicketsIdRoute
+  '/agents': typeof AgentsIndexRoute
+  '/agents/resources/$id': typeof AgentsResourcesIdRoute
+  '/agents/roles/$id': typeof AgentsRolesIdRoute
+  '/agents/resources': typeof AgentsResourcesIndexRoute
   '/projects/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/projects/$owner/$name': typeof ProjectsOwnerNameIndexRoute
@@ -98,12 +145,18 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/agents': typeof AgentsRoute
+  '/agents': typeof AgentsRouteWithChildren
   '/disk': typeof DiskRoute
   '/projects': typeof ProjectsRoute
   '/settings': typeof SettingsRoute
+  '/agents/accounts': typeof AgentsAccountsRoute
+  '/agents/runtimes': typeof AgentsRuntimesRoute
   '/tickets/$id': typeof TicketsIdRoute
+  '/agents/': typeof AgentsIndexRoute
+  '/agents/resources/$id': typeof AgentsResourcesIdRoute
+  '/agents/roles/$id': typeof AgentsRolesIdRoute
   '/projects_/$owner/$name': typeof ProjectsOwnerNameRouteWithChildren
+  '/agents/resources/': typeof AgentsResourcesIndexRoute
   '/projects_/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects_/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/projects_/$owner/$name/': typeof ProjectsOwnerNameIndexRoute
@@ -116,19 +169,30 @@ export interface FileRouteTypes {
     | '/disk'
     | '/projects'
     | '/settings'
+    | '/agents/accounts'
+    | '/agents/runtimes'
     | '/tickets/$id'
+    | '/agents/'
+    | '/agents/resources/$id'
+    | '/agents/roles/$id'
     | '/projects/$owner/$name'
+    | '/agents/resources/'
     | '/projects/$owner/$name/settings'
     | '/projects/$owner/$name/tasks'
     | '/projects/$owner/$name/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
-    | '/agents'
     | '/disk'
     | '/projects'
     | '/settings'
+    | '/agents/accounts'
+    | '/agents/runtimes'
     | '/tickets/$id'
+    | '/agents'
+    | '/agents/resources/$id'
+    | '/agents/roles/$id'
+    | '/agents/resources'
     | '/projects/$owner/$name/settings'
     | '/projects/$owner/$name/tasks'
     | '/projects/$owner/$name'
@@ -139,8 +203,14 @@ export interface FileRouteTypes {
     | '/disk'
     | '/projects'
     | '/settings'
+    | '/agents/accounts'
+    | '/agents/runtimes'
     | '/tickets/$id'
+    | '/agents/'
+    | '/agents/resources/$id'
+    | '/agents/roles/$id'
     | '/projects_/$owner/$name'
+    | '/agents/resources/'
     | '/projects_/$owner/$name/settings'
     | '/projects_/$owner/$name/tasks'
     | '/projects_/$owner/$name/'
@@ -148,7 +218,7 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  AgentsRoute: typeof AgentsRoute
+  AgentsRoute: typeof AgentsRouteWithChildren
   DiskRoute: typeof DiskRoute
   ProjectsRoute: typeof ProjectsRoute
   SettingsRoute: typeof SettingsRoute
@@ -193,12 +263,54 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/agents/': {
+      id: '/agents/'
+      path: '/'
+      fullPath: '/agents/'
+      preLoaderRoute: typeof AgentsIndexRouteImport
+      parentRoute: typeof AgentsRoute
+    }
+    '/agents/accounts': {
+      id: '/agents/accounts'
+      path: '/accounts'
+      fullPath: '/agents/accounts'
+      preLoaderRoute: typeof AgentsAccountsRouteImport
+      parentRoute: typeof AgentsRoute
+    }
+    '/agents/runtimes': {
+      id: '/agents/runtimes'
+      path: '/runtimes'
+      fullPath: '/agents/runtimes'
+      preLoaderRoute: typeof AgentsRuntimesRouteImport
+      parentRoute: typeof AgentsRoute
+    }
     '/tickets/$id': {
       id: '/tickets/$id'
       path: '/tickets/$id'
       fullPath: '/tickets/$id'
       preLoaderRoute: typeof TicketsIdRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/agents/resources/': {
+      id: '/agents/resources/'
+      path: '/resources'
+      fullPath: '/agents/resources/'
+      preLoaderRoute: typeof AgentsResourcesIndexRouteImport
+      parentRoute: typeof AgentsRoute
+    }
+    '/agents/resources/$id': {
+      id: '/agents/resources/$id'
+      path: '/resources/$id'
+      fullPath: '/agents/resources/$id'
+      preLoaderRoute: typeof AgentsResourcesIdRouteImport
+      parentRoute: typeof AgentsRoute
+    }
+    '/agents/roles/$id': {
+      id: '/agents/roles/$id'
+      path: '/roles/$id'
+      fullPath: '/agents/roles/$id'
+      preLoaderRoute: typeof AgentsRolesIdRouteImport
+      parentRoute: typeof AgentsRoute
     }
     '/projects_/$owner/$name': {
       id: '/projects_/$owner/$name'
@@ -231,6 +343,27 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface AgentsRouteChildren {
+  AgentsAccountsRoute: typeof AgentsAccountsRoute
+  AgentsRuntimesRoute: typeof AgentsRuntimesRoute
+  AgentsIndexRoute: typeof AgentsIndexRoute
+  AgentsResourcesIdRoute: typeof AgentsResourcesIdRoute
+  AgentsRolesIdRoute: typeof AgentsRolesIdRoute
+  AgentsResourcesIndexRoute: typeof AgentsResourcesIndexRoute
+}
+
+const AgentsRouteChildren: AgentsRouteChildren = {
+  AgentsAccountsRoute: AgentsAccountsRoute,
+  AgentsRuntimesRoute: AgentsRuntimesRoute,
+  AgentsIndexRoute: AgentsIndexRoute,
+  AgentsResourcesIdRoute: AgentsResourcesIdRoute,
+  AgentsRolesIdRoute: AgentsRolesIdRoute,
+  AgentsResourcesIndexRoute: AgentsResourcesIndexRoute,
+}
+
+const AgentsRouteWithChildren =
+  AgentsRoute._addFileChildren(AgentsRouteChildren)
+
 interface ProjectsOwnerNameRouteChildren {
   ProjectsOwnerNameSettingsRoute: typeof ProjectsOwnerNameSettingsRoute
   ProjectsOwnerNameTasksRoute: typeof ProjectsOwnerNameTasksRoute
@@ -248,7 +381,7 @@ const ProjectsOwnerNameRouteWithChildren =
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  AgentsRoute: AgentsRoute,
+  AgentsRoute: AgentsRouteWithChildren,
   DiskRoute: DiskRoute,
   ProjectsRoute: ProjectsRoute,
   SettingsRoute: SettingsRoute,

@@ -1,0 +1,140 @@
+// Pure helpers for the Agents pages: roles, resources, profiles, runtimes
+// and accounts.
+
+import type { AgentOption, Diagnosis, ProfileResource, ResourceKind, RoleSpec } from './api/types'
+
+export const RESOURCE_KINDS: { kind: ResourceKind; label: string; plural: string }[] = [
+  { kind: 'skill', label: 'Skill', plural: 'Skills' },
+  { kind: 'instructions', label: 'Agent instructions', plural: 'Agent instructions' },
+  { kind: 'playbook', label: 'Playbook', plural: 'Playbooks' },
+  { kind: 'knowledge', label: 'Knowledge base', plural: 'Knowledge bases' },
+]
+
+export function kindLabel(kind: ResourceKind): string {
+  return RESOURCE_KINDS.find((k) => k.kind === kind)?.label ?? kind
+}
+
+export function isResourceKind(value: unknown): value is ResourceKind {
+  return RESOURCE_KINDS.some((k) => k.kind === value)
+}
+
+/** Whether a kind goes into the prompt; the others are files read when needed. */
+export function inPrompt(kind: ResourceKind): boolean {
+  return kind === 'instructions' || kind === 'playbook'
+}
+
+const DIAGNOSIS_TITLES: Record<Diagnosis['kind'], string> = {
+  permission: 'No permission to install globally',
+  network: 'The registry could not be reached',
+  npm_missing: 'npm is not installed',
+  not_on_path: 'Installed, but not on the PATH',
+  failed: 'The install failed',
+}
+
+export function diagnosisTitle(d: Diagnosis): string {
+  return DIAGNOSIS_TITLES[d.kind] ?? 'The install failed'
+}
+
+/** The items of a list editor as saved: trimmed, blanks dropped. */
+export function cleanList(list: string[]): string[] {
+  return list.map((s) => s.trim()).filter(Boolean)
+}
+
+export function emptyRole(name = ''): RoleSpec {
+  return {
+    name,
+    description: '',
+    responsibilities: [],
+    outcomes: [],
+    boundaries: [],
+    instructions: '',
+    guidelines: '',
+    principles: '',
+    capabilities: [],
+    files: 'read_write',
+    commands: 'any',
+    constraints: [],
+    approvals: [],
+    evaluation: { quality: [], deliverables: [], review: [], success: [] },
+  }
+}
+
+/** The fields of a role, without what the store adds. */
+export function roleSpec(role: RoleSpec): RoleSpec {
+  const e = role.evaluation
+  return {
+    name: role.name,
+    description: role.description,
+    responsibilities: [...role.responsibilities],
+    outcomes: [...role.outcomes],
+    boundaries: [...role.boundaries],
+    instructions: role.instructions,
+    guidelines: role.guidelines,
+    principles: role.principles,
+    capabilities: [...role.capabilities],
+    files: role.files,
+    commands: role.commands,
+    constraints: [...role.constraints],
+    approvals: [...role.approvals],
+    evaluation: {
+      quality: [...e.quality],
+      deliverables: [...e.deliverables],
+      review: [...e.review],
+      success: [...e.success],
+    },
+  }
+}
+
+/** The options of an agent select: profiles first, then runtimes. */
+export function groupOptions(options: AgentOption[]): {
+  profiles: AgentOption[]
+  runtimes: AgentOption[]
+} {
+  return {
+    profiles: options.filter((o) => o.kind === 'profile'),
+    runtimes: options.filter((o) => o.kind === 'runtime'),
+  }
+}
+
+/** Role · runtime · model · account, as far as the option has them. */
+export function optionSummary(o: AgentOption): string {
+  if (o.kind === 'runtime') {
+    return [o.runtime, o.model, 'default sign-in'].filter(Boolean).join(' · ')
+  }
+  return [o.role, o.runtime, o.model ?? 'runtime model', o.account ?? 'default sign-in']
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** The label of an agent key, from the options; the key itself when unknown. */
+export function optionLabel(options: AgentOption[], key: string): string {
+  return options.find((o) => o.key === key)?.label ?? key
+}
+
+/** Whether the profile uses a role resource in every project. */
+export function roleResourceOn(links: ProfileResource[], id: string): boolean {
+  return !links.some((l) => l.resource === id && l.project === null && !l.active)
+}
+
+/** Turn a role resource on or off for every project. */
+export function setRoleResource(
+  links: ProfileResource[],
+  id: string,
+  on: boolean,
+): ProfileResource[] {
+  const rest = links.filter((l) => !(l.resource === id && l.project === null && !l.active))
+  return on ? rest : [...rest, { resource: id, project: null, active: false }]
+}
+
+/** The resources a profile adds beyond its role's. */
+export function extraResources(links: ProfileResource[]): ProfileResource[] {
+  return links.filter((l) => l.active)
+}
+
+/** A source the daemon takes: a path inside the repository, or an https address. */
+export function sourceProblem(source: string): string | null {
+  const s = source.trim()
+  if (!s || s.startsWith('https://')) return null
+  const bad = s.startsWith('/') || s.includes(':') || s.split('/').some((p) => p === '..')
+  return bad ? 'Use a path inside the repository or an https:// address.' : null
+}

@@ -53,14 +53,31 @@ export function SelectContent({
   )
 }
 
+export function SelectLabel({ className, ...props }: ComponentProps<typeof SelectPrimitive.Label>) {
+  return (
+    <SelectPrimitive.Label
+      className={cn('px-2 pt-2 pb-1 text-label text-muted-foreground', className)}
+      {...props}
+    />
+  )
+}
+
+/** An option; `description` shows in the list but not in the closed select. */
 export function SelectItem({
   className,
   children,
+  description,
   ...props
-}: ComponentProps<typeof SelectPrimitive.Item>) {
+}: ComponentProps<typeof SelectPrimitive.Item> & { description?: string }) {
   return (
-    <SelectPrimitive.Item className={cn(itemClass, 'pr-8', className)} {...props}>
+    <SelectPrimitive.Item
+      className={cn(itemClass, 'pr-8', description && 'flex-col items-start gap-0', className)}
+      {...props}
+    >
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+      {description ? (
+        <span className="text-label font-normal text-muted-foreground">{description}</span>
+      ) : null}
       <span className="absolute right-2 flex size-4 items-center justify-center">
         <SelectPrimitive.ItemIndicator>
           <Check className="text-foreground" />

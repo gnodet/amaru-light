@@ -27,7 +27,7 @@ export function ProjectsPage() {
       ) : (
         <div className="grid items-start gap-4 xl:grid-cols-2">
           {info.data.projects.map((p) => (
-            <ProjectCard key={p.repo} project={p} names={info.data.agent_names} />
+            <ProjectCard key={p.repo} project={p} options={info.data.agent_options} />
           ))}
         </div>
       )}

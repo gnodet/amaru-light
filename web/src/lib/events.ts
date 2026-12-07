@@ -134,6 +134,24 @@ export function describe(e: TicketEvent): EventView {
     }
     case 'AGENT_SESSION':
       return v('quiet', `Agent session ${str(p.session)}`)
+    case 'PROFILE_APPLIED': {
+      const used = Array.isArray(p.resources)
+        ? p.resources.map((r) => {
+            const o = (r ?? {}) as Record<string, unknown>
+            return `${str(o.id)} v${str(o.version)} (${str(o.kind)})`
+          })
+        : []
+      const on = [
+        str(p.runtime),
+        p.model ? str(p.model) : null,
+        p.account ? str(p.account) : 'default sign-in',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      return v('quiet', `Profile ${str(p.name) || str(p.profile)} (role ${str(p.role)}) on ${on}`, {
+        detail: used.length ? `Resources: ${used.join(', ')}` : undefined,
+      })
+    }
     case 'CHECK_FAILED':
       return v('bad', `Check ${str(p.name)} failed (${str(p.exit)})`, {
         detail: str(p.output) || undefined,

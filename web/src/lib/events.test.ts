@@ -36,3 +36,19 @@ it('reads Rust outcomes', () => {
   expect(outcome('Some(Done)')).toBe('done')
   expect(outcome('None')).toBe('no result reported')
 })
+
+it('names the profile, its runtime and the resource versions a turn used', () => {
+  const v = describe(
+    event('PROFILE_APPLIED', {
+      profile: 'rev',
+      name: 'Rev',
+      role: 'code-reviewer',
+      runtime: 'claude',
+      model: 'opus',
+      account: null,
+      resources: [{ id: 'review', kind: 'skill', version: 2 }],
+    }),
+  )
+  expect(v.text).toBe('Profile Rev (role code-reviewer) on claude · opus · default sign-in')
+  expect(v.detail).toBe('Resources: review v2 (skill)')
+})

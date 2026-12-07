@@ -8,17 +8,28 @@ import {
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query'
-import { api } from './client'
+import { api, ApiError } from './client'
 import type {
-  AgentCard,
+  Account,
   Claimed,
   Cleaned,
   DefaultAgentResult,
+  Deleted,
   Info,
+  InstallResult,
   LoginStatus,
   LoginView,
   Pending,
+  Profile,
+  ProfileSpec,
   ProjectEvents,
+  Resource,
+  ResourceKind,
+  ResourceSpec,
+  ResourceVersion,
+  Role,
+  RoleSpec,
+  Runtimes,
   Ticket,
   TicketCounts,
   TicketPage,
@@ -42,14 +53,24 @@ export const keys = {
   ticket: (id: number) => ['tickets', id] as const,
   events: (id: number) => ['tickets', id, 'events'] as const,
   pending: (id: number) => ['tickets', id, 'pending'] as const,
-  agents: ['agents'] as const,
-  agentStatus: (name: string) => ['agents', name, 'status'] as const,
-  login: (name: string) => ['agents', name, 'login'] as const,
-  install: (name: string) => ['agents', name, 'install'] as const,
+  runtimes: ['runtimes'] as const,
+  install: (name: string) => ['install', name] as const,
+  accounts: ['accounts'] as const,
+  accountStatus: (id: string) => ['account-status', id] as const,
+  login: (id: string) => ['login', id] as const,
+  roles: ['roles'] as const,
+  role: (id: string) => ['roles', id] as const,
+  resources: ['resources'] as const,
+  resourceList: (kind: string) => ['resources', 'list', kind] as const,
+  resource: (id: string) => ['resources', id] as const,
+  versions: (id: string) => ['resources', id, 'versions'] as const,
+  profiles: ['profiles'] as const,
   worktrees: ['worktrees'] as const,
 }
 
-const agentPath = (name: string) => `/api/agents/${encodeURIComponent(name)}`
+const runtimePath = (name: string) => `/api/runtimes/${encodeURIComponent(name)}`
+const accountPath = (id: string) => `/api/accounts/${encodeURIComponent(id)}`
+const enc = encodeURIComponent
 
 export const infoQuery = queryOptions({
   queryKey: keys.info,
@@ -128,32 +149,87 @@ export const eventsQuery = (client: QueryClient, id: number) =>
     refetchInterval: POLL.ticket,
   })
 
-export const agentsQuery = queryOptions({
-  queryKey: keys.agents,
-  queryFn: () => api.get<AgentCard[]>('/api/agents'),
+export const runtimesQuery = queryOptions({
+  queryKey: keys.runtimes,
+  queryFn: () => api.get<Runtimes>('/api/runtimes'),
 })
 
-export const agentStatusQuery = (name: string, installed: boolean) =>
+/** A command's output, or null when none has run since the daemon started. */
+async function orNone<T>(load: Promise<T>): Promise<T | null> {
+  try {
+    return await load
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null
+    throw err
+  }
+}
+
+export const installQuery = (name: string, initial: InstallResult | null) =>
   queryOptions({
-    queryKey: keys.agentStatus(name),
-    queryFn: () => api.get<LoginStatus>(`${agentPath(name)}/status`),
-    enabled: installed,
+    queryKey: keys.install(name),
+    queryFn: () => orNone(api.get<InstallResult>(`${runtimePath(name)}/install`)),
+    initialData: initial,
+    // The list carries the session; mutations and polling keep it fresh.
+    staleTime: Infinity,
+    refetchInterval: (query) => (query.state.data?.view.running ? POLL.stream : false),
+  })
+
+export const accountsQuery = queryOptions({
+  queryKey: keys.accounts,
+  queryFn: () => api.get<Account[]>('/api/accounts'),
+})
+
+export const accountStatusQuery = (id: string, enabled: boolean) =>
+  queryOptions({
+    queryKey: keys.accountStatus(id),
+    queryFn: () => api.get<LoginStatus>(`${accountPath(id)}/status`),
+    enabled,
     staleTime: Infinity,
   })
 
-const streamQuery = (key: readonly string[], path: string, initial: LoginView | null) =>
+export const loginQuery = (id: string, initial: LoginView | null) =>
   queryOptions({
-    queryKey: key,
-    queryFn: () => api.get<LoginView | null>(path),
+    queryKey: keys.login(id),
+    queryFn: () => orNone(api.get<LoginView>(`${accountPath(id)}/login`)),
     initialData: initial,
+    // The list carries the session; mutations and polling keep it fresh.
+    staleTime: Infinity,
     refetchInterval: (query) => (query.state.data?.running ? POLL.stream : false),
   })
 
-export const loginQuery = (name: string, initial: LoginView | null) =>
-  streamQuery(keys.login(name), `${agentPath(name)}/login`, initial)
+export const rolesQuery = queryOptions({
+  queryKey: keys.roles,
+  queryFn: () => api.get<Role[]>('/api/roles'),
+})
 
-export const installQuery = (name: string, initial: LoginView | null) =>
-  streamQuery(keys.install(name), `${agentPath(name)}/install`, initial)
+export const roleQuery = (id: string) =>
+  queryOptions({
+    queryKey: keys.role(id),
+    queryFn: () => api.get<Role>(`/api/roles/${enc(id)}`),
+  })
+
+export const resourcesQuery = (kind?: ResourceKind) =>
+  queryOptions({
+    queryKey: keys.resourceList(kind ?? ''),
+    queryFn: () => api.get<Resource[]>(kind ? `/api/resources?kind=${kind}` : '/api/resources'),
+  })
+
+export const resourceQuery = (id: string) =>
+  queryOptions({
+    queryKey: keys.resource(id),
+    queryFn: () => api.get<Resource>(`/api/resources/${enc(id)}`),
+  })
+
+export const versionsQuery = (id: string) =>
+  queryOptions({
+    queryKey: keys.versions(id),
+    queryFn: () => api.get<ResourceVersion[]>(`/api/resources/${enc(id)}/versions`),
+  })
+
+export const profilesQuery = queryOptions({
+  queryKey: keys.profiles,
+  queryFn: () => api.get<Profile[]>('/api/profiles'),
+})
 
 export const worktreesQuery = queryOptions({
   queryKey: keys.worktrees,
@@ -217,20 +293,151 @@ export function useDefaultAgent() {
   })
 }
 
-export function useLogin(name: string) {
+export function useLogin(id: string) {
   const client = useQueryClient()
   return useMutation({
     mutationFn: ({ path, body }: { path: '' | '/input' | '/cancel'; body?: unknown }) =>
-      api.post<LoginView>(`${agentPath(name)}/login${path}`, body),
-    onSuccess: (view) => client.setQueryData(keys.login(name), view),
+      api.post<LoginView>(`${accountPath(id)}/login${path}`, body),
+    onSuccess: (view) => client.setQueryData(keys.login(id), view),
+  })
+}
+
+export function useLogout(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.post<LoginStatus>(`${accountPath(id)}/logout`),
+    onSuccess: (status) => {
+      client.setQueryData(keys.accountStatus(id), status)
+      void client.invalidateQueries({ queryKey: keys.info })
+    },
+  })
+}
+
+/** Refresh what lists accounts, roles, resources or profiles. */
+function refreshAgents(client: QueryClient) {
+  for (const key of [keys.accounts, keys.roles, keys.resources, keys.profiles, keys.runtimes]) {
+    void client.invalidateQueries({ queryKey: key })
+  }
+  void client.invalidateQueries({ queryKey: keys.info })
+}
+
+export function useCreateAccount() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (body: { name: string; driver: string; method: string }) =>
+      api.post<Account>('/api/accounts', body),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+export function useRenameAccount(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (name: string) => api.patch<Account>(accountPath(id), { name }),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+export function useDeleteAccount(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.delete<Deleted>(accountPath(id)),
+    onSuccess: () => refreshAgents(client),
   })
 }
 
 export function useInstall(name: string) {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (path: '' | '/cancel') => api.post<LoginView>(`${agentPath(name)}/install${path}`),
-    onSuccess: (view) => client.setQueryData(keys.install(name), view),
+    mutationFn: (path: '' | '/cancel') =>
+      api.post<InstallResult>(`${runtimePath(name)}/install${path}`),
+    onSuccess: (result) => client.setQueryData(keys.install(name), result),
+  })
+}
+
+export function useUninstall(name: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.post<InstallResult>(`${runtimePath(name)}/uninstall`),
+    onSuccess: (result) => client.setQueryData(keys.install(name), result),
+  })
+}
+
+export function useCreateRole() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (spec: Partial<RoleSpec>) => api.post<Role>('/api/roles', spec),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+/** Save a role's fields, then the resources it makes available. */
+export function useSaveRole(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: async ({ spec, resources }: { spec: RoleSpec; resources: string[] }) => {
+      await api.put<Role>(`/api/roles/${enc(id)}`, spec)
+      return api.put<Role>(`/api/roles/${enc(id)}/resources`, { resources })
+    },
+    onSuccess: (role) => {
+      client.setQueryData(keys.role(id), role)
+      refreshAgents(client)
+    },
+  })
+}
+
+export function useDeleteRole(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.delete<Deleted>(`/api/roles/${enc(id)}`),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+export function useCreateResource() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (spec: ResourceSpec) => api.post<Resource>('/api/resources', spec),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+export function useSaveResource(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (spec: ResourceSpec) => api.put<Resource>(`/api/resources/${enc(id)}`, spec),
+    onSuccess: (resource) => {
+      client.setQueryData(keys.resource(id), resource)
+      refreshAgents(client)
+    },
+  })
+}
+
+export function useDeleteResource(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.delete<Deleted>(`/api/resources/${enc(id)}`),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+/** Create a profile, or save the one `id` names. */
+export function useSaveProfile(id?: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (spec: ProfileSpec) =>
+      id
+        ? api.put<Profile>(`/api/profiles/${enc(id)}`, spec)
+        : api.post<Profile>('/api/profiles', spec),
+    onSuccess: () => refreshAgents(client),
+  })
+}
+
+export function useDeleteProfile(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.delete<Deleted>(`/api/profiles/${enc(id)}`),
+    onSuccess: () => refreshAgents(client),
   })
 }
 

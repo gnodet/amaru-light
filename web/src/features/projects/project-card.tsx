@@ -6,7 +6,8 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { toast } from '@/components/ui/toast'
 import { infoQuery, ticketCountsQuery, useDefaultAgent } from '@/lib/api/queries'
-import type { CheckSettings, Project } from '@/lib/api/types'
+import type { AgentOption, CheckSettings, Project } from '@/lib/api/types'
+import { optionLabel, optionSummary } from '@/lib/agents'
 import { reactionLabel, spanLabel } from '@/lib/settings'
 import { countsToGroups, selfReviewLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
@@ -42,22 +43,22 @@ function CountLine({ repo }: { repo: string }) {
 }
 
 /** The agent new tickets of a project get; tickets that started keep theirs. */
-function DefaultAgent({ project: p, names }: { project: Project; names: string[] }) {
+function DefaultAgent({ project: p, options }: { project: Project; options: AgentOption[] }) {
   const choose = useDefaultAgent()
   const configured = p.configured_agent || p.agent
   const note =
     p.agent === configured
       ? 'From the project file. New tickets get it; each ticket can switch on its page.'
-      : `Chosen here; the project file says ${configured}. New tickets get it; tickets that started keep theirs.`
+      : `Chosen here; the project file says ${optionLabel(options, configured)}. New tickets get it; tickets that started keep theirs.`
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        {names.length < 2 ? (
-          <span>{p.agent}</span>
+        {options.length < 2 ? (
+          <span>{optionLabel(options, p.agent)}</span>
         ) : (
-          <div className="w-44">
+          <div className="w-56">
             <AgentSelect
-              names={names}
+              options={options}
               value={p.agent}
               label={`Agent for new tickets of ${p.repo}`}
               disabled={choose.isPending}
@@ -65,7 +66,10 @@ function DefaultAgent({ project: p, names }: { project: Project; names: string[]
                 choose.mutate(
                   { repo: p.repo, agent },
                   {
-                    onSuccess: (r) => toast.success(`New tickets of ${p.repo} get ${r.agent}`),
+                    onSuccess: (r) =>
+                      toast.success(
+                        `New tickets of ${p.repo} get ${optionLabel(options, r.agent)}`,
+                      ),
                     onError: (e) => toast.error('Could not change the agent', errorText(e)),
                   },
                 )
@@ -80,6 +84,7 @@ function DefaultAgent({ project: p, names }: { project: Project; names: string[]
           </Badge>
         ) : null}
       </div>
+      <p className="text-body-sm text-muted-foreground">{optionSummary(p.agent_detail)}</p>
       <p className="text-label font-normal text-muted-foreground">{note}</p>
     </div>
   )
@@ -170,11 +175,11 @@ function Intake({ project: p }: { project: Project }) {
   )
 }
 
-function Agent({ project: p, names }: { project: Project; names: string[] }) {
+function Agent({ project: p, options }: { project: Project; options: AgentOption[] }) {
   return (
     <Section title="Agent">
       <Setting name="Agent" yaml="agent">
-        <DefaultAgent project={p} names={names} />
+        <DefaultAgent project={p} options={options} />
       </Setting>
       <Setting name="Step timeout" yaml="step_timeout">
         {spanLabel(p.settings.step_timeout)}
@@ -264,7 +269,7 @@ function Workspace({ project: p }: { project: Project }) {
   )
 }
 
-export function ProjectCard({ project: p, names }: { project: Project; names: string[] }) {
+export function ProjectCard({ project: p, options }: { project: Project; options: AgentOption[] }) {
   return (
     <Card>
       <CardHeader>
@@ -280,7 +285,7 @@ export function ProjectCard({ project: p, names }: { project: Project; names: st
         <CountLine repo={p.repo} />
       </CardHeader>
       <CardContent className="flex flex-col pt-3">
-        <ProjectSettingsSections project={p} names={names} />
+        <ProjectSettingsSections project={p} options={options} />
       </CardContent>
     </Card>
   )
@@ -289,14 +294,14 @@ export function ProjectCard({ project: p, names }: { project: Project; names: st
 /** Every setting of the project file, in the file's sections. */
 export function ProjectSettingsSections({
   project: p,
-  names,
+  options,
 }: {
   project: Project
-  names: string[]
+  options: AgentOption[]
 }) {
   return (
     <>
-      <Agent project={p} names={names} />
+      <Agent project={p} options={options} />
       <General project={p} />
       <Jira project={p} />
       <Intake project={p} />

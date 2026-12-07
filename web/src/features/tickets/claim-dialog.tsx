@@ -56,7 +56,7 @@ export function ClaimDialog({
       }
     },
   })
-  const names = info?.agent_names ?? []
+  const options = info?.agent_options ?? []
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -111,14 +111,14 @@ export function ClaimDialog({
               )
             }}
           </form.Field>
-          {names.length > 0 ? (
+          {options.length > 0 ? (
             <form.Field name="agent">
               {(field) => (
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="claim-agent">Agent</Label>
                   <AgentSelect
                     id="claim-agent"
-                    names={names}
+                    options={options}
                     value={field.state.value}
                     onChange={field.handleChange}
                     label="Agent for the claimed issue"

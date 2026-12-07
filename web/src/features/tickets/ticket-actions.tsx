@@ -8,6 +8,7 @@ import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
 import { infoQuery, useChooseAgent, useTicketAction, type TicketAction } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
+import { optionLabel } from '@/lib/agents'
 import { canPublish, canSkipChecks, canUnblock, isOpen, projectOf } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
 
@@ -21,13 +22,13 @@ const DONE: Record<TicketAction, string> = {
 function AgentSwitch({ ticket }: { ticket: Ticket }) {
   const { data: info } = useQuery(infoQuery)
   const choose = useChooseAgent(ticket.id)
-  const names = info?.agent_names ?? []
-  if (!isOpen(ticket) || !ticket.agent || names.length < 2) return null
+  const options = info?.agent_options ?? []
+  if (!isOpen(ticket) || !ticket.agent || options.length < 2) return null
   return (
     <Tooltip content="Another agent takes over at the next agent turn, in a new session that starts from the commits so far.">
-      <div className="w-40">
+      <div className="w-52">
         <AgentSelect
-          names={names}
+          options={options}
           value={ticket.agent}
           label="Agent for this ticket"
           disabled={choose.isPending}
@@ -40,7 +41,7 @@ function AgentSwitch({ ticket }: { ticket: Ticket }) {
                     ? ' The ticket still waits for Unblock or guidance.'
                     : ''
                 toast.success(
-                  `${agent} works on this ticket`,
+                  `${optionLabel(options, agent)} works on this ticket`,
                   ticket.session_id
                     ? `It takes over at the next agent turn, in a new session that starts from the commits so far.${next}`
                     : next.trim() || undefined,
