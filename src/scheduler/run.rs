@@ -134,7 +134,7 @@ impl Scheduler {
     ) -> Result<crate::ticket::State> {
         let id = ticket.id;
         let mut job = Job::new(&self.svc, ticket, Some(cancel))?.on_worker(worker);
-        let Err(error) = job.drive().await else {
+        let Err(error) = Box::pin(job.drive()).await else {
             return Ok(job.into_ticket().state);
         };
         // An agent signed out mid-run is not the ticket's fault: do not count
@@ -151,7 +151,7 @@ impl Scheduler {
         if pause.is_none() {
             // Start from the stored ticket: the job may have saved progress.
             let stored = self.svc.store.get(id)?.unwrap_or_else(|| job.into_ticket());
-            Job::new(&self.svc, stored, None)?.fail(&error).await?;
+            Box::pin(Job::new(&self.svc, stored, None)?.fail(&error)).await?;
             lock(&self.errors)?.remove(&id);
         }
         Err(error)
