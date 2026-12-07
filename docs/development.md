@@ -2,7 +2,8 @@
 
 The commands and rules for changing Amaru Light's code. How the code is laid
 out is in [architecture.md](architecture.md); how versions are published is
-in [releasing.md](releasing.md).
+in [releasing.md](releasing.md). Coding agents working on this repository
+start from the [engineering skills](../.claude/skills/README.md).
 
 ## Before you begin
 
