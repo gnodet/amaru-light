@@ -15,7 +15,12 @@ export const NAV: NavItem[] = [
     icon: FolderGit2,
     description: 'Repositories and their agent',
   },
-  { to: '/agents', label: 'Agents', icon: Bot, description: 'Agent CLIs and their sign-in' },
+  {
+    to: '/agents',
+    label: 'Agents',
+    icon: Bot,
+    description: 'Roles, profiles, runtimes, accounts, resources',
+  },
   { to: '/disk', label: 'Disk', icon: HardDrive, description: 'Worktrees and free space' },
   { to: '/settings', label: 'Settings', icon: Settings, description: 'Theme, token and daemon' },
 ]

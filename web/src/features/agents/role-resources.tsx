@@ -1,7 +1,6 @@
 import { Link } from '@tanstack/react-router'
 import { Unlink } from 'lucide-react'
 import { useId, useState } from 'react'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Command,
@@ -11,31 +10,17 @@ import {
   CommandList,
 } from '@/components/ui/command'
 import { Input } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import type { Resource, ResourceKind } from '@/lib/api/types'
-import {
-  RESOURCE_KINDS,
-  filterLinked,
-  inPrompt,
-  isResourceKind,
-  kindLabel,
-  searchUnlinked,
-} from '@/lib/agents'
-
-const ALL = 'all'
+import { filterLinked, inPrompt, kindLabel, kindPlural, searchUnlinked } from '@/lib/agents'
 
 /** Type to find a resource not linked yet; Enter or a click links it. */
 function LinkSearch({
+  kind,
   resources,
   linked,
   onLink,
 }: {
+  kind: ResourceKind
   resources: Resource[]
   linked: string[]
   onLink: (id: string) => void
@@ -43,28 +28,30 @@ function LinkSearch({
   const id = useId()
   const [query, setQuery] = useState('')
   const results = searchUnlinked(resources, linked, query)
+  const noun = kindLabel(kind).toLowerCase()
+  const plural = kindPlural(kind).toLowerCase()
   return (
     <div className="flex max-w-xl flex-col gap-1.5">
       <span className="text-label" aria-hidden="true">
-        Link a resource
+        Link {noun}
       </span>
       <Command
         shouldFilter={false}
-        label="Link a resource"
+        label={`Link ${noun}`}
         className="rounded-md border border-input bg-card"
       >
         <CommandInput
           className="h-9 text-body-sm"
           value={query}
           onValueChange={setQuery}
-          placeholder="Search skills, playbooks, instructions and knowledge by name"
+          placeholder={`Search ${plural} by name`}
           aria-describedby={`${id}-hint`}
         />
         {query.trim() ? (
-          <CommandList aria-label="Resources to link">
+          <CommandList aria-label={`${kindPlural(kind)} to link`}>
             <CommandEmpty>
-              No unlinked resource matches “{query.trim()}”.{' '}
-              <Link to="/agents/resources" className="text-primary underline">
+              No unlinked {noun} matches “{query.trim()}”.{' '}
+              <Link to="/agents/resources" search={{ kind }} className="text-primary underline">
                 Create one
               </Link>
             </CommandEmpty>
@@ -78,7 +65,6 @@ function LinkSearch({
                 }}
               >
                 <span className="min-w-0 flex-1 truncate">{r.name}</span>
-                <Badge tone="neutral">{kindLabel(r.kind)}</Badge>
                 <span className="text-label font-normal text-muted-foreground">v{r.version}</span>
               </CommandItem>
             ))}
@@ -86,31 +72,36 @@ function LinkSearch({
         ) : null}
       </Command>
       <p id={`${id}-hint`} className="text-label font-normal text-muted-foreground">
-        Type part of a name, then pick a result. Linked resources are not offered again.
+        Type part of a name, then pick a result. Linked {plural} are not offered again.
       </p>
     </div>
   )
 }
 
-/** The resources linked to a role: search to link one, a filtered table to review or unlink. */
+/** The resources of one kind linked to a role: search to link one, a table to review or unlink. */
 export function RoleResources({
+  kind,
   resources,
   linked,
   onChange,
 }: {
+  kind: ResourceKind
   resources: Resource[]
   linked: string[]
   onChange: (ids: string[]) => void
 }) {
   const [name, setName] = useState('')
-  const [kind, setKind] = useState<ResourceKind | undefined>()
-  const rows = filterLinked(resources, linked, { name, kind })
-  const total = resources.filter((r) => linked.includes(r.id)).length
-  const filtered = Boolean(name.trim() || kind)
+  const ofKind = resources.filter((r) => r.kind === kind)
+  const rows = filterLinked(ofKind, linked, { name })
+  const total = ofKind.filter((r) => linked.includes(r.id)).length
+  const filtered = Boolean(name.trim())
+  const plural = kindPlural(kind).toLowerCase()
+  const knowledge = kind === 'knowledge'
   return (
     <div className="flex flex-col gap-6">
       <LinkSearch
-        resources={resources}
+        kind={kind}
+        resources={ofKind}
         linked={linked}
         onLink={(id) => onChange([...linked, id])}
       />
@@ -119,26 +110,10 @@ export function RoleResources({
           <Input
             className="w-64"
             value={name}
-            placeholder="Filter by name"
-            aria-label="Filter linked resources by name"
+            placeholder={`Filter ${plural}`}
+            aria-label={`Filter linked ${plural} by name`}
             onChange={(e) => setName(e.target.value)}
           />
-          <Select
-            value={kind ?? ALL}
-            onValueChange={(v) => setKind(isResourceKind(v) ? v : undefined)}
-          >
-            <SelectTrigger className="w-48" aria-label="Filter linked resources by kind">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ALL}>All kinds</SelectItem>
-              {RESOURCE_KINDS.map((k) => (
-                <SelectItem key={k.kind} value={k.kind}>
-                  {k.plural}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
           <p className="text-label font-normal text-muted-foreground" aria-live="polite">
             {filtered ? `${rows.length} of ${total} linked` : `${total} linked`}
           </p>
@@ -151,14 +126,11 @@ export function RoleResources({
                   <th scope="col" className="px-4 py-2 font-semibold">
                     Name
                   </th>
-                  <th scope="col" className="w-44 px-4 py-2 font-semibold">
-                    Kind
-                  </th>
                   <th scope="col" className="w-20 px-4 py-2 font-semibold">
                     Version
                   </th>
                   <th scope="col" className="w-44 px-4 py-2 font-semibold">
-                    Reaches the agent
+                    {knowledge ? 'Source' : 'Reaches the agent'}
                   </th>
                   <th scope="col" className="w-28 px-4 py-2">
                     <span className="sr-only">Actions</span>
@@ -176,18 +148,19 @@ export function RoleResources({
                       >
                         {r.name}
                       </Link>
-                      {r.description || r.source ? (
+                      {r.description ? (
                         <p className="text-label font-normal text-muted-foreground">
-                          {r.description || r.source}
+                          {r.description}
                         </p>
                       ) : null}
                     </td>
-                    <td className="px-4 py-3">
-                      <Badge tone="primary">{kindLabel(r.kind)}</Badge>
-                    </td>
                     <td className="px-4 py-3 tabular-nums">v{r.version}</td>
-                    <td className="px-4 py-3 text-muted-foreground">
-                      {inPrompt(r.kind) ? 'In the prompt' : 'Read when needed'}
+                    <td className="px-4 py-3 break-all text-muted-foreground">
+                      {knowledge
+                        ? r.source || 'No source'
+                        : inPrompt(r.kind)
+                          ? 'In the prompt'
+                          : 'Read when needed'}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <Button
@@ -208,8 +181,8 @@ export function RoleResources({
         ) : (
           <p className="border-t border-border px-4 py-6 text-center text-body-sm text-muted-foreground">
             {filtered
-              ? 'No linked resource matches the filters.'
-              : 'No resources linked yet. Search above to link one.'}
+              ? `No linked ${kindLabel(kind).toLowerCase()} matches “${name.trim()}”.`
+              : `No ${plural} linked yet. Search above to link one.`}
           </p>
         )}
       </div>

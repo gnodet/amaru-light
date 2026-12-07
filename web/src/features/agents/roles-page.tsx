@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Plus, Search, Users } from 'lucide-react'
+import { Plus, Search, SearchX, Users, X } from 'lucide-react'
 import { useState } from 'react'
 import { EmptyState, ErrorState } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
@@ -91,7 +91,23 @@ export function RolesPage() {
         </div>
       ) : (
         <Card>
-          <EmptyState icon={Users} title={`No role matches “${query.trim()}”`} />
+          {query.trim() ? (
+            <EmptyState icon={SearchX} title={`No role matches “${query.trim()}”`}>
+              <p>Try another word, or clear the search to see all roles.</p>
+              <Button variant="outline" onClick={() => setQuery('')}>
+                <X />
+                Clear search
+              </Button>
+            </EmptyState>
+          ) : (
+            <EmptyState icon={Users} title="No roles yet">
+              <p>A role says what an agent is responsible for. Create one to get started.</p>
+              <Button variant="primary" onClick={() => setOpen(true)}>
+                <Plus />
+                New role
+              </Button>
+            </EmptyState>
+          )}
         </Card>
       )}
       <RoleDialog open={open} onOpenChange={setOpen} roles={roles.data} />

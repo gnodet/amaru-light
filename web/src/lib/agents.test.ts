@@ -9,6 +9,9 @@ import {
   inPrompt,
   isResourceKind,
   isRoleTab,
+  kindPlural,
+  ROLE_TABS,
+  TAB_KIND,
   filterLinked,
   searchUnlinked,
   optionLabel,
@@ -98,11 +101,30 @@ describe('knowledge sources', () => {
 })
 
 describe('isRoleTab', () => {
-  it('accepts the tabs of a role page only', () => {
-    expect(isRoleTab('overview')).toBe(true)
-    expect(isRoleTab('profiles')).toBe(true)
-    expect(isRoleTab('skills')).toBe(false)
+  it('accepts the eight sections of a role page only', () => {
+    expect(ROLE_TABS).toEqual([
+      'overview',
+      'instructions',
+      'skills',
+      'playbooks',
+      'knowledge',
+      'permissions',
+      'evaluation',
+      'profiles',
+    ])
+    for (const tab of ROLE_TABS) expect(isRoleTab(tab)).toBe(true)
+    expect(isRoleTab('resources')).toBe(false)
     expect(isRoleTab(undefined)).toBe(false)
+  })
+
+  it('links each resource kind from one tab', () => {
+    expect(TAB_KIND).toEqual({
+      instructions: 'instructions',
+      skills: 'skill',
+      playbooks: 'playbook',
+      knowledge: 'knowledge',
+    })
+    expect(kindPlural('knowledge')).toBe('Knowledge bases')
   })
 })
 

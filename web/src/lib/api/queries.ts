@@ -371,14 +371,12 @@ export function useCreateRole() {
   })
 }
 
-/** Save a role's fields, then the resources it makes available. */
+/** Save a role's fields and the resources it makes available, all or nothing. */
 export function useSaveRole(id: string) {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: async ({ spec, resources }: { spec: RoleSpec; resources: string[] }) => {
-      await api.put<Role>(`/api/roles/${enc(id)}`, spec)
-      return api.put<Role>(`/api/roles/${enc(id)}/resources`, { resources })
-    },
+    mutationFn: ({ spec, resources }: { spec: RoleSpec; resources: string[] }) =>
+      api.put<Role>(`/api/roles/${enc(id)}`, { spec, resources }),
     onSuccess: (role) => {
       client.setQueryData(keys.role(id), role)
       refreshAgents(client)

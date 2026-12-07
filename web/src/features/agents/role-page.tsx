@@ -1,16 +1,19 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import {
+  BookOpen,
   Bot,
   ClipboardCheck,
   FileText,
   Library,
+  ListChecks,
   LoaderCircle,
   Pencil,
   Plus,
   Save,
   ScrollText,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Users,
   type LucideIcon,
@@ -40,8 +43,16 @@ import {
   useDeleteRole,
   useSaveRole,
 } from '@/lib/api/queries'
-import type { CommandAccess, FileAccess, Profile, Resource, Role, RoleSpec } from '@/lib/api/types'
-import { cleanList, optionSummary, roleSpec, type RoleTab } from '@/lib/agents'
+import type {
+  CommandAccess,
+  FileAccess,
+  Profile,
+  Resource,
+  ResourceKind,
+  Role,
+  RoleSpec,
+} from '@/lib/api/types'
+import { TAB_KIND, cleanList, optionSummary, roleSpec, type RoleTab } from '@/lib/agents'
 import { Field } from './field'
 import { ListEditor } from './list-editor'
 import { RoleResources } from './role-resources'
@@ -200,7 +211,9 @@ type Set = (patch: Partial<RoleSpec>) => void
 const TABS: { value: RoleTab; label: string; icon: LucideIcon }[] = [
   { value: 'overview', label: 'Overview', icon: FileText },
   { value: 'instructions', label: 'Instructions', icon: ScrollText },
-  { value: 'resources', label: 'Resources', icon: Library },
+  { value: 'skills', label: 'Skills', icon: Sparkles },
+  { value: 'playbooks', label: 'Playbooks', icon: ListChecks },
+  { value: 'knowledge', label: 'Knowledge', icon: BookOpen },
   { value: 'permissions', label: 'Permissions', icon: ShieldCheck },
   { value: 'evaluation', label: 'Evaluation', icon: ClipboardCheck },
   { value: 'profiles', label: 'Profiles', icon: Bot },
@@ -299,55 +312,78 @@ const TEXTS = [
   },
 ] as const
 
-function InstructionsPanel({ spec, set }: { spec: RoleSpec; set: Set }) {
+type Links = { resources: Resource[]; linked: string[]; onLinked: (ids: string[]) => void }
+
+function InstructionsPanel({ spec, set, ...links }: { spec: RoleSpec; set: Set } & Links) {
   return (
-    <Panel
-      title="Instructions"
-      description="Written into the prompt after Amaru's own rules, in this order. Markdown works."
-    >
-      {TEXTS.map(({ key, label, hint, placeholder, rows }) => (
-        <Field key={key} id={`role-${key}-text`} label={label} hint={hint}>
-          <Textarea
-            id={`role-${key}-text`}
-            rows={rows}
-            value={spec[key]}
-            placeholder={placeholder}
-            onChange={(e) => set({ [key]: e.target.value })}
-            aria-describedby={`role-${key}-text-hint`}
-          />
-        </Field>
-      ))}
-      <p className="text-body-sm text-muted-foreground">
-        Linked agent instructions from the Resources tab follow this text in the prompt.
-      </p>
-    </Panel>
+    <>
+      <Panel
+        title="Instructions"
+        description="Written into the prompt after Amaru's own rules, in this order. Markdown works."
+      >
+        {TEXTS.map(({ key, label, hint, placeholder, rows }) => (
+          <Field key={key} id={`role-${key}-text`} label={label} hint={hint}>
+            <Textarea
+              id={`role-${key}-text`}
+              rows={rows}
+              value={spec[key]}
+              placeholder={placeholder}
+              onChange={(e) => set({ [key]: e.target.value })}
+              aria-describedby={`role-${key}-text-hint`}
+            />
+          </Field>
+        ))}
+      </Panel>
+      <div className="mt-8">
+        <KindPanel kind="instructions" {...links} />
+      </div>
+    </>
   )
 }
 
-function ResourcesPanel({
-  resources,
-  linked,
-  onLinked,
-}: {
-  resources: Resource[]
-  linked: string[]
-  onLinked: (ids: string[]) => void
-}) {
+const KIND_PANELS: Record<ResourceKind, { title: string; description: string }> = {
+  instructions: {
+    title: 'Agent instructions (AGENTS.md)',
+    description:
+      "Instruction files linked to the role, read after the text above. The repository's own AGENTS.md or CLAUDE.md still applies and wins on repository conventions.",
+  },
+  skill: {
+    title: 'Skills',
+    description:
+      'Skills linked to the role. Written to .amaru/context/skills/ and listed in INDEX.md; the agent opens one when the task needs it. A profile can switch a skill off.',
+  },
+  playbook: {
+    title: 'Playbooks',
+    description:
+      'Procedures the agent follows: steps, expected output and checks. Active playbooks go into the prompt after the role.',
+  },
+  knowledge: {
+    title: 'Knowledge bases',
+    description:
+      'Documents the agent can look up. Written to .amaru/context/knowledge/ with their source; never pasted whole into the prompt.',
+  },
+}
+
+/** The resources of one kind linked to the role. */
+function KindPanel({ kind, resources, linked, onLinked }: { kind: ResourceKind } & Links) {
+  const { title, description } = KIND_PANELS[kind]
   return (
     <Panel
       wide
-      title="Resources"
-      description="Resources linked to the role. Search to link one; each profile can switch a linked one off, or add more."
+      title={title}
+      description={description}
       action={
-        <Button asChild variant="outline">
-          <Link to="/agents/resources">
-            <Library />
-            Manage resources
-          </Link>
-        </Button>
+        kind === 'instructions' ? undefined : (
+          <Button asChild variant="outline">
+            <Link to="/agents/resources" search={{ kind }}>
+              <Library />
+              Manage {title.toLowerCase()}
+            </Link>
+          </Button>
+        )
       }
     >
-      <RoleResources resources={resources} linked={linked} onChange={onLinked} />
+      <RoleResources kind={kind} resources={resources} linked={linked} onChange={onLinked} />
     </Panel>
   )
 }
@@ -355,7 +391,7 @@ function ResourcesPanel({
 function PermissionsPanel({ spec, set }: { spec: RoleSpec; set: Set }) {
   return (
     <Panel
-      title="Permissions"
+      title="Capabilities and permissions"
       description="What the role may do. Amaru's own rules and the project's checks always apply."
     >
       <div className="grid gap-4 sm:grid-cols-2">
@@ -421,7 +457,7 @@ const CRITERIA = [
 function EvaluationPanel({ spec, set }: { spec: RoleSpec; set: Set }) {
   return (
     <Panel
-      title="Evaluation"
+      title="Evaluation criteria"
       description="How the work is judged. Used in the prompt and in self-review."
     >
       {CRITERIA.map(([key, label, hint, placeholder]) => (
@@ -454,6 +490,9 @@ function RoleEditor({
   const remove = useDeleteRole(role.id)
   const [spec, setSpec] = useState(() => roleSpec(role))
   const [linked, setLinked] = useState(() => [...role.resources])
+  const links: Links = { resources, linked, onLinked: setLinked }
+  const linkedOf = (kind: ResourceKind) =>
+    resources.filter((r) => r.kind === kind && linked.includes(r.id)).length
   const [creating, setCreating] = useState(false)
   const [refused, setRefused] = useState<string | null>(null)
   const dirty =
@@ -475,7 +514,10 @@ function RoleEditor({
         onSuccess: (r) => {
           setSpec(roleSpec(r))
           setLinked([...r.resources])
-          toast.success('Role saved')
+          toast.success(
+            'Role saved',
+            'Running tickets keep the version they started with; new tickets get this one.',
+          )
         },
         onError: (e) => setRefused(errorText(e)),
       },
@@ -540,8 +582,8 @@ function RoleEditor({
               {value === 'overview' && nameError ? (
                 <span className="size-1.5 rounded-full bg-destructive" aria-label="has an error" />
               ) : null}
-              {value === 'resources' && linked.length ? (
-                <Badge tone="muted">{linked.length}</Badge>
+              {TAB_KIND[value] && linkedOf(TAB_KIND[value]) ? (
+                <Badge tone="muted">{linkedOf(TAB_KIND[value])}</Badge>
               ) : null}
               {value === 'profiles' && profiles.length ? (
                 <Badge tone="muted">{profiles.length}</Badge>
@@ -553,10 +595,16 @@ function RoleEditor({
           <OverviewPanel spec={spec} set={set} nameError={nameError} />
         </TabsContent>
         <TabsContent value="instructions">
-          <InstructionsPanel spec={spec} set={set} />
+          <InstructionsPanel spec={spec} set={set} {...links} />
         </TabsContent>
-        <TabsContent value="resources">
-          <ResourcesPanel resources={resources} linked={linked} onLinked={setLinked} />
+        <TabsContent value="skills">
+          <KindPanel kind="skill" {...links} />
+        </TabsContent>
+        <TabsContent value="playbooks">
+          <KindPanel kind="playbook" {...links} />
+        </TabsContent>
+        <TabsContent value="knowledge">
+          <KindPanel kind="knowledge" {...links} />
         </TabsContent>
         <TabsContent value="permissions">
           <PermissionsPanel spec={spec} set={set} />

@@ -21,6 +21,10 @@ export function kindLabel(kind: ResourceKind): string {
   return RESOURCE_KINDS.find((k) => k.kind === kind)?.label ?? kind
 }
 
+export function kindPlural(kind: ResourceKind): string {
+  return RESOURCE_KINDS.find((k) => k.kind === kind)?.plural ?? kind
+}
+
 export function isResourceKind(value: unknown): value is ResourceKind {
   return RESOURCE_KINDS.some((k) => k.kind === value)
 }
@@ -150,13 +154,23 @@ export function sourceProblem(source: string): string | null {
 export const ROLE_TABS = [
   'overview',
   'instructions',
-  'resources',
+  'skills',
+  'playbooks',
+  'knowledge',
   'permissions',
   'evaluation',
   'profiles',
 ] as const
 
 export type RoleTab = (typeof ROLE_TABS)[number]
+
+/** The kind of resource a role tab links, for the tabs that link one. */
+export const TAB_KIND: Partial<Record<RoleTab, ResourceKind>> = {
+  instructions: 'instructions',
+  skills: 'skill',
+  playbooks: 'playbook',
+  knowledge: 'knowledge',
+}
 
 export function isRoleTab(value: unknown): value is RoleTab {
   return ROLE_TABS.includes(value as RoleTab)
