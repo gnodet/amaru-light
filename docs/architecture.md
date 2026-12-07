@@ -21,7 +21,9 @@ Goals:
 - Runs unattended for days on a laptop, a home server or a cloud VM.
 
 Non-goals: team features (multi-tenancy, RBAC), auto-merge, agent SDKs, a
-general workflow engine.
+general-purpose workflow engine. Projects can shape how their tickets run
+with [project workflows](#project-workflows), but those run on the same
+lifecycle, one ticket at a time.
 
 ## Principles
 
@@ -66,6 +68,7 @@ general workflow engine.
 | --- | --- | --- |
 | Scheduler | Intake, the ticket queue, worker slots, polling pull requests, retention | `src/scheduler.rs`, `src/scheduler/` |
 | Lifecycle | One ticket's steps, its session and review rounds | `src/lifecycle/` |
+| Workflows | Versioned step graphs per project, and the runs that follow them | `src/workflow/`, `src/lifecycle/graph.rs`, `src/db/workflows.rs` |
 | Ticket source | List, claim, comment on and label issues; dependencies | GitHub through `gh`, Jira through its REST API and `curl` (`src/forge/`) |
 | Forge | Push branches, open pull requests, read reviews and checks, reply | GitHub through `gh` (`src/forge/github.rs`) |
 | Agent drivers | Start and resume sessions, stream events, cancel | Claude Code, Codex, IBM Bob and OpenCode (`src/agent/`) |
@@ -120,6 +123,49 @@ one. Review rounds,
 rebases and CI fixes are in `src/lifecycle/review.rs`; directions from
 `amaru guide` in `src/lifecycle/guide.rs`.
 
+## Project workflows
+
+The engine owns the lifecycle, the project defines the workflow, and the
+agent owns the implementation.
+
+A workflow is a graph of steps (`src/workflow/model.rs`): agent steps,
+human steps (an approval or a form), system steps that wrap the built-in
+pipeline's work (run checks, self review, publish, await and address the
+review, post an analysis), conditions, parallel splits and joins, and ends.
+Connections follow an outcome: `completed`, `failed`, `blocked`,
+`needs_input` or `handover`. A condition's connections carry predicates
+over earlier steps' outputs (`src/workflow/predicate.rs`), data and never
+code.
+
+- **Versions.** Edits make a draft; publishing checks it
+  (`src/workflow/validate.rs`) and freezes it. A run pins the version it
+  started with, so later edits never change it.
+- **Runs are ticket-bound.** An issue's first label with a mapping picks
+  the workflow, else the project's default mapping; with no mapping the
+  ticket takes the built-in pipeline above. A run can also start from the
+  web page. The built-in Default workflow (`src/workflow/builtin.rs`)
+  reproduces that pipeline as a graph.
+- **The engine decides.** `src/workflow/plan.rs` computes, as pure
+  functions, which steps follow a step that ended. `src/lifecycle/graph.rs`
+  runs them in the ticket's job, so steps on parallel branches run one at
+  a time and a restart runs an interrupted step again. Each transition is
+  one transaction.
+- **Agent steps run under a contract.** The step's objective, scope,
+  constraints, criteria, stop conditions and output fields go into the
+  prompt, with what earlier steps reported and handed over. The agent
+  plans, implements, tests and fixes on its own, then writes a result with
+  `"contract": 2` (`src/contract.rs`). The engine checks the outputs and
+  any handover target against the step, and asks again
+  (`prompts/step_challenge.md`) before it fails the step.
+- **People step in through requests.** An approval, a form, an agent's
+  essential question or a stopped step opens an intervention: the ticket
+  blocks with its reason on the issue, and the answer on the web page (or
+  removing the label) resumes the run (`src/lifecycle/graph/human.rs`).
+  Non-essential questions are posted on the issue and the run goes on.
+
+The web page draws a workflow with React Flow: a designer under the
+project's Workflows tab, and a live monitor for each run.
+
 ## Runtime and safety
 
 - One process; polling (60 seconds by default), no webhooks.
@@ -141,6 +187,7 @@ rebases and CI fixes are in `src/lifecycle/review.rs`; directions from
 | `actions.rs` | What a person can do to tickets, shared by the CLI and the web interface |
 | `scheduler.rs`, `scheduler/` | Intake, the run loop, keeping tickets in step with GitHub, taking work only for signed-in agents |
 | `lifecycle/` | Steps, turns, review rounds, analysis, guidance, screening |
+| `workflow/`, `db/workflows.rs`, `lifecycle/graph.rs`, `lifecycle/graph/` | Workflow graphs, their checks and planning; versions, runs and requests in the store; running a ticket through its workflow |
 | `agent/` | Claude Code, Codex, IBM Bob and OpenCode drivers |
 | `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl` |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
@@ -149,7 +196,7 @@ rebases and CI fixes are in `src/lifecycle/review.rs`; directions from
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
 | `guard.rs` | Running the prompt guard on untrusted text |
 | `agents.rs`, `db/agents.rs`, `lifecycle/profile.rs` | Roles, versioned resources, agent profiles and accounts; what a profile adds to a turn |
-| `web/` | The web page and its JSON API: runtimes, accounts, roles, resources and profiles under `/api/...`, the disk page |
+| `web/` | The web page and its JSON API: runtimes, accounts, roles, resources, profiles, workflows, runs and requests under `/api/...`, the disk page |
 | `login.rs`, `setup.rs`, `install.rs` | Signing agent CLIs in, running their setup steps, installing them |
 | `init.rs` | Process 1 in a container: reaping orphaned processes |
 | `testing.rs` | Test doubles: an in-memory forge, a scripted agent CLI and local Git remotes |

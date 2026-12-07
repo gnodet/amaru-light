@@ -100,8 +100,11 @@ enough to see a change there too.
 The daemon sends a strict content security policy: scripts and styles only
 from the page itself, plus a `<style>` element that carries a nonce, new on
 every load, which the dialogs need. The API's shapes are in
-`web/src/lib/api/types.ts`; keep them in step with the Rust structs in
-`src/web/`.
+`web/src/lib/api/types.ts` and, for workflows and runs,
+`web/src/lib/api/workflow-types.ts`; keep them in step with the Rust
+structs in `src/web/` and `src/workflow/`. The workflow canvas uses React
+Flow; its stylesheet is imported from the bundle, never inline, and themed
+with the semantic tokens in `web/src/features/workflows/canvas.css`.
 
 ## Prompts
 
