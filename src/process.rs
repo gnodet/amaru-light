@@ -9,7 +9,10 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -17,6 +20,47 @@ use tokio::{
     process::{Child, ChildStdout, Command},
     sync::watch,
 };
+
+/// Environment variables set on the web page (secrets), given to every
+/// process the daemon starts. The daemon's own environment wins: a variable
+/// it was started with is never replaced.
+static SHARED_ENV: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+
+/// Replace the variables every child process gets.
+pub fn share_env(vars: BTreeMap<String, String>) {
+    if let Ok(mut shared) = SHARED_ENV.write() {
+        *shared = vars;
+    }
+}
+
+/// A variable of the daemon's environment, else one set on the web page.
+/// Empty values count as unset.
+pub fn env_var(name: &str) -> Option<String> {
+    let own = std::env::var(name).ok();
+    let shared = SHARED_ENV.read().ok();
+    pick(own, shared.as_ref().and_then(|s| s.get(name)))
+}
+
+/// The daemon's own value when it has one, else the shared one.
+fn pick(own: Option<String>, shared: Option<&String>) -> Option<String> {
+    let set = |v: &String| !v.trim().is_empty();
+    own.filter(set)
+        .or_else(|| shared.filter(|v| set(v)).cloned())
+}
+
+/// The shared variables the daemon's environment does not already set.
+pub(crate) fn shared_env() -> BTreeMap<String, String> {
+    SHARED_ENV
+        .read()
+        .map(|shared| {
+            shared
+                .iter()
+                .filter(|(name, _)| std::env::var_os(name).is_none())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Bytes of stderr kept for error messages.
 const STDERR_TAIL: usize = 4_000;
@@ -93,6 +137,7 @@ async fn spawn(spec: &Spec) -> Result<Child> {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
+        .envs(shared_env())
         .envs(&spec.env)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
@@ -319,6 +364,16 @@ pub async fn capture(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_daemons_environment_wins_over_secrets() {
+        let shared = "stored".to_owned();
+        let pick = |own: Option<&str>, shared| super::pick(own.map(str::to_owned), shared);
+        assert_eq!(pick(Some("own"), Some(&shared)).as_deref(), Some("own"));
+        assert_eq!(pick(Some(" "), Some(&shared)).as_deref(), Some("stored"));
+        assert_eq!(pick(None, Some(&shared)).as_deref(), Some("stored"));
+        assert_eq!(pick(None, None), None);
+    }
+
     use super::*;
 
     fn sh(script: &str, timeout_ms: u64) -> Spec {

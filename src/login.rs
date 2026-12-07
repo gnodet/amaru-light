@@ -300,6 +300,7 @@ fn command(agent: &AgentSettings, args: &[String]) -> Command {
 pub(crate) fn program(program: &str, args: &[String], env: &BTreeMap<String, String>) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .envs(crate::process::shared_env())
         .envs(env)
         .env("NO_COLOR", "1")
         .stdout(Stdio::piped())

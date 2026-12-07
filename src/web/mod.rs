@@ -8,13 +8,16 @@ mod accounts;
 mod api;
 mod assets;
 mod browse;
+mod config;
 mod disk;
 mod profiles;
 mod roles;
 mod runtimes;
+mod setup;
+mod token;
 mod workflows;
 
-use crate::{lifecycle::Services, login::Logins, scheduler::log};
+use crate::{lifecycle::Services, live::Live, login::Logins, scheduler::log};
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -33,9 +36,11 @@ pub const TOKEN_ENV: &str = "AMARU_WEB_TOKEN";
 /// another site cannot send it without a CORS preflight, which is refused.
 const ACTION_HEADER: &str = "x-amaru-action";
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Web {
+    /// The services as they were when this request started.
     svc: Arc<Services>,
+    live: Arc<Live>,
     token: Option<String>,
     /// Account sign-ins started from the page, by account id.
     logins: Arc<Logins>,
@@ -43,10 +48,40 @@ struct Web {
     installs: Arc<Logins>,
 }
 
-/// Build the routes, with `token` required by the API when set.
+/// axum clones the state for each request: each clone takes the services
+/// as they are now, so a request sees the latest settings, all through.
+impl Clone for Web {
+    fn clone(&self) -> Self {
+        Self {
+            svc: self.live.current(),
+            live: Arc::clone(&self.live),
+            token: self.token.clone(),
+            logins: Arc::clone(&self.logins),
+            installs: Arc::clone(&self.installs),
+        }
+    }
+}
+
+impl Web {
+    /// Rebuild the services after a settings change, and use them for the
+    /// rest of this request.
+    fn reload(&mut self) -> Result<()> {
+        self.svc = self.live.reload()?;
+        Ok(())
+    }
+}
+
+/// Build the routes for services that do not change, with `token`
+/// required by the API when set.
 pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
+    live_router(Live::new(Arc::unwrap_or_clone(svc)), token)
+}
+
+/// Build the routes, with `token` required by the API when set.
+pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
     let web = Web {
-        svc,
+        svc: live.current(),
+        live,
         token,
         logins: Arc::default(),
         installs: Arc::default(),
@@ -59,6 +94,8 @@ pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
         .merge(workflows::routes())
         .merge(disk::routes())
         .merge(browse::routes())
+        .merge(config::routes())
+        .merge(setup::routes())
         .layer(middleware::from_fn_with_state(web.clone(), guard));
     assets::routes().merge(api).with_state(web)
 }
@@ -66,22 +103,18 @@ pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
 /// Listen on `web.listen` and serve the page in the background until `stop`
 /// is set. Fails at once when the address cannot be used.
 pub async fn start(
-    svc: Arc<Services>,
+    live: Arc<Live>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let listen = svc.settings.daemon.web.listen.clone();
+    let settings = Arc::clone(&live.current().settings);
+    let listen = settings.daemon.web.listen.clone();
     let addr: SocketAddr = listen.parse().context("invalid web.listen")?;
-    let token = std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty());
-    if token.is_none() && !addr.ip().is_loopback() {
-        log(&format!(
-            "web: listening on {addr} without {TOKEN_ENV}; anyone who reaches this port can act on tickets"
-        ));
-    }
+    let token = token::choose(&settings.state_dir(), &addr, crate::app::env(TOKEN_ENV))?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("cannot listen on {addr} (web.listen)"))?;
     log(&format!("web: http://{addr}"));
-    let app = router(svc, token);
+    let app = live_router(live, token);
     Ok(tokio::spawn(async move {
         let server = axum::serve(listener, app).with_graceful_shutdown(async move {
             // A dropped sender also ends the server.

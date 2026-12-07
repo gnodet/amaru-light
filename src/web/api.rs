@@ -162,6 +162,7 @@ fn project(svc: &Services, p: &ProjectSettings) -> Value {
         "reviewers": p.review.reviewers,
         "waiting_for_sign_in": waiting,
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
+        "source": if svc.settings.sources.file_project(&p.repo) { "file" } else { "web" },
         "settings": p,
     })
 }
@@ -199,16 +200,20 @@ fn daemon(d: &DaemonSettings) -> Value {
     })
 }
 
+/// The ticket states, and which hold a slot or end a ticket.
+fn states() -> Vec<Value> {
+    TicketState::ALL
+        .iter()
+        .map(|s| json!({ "name": s, "active": s.needs_slot(), "terminal": s.is_terminal() }))
+        .collect()
+}
+
 async fn info(State(web): State<Web>) -> Json<Value> {
     let settings = &web.svc.settings;
     let projects: Vec<Value> = settings
         .projects
         .iter()
         .map(|p| project(&web.svc, p))
-        .collect();
-    let states: Vec<Value> = TicketState::ALL
-        .iter()
-        .map(|s| json!({ "name": s, "active": s.needs_slot(), "terminal": s.is_terminal() }))
         .collect();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -219,8 +224,10 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "agents": web.svc.sign_ins.all(),
         "agent_names": settings.daemon.agents.keys().collect::<Vec<_>>(),
         "agent_options": super::profiles::options(&web.svc),
-        "states": states,
+        "states": states(),
         "daemon": daemon(&settings.daemon),
+        "sources": settings.sources,
+        "setup_needed": super::setup::needed(&web),
     }))
 }
 

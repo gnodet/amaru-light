@@ -13,13 +13,13 @@ use std::collections::BTreeSet;
 impl Scheduler {
     /// Check the sign-in of every agent a project or an unfinished ticket uses.
     pub(super) async fn check_agents(&self) {
-        let settings = &self.svc.settings;
+        let settings = &self.svc().settings;
         let mut names: BTreeSet<String> = settings
             .projects
             .iter()
             .flat_map(|p| self.agents_of(p, None))
             .collect();
-        for ticket in self.svc.store.unfinished().unwrap_or_default() {
+        for ticket in self.svc().store.unfinished().unwrap_or_default() {
             if let Some(project) = settings.project(&ticket.repo) {
                 names.extend(self.agents_of(project, Some(&ticket)));
             }
@@ -32,13 +32,13 @@ impl Scheduler {
     /// Check one agent again; true when it can take work.
     async fn check_agent(&self, name: &str) -> bool {
         // Loading the settings already checked that every agent is defined.
-        let Ok(resolved) = self.svc.resolve(name) else {
+        let Ok(resolved) = self.svc().resolve(name) else {
             return true;
         };
         let found = crate::login::readiness(&resolved.settings).await;
         let ready = found.ready;
         let detail = found.detail.lines().next().unwrap_or_default().to_owned();
-        if self.svc.sign_ins.record(name, found) {
+        if self.svc().sign_ins.record(name, found) {
             if ready {
                 log(&format!(
                     "agent {name} is signed in; taking work for it again"
@@ -57,8 +57,8 @@ impl Scheduler {
     /// database cannot say, the ones in the project file.
     fn agents_of(&self, project: &ProjectSettings, ticket: Option<&Ticket>) -> Vec<String> {
         let found = match ticket {
-            Some(ticket) => self.svc.ticket_agents(project, ticket),
-            None => self.svc.project_agents(project),
+            Some(ticket) => self.svc().ticket_agents(project, ticket),
+            None => self.svc().project_agents(project),
         };
         found.unwrap_or_else(|e| {
             log(&format!("{}: {e:#}", project.repo));
@@ -71,19 +71,20 @@ impl Scheduler {
     pub(super) fn can_work(&self, project: &ProjectSettings) -> bool {
         self.agents_of(project, None)
             .iter()
-            .all(|name| self.svc.sign_ins.ready(name))
+            .all(|name| self.svc().sign_ins.ready(name))
     }
 
     /// Whether every agent `ticket` needs could take work at the last check.
     pub(super) fn can_run(&self, project: &ProjectSettings, ticket: &Ticket) -> bool {
         self.agents_of(project, Some(ticket))
             .iter()
-            .all(|name| self.svc.sign_ins.ready(name))
+            .all(|name| self.svc().sign_ins.ready(name))
     }
 
     /// Check the agents of a ticket again, after a failed run.
     pub(super) async fn still_signed_in(&self, ticket: &Ticket) -> bool {
-        let Some(project) = self.svc.settings.project(&ticket.repo) else {
+        let svc = self.svc();
+        let Some(project) = svc.settings.project(&ticket.repo) else {
             return true;
         };
         let mut ready = true;

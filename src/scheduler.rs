@@ -1,10 +1,13 @@
 //! The daemon loop: claim work, keep tickets moving, watch pull requests.
 
-use crate::{db::now, forge::Issue, lifecycle::Services};
+use crate::{db::now, forge::Issue, lifecycle::Services, live::Live};
 use anyhow::Result;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, watch};
@@ -43,8 +46,10 @@ pub fn log(message: &str) {
 
 /// Keeps tickets moving with at most `max_parallel` running at once.
 pub struct Scheduler {
-    svc: Arc<Services>,
+    live: Arc<Live>,
     slots: Arc<Semaphore>,
+    /// How many slots there are: `max_parallel` as of the last round.
+    capacity: AtomicUsize,
     running: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     errors: Arc<Mutex<HashMap<i64, Errors>>>,
     /// The pauses between retries; tests shorten them.
@@ -81,11 +86,18 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
 }
 
 impl Scheduler {
+    /// A scheduler for services that do not change.
     pub fn new(svc: Arc<Services>, intake: Intake) -> Self {
-        let slots = svc.settings.daemon.max_parallel;
+        Self::live(Live::new(Arc::unwrap_or_clone(svc)), intake)
+    }
+
+    /// A scheduler that follows the settings as they change.
+    pub fn live(live: Arc<Live>, intake: Intake) -> Self {
+        let slots = live.current().settings.daemon.max_parallel;
         Self {
-            svc,
+            live,
             slots: Arc::new(Semaphore::new(slots)),
+            capacity: AtomicUsize::new(slots),
             running: Arc::default(),
             errors: Arc::default(),
             retry_pauses: RETRY_PAUSES.to_vec(),
@@ -93,10 +105,29 @@ impl Scheduler {
         }
     }
 
+    /// The services as they are now.
+    fn svc(&self) -> Arc<Services> {
+        self.live.current()
+    }
+
+    /// Follow a changed `max_parallel`: add slots, or take free ones away.
+    /// Busy slots are taken away as they come free, at later rounds.
+    fn resize(&self) {
+        let want = self.svc().settings.daemon.max_parallel;
+        let have = self.capacity.load(Ordering::SeqCst);
+        if want > have {
+            self.slots.add_permits(want - have);
+            self.capacity.store(want, Ordering::SeqCst);
+        } else if want < have {
+            let taken = self.slots.forget_permits(have - want);
+            self.capacity.fetch_sub(taken, Ordering::SeqCst);
+        }
+    }
+
     /// Poll until `stop` is set, or until a milestone drain has nothing left.
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) -> Result<()> {
-        let interval = self.svc.settings.daemon.poll_interval.0;
         loop {
+            let interval = self.svc().settings.daemon.poll_interval.0;
             if let Err(e) = self.tick().await {
                 log(&format!("poll failed: {e:#}"));
             }
@@ -115,6 +146,7 @@ impl Scheduler {
     /// update tickets, start what can run, and delete the worktrees of
     /// tickets that are finished.
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
+        self.resize();
         let result = self.poll().await;
         // Even when GitHub cannot be reached, the disk is freed.
         if let Err(e) = self.sweep().await {
@@ -126,7 +158,7 @@ impl Scheduler {
     async fn poll(self: &Arc<Self>) -> Result<()> {
         self.check_agents().await;
         self.claim_new().await?;
-        for ticket in self.svc.store.unfinished()? {
+        for ticket in self.svc().store.unfinished()? {
             if let Err(e) = Box::pin(self.maintain(ticket)).await {
                 log(&format!("ticket update failed: {e:#}"));
             }
@@ -142,7 +174,7 @@ impl Scheduler {
             running,
             ..Default::default()
         };
-        for gone in crate::cleanup::sweep(&self.svc, &options).await? {
+        for gone in crate::cleanup::sweep(&self.svc(), &options).await? {
             let path = gone.path.display();
             match gone.error {
                 Some(e) => log(&format!("cannot remove the worktree {path}: {e}")),
@@ -161,15 +193,17 @@ impl Scheduler {
 
     fn drained(&self) -> Result<bool> {
         // Work cannot start while an agent is signed out: wait for it.
-        if !self.svc.settings.projects.iter().all(|p| self.can_work(p)) {
+        if !self
+            .svc()
+            .settings
+            .projects
+            .iter()
+            .all(|p| self.can_work(p))
+        {
             return Ok(false);
         }
-        let busy = self
-            .svc
-            .store
-            .unfinished()?
-            .iter()
-            .any(|t| t.state.needs_slot());
+        let svc = self.svc();
+        let busy = svc.store.unfinished()?.iter().any(|t| t.state.needs_slot());
         Ok(!busy && lock(&self.running)?.is_empty())
     }
 }

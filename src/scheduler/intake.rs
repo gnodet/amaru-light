@@ -11,7 +11,8 @@ use anyhow::Result;
 
 impl Scheduler {
     pub(super) async fn claim_new(&self) -> Result<()> {
-        let projects = self.svc.settings.projects.clone();
+        let svc = self.svc();
+        let projects = svc.settings.projects.clone();
         for project in &projects {
             if !self.can_work(project) {
                 continue;
@@ -21,7 +22,7 @@ impl Scheduler {
                 Intake::Milestone { repo, milestone }
                     if repo.eq_ignore_ascii_case(&project.repo) =>
                 {
-                    self.svc.source.milestone(repo, milestone).await
+                    self.svc().source.milestone(repo, milestone).await
                 }
                 Intake::Milestone { .. } | Intake::Manual => continue,
             };
@@ -40,7 +41,7 @@ impl Scheduler {
             labels,
             assignee: project.intake.assignee.clone(),
         };
-        self.svc.source.eligible(&project.repo, &selector).await
+        self.svc().source.eligible(&project.repo, &selector).await
     }
 
     /// Claim issues that can start now, best ranked first.
@@ -52,7 +53,10 @@ impl Scheduler {
         };
         for issue in issues {
             if self.can_start(project, &issue)?
-                && let Some(ticket) = self.svc.store.claim_issue(&project.repo, &issue, origin)?
+                && let Some(ticket) = self
+                    .svc()
+                    .store
+                    .claim_issue(&project.repo, &issue, origin)?
             {
                 log(&format!("claimed {}", ticket.reference()));
             }
@@ -63,7 +67,7 @@ impl Scheduler {
     /// Not skipped, not taken, and every dependency already has a pull request
     /// this issue can stack on.
     fn can_start(&self, project: &ProjectSettings, issue: &Issue) -> Result<bool> {
-        let store = &self.svc.store;
+        let store = &self.svc().store;
         if !issue.open || store.open_ticket(&project.repo, issue.number)?.is_some() {
             return Ok(false);
         }

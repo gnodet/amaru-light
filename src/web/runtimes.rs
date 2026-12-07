@@ -5,6 +5,7 @@
 use super::{
     Web,
     api::{ApiError, ApiResult},
+    config,
 };
 use crate::{
     agents::provider,
@@ -23,8 +24,13 @@ use std::borrow::Cow;
 
 pub(super) fn routes() -> Router<Web> {
     Router::new()
-        .route("/api/runtimes", get(runtimes))
-        .route("/api/runtimes/{name}", get(runtime))
+        .route("/api/runtimes", get(runtimes).post(config::create_runtime))
+        .route(
+            "/api/runtimes/{name}",
+            get(runtime)
+                .put(config::update_runtime)
+                .delete(config::delete_runtime),
+        )
         .route(
             "/api/runtimes/{name}/install",
             get(install_progress).post(start_install),
@@ -127,6 +133,7 @@ async fn describe(web: &Web, name: &str, a: &AgentSettings) -> Value {
         "diagnosis": diagnosis,
         "install_notice": install::notice(a),
         "used_by": users(web, name),
+        "source": source(web, name),
         "config": {
             "args": a.args,
             "env_names": a.env.keys().collect::<Vec<_>>(),
@@ -134,6 +141,19 @@ async fn describe(web: &Web, name: &str, a: &AgentSettings) -> Value {
             "instructions": a.instructions,
         },
     })
+}
+
+/// Who owns a runtime: `file` (the daemon file), `web` (set on this page),
+/// or `none` for a known CLI no runtime defines yet.
+fn source(web: &Web, name: &str) -> &'static str {
+    let settings = &web.svc.settings;
+    if settings.sources.runtimes.contains(name) {
+        "file"
+    } else if settings.daemon.agents.contains_key(name) {
+        "web"
+    } else {
+        "none"
+    }
 }
 
 /// The projects whose default agent runs on `name`, and the profiles that do.

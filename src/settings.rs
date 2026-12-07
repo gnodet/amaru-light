@@ -619,11 +619,10 @@ pub struct JiraSettings {
 }
 
 impl JiraSettings {
-    /// The token from the environment, when one is set.
+    /// The token from the environment, or set on the web page as a secret
+    /// of that name, when one is set.
     pub fn token(&self) -> Option<String> {
-        std::env::var(&self.token_env)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
+        crate::process::env_var(&self.token_env)
     }
 
     /// The Jira key of an issue number, for example `CAMEL-12345`.

@@ -883,3 +883,5 @@ async fn profiles_are_offered_as_agents_and_kept_while_used() {
 }
 
 mod workflows;
+
+mod config;

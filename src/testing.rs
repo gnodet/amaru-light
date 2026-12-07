@@ -465,7 +465,7 @@ impl Fake {
             source: forge.clone(),
             forge: forge.clone(),
             prompts: Prompts::default(),
-            sign_ins: crate::login::SignIns::default(),
+            sign_ins: Arc::default(),
         });
         Self { dir, forge, svc }
     }

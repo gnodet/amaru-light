@@ -40,6 +40,7 @@ pub const WORKING_LABEL: &str = "amaru:working";
 pub const BLOCKED_LABEL: &str = "amaru:blocked";
 
 /// Everything a ticket needs to make progress.
+#[derive(Clone)]
 pub struct Services {
     pub settings: Arc<Settings>,
     pub store: Arc<Store>,
@@ -48,7 +49,7 @@ pub struct Services {
     pub workspace: Workspace,
     pub prompts: Prompts,
     /// Whether each agent is signed in, as the scheduler last checked.
-    pub sign_ins: SignIns,
+    pub sign_ins: Arc<SignIns>,
 }
 
 impl fmt::Debug for Services {

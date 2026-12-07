@@ -10,7 +10,7 @@ anyhow = "1"
 async-trait = "0.1.92"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tower-log"] }
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 nix = { version = "0.32.0", features = ["signal", "process"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

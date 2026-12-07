@@ -3,20 +3,24 @@
 
 use amaru_light::{
     actions::{self, Claimed},
-    app::services,
+    app::{default_home, env, live},
     cleanup,
-    forge::jira::{Curl, Jira},
+    diagnostics::{self, Status},
     guard::Guard,
     lifecycle::Services,
-    process,
+    live::Live,
     scheduler::{Intake, Scheduler},
+    settings::Settings,
     setup,
     ticket::State,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
-use tokio::sync::watch;
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
 
 #[derive(Parser)]
 #[command(
@@ -25,9 +29,11 @@ use tokio::sync::watch;
     about = "Personal AI software delivery daemon"
 )]
 struct Cli {
-    /// The daemon settings file.
-    #[arg(short, long, global = true, default_value = "amaru.yaml")]
-    config: PathBuf,
+    /// The daemon settings file. Without one, `amaru.yaml` in the working
+    /// directory is read when it exists; else the daemon starts with its
+    /// defaults and is set up on the web page.
+    #[arg(short, long, global = true, env = "AMARU_CONFIG")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -135,20 +141,22 @@ fn main() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
+    let config = cli.config.as_deref();
     if matches!(cli.command, Command::Doctor) {
-        return doctor(&cli.config).await;
+        return doctor(config).await;
     }
-    let svc = services(&cli.config)?;
+    let live = live(config)?;
+    let svc = live.current();
     match cli.command {
-        Command::Serve => run(svc, Intake::Autonomous, true).await,
+        Command::Serve => run(live, Intake::Autonomous, true).await,
         Command::Claim {
             issue,
             now,
             analyze,
             agent,
-        } => Box::pin(claim(svc, &issue, now, analyze, agent.as_deref())).await,
+        } => Box::pin(claim(live, &issue, now, analyze, agent.as_deref())).await,
         Command::Drain { repo, milestone } => {
-            run(svc, Intake::Milestone { repo, milestone }, false).await
+            run(live, Intake::Milestone { repo, milestone }, false).await
         }
         Command::Clean { blocked, dry_run } => clean(&svc, blocked, dry_run).await,
         Command::Doctor => Ok(()),
@@ -175,28 +183,48 @@ async fn operate(svc: &Services, command: Command) -> Result<()> {
     }
 }
 
-/// Get the guard's model before any work starts. Without a working guard no
-/// ticket may run, so a failure stops the daemon; `guard: {enabled: false}`
-/// in the daemon file turns the guard off.
-async fn prepare_guard(svc: &Services) -> Result<()> {
+/// Get the guard's model before any work starts. A guard that is not ready
+/// does not stop the daemon: each check it cannot make fails, and with
+/// `on_error: block` (the default) no unchecked text reaches an agent.
+async fn prepare_guard(svc: &Services) {
     let Some(guard) = Guard::of(&svc.settings) else {
         eprintln!("warning: the prompt guard is off; any issue text reaches the agent");
-        return Ok(());
+        return;
     };
     eprintln!("preparing the prompt guard (the first start downloads its model)");
-    guard.download().await.context(
-        "the prompt guard is not ready; install amaru-guard, \
-         or set `guard: {enabled: false}` in the daemon file",
-    )
+    if let Err(e) = guard.download().await {
+        eprintln!(
+            "warning: the prompt guard is not ready ({e:#}); install amaru-guard, \
+             or turn the guard off on the web page or in the daemon file"
+        );
+    }
+}
+
+/// Read the daemon file and the stored settings again on SIGHUP.
+fn reload_on_hangup(live: Arc<Live>, config: Option<PathBuf>) -> Result<()> {
+    let mut hangups = signal(SignalKind::hangup())?;
+    tokio::spawn(async move {
+        while hangups.recv().await.is_some() {
+            let file = Settings::bootstrap(config.as_deref(), &default_home(), &env);
+            match file.and_then(|f| live.reload_file(f)) {
+                Ok(_) => eprintln!("settings read again"),
+                Err(e) => eprintln!("settings not read again: {e:#}"),
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Run the scheduler, and with `web` the web page, until the scheduler is
 /// done or Ctrl-C is pressed.
-async fn run(svc: Arc<Services>, intake: Intake, web: bool) -> Result<()> {
-    prepare_guard(&svc).await?;
+async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
+    let svc = live.current();
+    prepare_guard(&svc).await;
+    let file = svc.settings.sources.file.clone();
+    reload_on_hangup(Arc::clone(&live), file)?;
     let (stop, stop_rx) = watch::channel(false);
     let server = if web && svc.settings.daemon.web.enabled {
-        Some(amaru_light::web::start(Arc::clone(&svc), stop_rx.clone()).await?)
+        Some(amaru_light::web::start(Arc::clone(&live), stop_rx.clone()).await?)
     } else {
         None
     };
@@ -213,7 +241,7 @@ async fn run(svc: Arc<Services>, intake: Intake, web: bool) -> Result<()> {
             let _ = ctrl_c.send(true);
         }
     });
-    let result = Box::pin(Arc::new(Scheduler::new(svc, intake)).run(stop_rx)).await;
+    let result = Box::pin(Arc::new(Scheduler::live(live, intake)).run(stop_rx)).await;
     let _ = stop.send(true);
     if let Some(server) = server {
         // The server ends with the stop signal; a panic in it is not ours.
@@ -223,12 +251,13 @@ async fn run(svc: Arc<Services>, intake: Intake, web: bool) -> Result<()> {
 }
 
 async fn claim(
-    svc: Arc<Services>,
+    live: Arc<Live>,
     reference: &str,
     now: bool,
     analyze: bool,
     agent: Option<&str>,
 ) -> Result<()> {
+    let svc = live.current();
     match actions::claim(&svc, reference, analyze, agent).await? {
         Claimed::Queued(t) => println!("queued {} as ticket {}", t.reference(), t.id),
         Claimed::Exists(t) => println!(
@@ -239,7 +268,7 @@ async fn claim(
         ),
     }
     if now {
-        return run(svc, Intake::Manual, false).await;
+        return run(live, Intake::Manual, false).await;
     }
     Ok(())
 }
@@ -355,70 +384,24 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run a tool and report whether it works.
-async fn probe(label: &str, program: &str, args: &[&str]) -> bool {
-    let cwd = std::env::temp_dir();
-    let result = process::capture(program, args, &cwd, Duration::from_secs(30)).await;
-    match &result {
-        Ok(out) => println!("ok    {label}: {}", out.lines().next().unwrap_or_default()),
-        Err(e) => println!("FAIL  {label}: {e:#}"),
+/// Check the tools, accounts and settings the daemon needs.
+async fn doctor(config: Option<&std::path::Path>) -> Result<()> {
+    let svc = live(config)?.current();
+    let file = svc.settings.sources.file.as_ref();
+    let from = file.map_or_else(|| "no daemon file".to_owned(), |f| f.display().to_string());
+    println!("ok    settings: {from}");
+    let checks = diagnostics::run(&svc.settings).await;
+    for check in &checks {
+        let mark = match check.status {
+            Status::Ok => "ok  ",
+            Status::Warn => "warn",
+            Status::Fail => "FAIL",
+            Status::Off => "off ",
+        };
+        println!("{mark}  {}: {}", check.label, check.detail);
     }
-    result.is_ok()
-}
-
-/// Reach every Jira server the projects use, with their tokens.
-async fn check_jira(settings: &amaru_light::settings::Settings) -> bool {
-    let mut ok = true;
-    let jira: Vec<_> = settings
-        .projects
-        .iter()
-        .filter_map(|p| p.jira.clone())
-        .collect();
-    if !jira.is_empty() {
-        ok &= probe("curl", "curl", &["--version"]).await;
-    }
-    let http = std::sync::Arc::new(Curl::default());
-    for config in jira {
-        let label = format!("jira {}", config.project);
-        match Jira::new(config, http.clone()).check().await {
-            Ok(text) => println!("ok    {label}: {text}"),
-            Err(e) => {
-                println!("FAIL  {label}: {e:#}");
-                ok = false;
-            }
-        }
-    }
-    ok
-}
-
-async fn doctor(config: &std::path::Path) -> Result<()> {
-    let settings = amaru_light::settings::Settings::load(config)?;
-    println!("ok    settings: {} project(s)", settings.projects.len());
-    let mut ok = probe("git", "git", &["--version"]).await;
-    ok &= probe("gh", &settings.daemon.gh, &["auth", "status"]).await;
-    for (name, agent) in &settings.daemon.agents {
-        ok &= probe(&format!("agent {name}"), &agent.command, &["--version"]).await;
-        ok &= signed_in(name, agent).await;
-    }
-    ok &= check_jira(&settings).await;
-    let guard = &settings.daemon.guard;
-    if guard.enabled {
-        ok &= probe("guard", &guard.command, &["--version"]).await;
-    } else {
-        println!("off   guard: any issue text reaches the agent");
-    }
-    if !ok {
+    if !diagnostics::ready(&checks) {
         bail!("some checks failed");
     }
     Ok(())
-}
-
-/// Whether the agent CLI is signed in: the daemon takes no work for it
-/// while it is not.
-async fn signed_in(name: &str, agent: &amaru_light::settings::AgentSettings) -> bool {
-    let found = amaru_light::login::readiness(agent).await;
-    let detail = found.detail.lines().next().unwrap_or_default();
-    let mark = if found.ready { "ok  " } else { "FAIL" };
-    println!("{mark}  agent {name} sign-in: {detail}");
-    found.ready
 }
