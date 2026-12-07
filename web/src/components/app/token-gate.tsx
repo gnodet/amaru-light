@@ -9,7 +9,7 @@ import { Label } from '@/components/ui/label'
 import { onUnauthorized, setToken } from '@/lib/api/client'
 import { useDocumentTitle } from '@/lib/use-document-title'
 
-/** Shows the token screen whenever the daemon asks for a token. */
+/** Shows the token screen, without the app shell, whenever the daemon asks for a token. */
 export function TokenGate({ children }: { children: ReactNode }) {
   const [needed, setNeeded] = useState(false)
   useEffect(() => onUnauthorized(() => setNeeded(true)), [])
@@ -29,7 +29,7 @@ function TokenScreen({ onDone }: { onDone: () => void }) {
     },
   })
   return (
-    <div className="flex flex-1 items-center justify-center py-16">
+    <main className="flex min-h-dvh items-center justify-center bg-background p-4">
       <Card className="w-full max-w-sm p-6">
         <form
           className="flex flex-col gap-4"
@@ -78,6 +78,6 @@ function TokenScreen({ onDone }: { onDone: () => void }) {
           </Button>
         </form>
       </Card>
-    </div>
+    </main>
   )
 }

@@ -19,11 +19,11 @@ function NotFound() {
 
 export const Route = createRootRoute({
   component: () => (
-    <AppShell>
-      <TokenGate>
+    <TokenGate>
+      <AppShell>
         <Outlet />
-      </TokenGate>
-    </AppShell>
+      </AppShell>
+    </TokenGate>
   ),
   notFoundComponent: NotFound,
 })
