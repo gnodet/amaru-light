@@ -1,8 +1,11 @@
-import { createRootRoute, Link, Outlet, useRouterState } from '@tanstack/react-router'
+import { useQuery } from '@tanstack/react-query'
+import { createRootRoute, Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router'
 import { MapPinOff } from 'lucide-react'
+import { useEffect } from 'react'
 import { AppShell } from '@/components/app/app-shell'
 import { EmptyState } from '@/components/app/page'
 import { TokenGate } from '@/components/app/token-gate'
+import { infoQuery } from '@/lib/api/queries'
 import { useDocumentTitle } from '@/lib/use-document-title'
 
 /** Shown alone, without the app shell, for an address that leads nowhere. */
@@ -20,6 +23,19 @@ function NotFound() {
   )
 }
 
+/** Lead a daemon that was never set up to the setup, once per visit. */
+let ledToSetup = false
+function SetupRedirect() {
+  const needed = useQuery(infoQuery).data?.setup_needed
+  const navigate = useNavigate()
+  useEffect(() => {
+    if (!needed || ledToSetup) return
+    ledToSetup = true
+    void navigate({ to: '/setup' })
+  }, [needed, navigate])
+  return null
+}
+
 /** The app shell, except on the not-found page: an address the router does
  *  not know (`_notFound`) or a route that threw `notFound()`. */
 function Root() {
@@ -34,6 +50,7 @@ function Root() {
         <Outlet />
       ) : (
         <AppShell>
+          <SetupRedirect />
           <Outlet />
         </AppShell>
       )}

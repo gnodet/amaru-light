@@ -215,6 +215,8 @@ export interface Project {
   /** Whether the Jira token's environment variable is set; never the token. */
   jira_token_set: boolean
   settings: ProjectSettings
+  /** `file`: the daemon file declares it; `web`: set on this page. */
+  source: 'file' | 'web'
 }
 
 export interface Readiness {
@@ -241,6 +243,9 @@ export interface Info {
   agent_options: AgentOption[]
   states: StateInfo[]
   daemon: DaemonSettings
+  sources: Sources
+  /** The page should lead to the setup. */
+  setup_needed: boolean
 }
 
 export interface Claimed {
@@ -290,6 +295,7 @@ export interface Runtime {
   diagnosis: Diagnosis | null
   install_notice: string | null
   used_by: { projects: string[]; profiles: string[] }
+  source?: Source
   config: {
     args: string[]
     env_names: string[]
@@ -504,3 +510,106 @@ export interface ProjectEvents {
   /** Ask with `before` set to this for older events; null at the oldest. */
   next_before: number | null
 }
+
+/** Who owns a setting: the daemon file, the web page, or nobody yet. */
+export type Source = 'file' | 'web' | 'none'
+
+/** Where the effective settings came from (`Sources` in src/settings/stored.rs). */
+export interface Sources {
+  file: string | null
+  projects: string[]
+  runtimes: string[]
+  policy: string[]
+  overridden: string[]
+  problems: string[]
+}
+
+/** `GET /api/setup`. */
+export interface SetupState {
+  needed: boolean
+  completed_at: string | null
+  how: 'finished' | 'skipped' | 'existing' | null
+  file: string | null
+  state_dir: string
+  overridden: string[]
+  problems: string[]
+}
+
+export type CheckStatus = 'ok' | 'warn' | 'fail' | 'off'
+
+/** One check of `GET /api/setup/checks` (src/diagnostics.rs). */
+export interface SetupCheck {
+  id: string
+  label: string
+  status: CheckStatus
+  detail: string
+}
+
+export interface SetupChecks {
+  ready: boolean
+  checks: SetupCheck[]
+}
+
+/** `GET /api/setup/repo?name=`: a repository as the daemon's account sees it. */
+export interface RepoLookup {
+  repo: string
+  default_branch: string | null
+  permission: string | null
+  private: boolean
+  url: string
+}
+
+/** The daemon-wide settings the page may change; absent keys keep their defaults. */
+export interface Policy {
+  poll_interval?: string
+  max_parallel?: number
+  bot_login?: string
+  guard_enabled?: boolean
+  guard_inputs?: string[]
+  guard_on_error?: 'block' | 'allow'
+  guard_timeout?: string
+}
+
+/** `GET /api/settings/policy`. */
+export interface PolicyView {
+  effective: {
+    poll_interval: string
+    max_parallel: number
+    bot_login: string | null
+    guard_enabled: boolean
+    guard_inputs: string[]
+    guard_on_error: 'block' | 'allow'
+    guard_timeout: string
+  }
+  stored: Policy
+  /** Policy keys the daemon file sets; the page cannot change them. */
+  file_keys: string[]
+}
+
+export interface SecretInfo {
+  name: string
+  set_at: string
+  /** The daemon's environment sets it too, and wins. */
+  from_env: boolean
+}
+
+export interface Secrets {
+  secrets: SecretInfo[]
+  suggested: { name: string; in_env: boolean }[]
+}
+
+/** A runtime as the page sends it (`NewRuntime` in src/web/config.rs). */
+export interface RuntimeSpec {
+  name?: string
+  driver: Driver
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  setup?: string[][]
+}
+
+/** A project as the page sends it; left-out fields keep their defaults. */
+export type ProjectSpec = {
+  repo: string
+  agent: string
+} & Partial<Omit<ProjectSettings, 'repo' | 'agent'>>

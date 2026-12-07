@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { FolderGit2, Search, SearchX } from 'lucide-react'
+import { FolderGit2, Plus, Search, SearchX } from 'lucide-react'
+import { useState } from 'react'
 import { EmptyState, ErrorState, PageHeader } from '@/components/app/page'
 import { Pagination } from '@/components/app/pagination'
 import { Button } from '@/components/ui/button'
@@ -21,6 +22,7 @@ import {
   projectAgents,
   type ProjectSearch,
 } from '@/lib/projects'
+import { AddProjectDialog } from '@/features/setup/dialogs'
 import { ProjectRow } from './project-card'
 
 const ALL = '__all__'
@@ -40,19 +42,27 @@ export function ProjectsPage({
   const matches = filterProjects(all, search)
   const { items, page } = pageOf(matches, search.page ?? 1, perPage)
   const filtered = Boolean(search.q || search.agent)
+  const [adding, setAdding] = useState(false)
   return (
     <>
       <PageHeader
         title="Projects"
         description="How each project's tickets are doing and the agent new tickets start with. Open a project for its settings."
+        actions={
+          <Button variant="primary" disabled={!options.length} onClick={() => setAdding(true)}>
+            <Plus />
+            Add project
+          </Button>
+        }
       />
+      {adding ? <AddProjectDialog open onOpenChange={setAdding} options={options} /> : null}
       {info.isPending ? (
         <Skeleton className="h-96" />
       ) : !info.data ? (
         <ErrorState error={info.error} retry={() => void info.refetch()} />
       ) : !all.length ? (
         <EmptyState icon={FolderGit2} title="No projects are set up">
-          Add a project file to the daemon's settings and restart it.
+          Add one here, or declare it in the daemon file.
         </EmptyState>
       ) : (
         <div className="flex flex-col gap-4">

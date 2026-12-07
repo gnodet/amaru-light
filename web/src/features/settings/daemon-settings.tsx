@@ -122,16 +122,16 @@ function Agent({ name, agent: a, info }: { name: string; agent: AgentConfig; inf
   )
 }
 
-/** The daemon file, read only: every key with its value, defaults included. */
+/** The settings in effect, read only: every key with its value, defaults included. */
 export function DaemonSettingsCard() {
   const { data: info } = useQuery(infoQuery)
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Daemon file</CardTitle>
+        <CardTitle>In effect</CardTitle>
         <CardDescription>
-          Every setting, defaults included, with its key. Edit the file and restart the daemon to
-          change them. Environment variables show by name only.
+          Every setting the daemon runs with, defaults included, with its key in the daemon file.
+          Environment variables show by name only.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col">
