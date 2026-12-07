@@ -225,6 +225,27 @@ async fn puts_back_remotes_the_agent_changed() {
 }
 
 #[tokio::test]
+async fn keeps_remotes_a_url_rewrite_points_elsewhere() {
+    let Fixture { dir, ws, target } = fixture().await;
+    // A user's own rewrite, as for SSH: `get-url` would show the rewritten
+    // URL, which must not count as a changed remote.
+    let mirror = ws.mirror("me/app");
+    let base = format!("file://{}/remotes/", dir.path().display());
+    let rewrite = ["config", "url.https://example.com/.insteadOf", &base];
+    run(&mirror, &rewrite).await;
+    assert!(
+        url(&mirror, &["origin"])
+            .await
+            .starts_with("https://example.com/")
+    );
+    let wt = ws
+        .create(&target, "amaru/1-fix", "upstream/main")
+        .await
+        .unwrap();
+    ws.ensure_remotes(&target, Some(&wt)).await.unwrap();
+}
+
+#[tokio::test]
 async fn moves_an_old_clone_to_the_origin_fork_layout() {
     let dir = tempfile::tempdir().unwrap();
     let base = remotes(dir.path()).await;

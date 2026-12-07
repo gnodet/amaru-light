@@ -512,14 +512,22 @@ async fn add_worktree(mirror: &Path, path: &Path, branch: &str, base_ref: &str) 
     Ok(())
 }
 
-/// The fetch or push URL of a remote, or `None` when there is no such remote.
+/// The fetch or push URL of a remote as configured, or `None` when there
+/// is no such remote. Read from the config, not `git remote get-url`: that
+/// applies `url.<base>.insteadOf` rewrites, and a user's own rewrite (to
+/// SSH, say) would look like someone changed the remote.
 async fn remote_url(dir: &Path, name: &str, push: bool) -> Option<String> {
-    let args: &[&str] = if push {
-        &["remote", "get-url", "--push", name]
-    } else {
-        &["remote", "get-url", name]
+    let get = |key: String| async move {
+        git(dir, &["config", "--get", &key])
+            .await
+            .ok()
+            .map(|url| url.trim().to_owned())
     };
-    git(dir, args).await.ok().map(|url| url.trim().to_owned())
+    let url = get(format!("remote.{name}.url")).await;
+    if push && let Some(push_url) = get(format!("remote.{name}.pushurl")).await {
+        return Some(push_url);
+    }
+    url
 }
 
 /// Rename the remotes of a clone made when `origin` was the upstream
