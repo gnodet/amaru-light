@@ -14,7 +14,7 @@ Each archive has an installer: unpack it and run `./install.sh`
 ### Container image
 
 The base image for linux/amd64 and linux/arm64. Derive your project's bot
-image from it ([docs](https://github.com/amaru-oss/amaru-light/blob/{{tagName}}/docs/building-project-containers.md)).
+image from it ([docs](https://amaru-oss.github.io/docs/amaru-light/operate/run-in-container)).
 
 ```
 podman pull ghcr.io/amaru-oss/amaru-light:{{tagName}}

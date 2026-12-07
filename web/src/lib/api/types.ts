@@ -264,7 +264,7 @@ export interface LoginStatus {
   detail: string
 }
 
-export type Driver = 'claude' | 'codex' | 'bob'
+export type Driver = 'claude' | 'codex' | 'bob' | 'opencode'
 
 /** Why an install failed, and what to do (`Diagnosis` in src/install.rs). */
 export interface Diagnosis {

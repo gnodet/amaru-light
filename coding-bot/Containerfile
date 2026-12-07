@@ -13,7 +13,7 @@
 #   export GH_TOKEN=<orp-bot token>
 #   podman run -d --init --name amaru-light-amaru-light -e GH_TOKEN \
 #     -p 127.0.0.1:8767:8767 \
-#     -v amaru-light-amaru-light:/home/mini-amaru:U \
+#     -v amaru-light-amaru-light:/home/amaru:U \
 #     localhost/amaru-light-amaru-light:dev
 #
 # Then sign Codex in once, on the web interface's Agents page or with:
@@ -22,7 +22,7 @@
 # `make image-check` and `make image` cannot run in this image: it has no
 # container runtime. See docs/coding-bot.md.
 
-ARG BASE_IMAGE=ghcr.io/amaru-oss/amaru-light:latest
+ARG BASE_IMAGE=ghcr.io/amaru-oss/amaru-light:nightly
 
 FROM docker.io/library/node:22-trixie-slim AS node
 
@@ -57,12 +57,12 @@ RUN git config --system credential.https://github.com.helper '' \
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:$PATH
-RUN mkdir -p /opt/rustup /opt/cargo && chown mini-amaru:mini-amaru /opt/rustup /opt/cargo
+RUN mkdir -p /opt/rustup /opt/cargo && chown amaru:amaru /opt/rustup /opt/cargo
 
 # The daemon settings, at the path the base image's default command reads.
-COPY --chown=mini-amaru:mini-amaru amaru.yaml project.yaml /config/
+COPY --chown=amaru:amaru amaru.yaml project.yaml /config/
 
-USER mini-amaru
+USER amaru
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --no-modify-path --profile minimal \
             --default-toolchain "${RUST_TOOLCHAIN}" --component clippy,rustfmt \

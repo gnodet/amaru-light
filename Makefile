@@ -10,7 +10,7 @@ help:
 	@echo "Amaru Light"
 	@echo "  make web                     build the web page into web/dist (needs Node.js)"
 	@echo "  make web-dev                 run the web page with live reload against a running daemon"
-	@echo "  make install                 build the web page and the release binary"
+	@echo "  make install                 build the web page and the release binaries (amaru, amaru-guard)"
 	@echo "  make package                 build an installable archive in dist/"
 	@echo "  make image                   build the base image (podman or docker)"
 	@echo "  make image-check             build the base image and smoke-test it"
@@ -33,7 +33,7 @@ web-check:
 	cd web && npm ci && npm run typecheck && npm run lint && npm run format:check && npm test && npm run build
 
 install: web
-	$(CARGO) build --release --locked
+	$(CARGO) build --release --locked -p amaru-light -p amaru-guard
 
 package: web
 	CARGO="$(CARGO)" TARGET="$(TARGET)" ./scripts/package.sh

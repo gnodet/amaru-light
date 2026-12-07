@@ -1,0 +1,101 @@
+name: Image
+
+# Builds the base image on amd64 and arm64 and smoke-tests it with
+# scripts/test-image.sh. With `tags`, it then publishes a multi-arch image
+# under each of them. Called by the CI and nightly workflows.
+on:
+  workflow_call:
+    inputs:
+      tags:
+        description: Space-separated image tags to publish; empty publishes nothing.
+        type: string
+        default: ''
+      version:
+        description: The version label of the image.
+        type: string
+        default: ''
+
+# No `permissions` here: the jobs take the caller's, so a caller that
+# publishes grants `packages: write` and one that only checks does not.
+
+env:
+  CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
+  CONTAINER_GROUP: ${{ vars.CONTAINER_GROUP || github.repository_owner }}
+  IMAGE_NAME: amaru-light
+  # Unique per run attempt, so a manifest cannot combine images of
+  # different builds.
+  IMAGE_BUILD_TAG: build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+  PUBLISH: ${{ inputs.tags != '' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      IMAGE_ARCH: ${{ matrix.arch }}
+      IMAGE_VERSION: ${{ inputs.version || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the base image
+        run: |
+          docker build -f Containerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$IMAGE_VERSION" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            -t localhost/amaru-light:ci .
+      - name: Smoke-test the image
+        env:
+          RUNTIME: docker
+        run: scripts/test-image.sh localhost/amaru-light:ci
+      # The architecture image waits under a run-specific tag. The manifest
+      # job publishes the final tags only after both architectures pass.
+      - name: Login to the registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.CONTAINER_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the tested architecture image
+        if: env.PUBLISH == 'true'
+        run: |
+          image="$CONTAINER_REGISTRY/$CONTAINER_GROUP/$IMAGE_NAME:$IMAGE_BUILD_TAG-$IMAGE_ARCH"
+          docker tag localhost/amaru-light:ci "$image"
+          docker push "$image"
+
+  manifest:
+    needs: build
+    if: inputs.tags != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - name: Login to the registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.CONTAINER_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the multi-arch image
+        env:
+          IMAGE_TAGS: ${{ inputs.tags }}
+        run: |
+          image="$CONTAINER_REGISTRY/$CONTAINER_GROUP/$IMAGE_NAME"
+          set --
+          for tag in $IMAGE_TAGS; do
+            set -- "$@" --tag "$image:$tag"
+          done
+          docker buildx imagetools create "$@" \
+            "$image:$IMAGE_BUILD_TAG-amd64" \
+            "$image:$IMAGE_BUILD_TAG-arm64"
+          for tag in $IMAGE_TAGS; do
+            echo "Published $image:$tag"
+          done

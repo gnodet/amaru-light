@@ -7,6 +7,7 @@
 mod bob;
 mod claude;
 mod codex;
+mod opencode;
 
 use crate::{
     process::{self, Cancel, Exit, Spec},
@@ -101,6 +102,7 @@ impl Agent {
             DriverKind::Claude => Box::new(claude::Claude),
             DriverKind::Codex => Box::new(codex::Codex),
             DriverKind::Bob => Box::<bob::Bob>::default(),
+            DriverKind::OpenCode => Box::new(opencode::OpenCode),
         };
         Self { settings, driver }
     }

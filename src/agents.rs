@@ -404,6 +404,7 @@ pub const fn provider(driver: DriverKind) -> &'static str {
         DriverKind::Claude => "Anthropic",
         DriverKind::Codex => "OpenAI",
         DriverKind::Bob => "IBM",
+        DriverKind::OpenCode => "OpenCode",
     }
 }
 
@@ -420,8 +421,9 @@ pub const fn account_variable(driver: DriverKind) -> &'static str {
     match driver {
         DriverKind::Claude => "CLAUDE_CONFIG_DIR",
         DriverKind::Codex => "CODEX_HOME",
-        // Bob keeps everything under its home directory.
-        DriverKind::Bob => "HOME",
+        // Bob keeps everything under its home directory; so does OpenCode,
+        // whose credentials and config sit under ~/.local and ~/.config.
+        DriverKind::Bob | DriverKind::OpenCode => "HOME",
     }
 }
 

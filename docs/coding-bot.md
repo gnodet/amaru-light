@@ -16,7 +16,7 @@ request here. It reviews its own diff first, then acts on reviews from
   `amaru:blocked` labels and cannot be assigned issues; blocked tickets then
   resume with `amaru unblock <id>`. Triage is enough for the labels. Once it
   has a role, you can add `assignee: orp-bot` to `intake` in
-  `coding-bot/project.yaml`. See [GitHub access](github-access.md).
+  `coding-bot/project.yaml`. See [GitHub access](https://amaru-oss.github.io/docs/amaru-light/operate/github-access).
 - A token for the bot. For a fork onto a repository someone else owns, use a
   classic token with `public_repo`. A fine-grained token cannot open the
   pull request upstream.
@@ -24,8 +24,9 @@ request here. It reviews its own diff first, then acts on reviews from
 
 ## Build
 
-The image is built on the published base image,
-`ghcr.io/amaru-oss/amaru-light:latest`:
+The image is built on the nightly base image, built from `main`,
+`ghcr.io/amaru-oss/amaru-light:nightly`, so the bot works with the latest
+Amaru Light:
 
 ```sh
 podman build -f coding-bot/Containerfile -t localhost/amaru-light-amaru-light:dev coding-bot
@@ -49,7 +50,7 @@ export GH_TOKEN=<orp-bot token>
 podman run -d --init --name amaru-light-amaru-light \
   -e GH_TOKEN \
   -p 127.0.0.1:8767:8767 \
-  -v amaru-light-amaru-light:/home/mini-amaru:U \
+  -v amaru-light-amaru-light:/home/amaru:U \
   localhost/amaru-light-amaru-light:dev
 ```
 
@@ -60,9 +61,9 @@ the volume is owned by uid 1000.
 
 The web interface is at <http://127.0.0.1:8767>. It uses port 8767 so that
 it can run next to other bots on 8765 and 8766. It is bound to 127.0.0.1; to
-open it further, set `AMARU_WEB_TOKEN` as [Web interface](web-ui.md) says.
+open it further, set `AMARU_WEB_TOKEN` as [Web interface](https://amaru-oss.github.io/docs/amaru-light/operate/web-interface) says.
 
-The volume holds the daemon state (`/home/mini-amaru/amaru`: database, clone
+The volume holds the daemon state (`/home/amaru/amaru`: database, clone
 and worktrees), the Codex login and the cargo registry cache. Keep it when
 you recreate the container.
 

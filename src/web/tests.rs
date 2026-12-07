@@ -251,9 +251,15 @@ async fn discovers_known_runtimes_and_reports_missing_ones() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);
     let (_, list) = call(&app, get("/api/runtimes")).await;
-    // Codex and Bob are known but not in the daemon file.
+    // Codex, Bob and OpenCode are known but not in the daemon file.
     let available = list["available"].as_array().unwrap();
-    assert_eq!(available.len(), 2);
+    assert_eq!(available.len(), 3);
+    assert!(
+        available[2]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("driver: opencode")
+    );
     assert!(
         available[0]["snippet"]
             .as_str()

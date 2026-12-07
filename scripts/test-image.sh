@@ -55,12 +55,12 @@ sleep 3
 "$RUNTIME" container inspect -f '{{.State.Running}}' "$name" | grep -qx true \
     || fail "the daemon exited"
 
-[ "$("$RUNTIME" exec "$name" id -un)" = mini-amaru ] || fail "the image does not run as mini-amaru"
-"$RUNTIME" exec "$name" test -d /home/mini-amaru/.claude/skills \
+[ "$("$RUNTIME" exec "$name" id -un)" = amaru ] || fail "the image does not run as amaru"
+"$RUNTIME" exec "$name" test -d /home/amaru/.claude/skills \
     || fail "the entrypoint did not activate the ripwire skills for Claude Code"
-"$RUNTIME" exec "$name" test -d /home/mini-amaru/.agents/skills \
+"$RUNTIME" exec "$name" test -d /home/amaru/.agents/skills \
     || fail "the entrypoint did not activate the ripwire skills for Codex"
-"$RUNTIME" exec "$name" test -e /home/mini-amaru/.claude/agents/ripwire-locator.md \
+"$RUNTIME" exec "$name" test -e /home/amaru/.claude/agents/ripwire-locator.md \
     || fail "the entrypoint did not install the ripwire-locator subagent for Claude Code"
 
 # The web interface, asked from inside the container with bash alone.

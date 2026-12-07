@@ -102,7 +102,7 @@ pub const fn notice(agent: &AgentSettings) -> Option<&'static str> {
             "Claude Code is Anthropic's software; its use is subject to Anthropic's terms \
              (https://code.claude.com/docs/en/legal-and-compliance).",
         ),
-        DriverKind::Codex => None,
+        DriverKind::Codex | DriverKind::OpenCode => None,
     }
 }
 
@@ -301,6 +301,12 @@ mod tests {
             a.install_command().last().map(String::as_str),
             Some("@anthropic-ai/claude-code")
         );
+        a.driver = DriverKind::OpenCode;
+        assert_eq!(
+            a.install_command().last().map(String::as_str),
+            Some("@opencode/cli")
+        );
+        assert_eq!(notice(&a), None);
     }
 
     #[tokio::test]

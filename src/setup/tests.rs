@@ -84,6 +84,28 @@ async fn installs_bob_instructions_as_a_user_wide_rule() {
     assert_eq!(rule, "Write the result file.\n");
 }
 
+#[tokio::test]
+async fn installs_opencode_instructions_in_its_config_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = dir.path().join("opencode");
+    std::fs::write(dir.path().join("opencode.md"), "Open the PR.\n").unwrap();
+    let default = agent("one", "opencode", &home, "    instructions: opencode.md\n");
+    let moved = format!(
+        "{}      OPENCODE_CONFIG_DIR: {}\n    instructions: opencode.md\n",
+        agent("two", "opencode", &home, ""),
+        config.display()
+    );
+    let s = settings(dir.path(), &format!("{default}{moved}"));
+    assert_eq!(prepare(&s).await, 0);
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+    assert_eq!(
+        read(home.join(".config/opencode/AGENTS.md")),
+        "Open the PR.\n"
+    );
+    assert_eq!(read(config.join("AGENTS.md")), "Open the PR.\n");
+}
+
 #[test]
 fn a_missing_instructions_file_or_empty_step_fails_at_load() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,4 +1,4 @@
-//! Typed configuration for the v2 daemon.
+//! Typed configuration for the daemon.
 //!
 //! Two kinds of YAML files exist: one daemon file per machine and one
 //! project file per repository. Both reject unknown keys, so a typo is an
@@ -188,6 +188,7 @@ impl AgentSettings {
             DriverKind::Claude => "@anthropic-ai/claude-code",
             DriverKind::Codex => "@openai/codex",
             DriverKind::Bob => "@ibm/bob",
+            DriverKind::OpenCode => "@opencode/cli",
         }
     }
 
@@ -217,14 +218,16 @@ impl AgentSettings {
         self.logout.clone().unwrap_or_else(|| match self.driver {
             DriverKind::Claude => strings(&["auth", "logout"]),
             DriverKind::Codex => strings(&["logout"]),
-            DriverKind::Bob => Vec::new(),
+            // `opencode auth logout` asks which provider in a menu.
+            DriverKind::Bob | DriverKind::OpenCode => Vec::new(),
         })
     }
 
     /// The arguments that sign the CLI in.
     pub fn login_args(&self) -> Vec<String> {
         self.login.clone().unwrap_or_else(|| match self.driver {
-            DriverKind::Claude => strings(&["auth", "login"]),
+            // Claude Code and OpenCode sign in with a browser flow.
+            DriverKind::Claude | DriverKind::OpenCode => strings(&["auth", "login"]),
             DriverKind::Codex => strings(&["login", "--device-auth"]),
             // Bob signs in through a browser in its own terminal UI only;
             // its headless runs read `BOB_API_KEY` instead.
@@ -239,7 +242,8 @@ impl AgentSettings {
         self.login_with_key
             .clone()
             .unwrap_or_else(|| match self.driver {
-                DriverKind::Claude | DriverKind::Bob => Vec::new(),
+                // OpenCode stores credentials from its own sign-in flow.
+                DriverKind::Claude | DriverKind::Bob | DriverKind::OpenCode => Vec::new(),
                 DriverKind::Codex => strings(&["login", "--with-api-key"]),
             })
     }
@@ -251,7 +255,11 @@ impl AgentSettings {
             .unwrap_or_else(|| match self.driver {
                 DriverKind::Claude => strings(&["auth", "status", "--text"]),
                 DriverKind::Codex => strings(&["login", "status"]),
-                DriverKind::Bob => Vec::new(),
+                // `opencode auth list` exits 0 even with no credentials, so
+                // there is no exit-code status check for Bob or OpenCode;
+                // readiness trusts the install and the failure surfaces on
+                // the first turn.
+                DriverKind::Bob | DriverKind::OpenCode => Vec::new(),
             })
     }
 }
@@ -266,6 +274,8 @@ pub enum DriverKind {
     Claude,
     Codex,
     Bob,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 /// Machine-wide settings.

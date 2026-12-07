@@ -1,33 +1,27 @@
 name: CI
 
-# Checks every pull request and every push to main and to a release branch
-# (X.Y.x). After all checks pass, pushes to main publish the base image to the
-# GitHub Container Registry as `latest`. Pull requests never publish. Release
-# tags and early-access builds are published by release.yml and
-# early-access.yml.
+# The checks for every pull request and every push to a release branch
+# (X.Y.x). The nightly workflow calls the same checks before it publishes
+# anything. This workflow never publishes: nightly.yml publishes main, and
+# early-access.yml and release.yml publish the other builds.
 on:
   push:
     branches:
-      - main
       - '[0-9]+.[0-9]+.x'
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A called workflow shares the caller's concurrency; only pull requests
+  # cancel their older runs here.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
-  CONTAINER_GROUP: ${{ vars.CONTAINER_GROUP || github.repository_owner }}
-  IMAGE_NAME: amaru-light
-  # Unique per run so a manifest cannot combine images from different builds.
-  IMAGE_BUILD_TAG: ${{ github.sha }}-${{ github.run_id }}
-  # Only pushes to main publish the image.
-  PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   format:
@@ -83,71 +77,14 @@ jobs:
       - name: Build
         run: npm run build
 
+  # Pull requests and release branches build and smoke-test the image
+  # without publishing it. The nightly workflow builds it itself, with
+  # publishing: a called workflow sees the caller's `github.workflow`, so
+  # this job runs only when CI runs on its own.
   image:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: amd64
-          - os: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.os }}
+    if: github.workflow == 'CI'
     permissions:
       contents: read
-      packages: write
-    env:
-      IMAGE_ARCH: ${{ matrix.arch }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Build the base image
-        run: |
-          docker build -f Containerfile \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t localhost/amaru-light:ci .
-      - name: Smoke-test the image
-        env:
-          RUNTIME: docker
-        run: scripts/test-image.sh localhost/amaru-light:ci
-      # The architecture image waits under a run-specific tag. The manifest
-      # job publishes the final tags only after every check passes.
-      - name: Login to the registry
-        if: env.PUBLISH == 'true'
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.CONTAINER_REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push the tested architecture image
-        if: env.PUBLISH == 'true'
-        run: |
-          image="$CONTAINER_REGISTRY/$CONTAINER_GROUP/$IMAGE_NAME:$IMAGE_BUILD_TAG-$IMAGE_ARCH"
-          docker tag localhost/amaru-light:ci "$image"
-          docker push "$image"
-
-  image-manifest:
-    needs: [format, clippy, test, web, image]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Login to the registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.CONTAINER_REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create and push the multi-arch manifests
-        env:
-          IMAGE_TAGS: ${{ github.sha }} latest
-        run: |
-          image="$CONTAINER_REGISTRY/$CONTAINER_GROUP/$IMAGE_NAME"
-          for tag in $IMAGE_TAGS; do
-            docker manifest create "$image:$tag" \
-              "$image:$IMAGE_BUILD_TAG-amd64" \
-              "$image:$IMAGE_BUILD_TAG-arm64"
-            docker manifest push "$image:$tag"
-          done
+    uses: ./.github/workflows/image.yml
+    with:
+      tags: ''

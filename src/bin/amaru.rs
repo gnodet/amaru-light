@@ -1,5 +1,5 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
-//! `amaru`: the v2 daemon and its command line.
+//! `amaru`: the daemon and its command line.
 
 use amaru_light::{
     actions::{self, Claimed},

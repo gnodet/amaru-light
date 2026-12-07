@@ -48,7 +48,7 @@ RUN microdnf install -y --setopt=install_weak_deps=0 ca-certificates gh git-core
         patch ripgrep findutils jq which procps-ng less tar gzip unzip \
     && { command -v curl >/dev/null || microdnf install -y --setopt=install_weak_deps=0 curl; } \
     && microdnf clean all \
-    && useradd --create-home --uid 1000 mini-amaru
+    && useradd --create-home --uid 1000 amaru
 
 COPY --from=ripwire /out/bin/ripwire /usr/local/bin/ripwire
 COPY --from=ripwire /out/share/ripwire/ /usr/local/share/ripwire/
@@ -64,13 +64,13 @@ COPY packaging/container-entrypoint.sh entrypoint
 # worktrees) on a volume at /data: set `state_dir: /data` in amaru.yaml.
 RUN chmod +x entrypoint \
     && mkdir -p /config /data \
-    && chown mini-amaru:mini-amaru /config /data
+    && chown amaru:amaru /config /data
 
-ENV HOME=/home/mini-amaru
+ENV HOME=/home/amaru
 # Agent CLIs installed from the web page land in ~/.local, on the home
 # volume, and come first.
-ENV PATH=/home/mini-amaru/.local/bin:$PATH
-USER mini-amaru
+ENV PATH=/home/amaru/.local/bin:$PATH
+USER amaru
 VOLUME ["/data"]
 # The web interface, with `web.listen: 0.0.0.0:8765` in amaru.yaml.
 EXPOSE 8765

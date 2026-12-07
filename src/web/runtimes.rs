@@ -41,7 +41,12 @@ pub(super) fn settings<'a>(web: &'a Web, name: &str) -> Result<&'a AgentSettings
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no runtime {name}")))
 }
 
-const KNOWN: [DriverKind; 3] = [DriverKind::Claude, DriverKind::Codex, DriverKind::Bob];
+const KNOWN: [DriverKind; 4] = [
+    DriverKind::Claude,
+    DriverKind::Codex,
+    DriverKind::Bob,
+    DriverKind::OpenCode,
+];
 
 async fn runtimes(State(web): State<Web>) -> Json<Value> {
     let mut configured = Vec::new();
@@ -72,6 +77,7 @@ fn discovered(driver: DriverKind) -> Value {
         DriverKind::Claude => "claude",
         DriverKind::Codex => "codex",
         DriverKind::Bob => "bob",
+        DriverKind::OpenCode => "opencode",
     };
     let probe = AgentSettings::bare(driver, name);
     json!({

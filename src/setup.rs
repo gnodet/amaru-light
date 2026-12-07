@@ -118,6 +118,9 @@ pub fn instructions_path(agent: &AgentSettings) -> Result<PathBuf> {
         // Bob reads AGENTS.md only from the workspace; every file in
         // ~/.bob/rules is a user-wide rule.
         DriverKind::Bob => (None, ".bob/rules", "amaru.md"),
+        // OpenCode reads user-wide rules from AGENTS.md in its config
+        // directory, which OPENCODE_CONFIG_DIR can move.
+        DriverKind::OpenCode => (Some("OPENCODE_CONFIG_DIR"), ".config/opencode", "AGENTS.md"),
     };
     let dir = match variable.and_then(|v| variable_of(agent, v)) {
         Some(dir) => dir,

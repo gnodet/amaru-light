@@ -1,14 +1,19 @@
 # Install Amaru Light
 
-This archive contains the `amaru` executable, example settings and an
-installer. Rust is not needed to run it. Use an archive that matches your
+This archive contains the `amaru` executable, the `amaru-guard` prompt
+guard, example settings and an installer. Rust is not needed to run it. Use an archive that matches your
 operating system and CPU (see `TARGET`). Linux GNU builds also need a glibc
 at least as new as the build machine's; for older systems build a musl
 target.
 
-Install Git, the GitHub CLI (`gh`) and your agent CLI (`claude` or `codex`)
-on the target machine and sign in to the agent as the user who will run the
-daemon. SQLite is compiled into the executable.
+Install Git, the GitHub CLI (`gh`) and your agent CLI (`claude`, `codex`,
+`opencode` or IBM Bob's `bob`, with `BOB_API_KEY`) on the target machine and sign in to the
+agent as the user who will run the daemon. SQLite is compiled into the
+executable. The prompt guard is on by default; its first start downloads a
+model of about 300 MB from Hugging Face.
+
+The full documentation is at
+<https://amaru-oss.github.io/docs/amaru-light>.
 
 ```sh
 ./install.sh

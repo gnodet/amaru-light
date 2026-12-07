@@ -20,16 +20,17 @@ branch and opens a pull request, then acts on reviews and failing CI. It
 never merges. It runs in a container built FROM the Amaru Light base image,
 and each project has its own derived image with its own toolchain.
 
-Read these before you write anything, from the main branch of
-amaru-oss/amaru-light. They are the source of truth: when this prompt and
-the docs disagree, follow the docs and tell me.
-- docs/building-project-containers.md (derived images, login, verification)
-- docs/configuration.md (every key; both files are checked strictly, and an
-  unknown key fails at startup)
-- docs/github-access.md (fork or direct push, token, labels, Git credentials)
-- docs/troubleshooting.md
-- docs/web-ui.md, if it exists (the web interface and its Agents page)
-- examples/daemon.yaml and examples/project.yaml
+Read these before you write anything. They are the source of truth: when
+this prompt and the docs disagree, follow the docs and tell me.
+- https://amaru-oss.github.io/docs/amaru-light/operate/run-in-container (derived images, login, verification)
+- https://amaru-oss.github.io/docs/amaru-light/reference/daemon-file and https://amaru-oss.github.io/docs/amaru-light/reference/project-file (every key;
+  both files are checked strictly, and an unknown key fails at startup)
+- https://amaru-oss.github.io/docs/amaru-light/operate/github-access (fork or direct push, token, labels, Git
+  credentials)
+- https://amaru-oss.github.io/docs/amaru-light/operate/troubleshooting
+- https://amaru-oss.github.io/docs/amaru-light/operate/web-interface (the web interface and its Agents page)
+- examples/daemon.yaml and examples/project.yaml on the main branch of
+  amaru-oss/amaru-light
 
 ## 1. Inspect this project
 
@@ -63,11 +64,10 @@ for my answers:
    the CLI's default.
 6. Whose review comments the bot should act on (`review.reviewers`), and
    whether it reviews its own diff first (`review.self`: off, same_agent).
-7. Which base image: `ghcr.io/amaru-oss/amaru-light:latest` (published;
-   older releases are `ghcr.io/amaru-oss/mini-amaru`) or a local
-   `make image` build (`localhost/amaru-light:latest`, or
-   `localhost/mini-amaru:latest` before the rename). Check which name the
-   docs on main use.
+7. Which base image: a published one, `ghcr.io/amaru-oss/amaru-light:latest`
+   (the latest release), `:<version>` (a fixed release) or `:nightly` (the
+   main branch), or a local `make image` build
+   (`localhost/amaru-light:latest`).
 8. Podman or Docker (the docs use Podman), and the host port for the web
    interface if the base image has one (default 8765).
 
@@ -80,7 +80,7 @@ image.
 coding-bot/Containerfile
 - FROM the base image I chose. Keep its ENTRYPOINT (`/app/entrypoint`),
   its CMD (`--config /config/amaru.yaml serve`), its `/app` working
-  directory and the `mini-amaru` user and home (`/home/mini-amaru`).
+  directory and the `amaru` user and home (`/home/amaru`).
 - `USER root`, install the toolchain and system packages from step 1 with
   `microdnf` (the base is Fedora Minimal), pinned to the versions CI uses.
   Use a multi-stage `COPY --from=` when an official image is the easiest
@@ -94,16 +94,16 @@ coding-bot/Containerfile
     RUN git config --system credential.https://github.com.helper '' \
         && git config --system --add credential.https://github.com.helper '!/usr/bin/gh auth git-credential'
 - Install toolchains outside the home volume (for example under /opt) and
-  owned by `mini-amaru`, so that a new image brings its own toolchain and
+  owned by `amaru`, so that a new image brings its own toolchain and
   the bot can still write caches and add a pinned version.
-- `COPY --chown=mini-amaru:mini-amaru amaru.yaml project.yaml /config/`,
-  then `USER mini-amaru`. End with a RUN that prints every tool's version,
+- `COPY --chown=amaru:amaru amaru.yaml project.yaml /config/`,
+  then `USER amaru`. End with a RUN that prints every tool's version,
   so a broken install fails the build.
 - A header comment with the build command, the run command and the login
   step. Add a `.containerignore` if the folder can collect anything else.
 
 coding-bot/amaru.yaml (the daemon file)
-- `state_dir: /home/mini-amaru/amaru`, so that the state (database, clone,
+- `state_dir: /home/amaru/amaru`, so that the state (database, clone,
   worktrees) and the agent logins live in one home volume. Do not use a
   path relative to /config.
 - `bot_login`, `poll_interval: 60s`, `max_parallel: 1` to start with.
@@ -117,13 +117,14 @@ coding-bot/amaru.yaml (the daemon file)
                  args: [--dangerously-bypass-approvals-and-sandbox]
     IBM Bob:     driver: bob, command: bob, args: [--accept-license],
                  key from BOB_API_KEY at run time (-e BOB_API_KEY)
+    OpenCode:    driver: opencode, command: opencode, args: [--auto]
   Do not add the arguments the daemon passes itself (-p, --output-format,
-  exec, --json, run, --format, --trust, --resume).
+  exec, --json, run, --standalone, --format, --trust, --resume, --session).
 - Only if I ask for plugins or standing instructions for the agent: its
   `setup` steps (argument lists for the CLI, such as
   `[plugin, install, name@marketplace]`; each must be safe to repeat) and
   `instructions: <file>` next to amaru.yaml, copied into /config by the
-  same COPY line. See docs/configuration.md, "Setting the agent CLIs up".
+  same COPY line. See the daemon file reference.
 - `projects: [project.yaml]`.
 
 coding-bot/project.yaml (the project file)
@@ -137,7 +138,7 @@ coding-bot/project.yaml (the project file)
   `max_fix_rounds: 3`.
 - `review`: `respond: true`, `reviewers` from my answer, `fix_ci: true`.
 - `workspace: { keep_blocked: 7d }`.
-- Use only keys from docs/configuration.md.
+- Use only keys from the project file reference.
 
 coding-bot/README.md: what the folder is, in a few lines, pointing to the
 longer page below.
@@ -158,14 +159,14 @@ docs/coding-bot.md, or wherever the project keeps contributor docs), with:
     podman run -d --init --name amaru-light-<project> \
       -e GH_TOKEN \
       -p 127.0.0.1:8765:8765 \
-      -v amaru-light-<project>:/home/mini-amaru:U \
+      -v amaru-light-<project>:/home/amaru:U \
       localhost/amaru-light-<project>:dev
   `-e GH_TOKEN` with no value copies it from the shell, so the token is not
   in the command line or the history, and the volume never stores it.
   With Docker, drop `:U` and make sure the volume is owned by uid 1000.
   Leave out `-p` if there is no web interface. Use a different host port
   for each bot on the same machine. Bind to 127.0.0.1; to open the port
-  further, set AMARU_WEB_TOKEN as docs/web-ui.md says.
+  further, set AMARU_WEB_TOKEN as the web interface page says.
 - Sign the agent in once; the login stays in the volume. On the web
   interface's Agents page, or:
     podman exec -it amaru-light-<project> claude auth login
@@ -193,7 +194,7 @@ docs/coding-bot.md, or wherever the project keeps contributor docs), with:
 
 1. Build the image. Fix the Containerfile until it builds and the version
    check passes.
-2. Run the project's checks inside the image, as `mini-amaru`, on a fresh
+2. Run the project's checks inside the image, as `amaru`, on a fresh
    clone of this repository, for example:
      podman run --rm --entrypoint sh localhost/amaru-light-<project>:dev -c \
        'git clone --depth 1 https://github.com/<owner>/<name> /tmp/p && cd /tmp/p && <check command>'

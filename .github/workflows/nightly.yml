@@ -1,0 +1,46 @@
+name: Nightly
+
+# Publishes the image of main after the checks pass: on every push to
+# main, once a day (to pick up base image updates) and by hand.
+# Tags: `nightly`, `nightly-YYYYMMDD` and the commit SHA. `latest` belongs
+# to releases.
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  tags:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
+      version: ${{ steps.tags.outputs.version }}
+    steps:
+      - id: tags
+        run: |
+          date=$(date -u +%Y%m%d)
+          echo "tags=nightly nightly-$date $GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=nightly-$date" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: [checks, tags]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      tags: ${{ needs.tags.outputs.tags }}
+      version: ${{ needs.tags.outputs.version }}
