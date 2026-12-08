@@ -76,31 +76,39 @@ impl Driver for OpenCode {
         args
     }
 
-    fn parse(&self, line: &str, result: &mut TurnResult) -> Option<AgentEvent> {
-        let message: Value = serde_json::from_str(line).ok()?;
-        match message["type"].as_str()? {
-            "step_start" => session(&message, result),
+    #[allow(clippy::too_many_lines)]
+    fn parse(&self, line: &str, result: &mut TurnResult) -> Vec<AgentEvent> {
+        let Some(message) = serde_json::from_str::<Value>(line).ok() else {
+            return vec![];
+        };
+        let Some(kind) = message["type"].as_str() else {
+            return vec![];
+        };
+        match kind {
+            "step_start" => session(&message, result).into_iter().collect(),
             "text" => {
-                let text = message["part"]["text"].as_str()?.to_owned();
+                let Some(t) = message["part"]["text"].as_str() else {
+                    return vec![];
+                };
+                let text = t.to_owned();
                 result.text.clone_from(&text);
-                Some(AgentEvent::Text(text))
+                vec![AgentEvent::Text(text)]
             }
             "tool_use" => message["part"]["tool"]
                 .as_str()
-                .map(|tool| AgentEvent::Tool {
-                    name: tool.to_owned(),
+                .map(|t| AgentEvent::Tool {
+                    name: t.to_owned(),
                     input: String::new(),
-                }),
-            // The CLI is retrying a provider call, for example after the
-            // connection dropped. Not progress; Amaru logs it and keeps the
-            // turn's idle timer running.
-            "retry" => Some(retry(&message, result)),
-            "step_finish" => finish(&message["part"], result),
+                })
+                .into_iter()
+                .collect(),
+            "retry" => vec![retry(&message, result)],
+            "step_finish" => finish(&message["part"], result).into_iter().collect(),
             "error" => {
                 fail(&message, result);
-                None
+                vec![]
             }
-            _ => None,
+            _ => vec![],
         }
     }
 }
@@ -148,7 +156,7 @@ mod tests {
         let mut result = TurnResult::default();
         let events = lines
             .iter()
-            .filter_map(|l| OpenCode.parse(l, &mut result))
+            .flat_map(|l| OpenCode.parse(l, &mut result))
             .collect();
         (events, result)
     }
@@ -190,7 +198,7 @@ mod tests {
             ..TurnResult::default()
         };
         let line = r#"{"type":"error","sessionID":"ses_2","error":{"type":"provider.no-route","message":"Model unavailable: nope/none"}}"#;
-        assert_eq!(OpenCode.parse(line, &mut result), None);
+        assert!(OpenCode.parse(line, &mut result).is_empty());
         assert!(result.is_error);
         assert_eq!(result.text, "Model unavailable: nope/none");
         assert_eq!(result.session_id.as_deref(), Some("ses_2"));
@@ -202,7 +210,7 @@ mod tests {
         let line = r#"{"type":"retry","sessionID":"ses_4","attempt":2,"error":{"type":"provider.transport","message":"ECONNREFUSED"}}"#;
         assert_eq!(
             OpenCode.parse(line, &mut result),
-            Some(AgentEvent::Retry("ECONNREFUSED".into()))
+            vec![AgentEvent::Retry("ECONNREFUSED".into())]
         );
         assert_eq!(result.retry.as_deref(), Some("ECONNREFUSED"));
         assert!(!result.is_error);
@@ -215,6 +223,6 @@ mod tests {
             ..TurnResult::default()
         };
         let line = r#"{"type":"step_start","sessionID":"ses_3","part":{"type":"step-start"}}"#;
-        assert_eq!(OpenCode.parse(line, &mut result), None);
+        assert!(OpenCode.parse(line, &mut result).is_empty());
     }
 }

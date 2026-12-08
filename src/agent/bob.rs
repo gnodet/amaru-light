@@ -102,32 +102,41 @@ impl Driver for Bob {
             .collect()
     }
 
-    fn parse(&self, line: &str, result: &mut TurnResult) -> Option<AgentEvent> {
-        let message: Value = serde_json::from_str(line).ok()?;
-        match message["type"].as_str()? {
+    #[allow(clippy::too_many_lines)]
+    fn parse(&self, line: &str, result: &mut TurnResult) -> Vec<AgentEvent> {
+        let Some(message) = serde_json::from_str::<Value>(line).ok() else {
+            return vec![];
+        };
+        let Some(kind) = message["type"].as_str() else {
+            return vec![];
+        };
+        match kind {
             "message" if message["role"] == "assistant" && message["isReasoning"] != true => {
-                self.stream(message["content"].as_str()?, result);
-                None
+                if let Some(t) = message["content"].as_str() {
+                    self.stream(t, result);
+                }
+                vec![]
             }
             "tool_use" => {
                 self.end_message();
-                message["tool_name"].as_str().map(|n| AgentEvent::Tool {
+                let n = message["tool_name"].as_str();
+                n.map(|n| AgentEvent::Tool {
                     name: n.to_owned(),
                     input: String::new(),
                 })
+                .into_iter()
+                .collect()
             }
-            "tool_result" => self.ended_message(),
-            // Bob reports a failed task, such as one that hit --max-turns
-            // or --max-cost, as an error event before it ends.
+            "tool_result" => self.ended_message().into_iter().collect(),
             "error" => {
                 result.is_error = true;
-                if let Some(text) = message["message"].as_str() {
-                    result.text = text.to_owned();
+                if let Some(t) = message["message"].as_str() {
+                    result.text = t.to_owned();
                 }
-                None
+                vec![]
             }
-            "result" => Some(finish(&message, result)),
-            _ => None,
+            "result" => vec![finish(&message, result)],
+            _ => vec![],
         }
     }
 }
@@ -215,7 +224,7 @@ mod tests {
         let mut result = TurnResult::default();
         let events: Vec<_> = STREAM
             .iter()
-            .filter_map(|l| bob.parse(l, &mut result))
+            .flat_map(|l| bob.parse(l, &mut result))
             .collect();
         assert_eq!(
             events,

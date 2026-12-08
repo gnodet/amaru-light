@@ -47,27 +47,33 @@ impl Driver for Codex {
         args
     }
 
-    fn parse(&self, line: &str, result: &mut TurnResult) -> Option<AgentEvent> {
-        let message: Value = serde_json::from_str(line).ok()?;
-        match message["type"].as_str()? {
+    fn parse(&self, line: &str, result: &mut TurnResult) -> Vec<AgentEvent> {
+        let Some(message) = serde_json::from_str::<Value>(line).ok() else {
+            return Vec::new();
+        };
+        let Some(kind) = message["type"].as_str() else {
+            return Vec::new();
+        };
+        match kind {
             "thread.started" => {
-                let id = message["thread_id"].as_str()?.to_owned();
-                result.session_id = Some(id.clone());
-                Some(AgentEvent::Session(id))
+                let Some(id) = message["thread_id"].as_str() else {
+                    return Vec::new();
+                };
+                result.session_id = Some(id.to_owned());
+                vec![AgentEvent::Session(id.to_owned())]
             }
-            "item.completed" => item_event(&message["item"], result),
-            "turn.completed" => Some(AgentEvent::Finished),
-            // Codex reports its reconnects as errors; the turn goes on.
+            "item.completed" => item_event(&message["item"], result).into_iter().collect(),
+            "turn.completed" => vec![AgentEvent::Finished],
             "error" if is_retry(&message) => {
                 let notice = message["message"].as_str().unwrap_or_default().to_owned();
                 result.retry = Some(notice.clone());
-                Some(AgentEvent::Retry(notice))
+                vec![AgentEvent::Retry(notice)]
             }
             "turn.failed" | "error" => {
                 result.is_error = true;
-                Some(AgentEvent::Finished)
+                vec![AgentEvent::Finished]
             }
-            _ => None,
+            _ => Vec::new(),
         }
     }
 }
@@ -107,14 +113,14 @@ mod tests {
         let notice = r#"{"type":"error","message":"Reconnecting... waiting for network (Connection failed)"}"#;
         assert_eq!(
             Codex.parse(notice, &mut result),
-            Some(AgentEvent::Retry(
+            vec![AgentEvent::Retry(
                 "Reconnecting... waiting for network (Connection failed)".into()
-            ))
+            )]
         );
         let fallback = r#"{"type":"item.completed","item":{"type":"error","message":"Falling back to HTTPS"}}"#;
         assert!(matches!(
-            Codex.parse(fallback, &mut result),
-            Some(AgentEvent::Retry(_))
+            Codex.parse(fallback, &mut result).as_slice(),
+            [AgentEvent::Retry(_)]
         ));
         Codex.parse(r#"{"type":"turn.completed","usage":{}}"#, &mut result);
         assert!(!result.is_error);

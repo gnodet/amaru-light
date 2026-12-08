@@ -21,18 +21,24 @@ fn tool_input_summary(name: &str, input: &Value) -> String {
     }
 }
 
-fn assistant_event(message: &Value) -> Option<AgentEvent> {
-    let content = message["message"]["content"].as_array()?;
-    content.iter().find_map(|part| match part["type"].as_str() {
-        Some("text") => part["text"]
-            .as_str()
-            .map(|t| AgentEvent::Text(t.to_owned())),
-        Some("tool_use") => part["name"].as_str().map(|n| AgentEvent::Tool {
-            name: n.to_owned(),
-            input: tool_input_summary(n, &part["input"]),
-        }),
-        _ => None,
-    })
+fn assistant_events(message: &Value) -> Vec<AgentEvent> {
+    let Some(content) = message["message"]["content"].as_array() else {
+        return Vec::new();
+    };
+    content
+        .iter()
+        .filter_map(|part| match part["type"].as_str() {
+            Some("text") => part["text"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(|t| AgentEvent::Text(t.to_owned())),
+            Some("tool_use") => part["name"].as_str().map(|n| AgentEvent::Tool {
+                name: n.to_owned(),
+                input: tool_input_summary(n, &part["input"]),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn user_event(message: &Value) -> Option<AgentEvent> {
@@ -83,18 +89,22 @@ impl Driver for Claude {
         args
     }
 
-    fn parse(&self, line: &str, result: &mut TurnResult) -> Option<AgentEvent> {
-        let message: Value = serde_json::from_str(line).ok()?;
-        match message["type"].as_str()? {
-            "system" if message["subtype"] == "init" => {
-                let id = message["session_id"].as_str()?.to_owned();
-                result.session_id = Some(id.clone());
-                Some(AgentEvent::Session(id))
+    fn parse(&self, line: &str, result: &mut TurnResult) -> Vec<AgentEvent> {
+        let Some(message) = serde_json::from_str::<Value>(line).ok() else {
+            return Vec::new();
+        };
+        match message["type"].as_str() {
+            Some("system") if message["subtype"] == "init" => {
+                let Some(id) = message["session_id"].as_str() else {
+                    return Vec::new();
+                };
+                result.session_id = Some(id.to_owned());
+                vec![AgentEvent::Session(id.to_owned())]
             }
-            "assistant" => assistant_event(&message),
-            "user" => user_event(&message),
-            "result" => Some(finish(&message, result)),
-            _ => None,
+            Some("assistant") => assistant_events(&message),
+            Some("user") => user_event(&message).into_iter().collect(),
+            Some("result") => vec![finish(&message, result)],
+            _ => Vec::new(),
         }
     }
 }
@@ -151,7 +161,7 @@ mod tests {
         let mut result = TurnResult::default();
         let events = lines
             .iter()
-            .filter_map(|l| Claude.parse(l, &mut result))
+            .flat_map(|l| Claude.parse(l, &mut result))
             .collect();
         (events, result)
     }
@@ -181,7 +191,10 @@ mod tests {
     fn parses_tool_results() {
         let mut result = TurnResult::default();
         let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"file.txt\ndir/"}]}}"#;
-        let event = Claude.parse(line, &mut result);
-        assert_eq!(event, Some(AgentEvent::ToolResult("file.txt\ndir/".into())));
+        let events = Claude.parse(line, &mut result);
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolResult("file.txt\ndir/".into())]
+        );
     }
 }
