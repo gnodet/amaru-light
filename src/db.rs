@@ -391,6 +391,34 @@ impl Store {
         })
     }
 
+    /// Merge `extra` into the payload of the most recent event of `kind`.
+    pub fn patch_last_event(&self, ticket: i64, kind: &str, extra: &Value) -> Result<bool> {
+        self.with(|c| {
+            let row: Option<(i64, String)> = c
+                .query_row(
+                    "SELECT id, payload FROM events \
+                     WHERE ticket_id = ?1 AND kind = ?2 \
+                     ORDER BY id DESC LIMIT 1",
+                    params![ticket, kind],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, json)) = row else {
+                return Ok(false);
+            };
+            let mut payload: Value = serde_json::from_str(&json)?;
+            if let (Some(obj), Some(ext)) = (payload.as_object_mut(), extra.as_object()) {
+                obj.extend(ext.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            let updated = serde_json::to_string(&payload)?;
+            c.execute(
+                "UPDATE events SET payload = ?1 WHERE id = ?2",
+                params![updated, id],
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Keep guidance for the ticket's agent until a turn delivers it.
     pub fn add_guidance(
         &self,

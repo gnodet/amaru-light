@@ -8,7 +8,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { EventRow } from '@/features/tickets/timeline'
 import { stepQuery } from '@/lib/api/workflow-queries'
 import type { Intervention, Outcome, StepRun, WorkflowNode } from '@/lib/api/workflow-types'
-import { mergeToolEvents } from '@/lib/events'
+import { describe } from '@/lib/events'
 import { relative, stamp } from '@/lib/format'
 import { KIND_LABEL } from '@/lib/workflows'
 import { Drawer } from './drawer'
@@ -191,8 +191,8 @@ export function StepDrawer({
             {detail.data ? (
               detail.data.events.length ? (
                 <ol className="-mx-2">
-                  {mergeToolEvents(detail.data.events).map(({ event, view }) => (
-                    <EventRow key={event.id} event={event} view={view} />
+                  {detail.data.events.map((e) => (
+                    <EventRow key={e.id} event={e} view={describe(e)} />
                   ))}
                 </ol>
               ) : (

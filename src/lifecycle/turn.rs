@@ -47,12 +47,9 @@ fn event_payload(event: &AgentEvent) -> Option<(&'static str, serde_json::Value)
             }
             Some(("AGENT_TOOL", payload))
         }
-        AgentEvent::ToolResult(output) => {
-            Some(("AGENT_TOOL_RESULT", json!({ "output": head(output, 2000) })))
-        }
         AgentEvent::Retry(notice) => Some(("AGENT_RETRY", json!({ "notice": tail(notice, 500) }))),
         AgentEvent::Text(text) => Some(("AGENT_TEXT", json!({ "text": tail(text, 500) }))),
-        AgentEvent::Finished => None,
+        AgentEvent::ToolResult(_) | AgentEvent::Finished => None,
     }
 }
 
@@ -121,8 +118,15 @@ impl Job<'_> {
             }
             _ => {}
         }
+        if let AgentEvent::ToolResult(output) = event {
+            let extra = json!({ "output": head(output, 2000) });
+            let _ = self
+                .svc
+                .store
+                .patch_last_event(self.ticket.id, "AGENT_TOOL", &extra);
+            return;
+        }
         if let Some((kind, payload)) = event_payload(event) {
-            // The event log is best effort; the turn result is what counts.
             let _ = self.event(kind, &payload);
         }
     }

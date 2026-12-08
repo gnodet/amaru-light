@@ -10,7 +10,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { eventsQuery } from '@/lib/api/queries'
 import type { TicketEvent } from '@/lib/api/types'
-import { type EventTone, type EventView, mergeToolEvents } from '@/lib/events'
+import { describe, type EventTone, type EventView } from '@/lib/events'
 import { clock, stamp } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -127,10 +127,10 @@ export function Timeline({ id }: { id: number }) {
     setHasNew(false)
   }
 
-  const merged = mergeToolEvents(events.data ?? [])
+  const all = (events.data ?? []).map((e) => ({ event: e, view: describe(e) }))
   const visible = showTools
-    ? merged
-    : merged.filter(({ view }) => view.tone !== 'tool' && view.tone !== 'quiet')
+    ? all
+    : all.filter(({ view }) => view.tone !== 'tool' && view.tone !== 'quiet')
 
   return (
     <section aria-labelledby="timeline-title" className="flex flex-col gap-3">
