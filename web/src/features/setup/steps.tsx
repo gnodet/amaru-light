@@ -1,15 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import {
-  ArrowRight,
-  CircleCheck,
-  CircleMinus,
-  CircleX,
-  KeyRound,
-  LoaderCircle,
-  Plus,
-  RefreshCw,
-  TriangleAlert,
-} from 'lucide-react'
+import { ArrowLeft, ArrowRight, Info, LoaderCircle, RefreshCw } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { Callout, errorText } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
@@ -25,51 +15,57 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/toast'
-import { AccountRow } from '@/features/agents/account-row'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Field } from '@/features/agents/field'
-import { RuntimeCard } from '@/features/agents/runtime-card'
+import { FileBadge } from '@/features/settings/config-cards'
 import {
   checksQuery,
   policyQuery,
   secretsQuery,
+  setupQuery,
   useSavePolicy,
   useSaveProject,
-  useSaveRuntime,
+  useSetSecret,
 } from '@/lib/api/config-queries'
-import { accountsQuery, infoQuery, runtimesQuery } from '@/lib/api/queries'
+import { infoQuery } from '@/lib/api/queries'
 import type { CheckStatus, Policy, PolicyView, SetupCheck } from '@/lib/api/types'
-import { emptyRuntime, projectOf, projectProblem } from '@/lib/setup'
-import { SecretDialog } from './dialogs'
+import { projectOf, projectProblem } from '@/lib/setup'
 import { emptyProject, ProjectFields } from './project-form'
 
-/** What a step's footer does: go back, and continue (or a step's own action). */
+/** Where a step's footer leads: back, and on once the step is done. */
 export interface Nav {
   back?: () => void
   next: () => void
 }
 
-function Footer({
+/** Back (ghost, arrow left) and the step's action (primary, arrow right). */
+export function Footer({
   nav,
   label = 'Continue',
+  icon = <ArrowRight />,
   busy = false,
   onNext,
+  extra,
 }: {
   nav: Nav
   label?: string
+  icon?: ReactNode
   busy?: boolean
   onNext?: () => void
+  extra?: ReactNode
 }) {
   return (
     <div className="flex items-center gap-2 pt-2">
       {nav.back ? (
         <Button variant="ghost" onClick={nav.back}>
+          <ArrowLeft />
           Back
         </Button>
       ) : null}
+      {extra}
       <Button variant="primary" className="ml-auto" disabled={busy} onClick={onNext ?? nav.next}>
-        {busy ? <LoaderCircle className="animate-spin" /> : null}
+        {busy ? <LoaderCircle className="animate-spin" /> : icon}
         {label}
-        <ArrowRight />
       </Button>
     </div>
   )
@@ -77,172 +73,212 @@ function Footer({
 
 const STATUS: Record<
   CheckStatus,
-  { tone: 'success' | 'warning' | 'destructive' | 'muted'; icon: ReactNode; text: string }
+  { tone: 'success' | 'warning' | 'destructive' | 'muted'; text: string }
 > = {
-  ok: { tone: 'success', icon: <CircleCheck />, text: 'ok' },
-  warn: { tone: 'warning', icon: <TriangleAlert />, text: 'look' },
-  fail: { tone: 'destructive', icon: <CircleX />, text: 'fails' },
-  off: { tone: 'muted', icon: <CircleMinus />, text: 'off' },
+  ok: { tone: 'success', text: 'Ok' },
+  warn: { tone: 'warning', text: 'Look' },
+  fail: { tone: 'destructive', text: 'Fails' },
+  off: { tone: 'muted', text: 'Off' },
 }
 
-export function CheckList({ checks }: { checks: SetupCheck[] }) {
+function CheckRow({
+  label,
+  detail,
+  status,
+}: {
+  label: string
+  detail: string
+  status: CheckStatus
+}) {
+  const s = STATUS[status]
   return (
-    <ul className="flex flex-col divide-y divide-border">
-      {checks.map((c, i) => {
-        const s = STATUS[c.status]
-        return (
-          <li key={`${c.id}-${i}`} className="flex items-center gap-3 py-2.5">
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="text-control">{c.label}</span>
-              <span className="text-code break-words text-muted-foreground">{c.detail}</span>
-            </div>
-            <Badge tone={s.tone}>
-              {s.icon}
-              {s.text}
-            </Badge>
-          </li>
-        )
-      })}
+    <li className="flex items-center gap-3 border-b border-border py-2.5 last:border-b-0">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-body-sm font-medium">{label}</span>
+        <span className="font-mono text-code break-words text-muted-foreground">{detail}</span>
+      </div>
+      <Badge tone={s.tone}>{s.text}</Badge>
+    </li>
+  )
+}
+
+export function CheckList({ checks, children }: { checks: SetupCheck[]; children?: ReactNode }) {
+  return (
+    <ul className="flex flex-col">
+      {checks.map((c, i) => (
+        <CheckRow key={`${c.id}-${i}`} label={c.label} detail={c.detail} status={c.status} />
+      ))}
+      {children}
     </ul>
   )
 }
 
 export function CheckStep({ nav }: { nav: Nav }) {
   const checks = useQuery(checksQuery)
+  const setup = useQuery(setupQuery).data
   return (
     <>
       {checks.data ? (
-        <CheckList checks={checks.data.checks} />
+        <CheckList checks={checks.data.checks}>
+          {setup ? (
+            <CheckRow
+              label="State directory"
+              detail={`${setup.state_dir} · amaru.db`}
+              status="ok"
+            />
+          ) : null}
+        </CheckList>
       ) : checks.error ? (
         <Callout tone="destructive">{errorText(checks.error)}</Callout>
       ) : (
         <Skeleton className="h-48" />
       )}
-      <div className="flex items-center gap-2 pt-2">
-        <Button disabled={checks.isFetching} onClick={() => void checks.refetch()}>
-          <RefreshCw className={checks.isFetching ? 'animate-spin' : undefined} />
-          Run checks again
-        </Button>
-        <Button variant="primary" className="ml-auto" onClick={nav.next}>
-          Continue
-          <ArrowRight />
-        </Button>
-      </div>
+      <Footer
+        nav={nav}
+        extra={
+          <Button
+            variant="outline"
+            disabled={checks.isFetching}
+            onClick={() => void checks.refetch()}
+          >
+            <RefreshCw className={checks.isFetching ? 'animate-spin' : undefined} />
+            Run checks again
+          </Button>
+        }
+      />
     </>
   )
 }
 
-/** The checks of one kind, run again on demand. */
-function OwnChecks({ match }: { match: (c: SetupCheck) => boolean }) {
-  const checks = useQuery(checksQuery)
-  const own = checks.data?.checks.filter(match) ?? []
-  return (
-    <div className="flex flex-col gap-2 rounded-md bg-muted p-3">
-      <div className="flex items-center gap-2">
-        <span className="text-control">Checks</span>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="ml-auto"
-          disabled={checks.isFetching}
-          onClick={() => void checks.refetch()}
-        >
-          <RefreshCw className={checks.isFetching ? 'animate-spin' : undefined} />
-          Check again
-        </Button>
+/** The policy with `changes`, leaving out what the daemon file owns. */
+export function policyOf(view: PolicyView, changes: Policy): Policy {
+  const next: Policy = { ...view.stored, ...changes }
+  for (const key of view.file_keys) delete next[key as keyof Policy]
+  return next
+}
+
+/** The account gh acts as, from the checks, and whether it matches the bot login. */
+function Account({ check, loading }: { check: SetupCheck | undefined; loading: boolean }) {
+  const ok = check?.status === 'ok'
+  if (!check && loading) {
+    return (
+      <div className="flex items-center gap-2 rounded-md bg-muted p-3.5 text-body-sm text-muted-foreground">
+        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+        Asking gh which account it acts as…
       </div>
-      {own.length ? <CheckList checks={own} /> : <Skeleton className="h-10" />}
+    )
+  }
+  return (
+    <div className="flex items-center gap-3 rounded-md bg-muted p-3.5">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-body-sm font-semibold">
+          {ok ? `Acts as ${check.detail}` : 'Not verified yet'}
+        </span>
+        <span className="text-label font-normal text-muted-foreground">
+          {ok
+            ? 'Bot login is taken from the account. Set it only to override.'
+            : (check?.detail ??
+              'Save a token, or sign gh in on the daemon host, then check again.')}
+        </span>
+      </div>
+      {check ? <Badge tone={ok ? 'success' : 'warning'}>{ok ? 'Verified' : 'Look'}</Badge> : null}
     </div>
   )
 }
 
 export function GithubStep({ nav }: { nav: Nav }) {
   const secrets = useQuery(secretsQuery).data
-  const [open, setOpen] = useState(false)
-  const stored = secrets?.secrets.find((s) => s.name === 'GH_TOKEN')
+  const view = useQuery(policyQuery).data
+  const checks = useQuery(checksQuery)
+  const setSecret = useSetSecret()
+  const savePolicy = useSavePolicy()
+  const [token, setToken] = useState('')
+  const [bot, setBot] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
   const inEnv = secrets?.suggested.find((s) => s.name === 'GH_TOKEN')?.in_env ?? false
+  const stored = secrets?.secrets.some((s) => s.name === 'GH_TOKEN') ?? false
+  const botOwned = view?.file_keys.includes('bot_login') ?? false
+  const botValue = bot ?? view?.stored.bot_login ?? ''
+  const save = async () => {
+    setBusy(true)
+    try {
+      if (token.trim()) await setSecret.mutateAsync({ name: 'GH_TOKEN', value: token })
+      if (view && bot !== null && !botOwned) {
+        const policy = policyOf(view, { bot_login: bot.trim() })
+        if (!bot.trim()) delete policy.bot_login
+        await savePolicy.mutateAsync(policy)
+      }
+      setToken('')
+      await checks.refetch()
+      nav.next()
+    } catch (e) {
+      toast.error('Could not save', errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <>
-      {inEnv ? (
-        <Callout tone="info" title="GH_TOKEN comes from the daemon's environment">
-          gh uses it; nothing to store here.
-        </Callout>
-      ) : (
-        <div className="flex flex-wrap items-center gap-3">
-          <p className="min-w-0 flex-1 text-body-sm text-muted-foreground">
-            {stored
-              ? 'A token is stored as the secret GH_TOKEN.'
-              : 'Paste a token of the account Amaru acts as, or sign gh in on the daemon host.'}
-          </p>
-          <Button variant={stored ? 'outline' : 'primary'} onClick={() => setOpen(true)}>
-            <KeyRound />
-            {stored ? 'Replace token' : 'Add token'}
-          </Button>
-          <SecretDialog open={open} onOpenChange={setOpen} name="GH_TOKEN" />
-        </div>
-      )}
-      <OwnChecks match={(c) => c.id === 'github' || c.id === 'bot'} />
-      <Footer nav={nav} />
-    </>
-  )
-}
-
-export function RuntimeStep({ nav }: { nav: Nav }) {
-  const runtimes = useQuery(runtimesQuery).data
-  const accounts = useQuery(accountsQuery).data ?? []
-  const add = useSaveRuntime()
-  if (!runtimes) return <Skeleton className="h-48" />
-  const installed = (name: string) =>
-    runtimes.configured.some((r) => r.name === name && r.installed)
-  return (
-    <>
-      {runtimes.configured.map((r) => (
-        <div key={r.name} className="flex flex-col gap-2">
-          <RuntimeCard runtime={r} />
-          {accounts
-            .filter((a) => a.runtime === r.name && a.builtin && !a.error)
-            .map((a) => (
-              <AccountRow key={a.id} account={a} installed={installed(r.name)} />
-            ))}
-        </div>
-      ))}
-      {runtimes.available.length ? (
-        <div className="flex flex-col gap-2">
-          <span className="text-control text-muted-foreground">
-            {runtimes.configured.length ? 'Add another' : 'Pick an agent CLI'}
+      <Callout
+        tone="info"
+        icon={Info}
+        title={
+          inEnv
+            ? "GH_TOKEN comes from the daemon's environment"
+            : "Use a token, or gh's own sign-in"
+        }
+      >
+        {inEnv
+          ? 'gh uses it, and it wins over a stored token.'
+          : "Leave the token empty when gh is already signed in on the daemon host or the daemon's environment sets GH_TOKEN."}
+      </Callout>
+      <Field
+        id="setup-token"
+        label="Token (GH_TOKEN)"
+        hint="Stored as the secret GH_TOKEN and given to gh. Never shown again. A GH_TOKEN in the daemon's environment wins."
+      >
+        <Input
+          id="setup-token"
+          type="password"
+          autoComplete="off"
+          value={token}
+          placeholder={stored ? '•••••••••••••••• (stored)' : 'ghp_…'}
+          onChange={(e) => setToken(e.target.value)}
+        />
+      </Field>
+      <Account
+        loading={checks.isFetching}
+        check={
+          checks.data?.checks.find((c) => c.id === 'bot') ??
+          checks.data?.checks.find((c) => c.id === 'github')
+        }
+      />
+      <Field
+        id="setup-bot"
+        label={
+          <span className="flex items-center gap-2">
+            Bot login {botOwned ? <FileBadge /> : null}
           </span>
-          <div className="flex flex-wrap gap-2">
-            {runtimes.available.map((r) => (
-              <Button
-                key={r.name}
-                disabled={add.isPending}
-                onClick={() =>
-                  add.mutate(
-                    { ...emptyRuntimeSpec(r.driver), name: r.name },
-                    { onError: (e) => toast.error(`Could not add ${r.name}`, errorText(e)) },
-                  )
-                }
-              >
-                <Plus />
-                {r.provider} · {r.name}
-              </Button>
-            ))}
-          </div>
-        </div>
-      ) : null}
-      <OwnChecks match={(c) => c.id === 'runtimes' || c.id.startsWith('runtime:')} />
-      <Footer nav={nav} />
+        }
+        hint="Review comments by this account are ignored."
+      >
+        <Input
+          id="setup-bot"
+          value={botOwned ? (view?.effective.bot_login ?? '') : botValue}
+          disabled={botOwned}
+          placeholder="amaru-bot"
+          onChange={(e) => setBot(e.target.value)}
+        />
+      </Field>
+      <Footer nav={nav} label="Save token and continue" busy={busy} onNext={() => void save()} />
     </>
   )
-}
-
-function emptyRuntimeSpec(driver: Parameters<typeof emptyRuntime>[0]) {
-  const form = emptyRuntime(driver)
-  return { driver, args: form.args.split('\n').filter(Boolean) }
 }
 
 export function ProjectStep({ nav }: { nav: Nav }) {
   const info = useQuery(infoQuery).data
+  const checks = useQuery(checksQuery).data?.checks ?? []
+  const account = checks.find((c) => c.id === 'bot' && c.status === 'ok')?.detail ?? null
   const save = useSaveProject()
   const options = info?.agent_options ?? []
   const [form, setForm] = useState(() => emptyProject(''))
@@ -251,13 +287,14 @@ export function ProjectStep({ nav }: { nav: Nav }) {
   if (info.projects.length) {
     return (
       <>
-        <ul className="flex flex-col gap-1 text-body-sm">
+        <ul className="flex flex-col">
           {info.projects.map((p) => (
-            <li key={p.repo} className="flex items-center gap-2">
-              <CircleCheck className="size-4 text-success" aria-hidden="true" />
-              {p.repo}
-              <Badge tone="muted">{p.source === 'file' ? 'daemon file' : 'web page'}</Badge>
-            </li>
+            <CheckRow
+              key={p.repo}
+              label={p.repo}
+              detail={`${p.base_branch} · ${p.source === 'file' ? 'daemon file' : 'web page'}`}
+              status="ok"
+            />
           ))}
         </ul>
         <Footer nav={nav} />
@@ -284,6 +321,7 @@ export function ProjectStep({ nav }: { nav: Nav }) {
       <ProjectFields
         value={value}
         options={options}
+        bot={info.bot_login ?? account}
         onChange={(next) => {
           setError(null)
           setForm(next)
@@ -299,30 +337,42 @@ export function ProjectStep({ nav }: { nav: Nav }) {
   )
 }
 
-/** The policy as the form holds it. */
-function policyForm(view: PolicyView) {
+type PolicyForm = Required<
+  Pick<
+    Policy,
+    'guard_enabled' | 'guard_inputs' | 'guard_on_error' | 'max_parallel' | 'poll_interval'
+  >
+>
+
+function policyForm(view: PolicyView): PolicyForm {
   const e = view.effective
   return {
     guard_enabled: e.guard_enabled,
+    guard_inputs: e.guard_inputs,
+    guard_on_error: e.guard_on_error,
     max_parallel: e.max_parallel,
     poll_interval: e.poll_interval,
   }
 }
 
-/** The stored policy with the form's values, leaving out what the file owns. */
-export function policyOf(view: PolicyView, changes: Policy): Policy {
-  const next: Policy = { ...view.stored, ...changes }
-  for (const key of view.file_keys) delete next[key as keyof Policy]
-  return next
+/** A field label with the daemon-file badge when the file owns the key. */
+function Owned({ owned, children }: { owned: boolean; children: ReactNode }) {
+  return (
+    <span className="flex items-center gap-2">
+      {children}
+      {owned ? <FileBadge /> : null}
+    </span>
+  )
 }
 
 export function PolicyStep({ nav }: { nav: Nav }) {
   const view = useQuery(policyQuery).data
   const save = useSavePolicy()
-  const [form, setForm] = useState<ReturnType<typeof policyForm> | null>(null)
+  const [form, setForm] = useState<PolicyForm | null>(null)
   if (!view) return <Skeleton className="h-48" />
   const value = form ?? policyForm(view)
   const owned = (key: string) => view.file_keys.includes(key)
+  const set = (next: Partial<PolicyForm>) => setForm({ ...value, ...next })
   const submit = () =>
     save.mutate(policyOf(view, value), {
       onSuccess: () => nav.next(),
@@ -332,7 +382,9 @@ export function PolicyStep({ nav }: { nav: Nav }) {
     <>
       <div className="flex items-center gap-3 border-b border-border pb-3">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="text-control">Prompt guard</span>
+          <Owned owned={owned('guard_enabled')}>
+            <span className="text-body-sm font-medium">Prompt guard</span>
+          </Owned>
           <span className="text-label font-normal text-muted-foreground">
             Screen issue and review text for prompt injection before an agent reads it.
           </span>
@@ -341,19 +393,60 @@ export function PolicyStep({ nav }: { nav: Nav }) {
           aria-label="Prompt guard"
           checked={value.guard_enabled}
           disabled={owned('guard_enabled')}
-          onCheckedChange={(on) => setForm({ ...value, guard_enabled: on })}
+          onCheckedChange={(on) => set({ guard_enabled: on })}
         />
+      </div>
+      <div className="flex flex-col gap-4 sm:flex-row">
+        <Field id="policy-inputs" label={<Owned owned={owned('guard_inputs')}>Screen</Owned>}>
+          <ToggleGroup
+            id="policy-inputs"
+            type="multiple"
+            aria-label="Screen"
+            className="justify-start"
+            value={value.guard_inputs}
+            disabled={owned('guard_inputs') || !value.guard_enabled}
+            onValueChange={(inputs) => set({ guard_inputs: inputs })}
+          >
+            <ToggleGroupItem variant="outline" value="issue">
+              Issues
+            </ToggleGroupItem>
+            <ToggleGroupItem variant="outline" value="review">
+              Reviews
+            </ToggleGroupItem>
+            <ToggleGroupItem variant="outline" value="checks">
+              Check output
+            </ToggleGroupItem>
+          </ToggleGroup>
+        </Field>
+        <Field
+          id="policy-onerror"
+          label={<Owned owned={owned('guard_on_error')}>When the guard fails</Owned>}
+        >
+          <Select
+            value={value.guard_on_error}
+            disabled={owned('guard_on_error') || !value.guard_enabled}
+            onValueChange={(v) => set({ guard_on_error: v as PolicyForm['guard_on_error'] })}
+          >
+            <SelectTrigger id="policy-onerror" aria-label="When the guard fails">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="block">Block the ticket</SelectItem>
+              <SelectItem value="allow">Let the text through</SelectItem>
+            </SelectContent>
+          </Select>
+        </Field>
       </div>
       <div className="flex flex-col gap-4 sm:flex-row">
         <Field
           id="policy-parallel"
-          label="Tickets at once"
-          hint={owned('max_parallel') ? 'Set in the daemon file.' : '1 or 2.'}
+          label={<Owned owned={owned('max_parallel')}>Tickets at once</Owned>}
+          hint="1 or 2."
         >
           <Select
             value={String(value.max_parallel)}
             disabled={owned('max_parallel')}
-            onValueChange={(v) => setForm({ ...value, max_parallel: Number(v) })}
+            onValueChange={(v) => set({ max_parallel: Number(v) })}
           >
             <SelectTrigger id="policy-parallel" aria-label="Tickets at once">
               <SelectValue />
@@ -366,14 +459,14 @@ export function PolicyStep({ nav }: { nav: Nav }) {
         </Field>
         <Field
           id="policy-poll"
-          label="Look for issues every"
-          hint={owned('poll_interval') ? 'Set in the daemon file.' : 'At least 10s: 30s, 1m, 5m.'}
+          label={<Owned owned={owned('poll_interval')}>Look for issues every</Owned>}
+          hint="At least 10s."
         >
           <Input
             id="policy-poll"
             value={value.poll_interval}
             disabled={owned('poll_interval')}
-            onChange={(e) => setForm({ ...value, poll_interval: e.target.value })}
+            onChange={(e) => set({ poll_interval: e.target.value })}
           />
         </Field>
       </div>

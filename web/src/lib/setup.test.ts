@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import type { SetupCheck } from './api/types'
+import type { Runtime, Runtimes, SetupCheck } from './api/types'
 import {
   argsChanged,
+  defaultOption,
+  optionDetail,
+  reviewRows,
+  runtimeOptions,
   envOf,
   isRepo,
   isRuntimeName,
@@ -91,5 +95,86 @@ describe('setup forms', () => {
     expect(isSecretName('GH_TOKEN')).toBe(true)
     expect(isSecretName('AMARU_X')).toBe(false)
     expect(isSecretName('gh')).toBe(false)
+  })
+})
+
+const runtime = (name: string, driver: Runtime['driver'], installed: boolean): Runtime => ({
+  name,
+  driver,
+  provider: '',
+  command: name,
+  path: null,
+  installed,
+  version: installed ? '1.0' : null,
+  install_command: null,
+  uninstall_command: null,
+  install: null,
+  diagnosis: null,
+  install_notice: null,
+  used_by: { projects: [], profiles: [] },
+  source: 'web',
+  config: { args: ['--x'], env_names: [], setup: [], instructions: null },
+})
+
+const available = (name: string, driver: Runtime['driver'], installed: boolean) => ({
+  ...runtime(name, driver, installed),
+  source: 'none' as const,
+  package: `@x/${name}`,
+  snippet: '',
+})
+
+describe('runtime options', () => {
+  const runtimes: Runtimes = {
+    configured: [],
+    available: [
+      available('bob', 'bob', true),
+      available('claude', 'claude', false),
+      available('codex', 'codex', true),
+    ],
+  }
+
+  it('lists the CLIs in the design order and picks an installed one', () => {
+    const options = runtimeOptions(runtimes)
+    expect(options.map((o) => o.label)).toEqual(['Claude Code', 'Codex', 'IBM Bob'])
+    expect(defaultOption(options)).toBe('codex')
+    expect(options[1]?.args).toEqual(['--dangerously-bypass-approvals-and-sandbox'])
+  })
+
+  it('prefers a runtime that exists', () => {
+    const options = runtimeOptions({
+      ...runtimes,
+      configured: [runtime('mine', 'opencode', false)],
+    })
+    expect(options[0]).toMatchObject({ name: 'mine', source: 'web', args: ['--x'] })
+    expect(defaultOption(options)).toBe('mine')
+  })
+
+  it('words the detail line', () => {
+    const [claude, codex] = runtimeOptions(runtimes)
+    expect(optionDetail(claude!, null)).toBe('Not installed · @x/claude')
+    expect(optionDetail(codex!, null)).toBe('1.0 · not a runtime yet · @x/codex')
+  })
+})
+
+describe('review rows', () => {
+  it('words what the setup did', () => {
+    const rows = reviewRows({
+      bot: 'amaru-bot',
+      token: 'stored',
+      runtime: 'claude',
+      signedIn: true,
+      project: { repo: 'acme/web-app', base_branch: 'main', labels: ['amaru'], assignee: null },
+      guard: true,
+      parallel: 2,
+      poll: '1m',
+      stateDir: '/data/',
+    })
+    expect(rows).toEqual([
+      ['GitHub', 'amaru-bot · token stored'],
+      ['Runtime', 'claude · signed in'],
+      ['Project', 'acme/web-app · main · label amaru'],
+      ['Policy', 'guard on · 2 at once · every 1m'],
+      ['Settings', 'stored in /data/amaru.db'],
+    ])
   })
 })

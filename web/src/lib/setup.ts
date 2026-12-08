@@ -1,14 +1,25 @@
 // The setup's steps and how the page turns form text into settings.
 
-import type { Driver, ProjectSpec, RuntimeSpec, SetupCheck } from './api/types'
+import type { Driver, ProjectSpec, Runtimes, RuntimeSpec, SetupCheck } from './api/types'
 
+/** The steps as the design names them: in the stepper, and on the step's card. */
 export const STEPS = [
-  { id: 'check', title: 'Check', detail: 'What this machine has' },
-  { id: 'github', title: 'GitHub', detail: 'Token and bot account' },
-  { id: 'runtime', title: 'Agent runtime', detail: 'Install and sign in' },
-  { id: 'project', title: 'First project', detail: 'Repository and issues' },
-  { id: 'policy', title: 'Policy', detail: 'Guard and pace' },
-  { id: 'review', title: 'Review', detail: 'Summary and finish' },
+  { id: 'check', title: 'Check', detail: 'Tools and storage', heading: 'Check this machine' },
+  { id: 'github', title: 'GitHub', detail: 'Access and bot account', heading: 'GitHub access' },
+  {
+    id: 'runtime',
+    title: 'Agent runtime',
+    detail: 'Install and sign in',
+    heading: 'Agent runtime',
+  },
+  {
+    id: 'project',
+    title: 'First project',
+    detail: 'Repository and intake',
+    heading: 'First project',
+  },
+  { id: 'policy', title: 'Policy', detail: 'Guard, slots, polling', heading: 'Policy' },
+  { id: 'review', title: 'Review', detail: 'Summary and start', heading: 'Ready to work' },
 ] as const
 
 export type StepId = (typeof STEPS)[number]['id']
@@ -168,4 +179,108 @@ export function isSecretName(name: string): boolean {
 /** Whether edited argument lines differ from the saved ones, blank lines aside. */
 export function argsChanged(saved: string, edited: string): boolean {
   return lines(saved).join('\n') !== lines(edited).join('\n')
+}
+
+const DRIVER_NAMES: Record<Driver, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  bob: 'IBM Bob',
+}
+
+/** One agent CLI the runtime step offers. */
+export interface RuntimeOption {
+  name: string
+  driver: Driver
+  label: string
+  command: string
+  installed: boolean
+  version: string | null
+  package: string | null
+  /** `none`: no runtime uses it yet. */
+  source: 'file' | 'web' | 'none'
+  args: string[]
+}
+
+/** The runtimes first, then the known CLIs no runtime uses, in the design's order. */
+export function runtimeOptions(runtimes: Runtimes): RuntimeOption[] {
+  const order: Driver[] = ['claude', 'codex', 'opencode', 'bob']
+  const configured = runtimes.configured.map((r) => ({
+    name: r.name,
+    driver: r.driver,
+    label: DRIVER_NAMES[r.driver],
+    command: r.command,
+    installed: r.installed,
+    version: r.version,
+    package: null,
+    source: r.source === 'file' ? ('file' as const) : ('web' as const),
+    args: r.config.args,
+  }))
+  const available = runtimes.available
+    .map((r) => ({
+      name: r.name,
+      driver: r.driver,
+      label: DRIVER_NAMES[r.driver],
+      command: r.command,
+      installed: r.installed,
+      version: r.version,
+      package: r.package,
+      source: 'none' as const,
+      args: UNATTENDED[r.driver],
+    }))
+    .toSorted((a, b) => order.indexOf(a.driver) - order.indexOf(b.driver))
+  return [...configured, ...available]
+}
+
+/** The option chosen until the person picks one: a runtime, else an installed CLI. */
+export function defaultOption(options: readonly RuntimeOption[]): string | null {
+  const pick =
+    options.find((o) => o.source !== 'none') ?? options.find((o) => o.installed) ?? options[0]
+  return pick?.name ?? null
+}
+
+/** The detail line of an option: version and state, then its npm package. */
+export function optionDetail(o: RuntimeOption, signedIn: boolean | null): string {
+  const state = !o.installed
+    ? 'Not installed'
+    : `${o.version ?? 'installed'}${o.source === 'none' ? ' · not a runtime yet' : signedIn ? ' · signed in' : signedIn === false ? ' · not signed in' : ''}`
+  return o.package ? `${state} · ${o.package}` : state
+}
+
+/** What the review step lists, as the design words it. */
+export function reviewRows(r: {
+  bot: string | null
+  token: 'stored' | 'environment' | 'gh'
+  runtime: string | null
+  signedIn: boolean
+  project: { repo: string; base_branch: string; labels: string[]; assignee: string | null } | null
+  guard: boolean
+  parallel: number
+  poll: string
+  stateDir: string
+}): [string, string][] {
+  const token = {
+    stored: 'token stored',
+    environment: 'token from the environment',
+    gh: "gh's own sign-in",
+  }[r.token]
+  const intake = r.project
+    ? [
+        r.project.labels.length ? `label ${r.project.labels.join(', ')}` : null,
+        r.project.assignee ? `assigned to ${r.project.assignee}` : null,
+      ].filter(Boolean)
+    : []
+  return [
+    ['GitHub', `${r.bot ?? 'the account gh acts as'} · ${token}`],
+    [
+      'Runtime',
+      r.runtime ? `${r.runtime} · ${r.signedIn ? 'signed in' : 'not signed in'}` : 'none yet',
+    ],
+    [
+      'Project',
+      r.project ? [r.project.repo, r.project.base_branch, ...intake].join(' · ') : 'none yet',
+    ],
+    ['Policy', `guard ${r.guard ? 'on' : 'off'} · ${r.parallel} at once · every ${r.poll}`],
+    ['Settings', `stored in ${r.stateDir.replace(/\/$/, '')}/amaru.db`],
+  ]
 }

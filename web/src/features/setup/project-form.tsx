@@ -30,8 +30,24 @@ export const emptyProject = (agent: string): ProjectForm => ({
   checks: '',
 })
 
-/** Look the repository up as the daemon's account sees it; fill in its default branch. */
-function RepoLookup({ repo, onBranch }: { repo: string; onBranch: (branch: string) => void }) {
+/** Whether a permission lets the account push. */
+const canWrite = (permission: string | null) => /ADMIN|MAINTAIN|WRITE/.test(permission ?? '')
+
+/**
+ * The repository with its Look up button, and what the lookup found under
+ * them: visibility, default branch (filled in) and whether the bot can write.
+ */
+function RepoRow({
+  repo,
+  bot,
+  onRepo,
+  onBranch,
+}: {
+  repo: string
+  bot: string | null
+  onRepo: (repo: string) => void
+  onBranch: (branch: string) => void
+}) {
   const lookup = useRepoLookup()
   const look = () =>
     lookup.mutate(repo, {
@@ -41,26 +57,41 @@ function RepoLookup({ repo, onBranch }: { repo: string; onBranch: (branch: strin
     })
   const current = lookup.variables?.trim() === repo.trim()
   const found = current ? lookup.data : undefined
+  const who = bot ?? 'the bot'
   return (
-    <div className="flex flex-col gap-2">
-      <Button
-        type="button"
-        variant="outline"
-        disabled={!isRepo(repo) || lookup.isPending}
-        onClick={look}
-      >
-        {lookup.isPending ? <LoaderCircle className="animate-spin" /> : <Search />}
-        Look up
-      </Button>
+    <div className="flex flex-col gap-3">
+      <div className="flex items-start gap-2">
+        <Field id="project-repo" label="Repository" hint="owner/name">
+          <Input
+            id="project-repo"
+            value={repo}
+            placeholder="acme/web-app"
+            autoComplete="off"
+            onChange={(e) => onRepo(e.target.value)}
+          />
+        </Field>
+        <Button
+          type="button"
+          variant="outline"
+          className="mt-[1.625rem]"
+          disabled={!isRepo(repo) || lookup.isPending}
+          onClick={look}
+        >
+          {lookup.isPending ? <LoaderCircle className="animate-spin" /> : <Search />}
+          Look up
+        </Button>
+      </div>
       {found ? (
-        <p className="flex flex-wrap items-center gap-2 text-label font-normal text-muted-foreground">
-          {found.private ? 'Private' : 'Public'} · default branch {found.default_branch ?? '—'}
-          <Badge tone={/ADMIN|MAINTAIN|WRITE/.test(found.permission ?? '') ? 'success' : 'warning'}>
-            {found.permission?.toLowerCase() || 'no access'}
+        <div className="flex items-center gap-2.5 rounded-md bg-muted p-3">
+          <span className="min-w-0 flex-1 text-label font-normal text-muted-foreground">
+            {found.private ? 'Private' : 'Public'} · default branch {found.default_branch ?? '—'} ·{' '}
+            {who} {canWrite(found.permission) ? 'can write' : 'cannot write'}
+          </span>
+          <Badge tone={canWrite(found.permission) ? 'success' : 'warning'}>
+            {canWrite(found.permission) ? 'Write' : found.permission ? 'Read' : 'No access'}
           </Badge>
-        </p>
-      ) : null}
-      {current && lookup.error ? (
+        </div>
+      ) : current && lookup.error ? (
         <p role="alert" className="text-label text-destructive">
           {errorText(lookup.error)}
         </p>
@@ -75,33 +106,27 @@ export function ProjectFields({
   onChange,
   options,
   fixedRepo = false,
+  bot = null,
 }: {
   value: ProjectForm
   onChange: (next: ProjectForm) => void
   options: AgentOption[]
   fixedRepo?: boolean
+  /** The bot login, for what the lookup says. */
+  bot?: string | null
 }) {
   const set = (key: keyof ProjectForm) => (v: string) => onChange({ ...value, [key]: v })
   return (
     <div className="flex flex-col gap-4">
       {fixedRepo ? null : (
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
-          <Field id="project-repo" label="Repository" hint="owner/name">
-            <Input
-              id="project-repo"
-              value={value.repo}
-              placeholder="acme/web-app"
-              autoComplete="off"
-              onChange={(e) => set('repo')(e.target.value)}
-            />
-          </Field>
-          <div className="sm:pt-6">
-            <RepoLookup repo={value.repo} onBranch={set('base_branch')} />
-          </div>
-        </div>
+        <RepoRow repo={value.repo} bot={bot} onRepo={set('repo')} onBranch={set('base_branch')} />
       )}
       <div className="flex flex-col gap-4 sm:flex-row">
-        <Field id="project-labels" label="Issue labels" hint="Claim open issues with any of these.">
+        <Field
+          id="project-labels"
+          label="Issue labels"
+          hint="Claim open issues with any of these labels."
+        >
           <Input
             id="project-labels"
             value={value.labels}
@@ -144,10 +169,10 @@ export function ProjectFields({
       >
         <Textarea
           id="project-checks"
-          rows={3}
+          rows={1}
           value={value.checks}
           placeholder="make check"
-          className="font-mono"
+          className="field-sizing-content min-h-9 font-mono"
           onChange={(e) => set('checks')(e.target.value)}
         />
       </Field>

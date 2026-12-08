@@ -103250,7 +103250,15 @@
                         "tone": "info"
                       },
                       "name": "SetupGithubEnvCallout",
-                      "width": "fill_container"
+                      "width": "fill_container",
+                      "descendants": {
+                        "MOHid": {
+                          "content": "Use a token, or gh's own sign-in"
+                        },
+                        "x1G7x": {
+                          "content": "Leave the token empty when gh is already signed in on the daemon host or the daemon's environment sets GH_TOKEN."
+                        }
+                      }
                     },
                     {
                       "id": "NepC5",
@@ -103266,7 +103274,9 @@
                           "content": "••••••••••••••••••••"
                         },
                         "q5SnxY": {
-                          "content": "Stored as the secret GH_TOKEN and given to gh. Never shown again. A GH_TOKEN in the daemon's environment wins."
+                          "content": "Stored as the secret GH_TOKEN and given to gh. Never shown again. A GH_TOKEN in the daemon's environment wins.",
+                          "textGrowth": "fixed-width",
+                          "width": "fill_container"
                         }
                       }
                     },
@@ -104460,7 +104470,7 @@
                           "content": "Arguments"
                         },
                         "Ufqbm": {
-                          "content": "--dangerously-bypass-approvals-and-sandbox"
+                          "content": "--full-auto"
                         },
                         "q5SnxY": {
                           "content": "One per line."
@@ -105800,9 +105810,9 @@
                       "width": "fill_container",
                       "fill": "$muted",
                       "cornerRadius": "$radius-md",
+                      "layout": "vertical",
                       "gap": 10,
                       "padding": 12,
-                      "alignItems": "center",
                       "children": [
                         {
                           "type": "text",
@@ -105815,62 +105825,74 @@
                           "fontWeight": "600"
                         },
                         {
-                          "id": "n7M2vx",
-                          "type": "ref",
-                          "ref": "c3rvlK",
-                          "variant": {
-                            "tone": "muted"
-                          },
-                          "name": "RuntimesHeaderFileBadge",
-                          "descendants": {
-                            "FVn86": {
-                              "icon": "lock"
+                          "type": "frame",
+                          "id": "XV98O",
+                          "name": "RuntimesHeaderBadges",
+                          "width": "fill_container",
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "id": "n7M2vx",
+                              "type": "ref",
+                              "ref": "c3rvlK",
+                              "variant": {
+                                "tone": "muted"
+                              },
+                              "name": "RuntimesHeaderFileBadge",
+                              "descendants": {
+                                "FVn86": {
+                                  "icon": "lock"
+                                },
+                                "w79DV": {
+                                  "content": "claude · Daemon file"
+                                }
+                              }
                             },
-                            "w79DV": {
-                              "content": "claude · Daemon file"
+                            {
+                              "id": "S1C87",
+                              "type": "ref",
+                              "ref": "c3rvlK",
+                              "variant": {
+                                "tone": "info"
+                              },
+                              "name": "RuntimesHeaderWebBadge",
+                              "descendants": {
+                                "YQw9Z": {
+                                  "icon": "globe"
+                                },
+                                "wihNZ": {
+                                  "content": "codex · Web page"
+                                }
+                              }
                             }
-                          }
-                        },
-                        {
-                          "id": "S1C87",
-                          "type": "ref",
-                          "ref": "c3rvlK",
-                          "variant": {
-                            "tone": "info"
-                          },
-                          "name": "RuntimesHeaderWebBadge",
-                          "descendants": {
-                            "YQw9Z": {
-                              "icon": "globe"
-                            },
-                            "wihNZ": {
-                              "content": "codex · Web page"
-                            }
-                          }
+                          ]
                         },
                         {
                           "type": "frame",
-                          "id": "gSL2F",
-                          "name": "RuntimesHeaderSpacer",
+                          "id": "FdBpv",
+                          "name": "RuntimesHeaderActions",
                           "width": "fill_container",
-                          "height": 1
-                        },
-                        {
-                          "id": "S0OKqI",
-                          "type": "ref",
-                          "ref": "Y4ixW",
-                          "variant": {
-                            "variant": "primary"
-                          },
-                          "name": "RuntimesAddButton",
-                          "descendants": {
-                            "m6EWlC": {
-                              "icon": "plus"
-                            },
-                            "GIDs5": {
-                              "content": "Add runtime"
+                          "justifyContent": "end",
+                          "children": [
+                            {
+                              "id": "S0OKqI",
+                              "type": "ref",
+                              "ref": "Y4ixW",
+                              "variant": {
+                                "variant": "primary"
+                              },
+                              "name": "RuntimesAddButton",
+                              "descendants": {
+                                "m6EWlC": {
+                                  "icon": "plus"
+                                },
+                                "GIDs5": {
+                                  "content": "Add runtime"
+                                }
+                              }
                             }
-                          }
+                          ]
                         }
                       ]
                     },

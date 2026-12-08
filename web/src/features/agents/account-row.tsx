@@ -68,7 +68,7 @@ function StatusBadge({ account, installed }: { account: Account; installed: bool
   )
 }
 
-function CodeInput({ id }: { id: string }) {
+export function CodeInput({ id }: { id: string }) {
   const login = useLogin(id)
   const [text, setText] = useState('')
   return (
