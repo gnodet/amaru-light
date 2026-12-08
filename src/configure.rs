@@ -42,15 +42,27 @@ pub struct RuntimeSpec {
     /// The executable; the driver's usual one when empty.
     #[serde(default)]
     pub command: String,
+    /// Extra arguments the CLI gets on every turn.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Left out on a change: the stored variables stay. The page never
+    /// sees their values, so it cannot send them back.
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: Option<BTreeMap<String, String>>,
+    /// Left out on a change: the stored steps stay.
     #[serde(default)]
-    pub setup: Vec<Vec<String>>,
+    pub setup: Option<Vec<Vec<String>>>,
 }
 
 impl RuntimeSpec {
+    /// Fill what the page left out from the runtime as it is stored.
+    #[must_use]
+    pub fn over(mut self, stored: &AgentSettings) -> Self {
+        self.env.get_or_insert_with(|| stored.env.clone());
+        self.setup.get_or_insert_with(|| stored.setup.clone());
+        self
+    }
+
     /// The runtime, with blank items left out.
     pub fn clean(self) -> AgentSettings {
         let command = match self.command.trim() {
@@ -61,12 +73,14 @@ impl RuntimeSpec {
         runtime.args = non_blank(self.args);
         runtime.env = self
             .env
+            .unwrap_or_default()
             .into_iter()
             .map(|(k, v)| (k.trim().to_owned(), v))
             .filter(|(k, _)| !k.is_empty())
             .collect();
         runtime.setup = self
             .setup
+            .unwrap_or_default()
             .into_iter()
             .map(non_blank)
             .filter(|step| !step.is_empty())

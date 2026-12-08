@@ -6,8 +6,8 @@ fn spec(driver: DriverKind) -> RuntimeSpec {
         driver,
         command: String::new(),
         args: vec![" --full-auto ".into(), " ".into()],
-        env: BTreeMap::new(),
-        setup: vec![vec![" ".into()]],
+        env: None,
+        setup: Some(vec![vec![" ".into()]]),
     }
 }
 
@@ -24,6 +24,25 @@ fn a_runtime_spec_keeps_the_driver_defaults() {
     assert_eq!(runtime.command, "codex");
     assert_eq!(runtime.args, ["--full-auto"]);
     assert!(runtime.setup.is_empty() && runtime.install.is_none());
+}
+
+#[test]
+fn a_change_without_env_or_setup_keeps_the_stored_ones() {
+    let mut stored = AgentSettings::bare(DriverKind::Claude, "claude");
+    stored
+        .env
+        .insert("ANTHROPIC_BASE_URL".into(), "https://proxy".into());
+    stored.setup = vec![vec!["claude".into(), "plugin".into()]];
+    let mut change = spec(DriverKind::Claude);
+    change.setup = None;
+    change.args = vec!["--verbose".into()];
+    let runtime = change.over(&stored).clean();
+    assert_eq!(runtime.args, ["--verbose"]);
+    assert_eq!(runtime.env, stored.env);
+    assert_eq!(runtime.setup, stored.setup);
+    let mut cleared = spec(DriverKind::Claude);
+    cleared.env = Some(BTreeMap::new());
+    assert!(cleared.over(&stored).clean().env.is_empty());
 }
 
 #[tokio::test]

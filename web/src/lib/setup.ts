@@ -164,3 +164,8 @@ export function isRuntimeName(name: string): boolean {
 export function isSecretName(name: string): boolean {
   return /^[A-Z_][A-Z0-9_]{0,63}$/.test(name) && !name.startsWith('AMARU_')
 }
+
+/** Whether edited argument lines differ from the saved ones, blank lines aside. */
+export function argsChanged(saved: string, edited: string): boolean {
+  return lines(saved).join('\n') !== lines(edited).join('\n')
+}

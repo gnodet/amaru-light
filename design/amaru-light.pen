@@ -105890,6 +105890,441 @@
                   ]
                 }
               ]
+            },
+            {
+              "type": "frame",
+              "id": "GSo1v",
+              "name": "RuntimeArgumentsRow",
+              "width": "fill_container",
+              "gap": 24,
+              "padding": [
+                0,
+                40,
+                40,
+                40
+              ],
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "mbv0r",
+                  "name": "RuntimeArgumentsWebCard",
+                  "width": "fill_container",
+                  "fill": "$card",
+                  "cornerRadius": "$radius-lg",
+                  "stroke": "$border",
+                  "strokeWidth": 1,
+                  "layout": "vertical",
+                  "gap": 14,
+                  "padding": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "W19Q0O",
+                      "name": "RuntimeArgumentsWebCardHeader",
+                      "width": "fill_container",
+                      "gap": 8,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "D09DGO",
+                          "name": "RuntimeArgumentsWebCardTitle",
+                          "fill": "$foreground",
+                          "content": "codex",
+                          "fontFamily": "$font-sans",
+                          "fontSize": 18,
+                          "fontWeight": "600"
+                        },
+                        {
+                          "id": "qdrCO",
+                          "type": "ref",
+                          "ref": "c3rvlK",
+                          "variant": {
+                            "tone": "muted"
+                          },
+                          "name": "RuntimeArgumentsWebCardProvider",
+                          "descendants": {
+                            "FVn86": {
+                              "enabled": false
+                            },
+                            "w79DV": {
+                              "content": "OpenAI"
+                            }
+                          }
+                        },
+                        {
+                          "id": "XW0V5",
+                          "type": "ref",
+                          "ref": "c3rvlK",
+                          "variant": {
+                            "tone": "success"
+                          },
+                          "name": "RuntimeArgumentsWebCardInstalled",
+                          "descendants": {
+                            "zzUqk": {
+                              "icon": "circle-check"
+                            },
+                            "OoGSX": {
+                              "content": "installed"
+                            }
+                          }
+                        },
+                        {
+                          "type": "frame",
+                          "id": "ItcbW",
+                          "name": "RuntimeArgumentsWebCardSpacer",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "id": "b9hJTn",
+                          "type": "ref",
+                          "ref": "Y4ixW",
+                          "variant": {
+                            "variant": "outline"
+                          },
+                          "name": "RuntimeArgumentsWebCardUpdate",
+                          "descendants": {
+                            "f1xl6f": {
+                              "icon": "download"
+                            },
+                            "DD88A": {
+                              "content": "Update"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "id": "beJTl",
+                      "name": "RuntimeArgumentsWebCardMeta",
+                      "fill": "$muted-foreground",
+                      "textGrowth": "fixed-width",
+                      "width": "fill_container",
+                      "content": "0.130.0 · /usr/local/bin/codex · Used by projects acme/web-app",
+                      "lineHeight": 1.45,
+                      "fontFamily": "$font-sans",
+                      "fontSize": 12,
+                      "fontWeight": "normal"
+                    },
+                    {
+                      "type": "frame",
+                      "id": "cOsHo",
+                      "name": "RuntimeArgumentsField",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "gap": 6,
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "Phj8E",
+                          "name": "RuntimeArgumentsLabel",
+                          "fill": "$foreground",
+                          "content": "Arguments",
+                          "fontFamily": "$font-sans",
+                          "fontSize": 13,
+                          "fontWeight": "500"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "LopLx",
+                          "name": "RuntimeArgumentsBox",
+                          "width": "fill_container",
+                          "fill": "$card",
+                          "cornerRadius": "$radius-md",
+                          "stroke": "$primary",
+                          "strokeWidth": 1,
+                          "layout": "vertical",
+                          "gap": 2,
+                          "padding": [
+                            8,
+                            12
+                          ],
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "cG8Kq",
+                              "name": "RuntimeArgumentsLine",
+                              "fill": "$foreground",
+                              "content": "--dangerously-bypass-approvals-and-sandbox",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "V6VUx",
+                              "name": "RuntimeArgumentsLine",
+                              "fill": "$foreground",
+                              "content": "-c",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "XDxm2",
+                              "name": "RuntimeArgumentsLine",
+                              "fill": "$foreground",
+                              "content": "model_reasoning_effort=high",
+                              "fontFamily": "$font-mono",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "mEugo",
+                          "name": "RuntimeArgumentsFooter",
+                          "width": "fill_container",
+                          "gap": 8,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "tbGF9",
+                              "name": "RuntimeArgumentsHint",
+                              "fill": "$muted-foreground",
+                              "textGrowth": "fixed-width",
+                              "width": "fill_container",
+                              "content": "One per line, added to every run of codex. Environment variables and setup steps stay as they are.",
+                              "lineHeight": 1.45,
+                              "fontFamily": "$font-sans",
+                              "fontSize": 12,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "id": "s4y6V",
+                              "type": "ref",
+                              "ref": "Y4ixW",
+                              "variant": {
+                                "variant": "ghost"
+                              },
+                              "name": "RuntimeArgumentsDiscard",
+                              "descendants": {
+                                "r5uGV": {
+                                  "enabled": false
+                                },
+                                "VU6B9": {
+                                  "content": "Discard"
+                                }
+                              }
+                            },
+                            {
+                              "id": "cv7d4",
+                              "type": "ref",
+                              "ref": "Y4ixW",
+                              "variant": {
+                                "variant": "primary"
+                              },
+                              "name": "RuntimeArgumentsSave",
+                              "descendants": {
+                                "m6EWlC": {
+                                  "icon": "check"
+                                },
+                                "GIDs5": {
+                                  "content": "Save arguments"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "hbRQu",
+                  "name": "RuntimeArgumentsFileCard",
+                  "width": "fill_container",
+                  "fill": "$card",
+                  "cornerRadius": "$radius-lg",
+                  "stroke": "$border",
+                  "strokeWidth": 1,
+                  "layout": "vertical",
+                  "gap": 14,
+                  "padding": 20,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "l2YaYW",
+                      "name": "RuntimeArgumentsFileCardHeader",
+                      "width": "fill_container",
+                      "gap": 8,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "ch8ZQ",
+                          "name": "RuntimeArgumentsFileCardTitle",
+                          "fill": "$foreground",
+                          "content": "claude",
+                          "fontFamily": "$font-sans",
+                          "fontSize": 18,
+                          "fontWeight": "600"
+                        },
+                        {
+                          "id": "J2CNu7",
+                          "type": "ref",
+                          "ref": "c3rvlK",
+                          "variant": {
+                            "tone": "muted"
+                          },
+                          "name": "RuntimeArgumentsFileCardProvider",
+                          "descendants": {
+                            "FVn86": {
+                              "enabled": false
+                            },
+                            "w79DV": {
+                              "content": "Anthropic"
+                            }
+                          }
+                        },
+                        {
+                          "id": "sKQHF",
+                          "type": "ref",
+                          "ref": "c3rvlK",
+                          "variant": {
+                            "tone": "success"
+                          },
+                          "name": "RuntimeArgumentsFileCardInstalled",
+                          "descendants": {
+                            "zzUqk": {
+                              "icon": "circle-check"
+                            },
+                            "OoGSX": {
+                              "content": "installed"
+                            }
+                          }
+                        },
+                        {
+                          "type": "frame",
+                          "id": "GZjAU",
+                          "name": "RuntimeArgumentsFileCardSpacer",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "id": "Pkzwx",
+                          "type": "ref",
+                          "ref": "Y4ixW",
+                          "variant": {
+                            "variant": "outline"
+                          },
+                          "name": "RuntimeArgumentsFileCardUpdate",
+                          "descendants": {
+                            "f1xl6f": {
+                              "icon": "download"
+                            },
+                            "DD88A": {
+                              "content": "Update"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "id": "NrrpZ",
+                      "name": "RuntimeArgumentsFileCardMeta",
+                      "fill": "$muted-foreground",
+                      "textGrowth": "fixed-width",
+                      "width": "fill_container",
+                      "content": "2.1.339 · /home/amaru/.local/bin/claude · Used by projects acme/api",
+                      "lineHeight": 1.45,
+                      "fontFamily": "$font-sans",
+                      "fontSize": 12,
+                      "fontWeight": "normal"
+                    },
+                    {
+                      "type": "frame",
+                      "id": "rfo8z",
+                      "name": "RuntimeArgumentsReadOnly",
+                      "width": "fill_container",
+                      "gap": 8,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "tZjor",
+                          "name": "RuntimeArgumentsReadOnlyLabel",
+                          "fill": "$muted-foreground",
+                          "content": "Arguments",
+                          "fontFamily": "$font-sans",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "text",
+                          "id": "Knca2",
+                          "name": "RuntimeArgumentsReadOnlyValue",
+                          "fill": "$foreground",
+                          "content": "--permission-mode bypassPermissions",
+                          "fontFamily": "$font-mono",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "id": "i4O9d",
+                          "type": "ref",
+                          "ref": "c3rvlK",
+                          "variant": {
+                            "tone": "muted"
+                          },
+                          "name": "RuntimeArgumentsReadOnlyBadge",
+                          "descendants": {
+                            "FVn86": {
+                              "icon": "lock"
+                            },
+                            "w79DV": {
+                              "content": "daemon file"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "ClgaJ",
+                  "name": "RuntimeArgumentsNote",
+                  "width": "fill_container",
+                  "fill": "$muted",
+                  "cornerRadius": "$radius-lg",
+                  "layout": "vertical",
+                  "gap": 6,
+                  "padding": 20,
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "ZqRVh",
+                      "name": "RuntimeArgumentsNoteTitle",
+                      "fill": "$foreground",
+                      "content": "RuntimeCard · Arguments",
+                      "fontFamily": "$font-sans",
+                      "fontSize": 14,
+                      "fontWeight": "600"
+                    },
+                    {
+                      "type": "text",
+                      "id": "f8DNaT",
+                      "name": "RuntimeArgumentsNoteText",
+                      "fill": "$muted-foreground",
+                      "textGrowth": "fixed-width",
+                      "width": "fill_container",
+                      "content": "Runtimes set on the web page edit their extra CLI arguments in place (PUT /api/runtimes/{name} with driver, command and args; env and setup are left out and kept). Save is enabled once the lines differ, blank lines aside; the next turn uses them. Runtimes from the daemon file show the arguments read only. Shown on Agents › Runtimes and in setup step 3.",
+                      "lineHeight": 1.45,
+                      "fontFamily": "$font-sans",
+                      "fontSize": 12,
+                      "fontWeight": "normal"
+                    }
+                  ]
+                }
+              ]
             }
           ]
         }

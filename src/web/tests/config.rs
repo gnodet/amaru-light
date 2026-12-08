@@ -32,6 +32,35 @@ async fn adds_a_runtime_and_a_project_that_apply_at_once() {
     assert_eq!(status, StatusCode::OK);
 }
 
+#[tokio::test]
+async fn changes_a_runtimes_arguments_and_keeps_its_environment() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let runtime =
+        json!({"name": "codex", "driver": "codex", "env": {"OPENAI_BASE_URL": "https://proxy"}});
+    let (status, body) = call(&app, post("/api/runtimes", &runtime.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let change = json!({"driver": "codex", "args": ["--full-auto", " ", "-c", "model_reasoning_effort=high"]});
+    let (status, body) = call(&app, put("/api/runtimes/codex", &change.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["runtime"]["args"],
+        json!(["--full-auto", "-c", "model_reasoning_effort=high"])
+    );
+    let (_, list) = call(&app, get("/api/runtimes")).await;
+    let codex = list["configured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "codex")
+        .unwrap();
+    assert_eq!(codex["config"]["args"].as_array().unwrap().len(), 3);
+    assert_eq!(codex["config"]["env_names"], json!(["OPENAI_BASE_URL"]));
+    // The file's runtime cannot be changed here.
+    let (status, _) = call(&app, put("/api/runtimes/claude", &change.to_string())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
 /// Add `me/web` on the `codex` runtime; the file's own entries stay.
 async fn add_project(app: &axum::Router) {
     let project = json!({"repo": "me/web", "agent": "codex", "intake": {"labels": ["amaru"]}});

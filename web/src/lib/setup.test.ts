@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SetupCheck } from './api/types'
 import {
+  argsChanged,
   envOf,
   isRepo,
   isRuntimeName,
@@ -75,6 +76,11 @@ describe('setup forms', () => {
       env: '',
     })
     expect(spec).toMatchObject({ name: 'codex', args: ['a', 'b'], env: {} })
+  })
+
+  it('sees a change of arguments, not of blank lines', () => {
+    expect(argsChanged('--a\n--b', '--a\n\n --b ')).toBe(false)
+    expect(argsChanged('--a', '--a\n--b')).toBe(true)
   })
 
   it('checks names as the daemon does', () => {

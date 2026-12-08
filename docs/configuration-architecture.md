@@ -571,6 +571,7 @@ How the implementation differs from §6–§10:
 | `secret:NAME` references | Secrets are environment variables given to every child process (`process::share_env`); the daemon's environment wins. Reserved names (`PATH`, `HOME`, `AMARU_*`…) are refused. |
 | `GET /api/setup/status` | `GET /api/setup`, `GET /api/setup/checks` (the `doctor` checks, from `src/diagnostics.rs`), `POST /api/setup/complete`, `GET /api/setup/repo?name=`. |
 | `GET|PUT /api/settings` | `GET|PUT /api/settings/policy`, answering `{effective, stored, file_keys}`. |
+| Runtime edits replace the whole runtime | `PUT /api/runtimes/{name}` without `env` or `setup` keeps the stored ones, so the page can change a runtime's command and extra arguments without ever seeing its variable values. The runtime card edits the arguments in place. |
 | Reload from the file only at restart | `SIGHUP` reads the daemon file and the stored settings again; `state_dir` and `web.listen` keep their values until a restart. |
 
 Migration 2 adds the tables `runtimes`, `projects`, `settings` and `secrets`. The daemon file is

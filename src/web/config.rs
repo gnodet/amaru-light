@@ -64,8 +64,8 @@ pub(super) async fn create_runtime(
         driver: body.driver,
         command: body.command,
         args: body.args,
-        env: body.env,
-        setup: body.setup,
+        env: Some(body.env),
+        setup: Some(body.setup),
     }
     .clean();
     configure::save_runtime(&web.svc, &name, &runtime, true).map_err(|e| ApiError::rejected(&e))?;
@@ -79,7 +79,11 @@ pub(super) async fn update_runtime(
     Path(name): Path<String>,
     Json(spec): Json<RuntimeSpec>,
 ) -> ApiResult<Value> {
-    let runtime = spec.clean();
+    let stored = web.svc.store.runtimes()?.remove(&name);
+    let runtime = match stored {
+        Some(stored) => spec.over(&stored).clean(),
+        None => spec.clean(),
+    };
     configure::save_runtime(&web.svc, &name, &runtime, false)
         .map_err(|e| ApiError::rejected(&e))?;
     let web = applied(web)?;

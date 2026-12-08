@@ -18,7 +18,7 @@ const TABS = [
     icon: Terminal,
     to: '/agents/runtimes',
     description:
-      'Runtimes are the agent CLIs of the daemon file. Installing one does not sign it in: accounts do that.',
+      'Runtimes are the agent CLIs Amaru drives, from the daemon file or added here. Installing one does not sign it in: accounts do that.',
   },
   {
     value: 'accounts',
