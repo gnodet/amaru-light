@@ -260,6 +260,53 @@ pub trait Forge: Send + Sync {
         let _ = (repo, issue_number);
         Ok(Vec::new())
     }
+
+    /// All open pull requests for the repository. Returns `None` when the
+    /// response has not changed since the last call (ETag 304).
+    async fn open_prs(&self, _repo: &str) -> Result<Option<Vec<OpenPr>>> {
+        Ok(Some(Vec::new()))
+    }
+
+    /// CI check runs for a commit, used to build the PR's ci_status.
+    async fn check_runs(&self, _repo: &str, _sha: &str) -> Result<Vec<CheckRun>> {
+        Ok(Vec::new())
+    }
+
+    /// Reviews on a pull request, used to count approvals and determine
+    /// the review state.
+    async fn pr_reviews(&self, _repo: &str, _number: u64) -> Result<Vec<PrReview>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A pull request from the list endpoint, before per-PR details.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenPr {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub draft: bool,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub mergeable: Option<bool>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub created_at: String,
+}
+
+/// One check run from the commit status.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckRun {
+    pub name: String,
+    pub conclusion: Option<String>,
+}
+
+/// One review on a pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrReview {
+    pub state: String,
+    pub author: String,
 }
 
 /// Sends each project's ticket calls to its tracker: Jira for the

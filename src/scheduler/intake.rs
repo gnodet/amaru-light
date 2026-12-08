@@ -62,7 +62,10 @@ impl Scheduler {
                 Intake::Milestone { .. } | Intake::Manual => continue,
             };
             match found {
-                Ok(issues) => self.claim_ready(project, issues).await?,
+                Ok(issues) => {
+                    self.cache_issues(&project.repo, &issues);
+                    self.claim_ready(project, issues).await?;
+                }
                 Err(e) => log(&format!("{}: cannot list issues: {e:#}", project.repo)),
             }
         }
