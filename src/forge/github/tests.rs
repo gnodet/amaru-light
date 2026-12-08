@@ -262,7 +262,12 @@ async fn conditional_api_caches_etag_and_returns_none_on_304() {
     assert_eq!(second, None);
 
     let log = calls(dir.path());
-    assert!(!log.lines().next().unwrap_or_default().contains("If-None-Match"));
+    assert!(
+        !log.lines()
+            .next()
+            .unwrap_or_default()
+            .contains("If-None-Match")
+    );
     assert!(log.contains(r#"--header If-None-Match: W/"abc123""#));
 }
 

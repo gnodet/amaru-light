@@ -260,7 +260,10 @@ impl GitHub {
         let cache_key: String = args.join("\0");
 
         let etag = {
-            let cache = self.etags.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = self
+                .etags
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.get(&cache_key).cloned()
         };
 
@@ -282,7 +285,10 @@ impl GitHub {
         }
 
         if let Some(new_etag) = extract_etag(headers) {
-            let mut cache = self.etags.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = self
+                .etags
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.insert(cache_key, new_etag);
         }
 
