@@ -29,3 +29,21 @@ review:
 
 workspace:
   keep_blocked: 7d         # e.g. 0, 7d or forever
+
+# Dispatch rules: signal → workflow. Evaluated in order; first match wins.
+# rules:
+#   - signal: ISSUE_LABELED
+#     when: "true"            # CEL expression (future); "true" always matches
+#     workflow: implement
+#   - signal: OPENED
+#     when: "true"
+#     workflow: review
+#   - signal: CI_FAILED
+#     when: "true"
+#     workflow: fix-ci
+#   - signal: MERGED
+#     when: "true"
+#     workflow: backport
+#   - signal: "*"             # wildcard matches any signal
+#     when: "true"
+#     workflow: ignore         # "ignore" is a no-op: log and skip

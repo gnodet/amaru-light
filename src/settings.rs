@@ -8,7 +8,7 @@ mod stored;
 
 pub use stored::{Policy, Sources, Stored};
 
-use crate::forge::Reaction;
+use crate::{dispatch::DispatchRule, forge::Reaction};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -693,6 +693,8 @@ pub struct ProjectSettings {
     pub review: ReviewSettings,
     #[serde(default)]
     pub workspace: WorkspaceSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<DispatchRule>,
 }
 
 impl ProjectSettings {
@@ -993,6 +995,9 @@ impl Settings {
         }
         if project.intake.labels.is_empty() && project.intake.assignee.is_none() {
             bail!("{repo}: intake needs labels, an assignee, or both");
+        }
+        if let Err(e) = crate::dispatch::validate_rules(&project.rules) {
+            bail!("{repo}: {e}");
         }
         Ok(())
     }
