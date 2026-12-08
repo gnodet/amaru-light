@@ -94,6 +94,7 @@ impl Job<'_> {
         };
         let how = session.map_or_else(|| "new session".to_owned(), |s| format!("session {s}"));
         self.log(&format!("{agent_name} turn started ({how})"));
+        let _ = self.event("AGENT_PROMPT", &json!({ "prompt": head(prompt, 4000) }));
         let mut notice = String::new();
         let result = agent
             .run(&Turn { prompt, session }, place, &mut |event| {

@@ -113,6 +113,8 @@ export function describe(e: TicketEvent): EventView {
       return v('quiet', 'Skipped the checks, as the operator asked')
     case 'AGENT_TEXT':
       return v('agent', str(p.text))
+    case 'AGENT_PROMPT':
+      return v('quiet', 'Prompt', { detail: str(p.prompt), code: true, fold: true })
     case 'AGENT_RETRY':
       return v('quiet', `The agent CLI retries: ${str(p.notice)}`)
     case 'AGENT_TOOL': {
@@ -190,4 +192,3 @@ export function describe(e: TicketEvent): EventView {
       return v('quiet', '', { detail: JSON.stringify(p), code: true })
   }
 }
-
