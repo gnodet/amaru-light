@@ -253,19 +253,27 @@ impl GitHub {
         serde_json::from_str(&out).context("gh api returned invalid JSON")
     }
 
+    fn cached_etag(&self, key: &str) -> Option<String> {
+        self.etags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    }
+
+    fn store_etag(&self, key: String, etag: String) {
+        self.etags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, etag);
+    }
+
     /// Like [`api`], but sends a cached ETag as `If-None-Match` and returns
     /// `None` on HTTP 304 (not modified). A `Some(value)` means the server
     /// returned fresh data.
     pub async fn api_conditional(&self, args: &[&str]) -> Result<Option<Value>> {
         let cache_key: String = args.join("\0");
-
-        let etag = {
-            let cache = self
-                .etags
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.get(&cache_key).cloned()
-        };
+        let etag = self.cached_etag(&cache_key);
 
         let header_value;
         let mut full = vec!["api", "-i"];
@@ -277,21 +285,14 @@ impl GitHub {
 
         let out =
             process::capture(&self.program, &full, &std::env::temp_dir(), self.timeout).await?;
-
         let (status, headers, body) = parse_response(&out);
 
         if status == 304 {
             return Ok(None);
         }
-
         if let Some(new_etag) = extract_etag(headers) {
-            let mut cache = self
-                .etags
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.insert(cache_key, new_etag);
+            self.store_etag(cache_key, new_etag);
         }
-
         if body.trim().is_empty() {
             return Ok(Some(Value::Null));
         }
