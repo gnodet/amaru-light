@@ -113,7 +113,7 @@ impl Scheduler {
             .map(|i| IssueState {
                 number: i.number,
                 title: i.title.clone(),
-                author: i.assignees.first().cloned().unwrap_or_default(),
+                author: i.author.clone(),
                 labels: i.labels.clone(),
                 assignee: i.assignees.first().cloned(),
                 milestone: i.milestone.clone(),

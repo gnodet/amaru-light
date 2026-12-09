@@ -316,6 +316,7 @@ impl Jira {
             key: Some(key.clone()),
             title: text(&fields["summary"]),
             body: body(&key, fields),
+            author: text(&fields["reporter"]["name"]),
             labels: items(&fields["labels"]).iter().map(text).collect(),
             assignees: fields["assignee"]["name"]
                 .as_str()

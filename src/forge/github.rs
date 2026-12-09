@@ -64,6 +64,7 @@ fn to_issue(raw: &Value, pull_requests: bool) -> Option<Issue> {
         key: None,
         title: text(&raw["title"]),
         body: text(&raw["body"]),
+        author: text(&raw["user"]["login"]),
         labels: names(&raw["labels"], "name"),
         assignees: names(&raw["assignees"], "login"),
         milestone: raw["milestone"]["title"].as_str().map(str::to_owned),

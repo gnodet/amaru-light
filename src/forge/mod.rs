@@ -20,6 +20,9 @@ pub struct Issue {
     pub key: Option<String>,
     pub title: String,
     pub body: String,
+    /// Who opened the issue: `user.login` on GitHub, `reporter.name` on Jira.
+    #[serde(default)]
+    pub author: String,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
     pub milestone: Option<String>,
