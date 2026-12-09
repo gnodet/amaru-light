@@ -25,16 +25,18 @@ fn spec(name: &str) -> WorkflowSpec {
 fn seeds_the_builtin_workflows_once() {
     let (dir, store) = store();
     let all = store.workflows(None).unwrap();
-    assert_eq!(all.len(), 2);
+    assert_eq!(all.len(), 3);
     assert!(all.iter().all(|w| w.builtin));
     let default = all.iter().find(|w| w.id == builtin::DEFAULT_ID).unwrap();
     assert_eq!(default.published, Some(1));
     assert_eq!(default.draft, None);
     let adopt = all.iter().find(|w| w.id == builtin::ADOPT_ID).unwrap();
     assert_eq!(adopt.published, Some(1));
+    let review = all.iter().find(|w| w.id == builtin::REVIEW_ID).unwrap();
+    assert_eq!(review.published, Some(1));
     drop(store);
     let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
-    assert_eq!(again.workflows(None).unwrap().len(), 2);
+    assert_eq!(again.workflows(None).unwrap().len(), 3);
     assert!(again.archive_workflow(builtin::DEFAULT_ID).is_err());
     assert!(again.archive_workflow(builtin::ADOPT_ID).is_err());
 }
@@ -115,7 +117,7 @@ fn lists_a_projects_own_and_shared_workflows() {
         .into_iter()
         .map(|w| w.name)
         .collect();
-    assert_eq!(names, ["Adopt", "Default", "Mine"]);
+    assert_eq!(names, ["Adopt", "Default", "Review", "Mine"]);
 }
 
 #[test]

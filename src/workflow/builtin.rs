@@ -3,8 +3,8 @@
 
 use super::{
     model::{
-        AgentStep, Contract, Edge, EdgeOn, Graph, Node, NodeKind, Position, SystemAction,
-        SystemStep, TerminalResult, TerminalStep,
+        AgentStep, Contract, Edge, EdgeOn, Graph, Node, NodeKind, Position, SessionMode,
+        SystemAction, SystemStep, TerminalResult, TerminalStep,
     },
     predicate::{Op, Predicate, Test},
 };
@@ -13,6 +13,11 @@ use serde_json::json;
 pub const DEFAULT_ID: &str = "default";
 pub const DEFAULT_NAME: &str = "Default";
 pub const DEFAULT_DESCRIPTION: &str = "Implement the issue, run the checks, open a pull request and follow its review: the pipeline Amaru runs without a workflow.";
+
+pub const REVIEW_ID: &str = "review";
+pub const REVIEW_NAME: &str = "Review";
+pub const REVIEW_DESCRIPTION: &str =
+    "Review a pull request using a Code Reviewer agent, without adopting it.";
 
 fn node(id: &str, name: &str, kind: NodeKind) -> Node {
     Node {
@@ -199,6 +204,61 @@ pub fn adopt_graph() -> Graph {
     }
 }
 
+fn review_step() -> NodeKind {
+    NodeKind::Agent(Box::new(AgentStep {
+        agent: "profile:code-reviewer".into(),
+        contract: Contract {
+            objective: "Review the pull request for bugs, security issues, \
+                        missing tests and convention violations."
+                .into(),
+            scope: "The diff of the pull request and its linked issue.".into(),
+            criteria: vec![
+                "Every finding is specific: file, line and what is wrong.".into(),
+                "Suggestions are concrete and can be applied as-is.".into(),
+            ],
+            artifacts: vec![
+                "A GitHub review with inline comments and an overall verdict.".into(),
+            ],
+            ..Contract::default()
+        },
+        session: SessionMode::Fresh,
+        ..AgentStep::default()
+    }))
+}
+
+/// The built-in Review workflow: a single agent step.
+pub fn review_graph() -> Graph {
+    let review = Node {
+        id: "review".into(),
+        name: "Review".into(),
+        description: String::new(),
+        position: Position { x: 0.0, y: 0.0 },
+        kind: review_step(),
+    };
+    let done = Node {
+        id: "done".into(),
+        name: "Done".into(),
+        description: String::new(),
+        position: Position { x: 300.0, y: 0.0 },
+        kind: NodeKind::Terminal(TerminalStep {
+            result: TerminalResult::Success,
+        }),
+    };
+    let edge = Edge {
+        id: "review-done".into(),
+        from: "review".into(),
+        to: "done".into(),
+        on: EdgeOn::Completed,
+        when: None,
+        label: String::new(),
+    };
+    Graph {
+        start: "review".into(),
+        nodes: vec![review, done],
+        edges: vec![edge],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +272,10 @@ mod tests {
     #[test]
     fn the_adopt_workflow_is_valid() {
         assert_eq!(validate(&adopt_graph(), &|_| true), vec![]);
+    }
+
+    #[test]
+    fn the_review_workflow_is_valid() {
+        assert_eq!(validate(&review_graph(), &|_| true), vec![]);
     }
 }

@@ -45,6 +45,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/projects/agent", post(default_agent))
         .route("/api/resolve", get(resolve))
         .route("/api/prs/{owner}/{name}/{number}/adopt", delete(drop_pr))
+        .route("/api/prs/{owner}/{name}/{number}/review", post(review_pr))
 }
 
 /// An error with the HTTP status it maps to.
@@ -526,4 +527,23 @@ async fn default_agent(
         .project(&body.repo)
         .map(|p| project(&web.svc, p));
     Ok(Json(json!({ "agent": now, "project": project })))
+}
+
+/// Trigger a one-shot review of a pull request.
+async fn review_pr(
+    State(web): State<Web>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+) -> ApiResult<Value> {
+    let repo = format!("{owner}/{name}");
+    let result = actions::trigger_review(&web.svc, &repo, number)
+        .await
+        .map_err(|e| ApiError::rejected(&e))?;
+    let (outcome, ticket) = match result {
+        Claimed::Queued(t) => ("queued", t),
+        Claimed::Exists(t) => ("exists", t),
+    };
+    match load(&web, ticket.id) {
+        Ok(tv) => Ok(Json(json!({ "outcome": outcome, "ticket": tv }))),
+        Err(e) => Err(e),
+    }
 }

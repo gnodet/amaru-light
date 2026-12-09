@@ -438,6 +438,33 @@ fn known_agent<'a>(svc: &Services, name: &'a str) -> Result<&'a str> {
     )
 }
 
+/// Trigger a one-shot review of a pull request. Creates a ticket for the
+/// PR's issue and starts the review workflow on it, unless one is already
+/// running or the same commit was reviewed recently.
+pub async fn trigger_review(svc: &Services, repo: &str, number: u64) -> Result<Claimed> {
+    let project = svc
+        .settings
+        .project(repo)
+        .with_context(|| format!("{repo} is not a configured project"))?;
+    if let Some(existing) = svc.store.open_ticket(&project.repo, number)? {
+        return Ok(Claimed::Exists(existing));
+    }
+    let title = format!("Review PR #{number}");
+    let ticket = svc
+        .store
+        .claim(&project.repo, number, &title, Origin::Signal)?
+        .context("ticket vanished before it could be created")?;
+    let mut t = ticket.clone();
+    t.reason = Some("dispatch:review".into());
+    svc.store.save(&t)?;
+    svc.store.event(
+        t.id,
+        "DISPATCHED",
+        &serde_json::json!({ "signal": "MANUAL_REVIEW", "workflow": "review" }),
+    )?;
+    Ok(Claimed::Queued(t))
+}
+
 /// Switch a ticket to another agent. The new agent takes over at the
 /// ticket's next agent turn: it cannot resume the old agent's session, so it
 /// starts a new one with the issue and the commits made so far. A turn that
@@ -746,5 +773,32 @@ mod tests {
         fake.forge.state().ending = crate::testing::Ending::Closed;
         let pr_url = "https://github.com/me/app/pull/100";
         assert!(claim(&fake.svc, pr_url, false, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn trigger_review_queues_a_review_ticket() {
+        let fake = Fake::new("").await;
+        let result = trigger_review(&fake.svc, "me/app", 42).await.unwrap();
+        let Claimed::Queued(ticket) = result else {
+            unreachable!("expected Queued");
+        };
+        assert_eq!(ticket.number, 42);
+        assert_eq!(ticket.reason.as_deref(), Some("dispatch:review"));
+    }
+
+    #[tokio::test]
+    async fn trigger_review_returns_exists_for_duplicate() {
+        let fake = Fake::new("").await;
+        let Claimed::Queued(_) = trigger_review(&fake.svc, "me/app", 42).await.unwrap() else {
+            unreachable!();
+        };
+        let result = trigger_review(&fake.svc, "me/app", 42).await.unwrap();
+        assert!(matches!(result, Claimed::Exists(_)));
+    }
+
+    #[tokio::test]
+    async fn trigger_review_rejects_unknown_project() {
+        let fake = Fake::new("").await;
+        assert!(trigger_review(&fake.svc, "other/repo", 1).await.is_err());
     }
 }

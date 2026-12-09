@@ -11,6 +11,11 @@ use crate::{
     ticket::{State, Ticket},
 };
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// A rule that maps a signal to a workflow.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -235,6 +240,65 @@ pub fn scan_queued(
         }
     }
     actions
+}
+
+type ReviewKey = (String, u64);
+type ReviewEntry = (String, Instant);
+
+/// Tracks reviewed `(repo, pr_number, head_sha)` tuples in memory to avoid
+/// re-reviewing the same commit within a cooldown period.
+#[derive(Debug)]
+pub struct ReviewTracker {
+    cooldown: Duration,
+    seen: Mutex<HashMap<ReviewKey, ReviewEntry>>,
+}
+
+impl ReviewTracker {
+    pub fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `head_sha` of `repo#number` has been reviewed recently.
+    /// Returns `true` when the review should be skipped.
+    pub fn already_reviewed(&self, repo: &str, number: u64, head_sha: &str) -> bool {
+        let key = (repo.to_owned(), number);
+        let guard = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&key).is_some_and(|(sha, at)| {
+            sha == head_sha && at.elapsed() < self.cooldown
+        })
+    }
+
+    /// Record that `head_sha` of `repo#number` was reviewed now.
+    pub fn mark_reviewed(&self, repo: &str, number: u64, head_sha: &str) {
+        let key = (repo.to_owned(), number);
+        let mut guard = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, (head_sha.to_owned(), Instant::now()));
+    }
+
+    /// Remove entries for a PR whose context changed (superseded).
+    pub fn invalidate(&self, repo: &str, number: u64) {
+        let key = (repo.to_owned(), number);
+        let mut guard = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&key);
+    }
+}
+
+impl Default for ReviewTracker {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(3600))
+    }
 }
 
 #[cfg(test)]
@@ -498,5 +562,43 @@ mod tests {
         let yaml = serde_yaml::to_string(&rule).unwrap_or_default();
         let parsed: DispatchRule = serde_yaml::from_str(&yaml).unwrap_or_else(|_| rule.clone());
         assert_eq!(parsed, rule);
+    }
+
+    #[test]
+    fn review_tracker_skips_same_sha() {
+        let tracker = ReviewTracker::new(Duration::from_secs(3600));
+        assert!(!tracker.already_reviewed("me/app", 1, "abc"));
+        tracker.mark_reviewed("me/app", 1, "abc");
+        assert!(tracker.already_reviewed("me/app", 1, "abc"));
+    }
+
+    #[test]
+    fn review_tracker_allows_different_sha() {
+        let tracker = ReviewTracker::new(Duration::from_secs(3600));
+        tracker.mark_reviewed("me/app", 1, "abc");
+        assert!(!tracker.already_reviewed("me/app", 1, "def"));
+    }
+
+    #[test]
+    fn review_tracker_allows_different_pr() {
+        let tracker = ReviewTracker::new(Duration::from_secs(3600));
+        tracker.mark_reviewed("me/app", 1, "abc");
+        assert!(!tracker.already_reviewed("me/app", 2, "abc"));
+    }
+
+    #[test]
+    fn review_tracker_invalidate_clears_entry() {
+        let tracker = ReviewTracker::new(Duration::from_secs(3600));
+        tracker.mark_reviewed("me/app", 1, "abc");
+        tracker.invalidate("me/app", 1);
+        assert!(!tracker.already_reviewed("me/app", 1, "abc"));
+    }
+
+    #[test]
+    fn review_tracker_zero_cooldown_allows_immediate_re_review() {
+        let tracker = ReviewTracker::new(Duration::ZERO);
+        tracker.mark_reviewed("me/app", 1, "abc");
+        // A zero cooldown means every review is considered expired at once.
+        assert!(!tracker.already_reviewed("me/app", 1, "abc"));
     }
 }

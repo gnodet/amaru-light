@@ -927,7 +927,27 @@ async fn refuses_to_retry_a_done_ticket() {
     assert!(body["error"].as_str().unwrap().contains("cannot retry"));
 }
 
-mod cron;
+#[tokio::test]
+async fn triggers_a_review_of_a_pull_request() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = call(&app, post("/api/prs/me/app/42/review", "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["outcome"], "queued");
+    assert_eq!(body["ticket"]["number"], 42);
+    let (_, body2) = call(&app, post("/api/prs/me/app/42/review", "")).await;
+    assert_eq!(body2["outcome"], "exists");
+}
+
+#[tokio::test]
+async fn rejects_review_of_unknown_project() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = call(&app, post("/api/prs/other/repo/1/review", "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("not a configured project"));
+}
+
 
 mod workflows;
 

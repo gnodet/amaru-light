@@ -280,6 +280,16 @@ pub trait Forge: Send + Sync {
     async fn pr_reviews(&self, _repo: &str, _number: u64) -> Result<Vec<PrReview>> {
         Ok(Vec::new())
     }
+
+    /// Submit a formal review on a pull request.
+    async fn submit_review(
+        &self,
+        _repo: &str,
+        _number: u64,
+        _review: &ReviewSubmission,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A pull request from the list endpoint, before per-PR details.
@@ -310,6 +320,23 @@ pub struct CheckRun {
 pub struct PrReview {
     pub state: String,
     pub author: String,
+}
+
+/// A formal review to submit on a pull request.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewSubmission {
+    /// `APPROVE`, `COMMENT`, or `REQUEST_CHANGES`.
+    pub event: String,
+    pub body: String,
+    pub comments: Vec<ReviewComment>,
+}
+
+/// An inline comment on a specific file and line in the diff.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReviewComment {
+    pub path: String,
+    pub line: u64,
+    pub body: String,
 }
 
 /// Sends each project's ticket calls to its tracker: Jira for the
@@ -562,5 +589,22 @@ mod tests {
         trackers.comment("org/app", 2, "hi").await.unwrap();
         assert_eq!(*tests.0.lock().unwrap(), ["org/lib", "org/lib"]);
         assert_eq!(*default.0.lock().unwrap(), ["org/app"]);
+    }
+
+    #[test]
+    fn review_submission_serializes_to_json() {
+        let review = ReviewSubmission {
+            event: "APPROVE".into(),
+            body: "Looks good".into(),
+            comments: vec![ReviewComment {
+                path: "src/main.rs".into(),
+                line: 42,
+                body: "Nit: rename this".into(),
+            }],
+        };
+        let json = serde_json::to_value(&review).unwrap();
+        assert_eq!(json["event"], "APPROVE");
+        assert_eq!(json["comments"][0]["path"], "src/main.rs");
+        assert_eq!(json["comments"][0]["line"], 42);
     }
 }

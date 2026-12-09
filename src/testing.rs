@@ -5,7 +5,7 @@ use crate::{
     db::Store,
     forge::{
         Feedback, Forge, ForkError, Issue, IssueComment, NewPullRequest, PullRequest, Reaction,
-        RefKind, ResolvedRef, Selector, Target, TicketSource,
+        RefKind, ResolvedRef, ReviewSubmission, Selector, Target, TicketSource,
     },
     lifecycle::Services,
     process,
@@ -169,6 +169,8 @@ pub struct ForgeState {
     /// Repos the bot can push to. When empty, `can_push` uses the trait
     /// default (true for all).
     pub pushable_repos: Vec<String>,
+    /// Reviews submitted via `submit_review`.
+    pub submitted_reviews: Vec<(String, u64, ReviewSubmission)>,
 }
 
 #[derive(Debug, Default)]
@@ -407,6 +409,17 @@ impl Forge for FakeForge {
             .filter(|(n, _)| *n == issue_number)
             .map(|(_, pr)| pr.clone())
             .collect())
+    }
+    async fn submit_review(
+        &self,
+        repo: &str,
+        number: u64,
+        review: &ReviewSubmission,
+    ) -> Result<()> {
+        self.state()
+            .submitted_reviews
+            .push((repo.to_owned(), number, review.clone()));
+        Ok(())
     }
 }
 
