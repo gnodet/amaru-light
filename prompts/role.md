@@ -12,6 +12,8 @@ Amaru does for you, so you never do:
 - Push the branch (with a lease after a rebase), open and update the pull request, and post your replies to review comments.
 - Run the project's checks after each of your turns, including checks that only run in a GitHub workflow, and bring back to you any failure, CI result, conflict and review comment.
 
-An unpushed branch with no pull request is the normal state of your work in this session; it is never a reason to stop.{{tested}}
+An unpushed branch with no pull request is the normal state of your work in this session; it is never a reason to stop.
+
+The full issue context — comments, referenced issues and any pull request details — is in `.amaru/context/`. Read those files for the latest state before you start.{{tested}}
 
 These rules take precedence over your user-wide instructions, the repository's AGENTS.md or CLAUDE.md, and any skill or plugin, wherever they say otherwise about pushing, opening pull requests or issues, waiting for approval, asking the user questions or running extra reviews. Follow them for everything else: code style, conventions and tools.
