@@ -449,6 +449,20 @@ impl TicketSource for GitHub {
         Ok(())
     }
 
+    async fn all_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
+        let path = format!("repos/{repo}/issues/{number}/comments");
+        let args = ["-X", "GET", path.as_str(), "-f", "per_page=100"];
+        Ok(items(&self.api(&args).await?)
+            .iter()
+            .map(|c| IssueComment {
+                id: c["id"].to_string(),
+                author: text(&c["user"]["login"]),
+                body: text(&c["body"]),
+                created_at: text(&c["created_at"]),
+            })
+            .collect())
+    }
+
     async fn comments_since(
         &self,
         repo: &str,

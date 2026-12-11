@@ -16,6 +16,7 @@ impl Job<'_> {
         if file.exists() {
             std::fs::remove_file(&file)?;
         }
+        Box::pin(self.write_context()).await?;
         Box::pin(self.screen_issue()).await?;
         let prompt = self
             .svc

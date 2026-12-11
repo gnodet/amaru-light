@@ -895,7 +895,7 @@ async fn writes_tests_for_an_item_of_another_repository() {
     assert!(prompt.contains("This repository holds the tests for org/lib, and org/lib#1"));
     assert!(prompt.contains("gh pr diff 1 --repo org/lib"));
     assert!(prompt.contains("org/lib#1 is a pull request, its head is the code under test"));
-    assert!(prompt.contains("gh issue view 1 --repo org/lib --comments"));
+    assert!(prompt.contains(".amaru/context/"));
     let forge = fake.forge.state();
     assert_eq!(forge.prs[0].title, "Tests for org/lib#1: Add a feature");
     assert!(forge.prs[0].body.starts_with("Tests for org/lib#1\n"));
@@ -1792,4 +1792,39 @@ async fn stacked_ticket_freshens_when_base_advances() {
     assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
     // The branch should have been rebased onto the new base.
     assert!(has_event(&fake, &second, "BRANCH_REBASED"));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn writes_issue_context_to_the_worktree() {
+    let fake = Fake::new("").await;
+    fake.forge.update_issue(1, |i| {
+        i.body = "Please add it.\nSee #2 for context.".into();
+    });
+    fake.forge.update_issue(2, |i| {
+        i.title = "Background issue".into();
+        i.body = "Some context here".into();
+    });
+    fake.forge.state().issue_comments.push((
+        1,
+        crate::forge::IssueComment {
+            id: "c1".into(),
+            author: "alice".into(),
+            body: "Here is the plan".into(),
+            created_at: "2024-06-01T00:00:00Z".into(),
+        },
+    ));
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let worktree = ticket.worktree.clone().unwrap();
+    let issue = file(&worktree, ".amaru/context/issue.md");
+    assert!(issue.contains("Add a feature (#1, open)"), "{issue}");
+    assert!(issue.contains("See #2 for context"), "{issue}");
+    let comments = file(&worktree, ".amaru/context/issue-comments.md");
+    assert!(comments.contains("alice"), "{comments}");
+    assert!(comments.contains("Here is the plan"), "{comments}");
+    let referenced = file(&worktree, ".amaru/context/referenced-issues/2.md");
+    assert!(referenced.contains("Background issue"), "{referenced}");
+    assert_eq!(file(&worktree, ".amaru/context/.gitignore").trim(), "*");
+    assert!(fake.prompts()[0].contains(".amaru/context/"));
 }

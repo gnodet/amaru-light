@@ -454,20 +454,16 @@ impl Job<'_> {
     /// Where the agent reads the issue as it is now.
     fn latest(&self) -> String {
         let t = &self.ticket;
-        match (&t.key, &self.project.tickets_from) {
-            (Some(_), _) => format!(
+        if t.key.is_some() {
+            return format!(
                 "The issue as it reads now, with its comments:\n\n{}",
                 t.body
-            ),
-            (None, Some(from)) => format!(
-                "Read its latest comments with\n`gh issue view {n} --repo {from} --comments`, or `gh pr view {n} --repo {from} --comments` for a pull request.",
-                n = t.number
-            ),
-            (None, None) => format!(
-                "Read the issue's latest comments with\n`gh issue view {} --repo {} --comments`.",
-                t.number, t.repo
-            ),
+            );
         }
+        "The full issue context — comments, referenced issues and any pull request \
+         details — is in `.amaru/context/`. Read `issue.md` and `issue-comments.md` \
+         there for the latest state."
+            .to_owned()
     }
 
     /// Placeholders that describe the ticket's issue and branch.

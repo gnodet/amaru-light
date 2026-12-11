@@ -300,6 +300,8 @@ impl Job<'_> {
         self.acknowledge(&feedback).await?;
         self.next_review_round()?;
         self.refresh().await?;
+        Box::pin(self.write_context()).await?;
+        self.write_review_context(pr, &feedback)?;
         let prompt = self.review_prompt(pr, &feedback)?;
         self.ticket.review = Some(ReviewRound {
             feedback,
@@ -308,6 +310,24 @@ impl Job<'_> {
         });
         self.save()?;
         Ok(prompt)
+    }
+
+    /// Write PR review context (reviews and diff) for the addressing turn.
+    fn write_review_context(&self, pr: &PullRequest, feedback: &[Feedback]) -> Result<()> {
+        let worktree = self.worktree()?;
+        let dir = super::context::ensure_dir(&worktree)?;
+        super::context::write_pr(&dir, pr)?;
+        super::context::write_pr_reviews(&dir, feedback)?;
+        let base = self.base_ref().unwrap_or_default();
+        let range = format!("{base}..HEAD");
+        let diff = std::process::Command::new("git")
+            .args(["diff", &range])
+            .current_dir(&worktree)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        super::context::write_pr_diff(&dir, &diff)
     }
 
     fn review_prompt(&self, pr: &PullRequest, feedback: &[Feedback]) -> Result<String> {

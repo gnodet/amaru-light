@@ -6,3 +6,5 @@ data/
 .DS_Store
 # JReleaser output.
 /out/
+# Agent context files written by the daemon.
+.amaru/context/

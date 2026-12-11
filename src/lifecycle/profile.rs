@@ -180,15 +180,20 @@ fn profile_block(role: &str, resources: &[Resource]) -> String {
 }
 
 /// Write the skills and knowledge bases, and an index of them, replacing
-/// what an earlier turn wrote. The directory is excluded from git.
+/// what an earlier turn wrote. Only clears the profile's own subdirectories,
+/// leaving issue context files written by the context module.
 fn write_context(worktree: &Path, resources: &[Resource]) -> Result<()> {
     let dir = worktree.join(CONTEXT_DIR);
-    match std::fs::remove_dir_all(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("cannot clear {}", dir.display()));
+    for sub in ["skills", "knowledge"] {
+        let path = dir.join(sub);
+        match std::fs::remove_dir_all(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("cannot clear {}", path.display()));
+            }
+            _ => {}
         }
-        _ => {}
     }
+    let _ = std::fs::remove_file(dir.join("INDEX.md"));
     let files: Vec<&Resource> = resources.iter().filter(|r| !r.kind.in_prompt()).collect();
     if files.is_empty() {
         return Ok(());

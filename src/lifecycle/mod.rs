@@ -2,6 +2,7 @@
 //! human merges, with review feedback handled in the same agent session.
 
 mod analyze;
+pub(crate) mod context;
 mod graph;
 mod guide;
 mod history;

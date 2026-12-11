@@ -198,6 +198,10 @@ pub trait TicketSource: Send + Sync {
     async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()>;
     async fn add_label(&self, repo: &str, number: u64, label: &str) -> Result<()>;
     async fn remove_label(&self, repo: &str, number: u64, label: &str) -> Result<()>;
+    /// All comments on the issue, oldest first.
+    async fn all_comments(&self, _repo: &str, _number: u64) -> Result<Vec<IssueComment>> {
+        Ok(Vec::new())
+    }
     /// Comments on the issue made after `since`, an RFC 3339 time, oldest
     /// first. A tracker that cannot tell who wrote a comment returns none.
     async fn comments_since(
@@ -372,6 +376,10 @@ impl TicketSource for Trackers {
     async fn remove_label(&self, repo: &str, number: u64, label: &str) -> Result<()> {
         let (source, repo) = self.of(repo);
         source.remove_label(repo, number, label).await
+    }
+    async fn all_comments(&self, repo: &str, number: u64) -> Result<Vec<IssueComment>> {
+        let (source, repo) = self.of(repo);
+        source.all_comments(repo, number).await
     }
     async fn comments_since(
         &self,

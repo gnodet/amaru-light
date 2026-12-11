@@ -229,9 +229,7 @@ impl Job<'_> {
 
     pub(super) async fn implement(&mut self) -> Result<State> {
         let resumed = self.ticket.session_id.is_some() && self.ticket.summary.is_some();
-        if resumed {
-            self.refresh_jira_body().await?;
-        }
+        Box::pin(self.write_context()).await?;
         Box::pin(self.screen_issue()).await?;
         let mut vars = self.issue_vars();
         let name = match (resumed, self.project.tickets_from.is_some()) {
@@ -267,11 +265,49 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// The agent cannot read Jira itself: give it the latest comments.
-    async fn refresh_jira_body(&mut self) -> Result<()> {
+    /// Write issue (and PR) context to `.amaru/context/` so the agent has
+    /// the full picture. Also refreshes the ticket body for Jira issues
+    /// whose comments are part of the body.
+    pub(super) async fn write_context(&mut self) -> Result<()> {
+        let worktree = self.worktree()?;
+        let dir = super::context::ensure_dir(&worktree)?;
+        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
+        let issue = self.svc.source.issue(&repo, number).await?;
         if self.ticket.key.is_some() {
-            let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-            self.ticket.body = self.svc.source.issue(&repo, number).await?.body;
+            self.ticket.body.clone_from(&issue.body);
+        }
+        super::context::write_issue(&dir, &issue)?;
+        let comments = self.svc.source.all_comments(&repo, number).await?;
+        super::context::write_comments(&dir, &comments)?;
+        self.write_referenced(&dir, &repo, &issue, &comments)
+            .await?;
+        if let Some(pr_number) = self.ticket.pr_number
+            && let Ok(pr) = self.svc.forge.pr(&repo, pr_number).await
+        {
+            super::context::write_pr(&dir, &pr)?;
+        }
+        Ok(())
+    }
+
+    async fn write_referenced(
+        &self,
+        dir: &std::path::Path,
+        repo: &str,
+        issue: &crate::forge::Issue,
+        comments: &[crate::forge::IssueComment],
+    ) -> Result<()> {
+        let refs = super::context::find_references(&issue.body, comments, issue.number);
+        for &ref_num in &refs {
+            let Ok(ref_issue) = self.svc.source.issue(repo, ref_num).await else {
+                continue;
+            };
+            let ref_comments = self
+                .svc
+                .source
+                .all_comments(repo, ref_num)
+                .await
+                .unwrap_or_default();
+            super::context::write_referenced_issue(dir, ref_num, &ref_issue, &ref_comments)?;
         }
         Ok(())
     }

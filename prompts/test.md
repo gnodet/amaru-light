@@ -4,7 +4,7 @@ You are writing tests in {{repo}}, in a git worktree on branch `{{branch}}`. Thi
 
 {{body}}
 
-{{latest}} When {{issue}} is a pull request, read its change with `gh pr diff {{number}} --repo {{source}}`.
+{{latest}} When {{issue}} is a pull request, read its change with `gh pr diff {{number}} --repo {{source}}`. The full issue context (comments, referenced issues) is in `.amaru/context/`.
 
 Design and write the tests that {{issue}} needs:
 

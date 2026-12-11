@@ -312,6 +312,11 @@ impl TicketSource for FakeForge {
             .retain(|l| *l != (number, label.to_owned()));
         Ok(())
     }
+    async fn all_comments(&self, _: &str, number: u64) -> Result<Vec<IssueComment>> {
+        let state = self.state();
+        let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
+        Ok(on.map(|(_, c)| c.clone()).collect())
+    }
     async fn comments_since(&self, _: &str, number: u64, _: &str) -> Result<Vec<IssueComment>> {
         let state = self.state();
         let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
