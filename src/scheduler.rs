@@ -44,13 +44,21 @@ pub fn log(message: &str) {
     eprintln!("{} {message}", now());
 }
 
+/// A ticket currently running on a worker slot.
+struct RunSlot {
+    stop: watch::Sender<bool>,
+    /// When this run was dispatched, so `forward_stop` can tell guidance
+    /// that caused the wake-up from guidance that arrived during the run.
+    dispatched_at: String,
+}
+
 /// Keeps tickets moving with at most `max_parallel` running at once.
 pub struct Scheduler {
     live: Arc<Live>,
     slots: Arc<Semaphore>,
     /// How many slots there are: `max_parallel` as of the last round.
     capacity: AtomicUsize,
-    running: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    running: Arc<Mutex<HashMap<i64, RunSlot>>>,
     errors: Arc<Mutex<HashMap<i64, Errors>>>,
     /// The pauses between retries; tests shorten them.
     retry_pauses: Vec<Duration>,

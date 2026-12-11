@@ -525,6 +525,20 @@ impl Store {
         })
     }
 
+    /// Whether the ticket has undelivered guidance that arrived after `since`:
+    /// guidance the already-running job does not know about yet.
+    pub fn has_guidance_since(&self, ticket: i64, since: &str) -> Result<bool> {
+        self.with(|c| {
+            let count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM guidance
+                 WHERE ticket_id = ?1 AND delivered_at IS NULL AND at > ?2",
+                params![ticket, since],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        })
+    }
+
     /// Record that these guidance entries went to the agent.
     pub fn deliver_guidance(&self, ids: &[i64]) -> Result<()> {
         let at = now();

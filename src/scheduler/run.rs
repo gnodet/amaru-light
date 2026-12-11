@@ -28,7 +28,13 @@ impl Scheduler {
                 continue;
             }
             let (stop, cancel) = watch::channel(false);
-            lock(&self.running)?.insert(ticket.id, stop);
+            lock(&self.running)?.insert(
+                ticket.id,
+                super::RunSlot {
+                    stop,
+                    dispatched_at: crate::db::now(),
+                },
+            );
             let me = Arc::clone(self);
             tokio::spawn(async move { Box::pin(me.work(ticket, cancel)).await });
         }

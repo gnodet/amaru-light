@@ -183,15 +183,27 @@ impl Scheduler {
         // Before the first agent turn there is nothing to interrupt: the
         // guidance goes into that turn's prompt.
         let early = matches!(stored.state, State::Queued | State::Preparing);
-        let guided = !early && self.has_guidance(ticket)?;
+        // Only guidance that arrived after the ticket was dispatched is new:
+        // guidance that existed before is what woke the ticket, and the
+        // already-running job handles it via `follow_guidance`.
+        let dispatched_at = lock(&self.running)?
+            .get(&ticket.id)
+            .map(|s| s.dispatched_at.clone());
+        let guided = !early
+            && dispatched_at.as_ref().is_some_and(|at| {
+                self.svc()
+                    .store
+                    .has_guidance_since(ticket.id, at)
+                    .unwrap_or(false)
+            });
         // Checks the operator skipped stop at once; an agent turn does not.
         let skipped =
             stored.state == State::Checking && self.svc().store.wants_check_skip(ticket.id)?;
         if (stored.state == State::Cancelled || guided || skipped)
-            && let Some(stop) = lock(&self.running)?.get(&ticket.id)
+            && let Some(slot) = lock(&self.running)?.get(&ticket.id)
         {
             // The job may have finished in the meantime; nothing to stop then.
-            let _ = stop.send(true);
+            let _ = slot.stop.send(true);
         }
         Ok(())
     }
