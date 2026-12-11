@@ -12,7 +12,7 @@ use amaru_light::{
     scheduler::{Intake, Scheduler},
     settings::Settings,
     setup,
-    ticket::State,
+    ticket::{AdoptMode, State},
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -56,6 +56,12 @@ enum Command {
         /// of the project's default.
         #[arg(long)]
         agent: Option<String>,
+        /// Adopt a PR by pushing to its head branch (babysit mode).
+        #[arg(long, conflicts_with = "takeover")]
+        babysit: bool,
+        /// Adopt a PR by opening a new PR on a bot-owned branch.
+        #[arg(long, conflicts_with = "babysit")]
+        takeover: bool,
     },
     /// Work through the open issues of a milestone, then stop.
     Drain {
@@ -140,6 +146,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch(cli: Cli) -> Result<()> {
     let config = cli.config.as_deref();
     if matches!(cli.command, Command::Doctor) {
@@ -154,7 +161,23 @@ async fn dispatch(cli: Cli) -> Result<()> {
             now,
             analyze,
             agent,
-        } => Box::pin(claim(live, &issue, now, analyze, agent.as_deref())).await,
+            babysit,
+            takeover,
+        } => {
+            let mode = if babysit {
+                Some(AdoptMode::Babysit)
+            } else if takeover {
+                Some(AdoptMode::Takeover)
+            } else {
+                None
+            };
+            let opts = actions::ClaimOpts {
+                analyze,
+                agent: agent.as_deref(),
+                adopt_mode: mode,
+            };
+            Box::pin(claim(live, &issue, now, opts)).await
+        }
         Command::Drain { repo, milestone } => {
             run(live, Intake::Milestone { repo, milestone }, false).await
         }
@@ -257,15 +280,15 @@ fn start_cron(live: Arc<amaru_light::live::Live>, stop: watch::Receiver<bool>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn claim(
     live: Arc<Live>,
     reference: &str,
     now: bool,
-    analyze: bool,
-    agent: Option<&str>,
+    opts: actions::ClaimOpts<'_>,
 ) -> Result<()> {
     let svc = live.current();
-    match actions::claim(&svc, reference, analyze, agent).await? {
+    match actions::claim(&svc, reference, opts).await? {
         Claimed::Queued(t) => println!("queued {} as ticket {}", t.reference(), t.id),
         Claimed::Exists(t) => println!(
             "{} already has an unfinished ticket: {} ({})",

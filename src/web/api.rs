@@ -322,17 +322,18 @@ struct ClaimBody {
     /// The agent to work on it instead of the project's default.
     #[serde(default)]
     agent: Option<String>,
+    /// How to handle an adopted PR: babysit or takeover.
+    #[serde(default)]
+    adopt_mode: Option<crate::ticket::AdoptMode>,
 }
 
 async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response {
-    let (status, outcome, ticket) = match actions::claim(
-        &web.svc,
-        &body.issue,
-        body.analyze,
-        body.agent.as_deref().filter(|a| !a.is_empty()),
-    )
-    .await
-    {
+    let opts = actions::ClaimOpts {
+        analyze: body.analyze,
+        agent: body.agent.as_deref().filter(|a| !a.is_empty()),
+        adopt_mode: body.adopt_mode,
+    };
+    let (status, outcome, ticket) = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => (StatusCode::CREATED, "queued", t),
         Ok(Claimed::Exists(t)) => (StatusCode::OK, "exists", t),
         Err(e) => return ApiError::rejected(&e).into_response(),
@@ -343,6 +344,7 @@ async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response 
     }
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn unblock(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
     load(&web, id)?;
     actions::resume(&web.svc, id)
@@ -351,6 +353,7 @@ async fn unblock(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticke
     Ok(Json(load(&web, id)?))
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn skip_checks(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
     load(&web, id)?;
     actions::skip_checks(&web.svc, id, "web")
@@ -359,6 +362,7 @@ async fn skip_checks(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<T
     Ok(Json(load(&web, id)?))
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn publish(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
     load(&web, id)?;
     actions::publish(&web.svc, id, "web")
@@ -384,6 +388,7 @@ struct GuideBody {
     text: String,
 }
 
+#[allow(clippy::large_stack_frames)]
 async fn guide(
     State(web): State<Web>,
     Path(id): Path<i64>,
@@ -455,6 +460,12 @@ async fn enrich(web: &Web, repo: &str, number: u64, r: &mut crate::forge::Resolv
     }
     if r.kind == RefKind::Issue {
         enrich_issue(web, repo, number, r).await;
+    }
+    if let Ok(Some(t)) = web.svc.store.open_ticket(repo, number) {
+        r.existing_ticket = Some(crate::forge::ExistingTicket {
+            id: t.id,
+            state: t.state.as_str().to_owned(),
+        });
     }
 }
 

@@ -72,39 +72,42 @@ impl Job<'_> {
         let Some(pr) = self.any_pr_for_issue(number).await else {
             return Ok(None);
         };
-        if self.can_push_to_pr(&pr).await {
-            return self.adopt_existing_pr(pr).await.map(Some);
+        if self.can_babysit(&pr).await {
+            self.adopt_as_babysit(&pr);
+            self.save()?;
+            self.start_adopt_workflow()?;
+            return Ok(Some(State::Preparing));
         }
-        self.log(&format!(
-            "PR #{} from {} addresses this issue but the daemon cannot push there; implementing from scratch",
-            pr.number, pr.head_repo
-        ));
         Ok(None)
     }
 
-    async fn can_push_to_pr(&self, pr: &crate::forge::PullRequest) -> bool {
+    /// Whether the daemon can push to the PR's head branch, so babysit
+    /// mode works without the user having to claim the PR explicitly.
+    async fn can_babysit(&self, pr: &crate::forge::PullRequest) -> bool {
         let push_repo = self.project.fork.as_deref().unwrap_or(&self.project.repo);
         if pr.head_repo.is_empty() || pr.head_repo.eq_ignore_ascii_case(push_repo) {
             return true;
         }
-        self.svc.forge.can_push(&pr.head_repo).await
-            || (pr.maintainer_can_modify && self.svc.forge.can_push(&self.project.repo).await)
+        if self.svc.forge.can_push(&pr.head_repo).await {
+            return true;
+        }
+        pr.maintainer_can_modify && self.svc.forge.can_push(&self.project.repo).await
     }
 
-    async fn adopt_existing_pr(&mut self, pr: crate::forge::PullRequest) -> Result<State> {
-        self.log(&format!("adopting existing PR #{}", pr.number));
-        self.ticket.pr_number = Some(pr.number);
-        self.ticket.origin = crate::ticket::Origin::Adopted;
-        let branch = format!("{}adopt-{}", self.project.branch_prefix, pr.number);
-        self.ticket.branch = Some(branch);
-        self.ticket.base = Some(self.project.base_branch.clone());
+    fn adopt_as_babysit(&mut self, pr: &crate::forge::PullRequest) {
         let push_repo = self.project.fork.as_deref().unwrap_or(&self.project.repo);
-        if !pr.head_repo.is_empty() && !pr.head_repo.eq_ignore_ascii_case(push_repo) {
+        self.ticket.origin = crate::ticket::Origin::Adopted;
+        self.ticket.adopt_mode = Some(crate::ticket::AdoptMode::Babysit);
+        self.ticket.pr_number = Some(pr.number);
+        self.ticket.branch = Some(format!("{}adopt-{}", self.project.branch_prefix, pr.number));
+        self.ticket.base = Some(self.project.base_branch.clone());
+        if !pr.head_ref.is_empty() {
+            self.ticket.head_ref = Some(pr.head_ref.clone());
+        }
+        let same = pr.head_repo.is_empty() || pr.head_repo.eq_ignore_ascii_case(push_repo);
+        if !same {
             self.ticket.push_to = Some(pr.head_repo.clone());
         }
-        self.save()?;
-        self.start_adopt_workflow()?;
-        Ok(State::Preparing)
     }
 
     /// Prepare an adopted PR: the branch and PR already exist; start the
@@ -118,6 +121,11 @@ impl Job<'_> {
         let pr = self.svc.forge.pr(&repo, pr_number).await?;
         if !pr.open {
             return Ok(State::Cancelled);
+        }
+        let babysit = self.ticket.adopt_mode == Some(crate::ticket::AdoptMode::Babysit);
+        if babysit && self.ticket.head_ref.is_none() && !pr.head_ref.is_empty() {
+            self.ticket.head_ref = Some(pr.head_ref.clone());
+            self.save()?;
         }
         self.start_adopt_workflow()?;
         Ok(State::Preparing)
@@ -489,12 +497,12 @@ impl Job<'_> {
         let target = self.target();
         let branch = self.ticket.branch.clone().context("ticket has no branch")?;
         self.ensure_remotes().await?;
-        self.push_branch(&target, &branch).await?;
+        let remote_ref = self.remote_branch()?;
+        self.push_branch(&target, &remote_ref).await?;
         self.ticket.rebase_turns = 0;
         self.ticket.scope.turns = 0;
-        let (pr, known) = if self.ticket.origin == crate::ticket::Origin::Adopted
-            && let Some(pr_number) = self.ticket.pr_number
-        {
+        let is_babysit = self.ticket.adopt_mode == Some(crate::ticket::AdoptMode::Babysit);
+        let (pr, known) = if is_babysit && let Some(pr_number) = self.ticket.pr_number {
             let pr = self.svc.forge.pr(&self.ticket.repo, pr_number).await?;
             (pr, true)
         } else {
@@ -602,12 +610,16 @@ impl Job<'_> {
     fn pr_body(&self, log: &str) -> String {
         let t = &self.ticket;
         let jira = self.project.jira.is_some();
-        // Tests in another repository close nothing there.
-        let link = match (t.complete, jira) {
-            _ if self.project.tickets_from.is_some() => "Tests for",
-            (true, false) => "Closes",
-            (true, true) => "Fixes",
-            (false, _) => "Part of",
+        let is_takeover = t.adopt_mode == Some(crate::ticket::AdoptMode::Takeover);
+        let link = if is_takeover {
+            "Supersedes"
+        } else {
+            match (t.complete, jira) {
+                _ if self.project.tickets_from.is_some() => "Tests for",
+                (true, false) => "Closes",
+                (true, true) => "Fixes",
+                (false, _) => "Part of",
+            }
         };
         let stacked = t
             .stacked_on

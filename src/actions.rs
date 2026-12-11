@@ -6,7 +6,7 @@ use crate::{
     forge::Issue,
     lifecycle::{BLOCKED_LABEL, Services, unblock},
     settings::ProjectSettings,
-    ticket::{Goal, Origin, State, Ticket},
+    ticket::{AdoptMode, Goal, Origin, State, Ticket},
 };
 use anyhow::{Context, Result, bail};
 
@@ -68,32 +68,38 @@ fn check_tickets_from(project: &ProjectSettings, repo: &str, number: u64) -> Res
     Ok(())
 }
 
+/// Options for `claim` beyond the reference itself.
+pub struct ClaimOpts<'a> {
+    pub analyze: bool,
+    pub agent: Option<&'a str>,
+    pub adopt_mode: Option<AdoptMode>,
+}
+
 /// Queue an issue or adopt a PR. Accepts `owner/name#42`, a GitHub issue
 /// or PR URL, or a Jira key. When the reference is a pull request, the
 /// ticket adopts it; when it is an issue, the full workflow runs.
-pub async fn claim(
-    svc: &Services,
-    reference: &str,
-    analyze: bool,
-    agent: Option<&str>,
-) -> Result<Claimed> {
+///
+/// `adopt_mode` selects babysit or takeover when the reference is a PR.
+/// When `None` and the reference is a PR, the claim is refused: the
+/// caller must ask the user to choose.
+pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Result<Claimed> {
     let r = resolve_ref(svc, reference)?;
-    let agent = agent.map(|a| known_agent(svc, a)).transpose()?;
+    let agent = opts.agent.map(|a| known_agent(svc, a)).transpose()?;
     let repo = r.project.repo.clone();
     if let Some(existing) = svc.store.open_ticket(&repo, r.number)? {
         return Ok(Claimed::Exists(existing));
     }
     if r.hint == RefHint::PullRequest {
-        let pr_result = claim_pr(svc, r.project, r.number, agent).await;
+        let pr_result = claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await;
         if !is_not_found(&pr_result) {
             return wake_on_queued(svc, pr_result);
         }
     }
-    let result = match try_issue(svc, r.project, r.number, analyze, agent).await {
+    let result = match try_issue(svc, r.project, r.number, opts.analyze, agent).await {
         IssueResult::Claimed(c) => Ok(*c),
         IssueResult::Closed => bail!("{} is closed", r.project.issue_name(r.number)),
         IssueResult::NotFound(_) if r.hint != RefHint::PullRequest => {
-            claim_pr(svc, r.project, r.number, agent).await
+            claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await
         }
         IssueResult::NotFound(e) => Err(e),
     };
@@ -147,6 +153,7 @@ async fn claim_pr(
     project: &ProjectSettings,
     pr_number: u64,
     agent: Option<&str>,
+    adopt_mode: Option<AdoptMode>,
 ) -> Result<Claimed> {
     let repo = &project.repo;
     if project.tickets_from.is_some() || project.jira.is_some() {
@@ -165,22 +172,50 @@ async fn claim_pr(
     if pr.merged {
         bail!("{repo}#{pr_number} is already merged");
     }
-    let Some(push_to) = push_target(svc, project, &pr).await else {
-        bail!(
-            "{repo}#{pr_number} comes from {} and the daemon cannot push there",
-            pr.head_repo
-        );
+    let Some(mode) = adopt_mode else {
+        bail!("{repo}#{pr_number} is a pull request — choose babysit or takeover");
     };
-    let title = svc
-        .source
+    let title = resolve_title(svc, repo, pr_number).await;
+    let branch = format!("{}adopt-{pr_number}", project.branch_prefix);
+    let head_ref = if mode == AdoptMode::Babysit && !pr.head_ref.is_empty() {
+        Some(pr.head_ref.clone())
+    } else {
+        None
+    };
+    let push_to = if mode == AdoptMode::Babysit {
+        let Some(target) = push_target(svc, project, &pr).await else {
+            bail!(
+                "{repo}#{pr_number} comes from {} and the daemon cannot push there; \
+                 use takeover instead",
+                pr.head_repo
+            );
+        };
+        target
+    } else {
+        None
+    };
+    let adopt = crate::db::AdoptPr {
+        repo: project.repo.clone(),
+        number: pr_number,
+        title,
+        branch,
+        base: project.base_branch.clone(),
+        origin: Origin::Adopted,
+        adopt_mode: mode,
+        head_ref,
+        push_to,
+    };
+    enqueue_adopted(svc, &adopt, agent)
+}
+
+async fn resolve_title(svc: &Services, repo: &str, pr_number: u64) -> String {
+    svc.source
         .resolve(repo, pr_number)
         .await
         .ok()
         .map(|r| r.title)
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| format!("PR #{pr_number}"));
-    let branch = format!("{}adopt-{pr_number}", project.branch_prefix);
-    enqueue_adopted(svc, project, pr_number, title, branch, push_to, agent)
+        .unwrap_or_else(|| format!("PR #{pr_number}"))
 }
 
 async fn push_target(
@@ -201,35 +236,19 @@ async fn push_target(
     None
 }
 
-#[allow(clippy::too_many_arguments, clippy::large_stack_frames)]
+#[allow(clippy::large_stack_frames)]
 fn enqueue_adopted(
     svc: &Services,
-    project: &ProjectSettings,
-    pr_number: u64,
-    title: String,
-    branch: String,
-    push_to: Option<String>,
+    adopt: &crate::db::AdoptPr,
     agent: Option<&str>,
 ) -> Result<Claimed> {
-    let adopt = crate::db::AdoptPr {
-        repo: project.repo.clone(),
-        number: pr_number,
-        title,
-        branch,
-        base: project.base_branch.clone(),
-        origin: Origin::Adopted,
-    };
-    match svc.store.claim_pr(&adopt)? {
-        Some(mut t) => {
-            t.push_to = push_to;
-            if t.push_to.is_some() {
-                svc.store.save(&t)?;
-            }
-            Ok(Claimed::Queued(setup(svc, t, false, agent)?))
-        }
+    let repo = &adopt.repo;
+    let number = adopt.number;
+    match svc.store.claim_pr(adopt)? {
+        Some(t) => Ok(Claimed::Queued(setup(svc, t, false, agent)?)),
         None => Ok(Claimed::Exists(
             svc.store
-                .open_ticket(&project.repo, pr_number)?
+                .open_ticket(repo, number)?
                 .context("ticket vanished")?,
         )),
     }
@@ -545,15 +564,23 @@ mod tests {
     use super::*;
     use crate::testing::Fake;
 
+    fn opts(agent: Option<&str>, adopt_mode: Option<AdoptMode>) -> ClaimOpts<'_> {
+        ClaimOpts {
+            analyze: false,
+            agent,
+            adopt_mode,
+        }
+    }
+
     #[tokio::test]
     async fn claims_an_issue_for_another_agent() {
         let fake = Fake::new("").await;
         assert!(
-            claim(&fake.svc, "me/app#7", false, Some("nope"))
+            claim(&fake.svc, "me/app#7", opts(Some("nope"), None))
                 .await
                 .is_err()
         );
-        let Claimed::Queued(ticket) = claim(&fake.svc, "me/app#7", false, Some("other"))
+        let Claimed::Queued(ticket) = claim(&fake.svc, "me/app#7", opts(Some("other"), None))
             .await
             .unwrap()
         else {
@@ -568,8 +595,17 @@ mod tests {
     #[tokio::test]
     async fn claims_an_issue_for_analysis() {
         let fake = Fake::new("").await;
-        let Claimed::Queued(ticket) = claim(&fake.svc, "me/app#6", true, None).await.unwrap()
-        else {
+        let Claimed::Queued(ticket) = claim(
+            &fake.svc,
+            "me/app#6",
+            ClaimOpts {
+                analyze: true,
+                agent: None,
+                adopt_mode: None,
+            },
+        )
+        .await
+        .unwrap() else {
             unreachable!("a new issue is queued")
         };
         assert_eq!(ticket.goal, Goal::Analyze);
@@ -578,19 +614,26 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn claims_resumes_and_cancels() {
         let fake = Fake::new("").await;
-        let Claimed::Queued(ticket) = claim(&fake.svc, " me/app#5 ", false, None).await.unwrap()
+        let Claimed::Queued(ticket) = claim(&fake.svc, " me/app#5 ", opts(None, None))
+            .await
+            .unwrap()
         else {
             unreachable!("a new issue is queued")
         };
         assert_eq!(ticket.number, 5);
-        assert!(matches!(
-            claim(&fake.svc, "me/app#5", false, None).await.unwrap(),
-            Claimed::Exists(_)
-        ));
-        assert!(claim(&fake.svc, "other/app#5", false, None).await.is_err());
-        assert!(claim(&fake.svc, "me/app", false, None).await.is_err());
+        let dup = claim(&fake.svc, "me/app#5", opts(None, None))
+            .await
+            .unwrap();
+        assert!(matches!(dup, Claimed::Exists(_)));
+        assert!(
+            claim(&fake.svc, "other/app#5", opts(None, None))
+                .await
+                .is_err()
+        );
+        assert!(claim(&fake.svc, "me/app", opts(None, None)).await.is_err());
         assert!(resume(&fake.svc, ticket.id).await.is_err());
         let mut blocked = ticket.clone();
         blocked.state = State::Blocked;
@@ -615,8 +658,7 @@ mod tests {
         let Claimed::Queued(ticket) = claim(
             &fake.svc,
             "https://jira.example.com/browse/APP-12",
-            false,
-            None,
+            opts(None, None),
         )
         .await
         .unwrap() else {
@@ -625,10 +667,10 @@ mod tests {
         assert_eq!((ticket.repo.as_str(), ticket.number), ("me/app", 12));
         assert_eq!(ticket.reference(), "APP-12");
         assert!(matches!(
-            claim(&fake.svc, "app-12", false, None).await.unwrap(),
+            claim(&fake.svc, "app-12", opts(None, None)).await.unwrap(),
             Claimed::Exists(_)
         ));
-        let err = claim(&fake.svc, "me/app#12", false, None)
+        let err = claim(&fake.svc, "me/app#12", opts(None, None))
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("claim APP-12 instead"));
@@ -638,7 +680,11 @@ mod tests {
     async fn refuses_a_closed_issue() {
         let fake = Fake::new("").await;
         fake.forge.update_issue(9, |i| i.open = false);
-        assert!(claim(&fake.svc, "me/app#9", false, None).await.is_err());
+        assert!(
+            claim(&fake.svc, "me/app#9", opts(None, None))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -709,14 +755,17 @@ mod tests {
             body: "Details".into(),
         });
         let pr_url = "https://github.com/me/app/pull/100";
-        let Claimed::Queued(ticket) = claim(&fake.svc, pr_url, false, None).await.unwrap() else {
+        let mode = Some(AdoptMode::Takeover);
+        let Claimed::Queued(ticket) = claim(&fake.svc, pr_url, opts(None, mode)).await.unwrap()
+        else {
             unreachable!("a new PR is adopted")
         };
         assert_eq!(ticket.origin, Origin::Adopted);
         assert_eq!(ticket.pr_number, Some(100));
+        assert_eq!(ticket.adopt_mode, Some(AdoptMode::Takeover));
         assert_eq!(ticket.branch.as_deref(), Some("amaru/adopt-100"));
         assert!(matches!(
-            claim(&fake.svc, pr_url, false, None).await.unwrap(),
+            claim(&fake.svc, pr_url, opts(None, mode)).await.unwrap(),
             Claimed::Exists(_)
         ));
         let dropped = drop_pr(&fake.svc, "me/app", 100).await.unwrap();
@@ -733,7 +782,11 @@ mod tests {
             body: "Details".into(),
         });
         let pr_url = "https://github.com/me/app/pull/100";
-        let Claimed::Queued(ticket) = claim(&fake.svc, pr_url, false, None).await.unwrap() else {
+        let Claimed::Queued(ticket) =
+            claim(&fake.svc, pr_url, opts(None, Some(AdoptMode::Takeover)))
+                .await
+                .unwrap()
+        else {
             unreachable!("a new PR is adopted")
         };
         assert_eq!(
@@ -834,6 +887,51 @@ mod tests {
         });
         fake.forge.state().ending = crate::testing::Ending::Closed;
         let pr_url = "https://github.com/me/app/pull/100";
-        assert!(claim(&fake.svc, pr_url, false, None).await.is_err());
+        assert!(
+            claim(&fake.svc, pr_url, opts(None, Some(AdoptMode::Takeover)))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn claiming_a_pr_without_mode_fails() {
+        let fake = Fake::new("").await;
+        fake.forge.add_pr(crate::forge::NewPullRequest {
+            branch: "fix-bug".into(),
+            base: "main".into(),
+            title: "Fix a bug".into(),
+            body: "Details".into(),
+        });
+        let pr_url = "https://github.com/me/app/pull/100";
+        let err = claim(&fake.svc, pr_url, opts(None, None))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("choose babysit or takeover"),
+            "expected mode prompt, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn babysit_without_push_access_fails() {
+        let fake = Fake::with_project("", "fork: bot/app\n").await;
+        fake.forge.state().pushable_repos = vec!["bot/app".into()];
+        fake.forge.add_pr(crate::forge::NewPullRequest {
+            branch: "fix-bug".into(),
+            base: "main".into(),
+            title: "Fix a bug".into(),
+            body: "Details".into(),
+        });
+        let pr_url = "https://github.com/me/app/pull/100";
+        let err = claim(&fake.svc, pr_url, opts(None, Some(AdoptMode::Babysit)))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("use takeover instead"),
+            "expected push-access error, got: {msg}"
+        );
     }
 }

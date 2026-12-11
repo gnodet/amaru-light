@@ -385,8 +385,12 @@ async fn start_on_issue(
     Json(body): Json<IssueBody>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
     found(&web, &body.workflow)?;
-    let agent = body.agent.as_deref().filter(|a| !a.is_empty());
-    let ticket = match actions::claim(&web.svc, &body.issue, false, agent).await {
+    let opts = actions::ClaimOpts {
+        analyze: false,
+        agent: body.agent.as_deref().filter(|a| !a.is_empty()),
+        adopt_mode: None,
+    };
+    let ticket = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => t,
         Ok(Claimed::Exists(t)) => {
             return Err(conflict(format!("{} is already claimed", t.reference())));

@@ -281,7 +281,7 @@ impl Job<'_> {
         self.ensure_remotes().await?;
         self.svc.workspace.sync(&self.target()).await?;
         if self.ticket.lease.is_none() {
-            let branch = self.ticket.branch.clone().context("ticket has no branch")?;
+            let branch = self.remote_branch()?;
             self.ticket.lease = self
                 .svc
                 .workspace

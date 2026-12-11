@@ -1,6 +1,6 @@
 import { useForm } from '@tanstack/react-form'
 import { useQuery } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import { LoaderCircle, TriangleAlert } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
@@ -18,7 +18,7 @@ import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/toast'
 import { errorText } from '@/components/app/page'
 import { infoQuery, resolveRef, useClaim } from '@/lib/api/queries'
-import type { ResolvedRef } from '@/lib/api/types'
+import type { AdoptMode, ResolvedRef } from '@/lib/api/types'
 import { stateLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
 
@@ -66,15 +66,20 @@ export function ClaimDialog({
 
   const isPr = resolved?.kind === 'pull_request'
   const isExternal = isPr && resolved.external
+  const hasExistingPr = !isPr && resolved?.can_adopt && (resolved.existing_prs?.length ?? 0) > 0
+  const showAdoptMode = isPr || hasExistingPr
+
+  const canBabysit = isPr ? resolved.maintainer_can_modify || !isExternal : hasExistingPr
 
   const form = useForm({
-    defaultValues: { issue: '', agent: '', analyze: false },
+    defaultValues: { issue: '', agent: '', analyze: false, adopt_mode: '' as '' | AdoptMode },
     onSubmit: async ({ value, formApi }) => {
       try {
         const result = await claim.mutateAsync({
           issue: value.issue.trim(),
           agent: value.agent,
           analyze: value.analyze,
+          adopt_mode: value.adopt_mode || undefined,
         })
         const t = result.ticket
         if (result.outcome === 'queued') {
@@ -295,6 +300,64 @@ export function ClaimDialog({
               </p>
             </div>
           ) : null}
+          {resolved?.existing_ticket ? (
+            <div className="flex gap-2.5 rounded-md border border-warning/40 bg-warning/5 p-3 text-body-sm">
+              <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning" />
+              <p>
+                Already covered by{' '}
+                <Link
+                  to="/tickets/$id"
+                  params={{ id: resolved.existing_ticket.id }}
+                  className="font-medium underline underline-offset-2"
+                  onClick={() => handleOpenChange(false)}
+                >
+                  ticket {resolved.existing_ticket.id}
+                </Link>{' '}
+                ({stateLabel(resolved.existing_ticket.state)}).
+              </p>
+            </div>
+          ) : null}
+          {showAdoptMode ? (
+            <form.Field name="adopt_mode">
+              {(field) => (
+                <div className="flex flex-col gap-1.5">
+                  <Label>Adoption mode</Label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => field.handleChange('takeover')}
+                      className={`rounded-md border p-2.5 text-left text-body-sm ${
+                        field.state.value === 'takeover'
+                          ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                          : 'border-border'
+                      }`}
+                    >
+                      <span className="font-medium">Takeover</span>
+                      <p className="mt-0.5 text-muted-foreground">
+                        Open a new PR on a bot-owned branch.
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => canBabysit && field.handleChange('babysit')}
+                      className={`rounded-md border p-2.5 text-left text-body-sm ${
+                        field.state.value === 'babysit'
+                          ? 'border-primary bg-primary/5 ring-1 ring-primary'
+                          : 'border-border'
+                      } ${!canBabysit ? 'cursor-not-allowed opacity-50' : ''}`}
+                      aria-disabled={!canBabysit}
+                    >
+                      <span className="font-medium">Babysit</span>
+                      <p className="mt-0.5 text-muted-foreground">
+                        Push to the PR&apos;s own branch.
+                        {!canBabysit && ' Requires push access.'}
+                      </p>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </form.Field>
+          ) : null}
           {options.length > 0 ? (
             <form.Field name="agent">
               {(field) => (
@@ -338,13 +401,27 @@ export function ClaimDialog({
           </form.Field>
           <DialogFooter>
             <Button onClick={() => handleOpenChange(false)}>Cancel</Button>
-            <form.Subscribe selector={(s) => [s.canSubmit, s.isSubmitting] as const}>
-              {([canSubmit, submitting]) => (
-                <Button type="submit" variant="primary" disabled={!canSubmit || submitting}>
-                  {submitting ? <LoaderCircle className="animate-spin" /> : null}
-                  {isPr ? 'Adopt' : 'Claim'}
-                </Button>
-              )}
+            <form.Subscribe
+              selector={(s) => [s.canSubmit, s.isSubmitting, s.values.adopt_mode] as const}
+            >
+              {([canSubmit, submitting, adoptMode]) => {
+                const needsResolve = !resolved && !resolving
+                const needsAdoptMode = showAdoptMode && !adoptMode
+                const duplicate = !!resolved?.existing_ticket
+                const blocked =
+                  !canSubmit ||
+                  submitting ||
+                  resolving ||
+                  needsResolve ||
+                  needsAdoptMode ||
+                  duplicate
+                return (
+                  <Button type="submit" variant="primary" disabled={blocked}>
+                    {submitting ? <LoaderCircle className="animate-spin" /> : null}
+                    {isPr ? 'Adopt' : 'Claim'}
+                  </Button>
+                )
+              }}
             </form.Subscribe>
           </DialogFooter>
         </form>

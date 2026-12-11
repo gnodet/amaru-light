@@ -32,6 +32,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     session_id: null,
     session_agent: null,
     pr_number: null,
+    adopt_mode: null,
     fix_rounds: 0,
     review_rounds: 0,
     blocked_at: null,

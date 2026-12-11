@@ -283,6 +283,16 @@ impl<'a> Job<'a> {
         self.ticket.base_ref().context("ticket has no base")
     }
 
+    /// The branch name on the remote: the PR's head ref for adopted tickets,
+    /// the ticket's branch otherwise.
+    fn remote_branch(&self) -> Result<String> {
+        self.ticket
+            .head_ref
+            .clone()
+            .or_else(|| self.ticket.branch.clone())
+            .context("ticket has no branch")
+    }
+
     fn save(&self) -> Result<()> {
         self.svc.store.save(&self.ticket)
     }

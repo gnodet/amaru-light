@@ -175,6 +175,17 @@ pub struct ResolvedRef {
     /// Whether repo maintainers can push to the PR's head branch.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub maintainer_can_modify: bool,
+    /// An unfinished ticket that already covers this issue or PR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_ticket: Option<ExistingTicket>,
+}
+
+/// A ticket that already covers an issue or PR, surfaced in the resolve
+/// response so the dialog can warn the user before they submit.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExistingTicket {
+    pub id: i64,
+    pub state: String,
 }
 
 #[async_trait]

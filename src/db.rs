@@ -193,6 +193,11 @@ pub struct AdoptPr {
     pub branch: String,
     pub base: String,
     pub origin: Origin,
+    pub adopt_mode: crate::ticket::AdoptMode,
+    /// The branch name on the remote the PR comes from.
+    pub head_ref: Option<String>,
+    /// The repository to push to when it differs from the project's fork.
+    pub push_to: Option<String>,
 }
 
 pub fn now() -> String {
@@ -321,11 +326,14 @@ impl Store {
         ticket.pr_number = Some(pr.number);
         ticket.branch = Some(pr.branch.clone());
         ticket.base = Some(pr.base.clone());
+        ticket.adopt_mode = Some(pr.adopt_mode);
+        ticket.head_ref.clone_from(&pr.head_ref);
+        ticket.push_to.clone_from(&pr.push_to);
         self.save(&ticket)?;
         self.event(
             id,
             "CLAIMED",
-            &serde_json::json!({ "origin": pr.origin, "pr": pr.number }),
+            &serde_json::json!({ "origin": pr.origin, "pr": pr.number, "adopt_mode": pr.adopt_mode }),
         )?;
         Ok(Some(ticket))
     }
@@ -368,10 +376,16 @@ impl Store {
         data.as_deref().map(decode).transpose()
     }
 
-    /// The unfinished ticket for an issue, if there is one.
+    /// The unfinished ticket for an issue or PR, if there is one.
+    ///
+    /// Matches on `number` (the issue or PR the ticket was claimed for)
+    /// and on `pr_number` (the PR a ticket created or adopted), so that
+    /// claiming PR #Y finds a ticket originally claimed for issue #X
+    /// when that ticket already works on PR #Y.
     pub fn open_ticket(&self, repo: &str, number: u64) -> Result<Option<Ticket>> {
         let sql = format!(
-            "SELECT data FROM tickets WHERE repo = ?1 COLLATE NOCASE AND number = ?2
+            "SELECT data FROM tickets WHERE repo = ?1 COLLATE NOCASE
+             AND (number = ?2 OR json_extract(data, '$.pr_number') = ?2)
              AND state NOT IN ({}) ORDER BY id DESC LIMIT 1",
             terminal_states()
         );
@@ -880,12 +894,18 @@ mod tests {
             branch: "fix-bug".into(),
             base: "main".into(),
             origin: Origin::Adopted,
+            adopt_mode: crate::ticket::AdoptMode::Babysit,
+            head_ref: Some("feature/fix".into()),
+            push_to: Some("contributor/demo".into()),
         };
         let ticket = store.claim_pr(&adopt("Fix bug".into())).unwrap().unwrap();
         assert_eq!(ticket.origin, Origin::Adopted);
         assert_eq!(ticket.pr_number, Some(42));
         assert_eq!(ticket.branch.as_deref(), Some("fix-bug"));
         assert_eq!(ticket.base.as_deref(), Some("main"));
+        assert_eq!(ticket.adopt_mode, Some(crate::ticket::AdoptMode::Babysit));
+        assert_eq!(ticket.head_ref.as_deref(), Some("feature/fix"));
+        assert_eq!(ticket.push_to.as_deref(), Some("contributor/demo"));
         assert!(store.claim_pr(&adopt("Again".into())).unwrap().is_none());
         let mut done = ticket;
         done.state = State::Done;

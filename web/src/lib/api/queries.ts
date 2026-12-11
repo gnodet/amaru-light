@@ -271,8 +271,12 @@ export function resolveRef(reference: string) {
 export function useClaim() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (body: { issue: string; analyze: boolean; agent: string }) =>
-      api.post<Claimed>('/api/tickets', body),
+    mutationFn: (body: {
+      issue: string
+      analyze: boolean
+      agent: string
+      adopt_mode?: 'babysit' | 'takeover'
+    }) => api.post<Claimed>('/api/tickets', body),
     onSuccess: () => client.invalidateQueries({ queryKey: keys.tickets }),
   })
 }

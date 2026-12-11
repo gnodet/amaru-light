@@ -20,6 +20,7 @@ export const TICKET_STATES = [
 export type TicketState = (typeof TICKET_STATES)[number]
 export type Goal = 'implement' | 'analyze'
 export type Origin = 'manual' | 'milestone' | 'autonomous' | 'adopted'
+export type AdoptMode = 'babysit' | 'takeover'
 export type RefKind = 'issue' | 'pull_request'
 
 export interface ResolvedRef {
@@ -36,6 +37,8 @@ export interface ResolvedRef {
   external?: boolean
   /** Whether repo maintainers can push to the PR's head branch. */
   maintainer_can_modify?: boolean
+  /** An unfinished ticket that already covers this issue or PR. */
+  existing_ticket?: { id: number; state: string }
 }
 export type FeedbackKind = 'review' | 'line_comment' | 'comment' | 'failed_check' | 'conflict'
 
@@ -78,6 +81,7 @@ export interface Ticket {
   session_id: string | null
   session_agent: string | null
   pr_number: number | null
+  adopt_mode: AdoptMode | null
   fix_rounds: number
   review_rounds: number
   blocked_at: string | null
