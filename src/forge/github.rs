@@ -587,6 +587,13 @@ impl Forge for GitHub {
         Ok(())
     }
 
+    async fn retarget_pr(&self, repo: &str, pr_number: u64, new_base: &str) -> Result<()> {
+        let path = format!("repos/{repo}/pulls/{pr_number}");
+        let base = format!("base={new_base}");
+        self.api(&["-X", "PATCH", &path, "-f", &base]).await?;
+        Ok(())
+    }
+
     async fn prs_for_issue(&self, repo: &str, issue_number: u64) -> Result<Vec<PullRequest>> {
         let query = format!("q=repo:{repo} type:pr is:open {issue_number} in:body");
         let result = self

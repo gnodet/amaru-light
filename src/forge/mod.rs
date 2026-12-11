@@ -265,6 +265,10 @@ pub trait Forge: Send + Sync {
     /// Put an emoji on a review or comment. Reacting twice with the same
     /// emoji leaves one reaction.
     async fn react(&self, to: &Feedback, reaction: Reaction) -> Result<()>;
+    /// Change the base branch of a pull request on the forge.
+    async fn retarget_pr(&self, _repo: &str, _pr_number: u64, _new_base: &str) -> Result<()> {
+        Ok(())
+    }
     /// Open pull requests whose body references `issue_number` with a
     /// closing keyword (`Fixes #N`, `Closes #N`, …).
     async fn prs_for_issue(&self, repo: &str, issue_number: u64) -> Result<Vec<PullRequest>> {

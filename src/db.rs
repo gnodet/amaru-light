@@ -396,6 +396,22 @@ impl Store {
         data.as_deref().map(decode).transpose()
     }
 
+    /// Unfinished tickets stacked on a given issue number.
+    pub fn dependents(&self, repo: &str, number: u64) -> Result<Vec<Ticket>> {
+        let sql = format!(
+            "SELECT data FROM tickets WHERE repo = ?1 COLLATE NOCASE
+             AND json_extract(data, '$.stacked_on') = ?2
+             AND state NOT IN ({}) ORDER BY id",
+            terminal_states()
+        );
+        let rows: Vec<String> = self.with(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(params![repo, number], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        rows.iter().map(|d| decode(d)).collect()
+    }
+
     /// Whether a ticket for the issue reached DONE: its pull request merged.
     pub fn was_done(&self, repo: &str, number: u64) -> Result<bool> {
         self.with(|c| {

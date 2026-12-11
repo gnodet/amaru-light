@@ -18,12 +18,16 @@ impl Job<'_> {
     /// and then through the checks again. Returns the state to go to
     /// instead of publishing, if any.
     pub(super) async fn freshen(&mut self) -> Result<Option<State>> {
-        if self.ticket.stacked_on.is_some() {
-            return Ok(None);
-        }
         let worktree = self.worktree()?;
-        let base = self.base_ref()?;
-        self.svc.workspace.sync(&self.target()).await?;
+        let base = if self.ticket.stacked_on.is_some() {
+            let nominal = self.base_ref()?;
+            let mirror = self.svc.workspace.mirror(&self.target().upstream);
+            self.svc.workspace.fetch_ref(&mirror, &nominal).await?
+        } else {
+            let base = self.base_ref()?;
+            self.svc.workspace.sync(&self.target()).await?;
+            base
+        };
         if self.svc.workspace.contains(&worktree, &base).await? {
             return Ok(None);
         }

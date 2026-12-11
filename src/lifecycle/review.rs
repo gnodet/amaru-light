@@ -144,7 +144,57 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     svc.store.save(ticket)?;
     svc.store
         .event(ticket.id, "STATE", &json!({ "to": State::Done }))?;
+    retarget_dependents(svc, ticket).await?;
     release(svc, ticket).await
+}
+
+/// When a ticket's PR merges, retarget tickets stacked on it: set their base
+/// to the project's base branch, clear `stacked_on`, update the PR's base on
+/// the forge, and wake them so `freshen` rebases onto the new base.
+async fn retarget_dependents(svc: &Services, ticket: &Ticket) -> Result<()> {
+    let Some(project) = svc.settings.project(&ticket.repo) else {
+        return Ok(());
+    };
+    let dependents = svc.store.dependents(&ticket.repo, ticket.number)?;
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    for mut dep in dependents {
+        retarget_one(svc, project, ticket, &mut dep).await?;
+    }
+    svc.wake.notify_one();
+    Ok(())
+}
+
+async fn retarget_one(
+    svc: &Services,
+    project: &ProjectSettings,
+    parent: &Ticket,
+    dep: &mut Ticket,
+) -> Result<()> {
+    let old = dep.base.replace(project.base_branch.clone());
+    dep.stacked_on = None;
+    dep.rebase_turns = 0;
+    if dep.state == State::AwaitingReview {
+        dep.state = State::Publishing;
+    }
+    svc.store.save(dep)?;
+    let why = format!("{}#{} merged", parent.repo, parent.number);
+    let payload = json!({ "from": old, "to": project.base_branch, "because": why });
+    svc.store.event(dep.id, "RETARGETED", &payload)?;
+    if let Some(pr) = dep.pr_number
+        && project.fork.is_none()
+        && let Err(e) = svc
+            .forge
+            .retarget_pr(&parent.repo, pr, &project.base_branch)
+            .await
+    {
+        let ref_ = dep.reference();
+        crate::scheduler::log(&format!("{ref_}: cannot retarget PR #{pr}: {e:#}"));
+    }
+    let from = old.as_deref().unwrap_or("(none)");
+    crate::scheduler::log(&format!("{}: retargeted to {}", dep.reference(), from));
+    Ok(())
 }
 
 /// Let go of a ticket whose work is over: the issue loses the working label

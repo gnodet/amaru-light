@@ -169,6 +169,8 @@ pub struct ForgeState {
     /// Repos the bot can push to. When empty, `can_push` uses the trait
     /// default (true for all).
     pub pushable_repos: Vec<String>,
+    /// PRs retargeted to a new base, as `(pr_number, new_base)`.
+    pub retargets: Vec<(u64, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -397,6 +399,12 @@ impl Forge for FakeForge {
             "Resource not accessible by integration"
         );
         state.reactions.push(to.id.clone());
+        Ok(())
+    }
+    async fn retarget_pr(&self, _: &str, pr_number: u64, new_base: &str) -> Result<()> {
+        self.state()
+            .retargets
+            .push((pr_number, new_base.to_owned()));
         Ok(())
     }
     async fn prs_for_issue(&self, _: &str, issue_number: u64) -> Result<Vec<PullRequest>> {

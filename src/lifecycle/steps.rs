@@ -532,7 +532,26 @@ impl Job<'_> {
             let (repo, number) = (&self.ticket.repo, self.ticket.number);
             self.svc.source.comment(repo, number, &note).await?;
         }
+        self.wake_dependents();
         Ok(State::AwaitingReview)
+    }
+
+    /// Signal the scheduler to pick up tickets stacked on this one, so they
+    /// rebase onto the branch that was just pushed.
+    fn wake_dependents(&self) {
+        let dependents = self
+            .svc
+            .store
+            .dependents(&self.ticket.repo, self.ticket.number);
+        if let Ok(deps) = dependents
+            && !deps.is_empty()
+        {
+            self.log(&format!(
+                "waking {} ticket(s) stacked on this one",
+                deps.len()
+            ));
+            self.svc.wake.notify_one();
+        }
     }
 
     /// Put the branch in order for the push: history repaired, leftovers
