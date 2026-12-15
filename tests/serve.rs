@@ -1219,6 +1219,127 @@ async fn babysits_a_contributor_pull_request_on_its_own_branch() {
     check_invariants(&world);
 }
 
+/// The shell the catch-up agent turn runs to rebase amaru's work onto the
+/// author's latest commit, resolving the conflict by keeping both sides. It
+/// mirrors `prompts/catch_up.md`: `git rebase --onto origin/<branch> <seen>`,
+/// with `<seen>` the merge base the branch diverged at.
+const RESOLVE_CATCH_UP: &str = "git rebase --abort 2>/dev/null; \
+     base=$(git merge-base HEAD origin/alice-feature); \
+     if ! git rebase --onto origin/alice-feature $base; then \
+     echo both > feature.txt; git add feature.txt; GIT_EDITOR=true git rebase --continue; fi";
+
+/// A reviewer asks Alice's babysat pull request `pr` for a change; once the
+/// agent's turn has started, Alice pushes a commit that conflicts with the
+/// agent's unpublished work. Gives the id of the review and Alice's commit.
+async fn review_then_a_conflicting_push(world: &World, pr: u64) -> (u64, String) {
+    let (review_id, _) = review(world, pr);
+    // The turn logs itself before it stalls: once it shows, refresh has run
+    // and amaru is about to commit, so Alice's push lands on the branch as
+    // amaru left it, diverging from the work the agent commits on top.
+    world
+        .until("the review turn starts", |w| {
+            kinds(w).iter().any(|k| k == "address_review")
+        })
+        .await;
+    let alice = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &[("feature.txt", "alice\n")])
+        .await
+        .unwrap();
+    (review_id, alice)
+}
+
+/// After a catch-up rebase, Alice's commit `alice` survives on her branch and
+/// both sides of the conflict are kept.
+async fn kept_alices_commit(world: &World, alice: &str) {
+    assert!(
+        contains(world, "alice/app", ALICE_BRANCH, alice).await,
+        "Alice's commit must survive the rebase"
+    );
+    let fork = world.hub.repo_path("alice/app");
+    let shown = git(&fork, &["show", &format!("{ALICE_BRANCH}:feature.txt")]).await;
+    assert_eq!(shown, "both", "both sides of the conflict are kept");
+}
+
+/// The bot answered review `review_id` on pull request `pr` exactly once.
+async fn reply_posted_once(world: &World, pr: u64, review_id: u64) {
+    world.answered(pr).await;
+    let item = world.hub.item("me/app", pr).unwrap();
+    let reply = format!("Addressed review-{review_id}");
+    let count = bot_comments(&item).filter(|b| *b == reply).count();
+    assert_eq!(count, 1, "the reply is posted once: {:#?}", item.comments);
+}
+
+/// Script `turns` for the agent, open Alice's pull request, claim it in
+/// babysit mode and wait until it is in review. Gives the PR number.
+async fn babysit_with_turns(world: &mut World, turns: &[Value]) -> u64 {
+    world.scenario(&json!({ "turns": turns }));
+    let pr = alice_opens_a_pull_request(world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    pr
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_rebases_amaru_work_onto_a_contributor_push() {
+    let mut world = World::new(&DEFAULT).await;
+    // The review turn edits the same file Alice will, and stalls so her push
+    // lands before it commits; the catch-up turn rebases onto her commit.
+    let change =
+        json!({ "when": "address_review", "stall": 15, "run": ["echo amaru > feature.txt"] });
+    let resolve = json!({ "when": "catch_up", "run": [RESOLVE_CATCH_UP] });
+    let pr = babysit_with_turns(&mut world, &[change, resolve]).await;
+
+    let (review_id, alice) = review_then_a_conflicting_push(&world, pr).await;
+
+    // The conflict goes to a rebase turn, not straight to BLOCKED.
+    world
+        .until("the catch-up turn runs", |w| {
+            kinds(w).iter().any(|k| k == "catch_up")
+        })
+        .await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    assert_eq!(
+        kinds(&world),
+        ["address_review", "catch_up"],
+        "{:?}",
+        kinds(&world)
+    );
+
+    // Alice's commit survives with amaru's work on top, answered just once.
+    kept_alices_commit(&world, &alice).await;
+    reply_posted_once(&world, pr, review_id).await;
+    check_invariants(&world);
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_blocks_when_the_catch_up_rebase_cannot_be_resolved() {
+    let mut world = World::new(&DEFAULT).await;
+    let change =
+        json!({ "when": "address_review", "stall": 15, "run": ["echo amaru > feature.txt"] });
+    // The agent gives up and keeps its own work: the author's commit is lost.
+    let drop = json!({ "when": "catch_up", "run": ["git rebase --abort 2>/dev/null || true"] });
+    let pr = babysit_with_turns(&mut world, &[change, drop]).await;
+
+    let (_review_id, alice) = review_then_a_conflicting_push(&world, pr).await;
+
+    // The branch would have dropped Alice's commit, so the ticket blocks and
+    // nothing is force-pushed over her work.
+    let ticket = world.wait_for(pr, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(ALICE_BRANCH), "names the branch: {reason}");
+    assert_eq!(
+        head(&world, "alice/app", ALICE_BRANCH).await,
+        alice,
+        "Alice's branch is left exactly as she pushed it"
+    );
+    check_invariants(&world);
+}
+
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn takes_over_a_stale_pull_request_it_cannot_push_to() {

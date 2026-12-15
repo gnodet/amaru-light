@@ -1,7 +1,7 @@
 //! Keeping the ticket's branch publishable: linear, on top of the latest
-//! base, and with no git operation left half done. The daemon does what it
-//! can itself and gives the agent a turn for the rest; a person is the last
-//! resort.
+//! base and the pull request's head, and with no git operation left half
+//! done. The daemon does what it can itself and gives the agent a turn for
+//! the rest; a person is the last resort.
 
 use super::{Job, blocked, turn::Session};
 use anyhow::{Context, Result};
@@ -226,6 +226,205 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Take commits someone else pushed to the branch into the worktree
+    /// before the daemon's own are pushed, the way [`Job::freshen`] takes in a
+    /// moved base. Anyone may push to a branch the daemon works on: the author
+    /// of a babysat pull request, or the repository owner pushing to the
+    /// branch instead of leaving it to the daemon. A clean rebase replays the
+    /// daemon's commits on top of theirs; a conflict goes to the agent when
+    /// `resolve`, and runs out of turns into a block rather than a force push
+    /// over those commits. True when the branch changed, so it goes through
+    /// the checks again.
+    pub(super) async fn catch_up(&mut self, resolve: bool) -> Result<bool> {
+        // A stacked ticket keeps itself on its parent with its own `--onto`
+        // rebase (`freshen`); its branch is the daemon's alone, so there is
+        // nothing of someone else's to take in.
+        if self.ticket.stacked_on.is_some() {
+            return Ok(false);
+        }
+        self.ensure_remotes().await?;
+        let worktree = self.worktree()?;
+        let branch = self.remote_branch()?;
+        let Some(tip) = self.svc.workspace.fetch_pushed(&worktree, &branch).await? else {
+            // The branch is gone on `origin`: the publish step reports it.
+            return Ok(false);
+        };
+        let seen = self.seen_commit(&worktree, &tip).await?;
+        let commits = self
+            .svc
+            .workspace
+            .foreign(&worktree, &tip, Some(&seen))
+            .await?;
+        if commits == 0 {
+            return Ok(false);
+        }
+        self.log(&format!(
+            "{commits} commit(s) the daemon has not seen were pushed to {branch}"
+        ));
+        self.event(
+            "CONTRIBUTOR_PUSHED",
+            &json!({ "commits": commits, "tip": tip }),
+        )?;
+        Box::pin(self.take_in(&branch, &tip, &seen, resolve)).await
+    }
+
+    /// Take the author's commits into the worktree: a clean rebase when the
+    /// daemon's work replays on top of them, the agent's turn when it
+    /// conflicts and `resolve`, else leaving the conflict for the catch-up
+    /// before the push, or a block when no rebase turn is left.
+    async fn take_in(
+        &mut self,
+        branch: &str,
+        tip: &str,
+        seen: &str,
+        resolve: bool,
+    ) -> Result<bool> {
+        let worktree = self.worktree()?;
+        // When HEAD still sits on `seen`, replay the daemon's own commits onto
+        // the foreign tip, keeping the foreign commits exactly as pushed. When
+        // the daemon has rewritten its commits since its last push (a base
+        // rebase, say), HEAD no longer contains `seen`, and replaying
+        // `seen..HEAD` would copy the base's commits into the diff; bring the
+        // foreign commits onto HEAD instead.
+        let onto_foreign = self.svc.workspace.contains(&worktree, seen).await?;
+        let clean = if onto_foreign {
+            self.svc.workspace.rebase_onto(&worktree, tip, seen).await?
+        } else {
+            self.svc
+                .workspace
+                .cherry_pick_range(&worktree, seen, tip)
+                .await?
+        };
+        if clean {
+            self.log(&format!("took the commits pushed to {branch} in"));
+            self.event("BRANCH_REBASED", &json!({ "onto": tip, "by": "amaru" }))?;
+            self.finish_take_in(tip).await?;
+            return Ok(true);
+        }
+        if !resolve {
+            // Leave the conflict to the catch-up before the push, which gives
+            // the agent a turn; the review round goes on, on the daemon's work.
+            self.log("the pushed commits conflict; leaving the rebase for the publish step");
+            return Ok(false);
+        }
+        if self.ticket.rebase_turns >= MAX_REBASE_TURNS {
+            return Err(blocked(format!(
+                "commits pushed to `{branch}` conflict with the daemon's work, and the rebase \
+                 did not resolve within {MAX_REBASE_TURNS} turns"
+            )));
+        }
+        Box::pin(self.catch_up_turn(branch, tip, seen, onto_foreign)).await?;
+        Ok(true)
+    }
+
+    /// Record the foreign commits as part of the change and remember the tip,
+    /// after a clean take-in or a resolved catch-up turn.
+    async fn finish_take_in(&mut self, tip: &str) -> Result<()> {
+        self.record_branch_files().await?;
+        self.ticket.remote_seen = Some(tip.to_owned());
+        self.ticket.lease = Some(tip.to_owned());
+        self.save()
+    }
+
+    /// The commit on `origin` the daemon last saw on the branch: the one it
+    /// remembered, then the lease, then the merge base with `tip` for a ticket
+    /// from before this was kept. The remembered commit is used even when the
+    /// daemon has since rebased past it: excluding it is what keeps the
+    /// daemon's own rewritten commits from counting as someone else's push, and
+    /// the lease is a better guess than the merge base for a ticket in flight
+    /// at the upgrade, whose own commits the merge base would count.
+    async fn seen_commit(&self, worktree: &Path, tip: &str) -> Result<String> {
+        if let Some(seen) = self
+            .ticket
+            .remote_seen
+            .clone()
+            .or_else(|| self.ticket.lease.clone())
+        {
+            return Ok(seen);
+        }
+        let base = self.svc.workspace.merge_base(worktree, "HEAD", tip).await?;
+        self.log(&format!(
+            "no remembered commit on the branch; catching up from the merge base {base}"
+        ));
+        Ok(base)
+    }
+
+    /// The agent takes the commits someone else pushed in — replaying the
+    /// daemon's own onto them, or bringing them onto HEAD when the daemon has
+    /// rewritten its own since the last push (`onto_foreign`) — and the change
+    /// goes through the checks again. Those commits must survive: the daemon
+    /// blocks rather than push a branch that dropped or rewrote them.
+    async fn catch_up_turn(
+        &mut self,
+        branch: &str,
+        tip: &str,
+        seen: &str,
+        onto_foreign: bool,
+    ) -> Result<()> {
+        self.ticket.rebase_turns += 1;
+        self.log(&format!(
+            "the commits pushed to {branch} conflict with the daemon's: the agent takes them in"
+        ));
+        self.event(
+            "REBASE_CONFLICT",
+            &json!({ "onto": tip, "why": "contributor" }),
+        )?;
+        let tip_ref = format!("{}/{branch}", crate::worktree::PUSH_REMOTE);
+        // Replay the daemon's commits onto the foreign tip when HEAD still sits
+        // on `seen`; otherwise bring the foreign commits onto HEAD, so the
+        // base's commits are not copied into the diff.
+        let command = if onto_foreign {
+            format!("git rebase --onto {tip_ref} {seen}")
+        } else {
+            format!("git cherry-pick {seen}..{tip_ref}")
+        };
+        let vars = [
+            ("command", command.as_str()),
+            ("tip_ref", tip_ref.as_str()),
+            ("seen", seen),
+            ("branch", branch),
+        ];
+        let prompt = self.svc.prompts.render("catch_up", &vars);
+        let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
+        self.accept(report).await?;
+        Box::pin(self.repair_history()).await?;
+        self.commit_leftovers("Complete the catch-up rebase")
+            .await?;
+        self.finish_catch_up(branch, tip, seen).await
+    }
+
+    /// After a catch-up turn, make sure the pushed commits survived and
+    /// record the branch's new tip; block rather than push a branch that
+    /// dropped or rewrote them.
+    async fn finish_catch_up(&mut self, branch: &str, tip: &str, seen: &str) -> Result<()> {
+        if !self
+            .svc
+            .workspace
+            .contains_patches(&self.worktree()?, tip, seen)
+            .await?
+        {
+            return Err(blocked(format!(
+                "the catch-up rebase did not keep the commits pushed to `{branch}`: the agent \
+                 must take them in, never drop or rewrite them"
+            )));
+        }
+        self.finish_take_in(tip).await
+    }
+
+    /// Count the files the branch now changes as part of the change, so the
+    /// scope check does not take the pushed files back out: commits someone
+    /// else pushed belong to the branch, as the pull request's own files did
+    /// when the worktree was first taken in.
+    async fn record_branch_files(&mut self) -> Result<()> {
+        let changed = self
+            .svc
+            .workspace
+            .changed(&self.worktree()?, &self.base_ref()?)
+            .await?;
+        self.remember_files(&changed);
+        Ok(())
+    }
+
     /// The agent rebases the branch onto a base it conflicts with; the
     /// change then goes through the checks again. With a fork point, the
     /// agent rebases `--onto` it, as the daemon's clean rebase would have.
@@ -260,7 +459,7 @@ impl Job<'_> {
             return Ok(());
         }
         self.ensure_remotes().await?;
-        let branch = self.ticket.branch.clone().unwrap_or_default();
+        let branch = self.remote_branch()?;
         self.ticket.lease = self
             .svc
             .workspace

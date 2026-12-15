@@ -328,6 +328,13 @@ impl Job<'_> {
                 files.push(file);
             }
         }
+        // Remember the commit the worktree is on, so a later catch-up takes in
+        // the commits someone else pushes before the daemon pushes its own.
+        // Ask Git, not GitHub: the worktree came from `refs/pull/N/head`, which
+        // GitHub updates asynchronously, so `ls-remote` of the head branch can
+        // already be ahead; recording that tip would mark a commit not in HEAD
+        // as seen and force-push over it on the first publish.
+        self.ticket.remote_seen = Some(self.svc.workspace.head(&worktree).await?);
         Ok(worktree)
     }
 
@@ -604,6 +611,12 @@ impl Job<'_> {
         self.ensure_remotes().await?;
         let remote_ref = self.remote_branch()?;
         if let Err(e) = self.push_branch(&target, &remote_ref).await {
+            if e.is::<super::ContributorMoved>() {
+                // Someone pushed after the catch-up: the next round takes their
+                // commits in rather than force over them.
+                self.log("someone pushed to the branch again; taking their commits in next round");
+                return Ok(StepEnd::Changed);
+            }
             return Err(self.lost_push_access().await?.unwrap_or(e));
         }
         self.ticket.rebase_turns = 0;
@@ -701,6 +714,11 @@ impl Job<'_> {
             self.require_commits().await?;
         }
         if Box::pin(self.keep_to_the_change()).await? {
+            return Ok(true);
+        }
+        // Take in the pull request author's pushes before the base moved on:
+        // the contributor's commits first, then the base.
+        if Box::pin(self.catch_up(true)).await? {
             return Ok(true);
         }
         Box::pin(self.freshen()).await

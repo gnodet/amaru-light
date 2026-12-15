@@ -461,3 +461,129 @@ async fn leaves_files_out_of_the_branch() {
     );
     assert!(!leave("fix.txt").await);
 }
+
+/// A throwaway clone of the fork with `branch` checked out, from
+/// `origin/<branch>` when it exists or from `main` otherwise.
+async fn contributor_clone(dir: &Path, branch: &str) -> PathBuf {
+    let fork = dir
+        .join("remotes/bot/app.git")
+        .to_string_lossy()
+        .into_owned();
+    let work = dir.join("contrib");
+    if !work.exists() {
+        run(dir, &["clone", "--quiet", &fork, &work.to_string_lossy()]).await;
+    }
+    run(&work, &["fetch", "--quiet", "origin"]).await;
+    let start = format!("origin/{branch}");
+    let base = if git(&work, &["rev-parse", "--verify", "--quiet", &start])
+        .await
+        .is_ok()
+    {
+        start
+    } else {
+        "origin/main".to_owned()
+    };
+    run(&work, &["checkout", "--quiet", "-B", branch, &base]).await;
+    work
+}
+
+/// Commit `file` to `branch` in a throwaway clone of the fork and push it, as
+/// a contributor pushing to their pull request's branch. Gives the commit.
+async fn contributor_push(dir: &Path, branch: &str, file: &str, content: &str) -> String {
+    let work = contributor_clone(dir, branch).await;
+    std::fs::write(work.join(file), content).unwrap();
+    run(&work, &["add", file]).await;
+    run(
+        &work,
+        &[&ID[..], &["commit", "--quiet", "-m", "contrib"]].concat(),
+    )
+    .await;
+    run(&work, &["push", "--quiet", "origin", branch]).await;
+    git(&work, &["rev-parse", "HEAD"])
+        .await
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn fetch_pushed_and_foreign_see_the_contributors_commits() {
+    let Fixture { dir, ws, target } = fixture().await;
+    let wt = new_branch(&ws, &target).await;
+    std::fs::write(wt.join("feature.txt"), "amaru\n").unwrap();
+    commit_everything(&ws, &wt, "amaru work").await;
+    ws.push(&wt, &target, "feat").await.unwrap();
+    let seen = ws.head(&wt).await.unwrap();
+
+    // No other push yet: the remote tip is what the worktree pushed.
+    assert_eq!(
+        ws.fetch_pushed(&wt, "feat").await.unwrap().as_deref(),
+        Some(seen.trim())
+    );
+    assert_eq!(
+        ws.foreign(&wt, seen.trim(), Some(seen.trim()))
+            .await
+            .unwrap(),
+        0
+    );
+    // A branch that is gone on origin.
+    assert_eq!(ws.fetch_pushed(&wt, "gone").await.unwrap(), None);
+
+    // The contributor pushes a commit on top: foreign counts it.
+    let tip = contributor_push(dir.path(), "feat", "theirs.txt", "theirs\n").await;
+    let fetched = ws.fetch_pushed(&wt, "feat").await.unwrap().unwrap();
+    assert_eq!(fetched, tip);
+    assert_eq!(ws.foreign(&wt, &tip, Some(seen.trim())).await.unwrap(), 1);
+    assert_eq!(ws.merge_base(&wt, "HEAD", &tip).await.unwrap(), seen.trim());
+}
+
+/// A worktree on `feat` with `feature.txt`, pushed, and an unpushed local
+/// `more.txt` commit on top. Gives the worktree and the pushed commit.
+async fn amaru_work_on_feat(ws: &Workspace, target: &Target) -> (PathBuf, String) {
+    let wt = new_branch(ws, target).await;
+    std::fs::write(wt.join("feature.txt"), "amaru\n").unwrap();
+    commit_everything(ws, &wt, "amaru base").await;
+    ws.push(&wt, target, "feat").await.unwrap();
+    let seen = ws.head(&wt).await.unwrap();
+    std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+    commit_everything(ws, &wt, "amaru more").await;
+    (wt, seen)
+}
+
+#[tokio::test]
+async fn rebase_onto_keeps_the_contributors_commit() {
+    let Fixture { dir, ws, target } = fixture().await;
+    let (wt, seen) = amaru_work_on_feat(&ws, &target).await;
+    // The contributor pushes a non-conflicting commit; take it in.
+    let tip = contributor_push(dir.path(), "feat", "theirs.txt", "theirs\n").await;
+    ws.fetch_pushed(&wt, "feat").await.unwrap();
+    assert!(ws.rebase_onto(&wt, &tip, &seen).await.unwrap());
+    // The contributor's commit is in the history, the daemon's work on top.
+    assert!(ws.contains(&wt, &tip).await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("theirs.txt")).unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("more.txt")).unwrap(),
+        "more\n"
+    );
+}
+
+#[tokio::test]
+async fn rebase_onto_aborts_on_a_conflict() {
+    let Fixture { dir, ws, target } = fixture().await;
+    let (wt, seen) = amaru_work_on_feat(&ws, &target).await;
+    // The contributor edits the same file the daemon did: the rebase conflicts
+    // and the branch is left exactly as it was.
+    let before = ws.head(&wt).await.unwrap();
+    let conflict = contributor_push(dir.path(), "feat", "more.txt", "theirs\n").await;
+    ws.fetch_pushed(&wt, "feat").await.unwrap();
+    assert!(!ws.rebase_onto(&wt, &conflict, &seen).await.unwrap());
+    assert_eq!(
+        ws.head(&wt).await.unwrap(),
+        before,
+        "a failed rebase is aborted"
+    );
+    assert_eq!(ws.unfinished(&wt).await.unwrap(), None);
+}

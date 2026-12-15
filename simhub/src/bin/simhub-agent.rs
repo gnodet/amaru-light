@@ -78,6 +78,8 @@ const KINDS: &[(&str, &str)] = &[
     ("project check", "fix_checks"),
     // Before "Rebase": a conflict in the feedback asks for a rebase too.
     ("received this feedback", "address_review"),
+    // Before "Rebase": the catch-up prompt asks for a rebase onto the author.
+    ("pushed new commits to the branch", "catch_up"),
     ("Rebase", "rebase"),
     ("must hold only your change", "stray_files"),
 ];

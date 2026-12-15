@@ -80,6 +80,15 @@ case "$prompt" in
     else echo '{"status":"done","summary":"Added the feature","complete":true,"assumptions":["Kept the old name"]}' > .amaru/result.json; fi ;;
   *"project check"*) touch fixed.txt; c add fixed.txt; c commit -qm fix
     echo '{"status":"done","summary":"Fixed"}' > .amaru/result.json ;;
+  *"pushed new commits to the branch"*) c rebase --abort 2>/dev/null; c cherry-pick --abort 2>/dev/null
+    if [ ! -f "$dir/drop-contributor" ]; then
+      cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)
+      if [ -n "$cmd" ] && ! c $cmd >/dev/null 2>&1; then
+        echo both > feature.txt; c add feature.txt
+        GIT_EDITOR=true c rebase --continue >/dev/null 2>&1 || GIT_EDITOR=true c cherry-pick --continue >/dev/null 2>&1
+      fi
+    fi
+    echo '{"status":"done","summary":"Caught up with the author"}' > .amaru/result.json ;;
   *"Rebase"*) cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)
     [ -z "$cmd" ] && cmd="rebase upstream/main"
     if [ -f "$dir/merge-instead" ]; then c merge -q --no-edit upstream/main

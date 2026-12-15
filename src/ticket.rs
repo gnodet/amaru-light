@@ -464,6 +464,13 @@ pub struct Ticket {
     /// `origin` is still there.
     #[serde(default)]
     pub lease: Option<String>,
+    /// The commit `origin` had on the branch when the daemon last pushed or
+    /// took it in: commits on `origin` past it were pushed by someone else —
+    /// the pull request's author, or the owner pushing to the branch. The
+    /// daemon takes them into the worktree before it pushes its own, so it
+    /// never overwrites them. `None` on a ticket from before this was kept.
+    #[serde(default)]
+    pub remote_seen: Option<String>,
     /// Who skipped the checks of the change being published, if anyone:
     /// the operator, from the `web` or the `command line`.
     #[serde(default)]

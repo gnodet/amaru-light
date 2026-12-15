@@ -225,6 +225,42 @@ impl Workspace {
             .map(str::to_owned))
     }
 
+    /// Fetch `branch` from `origin` into `refs/remotes/origin/<branch>` and
+    /// give back the commit it points at, or `None` when `origin` has no such
+    /// branch. Unlike [`Workspace::pushed`], which only reads the remote, the
+    /// commit then exists locally, which `rev-list` and a rebase onto it need.
+    pub async fn fetch_pushed(&self, worktree: &Path, branch: &str) -> Result<Option<String>> {
+        let remote_ref = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
+        let refspec = format!("+refs/heads/{branch}:{remote_ref}");
+        if git(worktree, &["fetch", "--quiet", PUSH_REMOTE, &refspec])
+            .await
+            .is_err()
+        {
+            // A fetch of a branch that is gone fails: ls-remote tells that
+            // apart from a real fetch failure, which must not be swallowed.
+            return match self.pushed(worktree, branch).await? {
+                None => Ok(None),
+                Some(_) => bail!("cannot fetch {branch} from {PUSH_REMOTE}"),
+            };
+        }
+        let sha = git(worktree, &["rev-parse", &remote_ref]).await?;
+        Ok(Some(sha.trim().to_owned()))
+    }
+
+    /// How many commits `tip` has that the worktree's HEAD does not, past
+    /// `seen`: the ones someone else pushed since the daemon last saw the
+    /// branch. Zero when the daemon only rewrote its own commits, as by a
+    /// rebase onto the base.
+    pub async fn foreign(&self, worktree: &Path, tip: &str, seen: Option<&str>) -> Result<u64> {
+        let exclude_seen = seen.map(|s| format!("^{s}"));
+        let mut args = vec!["rev-list", "--count", tip, "^HEAD"];
+        if let Some(exclude) = &exclude_seen {
+            args.push(exclude);
+        }
+        let out = git(worktree, &args).await?;
+        out.trim().parse().context("unexpected rev-list output")
+    }
+
     /// The commit the worktree's HEAD points at.
     pub async fn head(&self, worktree: &Path) -> Result<String> {
         Ok(git(worktree, &["rev-parse", "HEAD"])
@@ -428,6 +464,34 @@ impl Workspace {
     pub async fn merge_base(&self, worktree: &Path, a: &str, b: &str) -> Result<String> {
         let out = git(worktree, &["merge-base", a, b]).await?;
         Ok(out.trim().to_owned())
+    }
+
+    /// Replay the commits in `base..tip` onto the worktree's HEAD, keeping
+    /// their content under new ids (`git cherry-pick`). Used to take someone
+    /// else's commits in when the daemon has rewritten its own since the last
+    /// push, so that replaying the daemon's side would copy the base's commits
+    /// instead. A commit that becomes empty (already applied) is dropped. True
+    /// when it applied cleanly; a pick that stops is aborted, leaving HEAD
+    /// unchanged.
+    pub async fn cherry_pick_range(&self, worktree: &Path, base: &str, tip: &str) -> Result<bool> {
+        let range = format!("{base}..{tip}");
+        if git(worktree, &["cherry-pick", "--empty=drop", &range])
+            .await
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        self.abort(worktree).await?;
+        Ok(false)
+    }
+
+    /// Whether the worktree's HEAD holds, by patch id, every commit in
+    /// `base..tip`: `git cherry` marks a commit `-` when an equivalent patch
+    /// is already in HEAD and `+` when it is missing. False when any commit
+    /// someone else pushed was dropped or rewritten rather than taken in.
+    pub async fn contains_patches(&self, worktree: &Path, tip: &str, base: &str) -> Result<bool> {
+        let out = git(worktree, &["cherry", "HEAD", tip, base]).await?;
+        Ok(!out.lines().any(|l| l.starts_with('+')))
     }
 
     /// Abort the git operation the worktree is in the middle of, if any:

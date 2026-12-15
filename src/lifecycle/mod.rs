@@ -181,6 +181,20 @@ impl fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// Someone pushed to the branch between the catch-up and the push. The push
+/// is held off so the next round takes their commits in, rather than force
+/// over them.
+#[derive(Debug)]
+pub struct ContributorMoved;
+
+impl fmt::Display for ContributorMoved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("someone pushed to the branch again")
+    }
+}
+
+impl std::error::Error for ContributorMoved {}
+
 /// How a step that both engines run ended. The step does its work and
 /// says what came of it; it never picks the next state. The classic
 /// lifecycle turns this into the ticket's next state (`Job::next_state`),
@@ -685,6 +699,10 @@ pub fn unblock(ticket: &mut Ticket) {
     ticket.blocked_at = None;
     ticket.labels.retain(|l| l != BLOCKED_LABEL);
     ticket.fix_rounds = 0;
+    // The catch-up and base rebase turns run afresh too, so a ticket that
+    // blocked because a conflict outlasted its turns gets the agent again
+    // instead of hitting the same spent budget and blocking at once.
+    ticket.rebase_turns = 0;
     ticket.second_opinion = None;
     // Checks run afresh: the person may have fixed what made them fail.
     ticket.checks = None;

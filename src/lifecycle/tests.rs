@@ -1554,8 +1554,8 @@ async fn unblocking_a_failed_rebase_push_forces_it() {
     assert!(pushed_onto_main(&fake, &branch).await);
 }
 
-/// Push a new commit onto `branch` in the upstream bare repository so that
-/// any recorded lease for the old tip becomes stale.
+/// Push a new commit onto `branch` in the upstream bare repository, as a
+/// moved base branch or a push to the ticket's own branch would.
 async fn move_upstream_branch(fake: &Fake, branch: &str) {
     let tip = fake
         .upstream_git(&["rev-parse", branch])
@@ -1583,26 +1583,39 @@ async fn move_upstream_branch(fake: &Fake, branch: &str) {
 }
 
 #[tokio::test]
-async fn stale_lease_is_cleared_on_push_failure() {
+async fn takes_in_a_push_to_a_non_babysit_branch() {
+    // The maintainer's case: someone pushes to the ticket's own branch
+    // instead of leaving it to the daemon. Even though this is not a babysit,
+    // the daemon takes the commit in rather than force over it.
     let fake = Fake::new("").await;
     let ticket = drive(&fake, fake.claim(1).await).await;
     let branch = ticket.branch.clone().unwrap();
-    fake.upstream_commit("feature.txt", "theirs\n").await;
-    fake.forge.add_feedback(rebase_review());
+    assert!(
+        ticket.remote_seen.is_some(),
+        "the branch tip is remembered for any ticket, not only a babysit"
+    );
+    // Someone pushes a non-conflicting commit onto the branch on `origin`.
+    let pushed = contributor_commit(&fake, &branch, "other.txt", "theirs\n").await;
+    // A review round: the daemon catches the commit up before it answers.
+    fake.forge.add_feedback(feedback("line-7", "me"));
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
-    let mut ticket = review_turn_only(&fake, ticket).await;
-    assert!(ticket.lease.is_some());
-    move_upstream_branch(&fake, &branch).await;
-    ticket.state = State::Publishing;
-    fake.svc.store.save(&mut ticket).unwrap();
-    // First attempt: the push fails because the lease is stale.
-    let mut job = Job::new(&fake.svc, ticket, None).unwrap();
-    assert!(job.drive().await.is_err());
-    let ticket = job.into_ticket();
-    assert!(ticket.lease.is_none(), "lease must be cleared on failure");
-    // Second attempt: remember_lease re-reads the remote, push succeeds.
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(has_event(&fake, &ticket, "CONTRIBUTOR_PUSHED"));
+    // The pushed commit survives, with the daemon's review work on top.
+    assert!(upstream_contains(&fake, &branch, &pushed).await);
+    assert_eq!(
+        fake.upstream_git(&["show", &format!("{branch}:other.txt")])
+            .await
+            .unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(
+        fake.upstream_git(&["show", &format!("{branch}:feature.txt")])
+            .await
+            .unwrap(),
+        "renamed\n"
+    );
 }
 
 #[tokio::test]
@@ -3017,5 +3030,476 @@ async fn merging_a_parent_queues_its_dependents_for_maintenance() {
     assert!(
         queued.contains(&second.id),
         "dependent not queued: {queued:?}"
+    );
+}
+async fn run_git(cwd: &Path, args: &[&str]) -> String {
+    crate::process::capture("git", args, cwd, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// Whether the git command succeeds.
+async fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+    crate::process::capture("git", args, cwd, std::time::Duration::from_secs(30))
+        .await
+        .is_ok()
+}
+
+/// A throwaway clone of the upstream `me/app` bare repo with `branch` checked
+/// out, from `origin/<branch>` when it exists or from `main` otherwise.
+async fn author_clone(fake: &Fake, branch: &str) -> std::path::PathBuf {
+    let root = fake.dir.path();
+    let bare = root
+        .join("remotes/me/app.git")
+        .to_string_lossy()
+        .into_owned();
+    let work = root.join("contributor");
+    if !work.exists() {
+        run_git(root, &["clone", "--quiet", &bare, &work.to_string_lossy()]).await;
+    }
+    run_git(&work, &["fetch", "--quiet", "origin"]).await;
+    let start = format!("origin/{branch}");
+    let base = if git_ok(&work, &["rev-parse", "--verify", "--quiet", &start]).await {
+        start
+    } else {
+        "origin/main".to_owned()
+    };
+    run_git(&work, &["checkout", "--quiet", "-B", branch, &base]).await;
+    work
+}
+
+/// Push a commit to `branch` of the upstream `me/app` bare repo that sets
+/// `file` to `content`, branching from `main` when the branch is new, as the
+/// pull request's author does. Gives back the commit it left on the branch.
+async fn contributor_commit(fake: &Fake, branch: &str, file: &str, content: &str) -> String {
+    let work = author_clone(fake, branch).await;
+    std::fs::write(work.join(file), content).unwrap();
+    run_git(&work, &["add", file]).await;
+    let id = [
+        "-c",
+        "user.name=alice",
+        "-c",
+        "user.email=alice@example.com",
+    ];
+    run_git(
+        &work,
+        &[&id[..], &["commit", "--quiet", "-m", "author"]].concat(),
+    )
+    .await;
+    run_git(&work, &["push", "--quiet", "origin", branch]).await;
+    run_git(&work, &["rev-parse", "HEAD"]).await
+}
+
+/// Whether `commit` is in the history of `branch` on the upstream bare repo.
+async fn upstream_contains(fake: &Fake, branch: &str, commit: &str) -> bool {
+    fake.upstream_git(&["merge-base", "--is-ancestor", commit, branch])
+        .await
+        .is_ok()
+}
+
+/// Claim the pull request at `url` with `mode`, expecting a new ticket.
+async fn claim_adopted(fake: &Fake, url: &str, mode: crate::ticket::AdoptMode) -> Ticket {
+    let opts = crate::actions::ClaimOpts {
+        analyze: false,
+        agent: None,
+        adopt_mode: Some(mode),
+    };
+    let crate::actions::Claimed::Queued(t) =
+        crate::actions::claim(&fake.svc, url, opts).await.unwrap()
+    else {
+        unreachable!("a new pull request is adopted")
+    };
+    *t
+}
+
+/// Set up a babysat pull request #100 whose branch `pr-100` carries the
+/// author's `feature.txt`, and claim it. The worktree starts on the author's
+/// commit, so `remote_seen` points at it.
+async fn claim_babysit(fake: &Fake) -> Ticket {
+    let head = contributor_commit(fake, "pr-100", "feature.txt", "done\n").await;
+    fake.upstream_git(&["update-ref", "refs/pull/100/head", &head])
+        .await
+        .unwrap();
+    fake.forge.add_pr(crate::forge::NewPullRequest {
+        branch: "pr-100".into(),
+        base: "main".into(),
+        title: "Fix a bug".into(),
+        body: "Details".into(),
+    });
+    let url = "https://github.com/me/app/pull/100";
+    claim_adopted(fake, url, crate::ticket::AdoptMode::Babysit).await
+}
+
+/// The content of `path` (`branch:file`) on the upstream bare repo.
+async fn shown(fake: &Fake, path: &str) -> String {
+    fake.upstream_git(&["show", path]).await.unwrap()
+}
+
+/// Whether a catch-up agent turn ran.
+fn caught_up_by_agent(fake: &Fake) -> bool {
+    fake.prompts()
+        .iter()
+        .any(|p| p.contains("pushed new commits to the branch"))
+}
+
+#[tokio::test]
+async fn babysit_takes_in_a_contributor_push_before_publishing() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, claim_babysit(&fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(
+        ticket.remote_seen.is_some(),
+        "the author's tip is remembered"
+    );
+    // The author pushes a non-conflicting commit; a review edits another file.
+    let contrib = contributor_commit(&fake, "pr-100", "other.txt", "theirs\n").await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    // A clean push is taken in without an agent turn.
+    assert!(
+        !caught_up_by_agent(&fake),
+        "a clean catch-up spends no turn"
+    );
+    assert!(has_event(&fake, &ticket, "CONTRIBUTOR_PUSHED"));
+    // The pushed branch keeps the author's commit, with amaru's work on top.
+    assert!(upstream_contains(&fake, "pr-100", &contrib).await);
+    assert_eq!(shown(&fake, "pr-100:other.txt").await, "theirs\n");
+    assert_eq!(shown(&fake, "pr-100:feature.txt").await, "renamed\n");
+}
+
+/// Drive a babysit through its adoption, then run a review round's agent turn
+/// and stop before the push, as when the author pushes in the race between
+/// the round and the publish. Gives back the ticket, paused at `Checking`.
+async fn babysit_review_turn(fake: &Fake) -> Ticket {
+    let ticket = drive(fake, claim_babysit(fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = review_turn_only(fake, ticket).await;
+    assert_eq!(ticket.state, State::Checking);
+    ticket
+}
+
+#[tokio::test]
+async fn babysit_conflicting_contributor_push_gets_an_agent_turn() {
+    let fake = Fake::new("").await;
+    let ticket = Box::pin(babysit_review_turn(&fake)).await;
+    // The author edits the same file as the agent, after the review turn:
+    // the conflict surfaces at the publish step.
+    let contrib = contributor_commit(&fake, "pr-100", "feature.txt", "theirs\n").await;
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    // Exactly one catch-up agent turn ran, with the catch-up prompt.
+    let catch_ups = fake
+        .prompts()
+        .iter()
+        .filter(|p| p.contains("pushed new commits to the branch"))
+        .count();
+    assert_eq!(catch_ups, 1, "one catch-up turn");
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "REBASE_CONFLICT" && e.payload["why"] == "contributor"),
+        "a contributor rebase conflict event"
+    );
+    // The pushed branch contains the author's commit; the review was answered.
+    assert!(upstream_contains(&fake, "pr-100", &contrib).await);
+    assert_eq!(ticket.handled_feedback, ["line-7"]);
+    assert_eq!(
+        fake.forge
+            .state()
+            .replies
+            .iter()
+            .filter(|(id, _)| id == "line-7")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn babysit_blocks_when_the_agent_drops_the_contributor_commit() {
+    let fake = Fake::new("").await;
+    std::fs::write(fake.dir.path().join("agent/drop-contributor"), "").unwrap();
+    let ticket = Box::pin(babysit_review_turn(&fake)).await;
+    let contrib = contributor_commit(&fake, "pr-100", "feature.txt", "theirs\n").await;
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(
+        ticket.reason.as_deref().unwrap().contains("did not keep"),
+        "{:?}",
+        ticket.reason
+    );
+    // The author's branch was not force-pushed over.
+    assert_eq!(
+        fake.upstream_git(&["rev-parse", "pr-100"])
+            .await
+            .unwrap()
+            .trim(),
+        contrib
+    );
+}
+
+#[tokio::test]
+async fn babysit_blocks_when_the_conflict_outlasts_the_rebase_turns() {
+    let fake = Fake::new("").await;
+    let mut ticket = Box::pin(babysit_review_turn(&fake)).await;
+    let contrib = contributor_commit(&fake, "pr-100", "feature.txt", "theirs\n").await;
+    // The rebase turns are already spent: no more are given.
+    ticket.rebase_turns = super::history::MAX_REBASE_TURNS;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(
+        ticket
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("did not resolve within"),
+        "{:?}",
+        ticket.reason
+    );
+    assert!(
+        !fake
+            .prompts()
+            .iter()
+            .any(|p| p.contains("pushed new commits to the branch")),
+        "no catch-up turn once the budget is spent"
+    );
+    // Nothing was force-pushed over the author.
+    assert_eq!(
+        fake.upstream_git(&["rev-parse", "pr-100"])
+            .await
+            .unwrap()
+            .trim(),
+        contrib
+    );
+}
+
+#[tokio::test]
+async fn babysit_without_a_remembered_tip_catches_up_from_the_merge_base() {
+    let fake = Fake::new("").await;
+    let mut ticket = drive(&fake, claim_babysit(&fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    // A ticket from before remote_seen was kept, as the old bug leaves it.
+    ticket.remote_seen = None;
+    ticket.lease = None;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let contrib = contributor_commit(&fake, "pr-100", "feature.txt", "theirs\n").await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(has_event(&fake, &ticket, "CONTRIBUTOR_PUSHED"));
+    // The merge-base fallback still takes the author's commit in, not over it.
+    assert!(upstream_contains(&fake, "pr-100", &contrib).await);
+}
+
+#[tokio::test]
+async fn unblocking_after_the_rebase_turns_run_out_catches_up() {
+    // The loop #280 reports: once a conflict outlasts the rebase turns and the
+    // ticket blocks, Unblock must give the agent a fresh turn instead of
+    // hitting the same spent budget and blocking again with no turn.
+    let fake = Fake::new("").await;
+    let mut ticket = Box::pin(babysit_review_turn(&fake)).await;
+    let contrib = contributor_commit(&fake, "pr-100", "feature.txt", "theirs\n").await;
+    ticket.rebase_turns = super::history::MAX_REBASE_TURNS;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let mut ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let before = fake.prompts().len();
+    // Unblock resets the rebase turns, so the next drive gets a catch-up turn.
+    unblock(&mut ticket);
+    assert_eq!(ticket.rebase_turns, 0, "unblock resets the rebase turns");
+    fake.svc.store.save(&mut ticket).unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(
+        fake.prompts()[before..]
+            .iter()
+            .any(|p| p.contains("pushed new commits to the branch")),
+        "a catch-up turn runs after the unblock"
+    );
+    assert!(upstream_contains(&fake, "pr-100", &contrib).await);
+}
+
+#[tokio::test]
+async fn adopt_remembers_the_commit_taken_in_not_githubs_tip() {
+    // GitHub updates `refs/pull/N/head` asynchronously: the worktree may come
+    // from an older commit than `ls-remote` of the branch shows. Recording the
+    // worktree's HEAD, not that tip, lets the next catch-up take the newer
+    // commit in instead of force-pushing over it.
+    let fake = Fake::new("").await;
+    let ticket = claim_babysit(&fake).await;
+    let taken_in = fake
+        .upstream_git(&["rev-parse", "refs/pull/100/head"])
+        .await
+        .unwrap()
+        .trim()
+        .to_owned();
+    // The author pushes a newer commit; `refs/pull/N/head` still lags behind.
+    let newer = contributor_commit(&fake, "pr-100", "feature.txt", "lagged\n").await;
+    assert_ne!(newer, taken_in);
+    // Because the adopt remembers the commit it took in (HEAD), not the branch
+    // tip `ls-remote` shows, the catch-up sees the newer commit as foreign and
+    // takes it in; recording the tip would instead force-push over it.
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(
+        has_event(&fake, &ticket, "CONTRIBUTOR_PUSHED"),
+        "the lagging commit is taken in, not overwritten"
+    );
+    assert!(
+        upstream_contains(&fake, "pr-100", &newer).await,
+        "the author's newer commit survives"
+    );
+}
+
+#[tokio::test]
+async fn remember_lease_reads_the_head_branch_not_the_adopt_branch() {
+    // In babysit the branch pushed to is the pull request's head ref, not the
+    // local `amaru/adopt-N`: the lease must come from the head branch, which
+    // exists on `origin`, not the adopt branch, which does not.
+    let fake = Fake::new("").await;
+    let mut ticket = drive(&fake, claim_babysit(&fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_ne!(ticket.branch.as_deref(), ticket.head_ref.as_deref());
+    ticket.lease = None;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let mut job = Job::new(&fake.svc, ticket, None).unwrap();
+    job.remember_lease().await.unwrap();
+    let ticket = job.into_ticket();
+    let head_tip = fake
+        .upstream_git(&["rev-parse", "pr-100"])
+        .await
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        ticket.lease.as_deref(),
+        Some(head_tip.as_str()),
+        "the lease is the head branch's tip"
+    );
+}
+
+#[tokio::test]
+async fn a_rewritten_stacked_branch_does_not_loop_on_the_push() {
+    // A stacked ticket's branch is the daemon's: `freshen` rewrites it with
+    // `--onto` when the parent advances. A ticket from before `remote_seen`
+    // was kept must not take its own rewritten commits for someone else's push
+    // and loop between PUBLISHING and CHECKING at the push.
+    let fake = Fake::new("").await;
+    let first = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(first.state, State::AwaitingReview);
+    let first_branch = first.branch.clone().unwrap();
+    fake.forge.set_blocked_by(2, vec![1]);
+    let mut second = drive(&fake, fake.claim(2).await).await;
+    assert_eq!(second.stacked_on, Some(1));
+    // A ticket from before remote_seen was kept.
+    second.remote_seen = None;
+    fake.svc.store.save(&mut second).unwrap();
+    // The parent advances; the stacked ticket rebases and republishes.
+    move_upstream_branch(&fake, &first_branch).await;
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    assert_eq!(second.state, State::Publishing);
+    let second = drive(&fake, second).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    assert!(has_event(&fake, &second, "BRANCH_REBASED"));
+}
+
+#[tokio::test]
+async fn the_lease_is_cleared_on_a_failed_force_push() {
+    // When a force-push is rejected because the lease no longer matches, the
+    // daemon clears it so the next attempt re-reads the branch tip instead of
+    // reusing the stale value.
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let branch = ticket.branch.clone().unwrap();
+    fake.upstream_commit("feature.txt", "theirs\n").await;
+    fake.forge.add_feedback(rebase_review());
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let mut ticket = review_turn_only(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Checking);
+    // A stale lease that no longer matches the branch tip on `origin`, and no
+    // commit foreign to HEAD, so the force-push is tried and rejected.
+    let bogus = fake
+        .upstream_git(&["rev-parse", "main"])
+        .await
+        .unwrap()
+        .trim()
+        .to_owned();
+    ticket.lease = Some(bogus);
+    ticket.state = State::Publishing;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let mut job = Job::new(&fake.svc, ticket, None).unwrap();
+    assert!(
+        job.drive().await.is_err(),
+        "the stale lease rejects the push"
+    );
+    let ticket = job.into_ticket();
+    assert!(
+        ticket.lease.is_none(),
+        "the stale lease is cleared on failure"
+    );
+    // The next attempt re-reads the branch and pushes.
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed_onto_main(&fake, &branch).await);
+}
+
+/// Rebase the worktree's branch onto the moved base, as a `freshen` rebase
+/// turn would, without pushing.
+async fn rebase_worktree_onto_base(wt: &Path) {
+    run_git(wt, &["fetch", "--quiet", "upstream"]).await;
+    let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    run_git(wt, &[&id[..], &["rebase", "upstream/main"]].concat()).await;
+}
+
+#[tokio::test]
+async fn catch_up_after_a_base_rebase_does_not_replay_the_base() {
+    // Finding 1: after the daemon rebases its own commits onto a moved base
+    // without pushing (a `freshen` rebase turn), HEAD no longer contains the
+    // last push. A contributor push that arrives before the next publish must
+    // bring only the foreign commits in, not replay `seen..HEAD`, which would
+    // copy the base's commits into the pull request's diff.
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, claim_babysit(&fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let seen = ticket.remote_seen.clone().unwrap();
+    let wt = ticket.worktree.clone().unwrap();
+
+    // The base moves, with a commit the daemon picks up when it rebases.
+    fake.upstream_commit("base.txt", "base\n").await;
+    // Simulate the state right after a `freshen` rebase turn: the daemon's own
+    // commits are replayed onto the moved base, so HEAD carries the base's
+    // commit and no longer contains the last push, and nothing is pushed yet.
+    rebase_worktree_onto_base(&wt).await;
+
+    // The contributor pushes a commit on top of what the daemon last saw.
+    let contrib = contributor_commit(&fake, "pr-100", "contrib.txt", "c\n").await;
+    assert_ne!(seen, contrib);
+
+    // A review round: the catch-up takes the contributor's commit in.
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(has_event(&fake, &ticket, "CONTRIBUTOR_PUSHED"));
+
+    // The contributor's commit survives.
+    assert_eq!(shown(&fake, "pr-100:contrib.txt").await, "c\n");
+    // The base's commit is not duplicated into the pull request's diff: only
+    // the daemon's and the contributor's commits are past `upstream/main`.
+    let subjects = fake
+        .upstream_git(&["log", "--format=%s", "main..pr-100"])
+        .await
+        .unwrap();
+    assert!(
+        !subjects.contains("upstream change"),
+        "the base's commit was replayed into the diff:\n{subjects}"
     );
 }

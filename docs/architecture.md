@@ -227,6 +227,30 @@ and a ticket that would babysit an issue's pull request blocks and asks
 again. A push that fails because the access is gone blocks the ticket too,
 instead of retrying.
 
+Someone other than the daemon may push to a branch it works on: a babysat
+pull request shares its branch with the author, and the repository owner may
+push to a ticket's branch instead of leaving it to the daemon. The daemon
+remembers the commit it last saw on the branch (`Ticket::remote_seen`, set
+when the worktree is taken in and after each push). Before each review round
+and before every push it takes those later commits in (`Job::catch_up`): it
+fetches the branch, and when it carries commits the daemon has not seen, it
+rebases the daemon's own commits onto them — cleanly by itself, or with an
+agent turn (`prompts/catch_up.md`, counted against `MAX_REBASE_TURNS`) when
+they conflict, the same way `freshen` takes in a base that moved. Before a
+review round a clean rebase is enough and a conflict is left to the push;
+before the push the agent resolves it. The change then goes through the
+checks again.
+Those commits are never dropped and never force-pushed over: the daemon
+verifies they survive the rebase, and blocks rather than force-push over them
+when the turns run out, when the agent drops them, or when someone pushes
+again in the race between the catch-up and the push. A later base rebase
+(`freshen`) replays them onto the moved base like any other commit, keeping
+their content under new ids. Catching up runs before `freshen`, so the pushes
+come in before the base moves on. It is skipped only for stacked tickets,
+whose branch is the daemon's alone and which keep themselves on their parent
+with their own `--onto` rebase (`freshen`); a push to such a branch is left
+to the lease rather than caught up.
+
 Takeover works on a bot-owned branch and opens its own pull request. Its
 body supersedes the original (`Ticket::supersedes`); a takeover that came
 from an issue also closes the issue, as the pull request it continues
