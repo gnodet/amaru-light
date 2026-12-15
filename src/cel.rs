@@ -61,20 +61,25 @@ pub fn compile(expression: &str, scope: ExprScope) -> Result<CompiledExpr> {
     // expression against a sample context to catch field typos and
     // cross-scope access. A workflow edge's variables are the node ids of
     // the graph, known only at run time, so parsing is the only check.
-    match scope {
-        ExprScope::Pr | ExprScope::Issue => {
+    let sample = match scope {
+        ExprScope::Pr => {
             let mut ctx = Context::default();
             add_signal_var(&mut ctx, "VALIDATE");
-            match scope {
-                ExprScope::Pr => add_pr_vars(&mut ctx, &sample_pr()),
-                ExprScope::Issue => add_issue_vars(&mut ctx, &sample_issue()),
-                ExprScope::Workflow => unreachable!(),
-            }
-            program
-                .execute(&ctx)
-                .map_err(|e| anyhow::anyhow!("CEL validation error in {expression:?}: {e}"))?;
+            add_pr_vars(&mut ctx, &sample_pr());
+            Some(ctx)
         }
-        ExprScope::Workflow => {}
+        ExprScope::Issue => {
+            let mut ctx = Context::default();
+            add_signal_var(&mut ctx, "VALIDATE");
+            add_issue_vars(&mut ctx, &sample_issue());
+            Some(ctx)
+        }
+        ExprScope::Workflow => None,
+    };
+    if let Some(ctx) = sample {
+        program
+            .execute(&ctx)
+            .map_err(|e| anyhow::anyhow!("CEL validation error in {expression:?}: {e}"))?;
     }
 
     Ok(CompiledExpr {

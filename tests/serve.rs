@@ -731,10 +731,6 @@ async fn addresses_a_line_comment_left_after_the_poll_tracks_the_pull_request() 
     check_invariants(&world);
 }
 
-/// A reviewer requests changes a second time, while the aggregate review state
-/// is already `changes_requested`. No CHANGES_REQUESTED signal fires for the
-/// repeat, so only the `updated_at` bump wakes the ticket; it must address the
-/// second request too. Regression for the first blocker.
 /// A review that requests changes, saying `body`, with a distinct agent
 /// summary so each round's "Amaru addressed" comment differs.
 fn change_request(body: &str) -> Comment {
@@ -755,6 +751,11 @@ fn two_review_turns() -> Value {
     json!({ "turns": [turn("docs.txt", "Added docs"), turn("readme.txt", "Updated the readme")] })
 }
 
+/// A reviewer requests changes a second time, while the aggregate review state
+/// is already `changes_requested`. No CHANGES_REQUESTED signal fires for the
+/// repeat, so only the `updated_at` bump (a NEW_COMMENTS signal) wakes the
+/// ticket; it must address the second request too. Regression for the first
+/// blocker.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn addresses_a_second_change_request() {
@@ -786,6 +787,39 @@ async fn addresses_a_second_change_request() {
 
     let expect = ["implement", "address_review", "address_review"];
     assert_eq!(kinds(&world), expect);
+    check_invariants(&world);
+}
+
+/// A push to `main` makes the pull request conflict after the poll has started
+/// tracking it. No comment and no new head, so the pull request's `updated_at`
+/// does not move; only the `mergeable` re-read (a CONFLICTING signal) can wake
+/// the ticket to rebase. Regression for the first blocker.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn addresses_a_conflict_after_the_poll_tracks_the_pull_request() {
+    let mut world = World::new(&DEFAULT).await;
+    let rebase = json!({ "when": "address_review", "run": ["git rebase -X theirs upstream/main"] });
+    world.scenario(&json!({ "turns": [rebase] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+
+    // Let the poll cache the pull request first, so the periodic poll_review no
+    // longer runs and only the signal bus can wake it; then make main conflict.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let theirs = world
+        .hub
+        .push("me/app", "main", &[("feature.txt", "theirs\n")])
+        .await
+        .unwrap();
+    world.answered(pr).await;
+
+    assert_eq!(kinds(&world), ["implement", "address_review"]);
+    let prompt = world.turns()[1]["prompt"].as_str().unwrap().to_owned();
+    assert!(prompt.contains("merge conflicts"), "{prompt}");
+    let fork = world.hub.repo_path("bot/app");
+    let branch = ticket["branch"].as_str().unwrap();
+    git(&fork, &["merge-base", "--is-ancestor", &theirs, branch]).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
     check_invariants(&world);
 }
 
