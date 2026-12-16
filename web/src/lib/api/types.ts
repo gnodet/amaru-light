@@ -206,6 +206,7 @@ export interface ProjectSettings {
     reviewers: string[]
     max_rounds: number
     fix_ci: boolean
+    resolve_threads: boolean
     reaction: Reaction
     rerequest: boolean
   }

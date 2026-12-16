@@ -772,6 +772,7 @@ fn feedback(id: &str, author: &str) -> Feedback {
         line: Some(1),
         node_id: Some(format!("node-{id}")),
         thread_node_id: Some(format!("PRRT-{id}")),
+        thread_resolved: false,
         on_pr: None,
     }
 }
@@ -1310,6 +1311,7 @@ fn rebase_review() -> Feedback {
         line: None,
         node_id: Some("node-review-5".into()),
         thread_node_id: None,
+        thread_resolved: false,
         on_pr: None,
     }
 }
@@ -2757,6 +2759,135 @@ async fn an_unanswered_line_comment_keeps_its_thread_open() {
     let replied: Vec<&str> = forge.replies.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(replied, ["line-7"]);
     assert_eq!(forge.resolved_threads, ["PRRT-line-7".to_owned()]);
+}
+
+/// A project that offers again a line comment the agent left unanswered.
+async fn resolving() -> Fake {
+    Fake::with_project("", "review: {reviewers: [me], resolve_threads: true}\n").await
+}
+
+/// With `resolve_threads` on, a line comment the agent left unanswered in one
+/// round is offered again in the next, with a marker, and answering it then
+/// resolves its thread.
+#[tokio::test]
+async fn an_unanswered_line_comment_is_offered_again() {
+    let fake = resolving().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    fake.forge.add_feedback(feedback("line-8", "me"));
+    // Round 1: the agent answers line-7 only; line-8 is offered again.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.unanswered_feedback, ["line-8"]);
+    // Round 2: only line-8 is given to the agent, marked as left unanswered.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.addressing_feedback, ["line-8"]);
+    reply_to(&fake, "line-8");
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.unanswered_feedback.is_empty());
+    let forge = fake.forge.state();
+    assert_eq!(forge.resolved_threads, ["PRRT-line-7", "PRRT-line-8"]);
+    drop(forge);
+    assert!(
+        fake.prompts()
+            .iter()
+            .any(|p| p.contains("line-8") && p.contains("left unanswered in the last round")),
+        "the agent is told line-8 was left unanswered"
+    );
+}
+
+/// Queue the next review round's reply: answer feedback `id` and nothing else.
+fn reply_to(fake: &Fake, id: &str) {
+    let answer = format!(
+        r#"{{"status":"done","summary":"Renamed","replies":[{{"thread_id":"{id}","body":"done"}}]}}"#
+    );
+    std::fs::write(fake.dir.path().join("agent/reply-1"), answer).unwrap();
+}
+
+/// A line comment skipped in both the first round and the round it was offered
+/// again in is marked handled and recorded, so it neither loops nor blocks.
+#[tokio::test]
+async fn a_comment_skipped_twice_is_left_open() {
+    let fake = resolving().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // The agent always answers line-7 (the default), never line-8.
+    fake.forge.add_feedback(feedback("line-8", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.unanswered_feedback, ["line-8"]);
+    // Offered again, skipped again: now handled, and recorded.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.handled_feedback.contains(&"line-8".to_owned()));
+    assert!(ticket.unanswered_feedback.is_empty());
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    let left = events
+        .iter()
+        .find(|e| e.kind == "FEEDBACK_LEFT_OPEN")
+        .expect("FEEDBACK_LEFT_OPEN is recorded");
+    assert_eq!(left.payload["feedback"][0], "line-8");
+    // The next poll offers nothing and the ticket keeps waiting, not blocked.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+}
+
+/// A person who resolves the thread of a skipped comment settles it: it is no
+/// longer offered again.
+#[tokio::test]
+async fn a_skipped_comment_resolved_by_a_person_is_not_offered_again() {
+    let fake = resolving().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-8", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.unanswered_feedback, ["line-8"]);
+    // A person resolves the thread on GitHub.
+    fake.forge
+        .state()
+        .feedback
+        .iter_mut()
+        .filter(|f| f.id == "line-8")
+        .for_each(|f| f.thread_resolved = true);
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(!ticket.handled_feedback.contains(&"line-8".to_owned()));
+}
+
+/// When resolving a thread is refused, the answered item is still handled: its
+/// thread stays open, but it is not offered again (that would loop).
+#[tokio::test]
+async fn a_refused_resolve_is_not_offered_again() {
+    let fake = resolving().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.state().resolve_thread_error = Some("cannot resolve".into());
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.handled_feedback.contains(&"line-7".to_owned()));
+    assert!(ticket.unanswered_feedback.is_empty());
+    assert!(fake.forge.state().resolved_threads.is_empty());
+    // Nothing is offered again on the next poll.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+}
+
+/// A follow-up left in a thread that is already resolved is still read: only a
+/// comment the agent itself skipped is dropped once its thread is resolved.
+#[tokio::test]
+async fn a_follow_up_in_a_resolved_thread_is_still_read() {
+    let fake = resolving().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let mut follow_up = feedback("line-9", "me");
+    follow_up.thread_resolved = true;
+    fake.forge.add_feedback(follow_up);
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.addressing_feedback, ["line-9"]);
 }
 
 /// A pull request adopted before babysit and takeover existed has no mode:

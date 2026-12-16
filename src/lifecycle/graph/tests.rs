@@ -521,6 +521,7 @@ fn feedback(id: &str) -> crate::forge::Feedback {
         line: Some(1),
         node_id: Some(format!("node-{id}")),
         thread_node_id: Some(format!("PRRT-{id}")),
+        thread_resolved: false,
         on_pr: None,
     }
 }
@@ -612,6 +613,68 @@ async fn the_default_workflow_addresses_review_feedback_and_publishes_again() {
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     assert_eq!(ticket.state, State::AwaitingReview);
     assert_eq!(fake.forge.state().prs.len(), 1);
+}
+
+/// With `resolve_threads` on, the Default workflow offers again a line comment
+/// the agent left unanswered, and resolves it when the next round answers it.
+#[tokio::test]
+async fn the_default_workflow_offers_an_unanswered_comment_again() {
+    let fake = Fake::with_project("", "review: {reviewers: [me], resolve_threads: true}\n").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7"));
+    fake.forge.add_feedback(feedback("line-8"));
+    // Round 1: the agent answers line-7 only; line-8 is offered again.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    sync_run(&fake.svc, &ticket).unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.unanswered_feedback, ["line-8"]);
+    // Round 2: only line-8 is given to the agent, and this time answered.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    sync_run(&fake.svc, &ticket).unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    assert_eq!(ticket.addressing_feedback, ["line-8"]);
+    let answer =
+        r#"{"status":"done","summary":"Renamed","replies":[{"thread_id":"line-8","body":"done"}]}"#;
+    std::fs::write(fake.dir.path().join("agent/reply-1"), answer).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.unanswered_feedback.is_empty());
+    assert_eq!(
+        fake.forge.state().resolved_threads,
+        ["PRRT-line-7".to_owned(), "PRRT-line-8".to_owned()]
+    );
+}
+
+/// Through the Default workflow, a line comment skipped twice is recorded with
+/// `FEEDBACK_LEFT_OPEN` attached to the run and step that addressed it, so the
+/// run monitor shows it under the address step.
+#[tokio::test]
+async fn a_comment_skipped_twice_records_the_run_and_step() {
+    let fake = Fake::with_project("", "review: {reviewers: [me], resolve_threads: true}\n").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    // The default agent always answers line-7, never line-8.
+    fake.forge.add_feedback(feedback("line-8"));
+    // Round 1 offers line-8 again; round 2 skips it a second time.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    sync_run(&fake.svc, &ticket).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.unanswered_feedback, ["line-8"]);
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    sync_run(&fake.svc, &ticket).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    let left = events
+        .iter()
+        .find(|e| e.kind == "FEEDBACK_LEFT_OPEN")
+        .expect("FEEDBACK_LEFT_OPEN is recorded");
+    assert_eq!(left.payload["feedback"][0], "line-8");
+    assert!(left.run_id.is_some(), "the event records the run");
+    assert!(left.step_id.is_some(), "the event records the step");
 }
 
 #[tokio::test]

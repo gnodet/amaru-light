@@ -194,3 +194,13 @@ it('explains a skipped re-request with its error', () => {
   expect(v.text).toContain('@me')
   expect(v.detail).toBe('Resource not accessible')
 })
+
+it('names the feedback left open after being offered twice', () => {
+  const v = describe(event('FEEDBACK_LEFT_OPEN', { feedback: ['line-8'] }))
+  expect(v).toMatchObject({
+    tone: 'quiet',
+    kind: 'feedback left open',
+    text: 'Left open after being offered twice',
+    detail: 'line-8',
+  })
+})

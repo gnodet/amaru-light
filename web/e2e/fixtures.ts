@@ -86,6 +86,7 @@ const project: Project = {
       reviewers: ['octocat'],
       max_rounds: 5,
       fix_ci: true,
+      resolve_threads: true,
       reaction: 'eyes',
       rerequest: true,
     },

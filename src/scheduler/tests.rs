@@ -814,6 +814,7 @@ fn review_feedback(id: &str) -> Feedback {
         line: Some(1),
         node_id: None,
         thread_node_id: None,
+        thread_resolved: false,
         on_pr: None,
     }
 }

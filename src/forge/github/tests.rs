@@ -86,6 +86,10 @@ async fn collects_feedback_and_failed_checks() {
     assert_eq!(found[1].path.as_deref(), Some("a.rs"));
     assert_eq!(found[1].node_id.as_deref(), Some("PRRC_3"));
     assert_eq!(found[1].thread_node_id.as_deref(), Some("PRRT_3"));
+    // `isResolved` rides along on the same query: PRRT_3 is open, PRRT_9 is
+    // resolved, so a follow-up there can be told from a skipped comment.
+    assert!(!found[1].thread_resolved);
+    assert!(found[2].thread_resolved);
     // GraphQL names a bot without the `[bot]` suffix REST uses; it is
     // restored so the author matches reviewers and the REST feedback.
     assert_eq!(found[1].author, "coderabbitai[bot]");
@@ -96,6 +100,7 @@ async fn collects_feedback_and_failed_checks() {
     // The line comments come from GraphQL (through variables), not REST.
     let log = calls(dir.path());
     assert!(log.contains("reviewThreads"));
+    assert!(log.contains("isResolved"), "{log}");
     assert!(log.contains("-F number=30"), "{log}");
 }
 
@@ -145,6 +150,7 @@ async fn replies_in_line_threads_and_encodes_labels() {
         line: None,
         node_id: Some("PRRC_3".into()),
         thread_node_id: None,
+        thread_resolved: false,
         on_pr: None,
     };
     gh.reply("org/app", 30, &line, "done").await.unwrap();

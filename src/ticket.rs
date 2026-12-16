@@ -423,6 +423,10 @@ pub struct Ticket {
     /// ADDRESSING_REVIEW.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addressing_feedback: Vec<String>,
+    /// Line comments the agent left unanswered in a round while
+    /// `review.resolve_threads` is on: offered once more, then handled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered_feedback: Vec<String>,
     /// When the ticket became blocked, as an RFC 3339 time.
     pub blocked_at: Option<String>,
     /// The state to return to when a human unblocks the ticket.
