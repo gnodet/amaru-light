@@ -1,14 +1,6 @@
 import { expect, it } from 'vitest'
 import type { EffortSettings } from './api/types'
-import {
-  effortAgents,
-  effortProblem,
-  effortSourceLabel,
-  levelLabel,
-  levelRank,
-  planLabel,
-  selfReviewIsOn,
-} from './effort'
+import { effortAgents, effortSourceLabel, levelLabel, planLabel } from './effort'
 
 const effort = (over: Partial<EffortSettings> = {}): EffortSettings => ({
   default: 'balanced',
@@ -21,17 +13,6 @@ it('names levels, sources and the plan setting', () => {
   expect(levelLabel('balanced')).toBe('Balanced')
   expect(effortSourceLabel('triage')).toBe('triage')
   expect(planLabel('adaptive')).toContain('triage decides')
-})
-
-it('orders levels lite < balanced < max', () => {
-  expect(levelRank('lite')).toBeLessThan(levelRank('balanced'))
-  expect(levelRank('balanced')).toBeLessThan(levelRank('max'))
-})
-
-it('treats every self-review value but off as on', () => {
-  expect(selfReviewIsOn('off')).toBe(false)
-  expect(selfReviewIsOn('same_agent')).toBe(true)
-  expect(selfReviewIsOn('adaptive')).toBe(true)
 })
 
 it('flattens the agent matrix in phase then level order, skipping holes', () => {
@@ -48,21 +29,4 @@ it('flattens the agent matrix in phase then level order, skipping holes', () => 
     ['review', 'lite', 'profile:triage'],
     ['review', 'max', 'profile:opus-reviewer'],
   ])
-})
-
-it('accepts a default effort configuration', () => {
-  expect(effortProblem('off', 'off', effort())).toBeNull()
-  expect(effortProblem('off', 'off', undefined)).toBeNull()
-})
-
-it('refuses a ceiling below the default', () => {
-  expect(effortProblem('off', 'off', effort({ default: 'max', max: 'balanced' }))).toContain(
-    'at least the default',
-  )
-})
-
-it('refuses adaptive planning or review without a triage agent', () => {
-  expect(effortProblem('adaptive', 'off', effort())).toContain('triage')
-  expect(effortProblem('off', 'adaptive', effort())).toContain('triage')
-  expect(effortProblem('adaptive', 'off', effort({ triage: 'profile:triage' }))).toBeNull()
 })

@@ -255,6 +255,14 @@ it('describes the planner asking for input and a handover to plan', () => {
   expect(handover.detail).toBe('needs a migration')
 })
 
+it('names the target of a custom-graph handover', () => {
+  const handover = describe(
+    event('HANDOVER', { from: 'implement', to: 'security', reason: 'auth' }),
+  )
+  expect(handover.text).toBe('Handed over to security')
+  expect(handover.detail).toBe('auth')
+})
+
 it('names the profile, its runtime and the resource versions a turn used', () => {
   const v = describe(
     event('PROFILE_APPLIED', {
