@@ -210,6 +210,33 @@ async fn refuses_the_effort_endpoint_after_implementation() {
 }
 
 #[tokio::test]
+async fn the_plan_choice_is_set_kept_or_cleared() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let plan = |id| {
+        fake.svc
+            .store
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .effort
+            .unwrap()
+            .plan_needed
+    };
+    let (_, body) = call(&app, post("/api/tickets", r#"{"issue":"me/app#4"}"#)).await;
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    let path = format!("/api/tickets/{id}/effort");
+    // An explicit choice is stored; a later call without one keeps it.
+    call(&app, post(&path, r#"{"plan":true}"#)).await;
+    assert_eq!(plan(id), Some(true));
+    call(&app, post(&path, r#"{"level":"balanced"}"#)).await;
+    assert_eq!(plan(id), Some(true));
+    // An explicit null clears it back to automatic.
+    call(&app, post(&path, r#"{"plan":null}"#)).await;
+    assert_eq!(plan(id), None);
+}
+
+#[tokio::test]
 async fn reads_the_plan_from_the_worktree() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);

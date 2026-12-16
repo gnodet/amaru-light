@@ -356,7 +356,8 @@ export function useChooseAgent(id: number) {
 export function useSetEffort(id: number) {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (body: { level?: Level; plan?: boolean }) =>
+    // plan: true/false sets it, null clears it back to automatic, omitted keeps it.
+    mutationFn: (body: { level?: Level; plan?: boolean | null }) =>
       api.post<Ticket>(`/api/tickets/${id}/effort`, body),
     onSuccess: (ticket) => refreshTicket(client, ticket),
   })

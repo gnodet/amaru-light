@@ -249,14 +249,15 @@ export function describe(e: TicketEvent): EventView {
         detail: questions.length ? questions.join('\n') : undefined,
       })
     }
-    case 'HANDOVER':
-      return v(
-        'state',
-        'Handed back to planning: the change needs design the plan did not foresee',
-        {
-          detail: str(p.reason) || undefined,
-        },
-      )
+    case 'HANDOVER': {
+      const to = str(p.to)
+      // The plan phase gets a sentence; a custom graph step names its target.
+      const text =
+        to === '' || to === 'plan'
+          ? 'Handed back to planning: the change needs design the plan did not foresee'
+          : `Handed over to ${to}`
+      return v('state', text, { detail: str(p.reason) || undefined })
+    }
     case 'SESSION_LOST':
       return v('quiet', 'The agent session could not be resumed; started a new one')
     case 'LABEL_SKIPPED':
