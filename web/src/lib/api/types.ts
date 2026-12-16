@@ -120,6 +120,8 @@ export interface Ticket {
   guard_allowed: string[]
   review: ReviewRound | null
   checks_skipped_by: string | null
+  /** How much effort the ticket is worth, and why; absent until it is set. */
+  effort?: Effort | null
   created_at: string
   updated_at: string
   reference: string
@@ -144,6 +146,36 @@ export interface TicketEvents {
   has_more: boolean
 }
 
+/** How much effort a ticket is worth; ordered `lite < balanced < max` (`Level`). */
+export type Level = 'lite' | 'balanced' | 'max'
+
+/** Whether a phase happens: never, always, or when triage decides (`Adaptive`). */
+export type Adaptive = 'off' | 'on' | 'adaptive'
+
+/** Who decided a ticket's effort level (`EffortSource`). */
+export type EffortSource = 'default' | 'user' | 'triage' | 'rules' | 'escalated'
+
+/** What the adaptive self review made of the actual change (`ReviewEffort`). */
+export interface ReviewEffort {
+  level: Level
+  reasons?: string[]
+  skipped?: boolean
+}
+
+/** A ticket's effort level and why it has it (`Effort`, flattened on the ticket). */
+export interface Effort {
+  level: Level
+  /** Whether the ticket plans before implementing; absent until assessed. */
+  plan_needed?: boolean | null
+  source: EffortSource
+  reasons?: string[]
+  /** The levels the ticket left behind as it escalated. */
+  escalations?: Level[]
+  /** Whether the ticket already went back to planning once. */
+  replanned?: boolean
+  review?: ReviewEffort | null
+}
+
 export interface Guidance {
   id: number
   at: string
@@ -164,11 +196,40 @@ export interface Pending {
   check_skips: CheckSkip[]
 }
 
-export type SelfReview = 'off' | 'same_agent' | 'other_agent'
+/**
+ * How Amaru reviews its own work. `same_agent` / `other_agent` are the older
+ * values, kept for existing configs; `on` reviews at the ticket's level and
+ * `adaptive` lets the review triage set it.
+ */
+export type SelfReview = 'off' | 'same_agent' | 'other_agent' | 'on' | 'adaptive'
 /** What a project does with the tickets of another repository. */
 export type TicketsWork = 'tests' | 'implement'
-
 export type Reaction = 'off' | 'thumbs_up' | 'eyes' | 'heart' | 'rocket' | 'hooray' | 'laugh'
+
+/** The agent for each level of a phase, as `profile:<id>` or a runtime name. */
+export type LevelAgents = Partial<Record<Level, string>>
+
+/** The agent per level for each phase (`PhaseAgents`); a missing entry uses the ticket's agent. */
+export interface PhaseAgents {
+  plan?: LevelAgents
+  implement?: LevelAgents
+  review?: LevelAgents
+}
+
+/** How a project scales its effort per ticket and phase (`EffortSettings`). */
+export interface EffortSettings {
+  /** The level when nothing else assesses the ticket. */
+  default: Level
+  /** The ceiling an adaptive assessment is clamped to. */
+  max: Level
+  /** The lightweight agent that triages effort and the plan. */
+  triage?: string | null
+  /** Whether a struggling ticket raises its own effort a level. */
+  escalate: boolean
+  /** Globs that force a `max` review when the change touches them. */
+  risk_paths?: string[]
+  agents?: PhaseAgents
+}
 
 /** A check of a project file. Durations as the file writes them: `45m`. */
 export interface CheckSettings {
@@ -222,6 +283,10 @@ export interface ProjectSettings {
     reaction: Reaction
     rerequest: boolean
   }
+  /** Whether a ticket plans before it implements; absent falls back to the default. */
+  plan?: Adaptive
+  /** Absent in the settings when every effort field is at its default. */
+  effort?: EffortSettings
   workspace: { keep_blocked: string }
 }
 
@@ -287,6 +352,10 @@ export interface Project {
   checks: string[]
   self_review: SelfReview
   reviewers: string[]
+  /** Whether a ticket plans before it implements. */
+  plan: Adaptive
+  /** Always present, with defaults filled in. */
+  effort: EffortSettings
   waiting_for_sign_in: string[]
   /** Whether the Jira token's environment variable is set; never the token. */
   jira_token_set: boolean
@@ -339,6 +408,11 @@ export interface Info {
 export interface Claimed {
   outcome: 'queued' | 'exists'
   ticket: Ticket
+}
+
+/** `GET /api/tickets/{id}/plan`: the plan the plan phase wrote, if the worktree still holds it. */
+export interface Plan {
+  plan: string | null
 }
 
 export interface DefaultAgentResult {
