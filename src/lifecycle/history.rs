@@ -302,9 +302,7 @@ impl Job<'_> {
             return Ok(true);
         }
         if !resolve {
-            // Leave the conflict to the catch-up before the push, which gives
-            // the agent a turn; the review round goes on, on the daemon's work.
-            self.log("the pushed commits conflict; leaving the rebase for the publish step");
+            self.leave_conflict(seen).await?;
             return Ok(false);
         }
         if self.ticket.rebase_turns >= MAX_REBASE_TURNS {
@@ -315,6 +313,19 @@ impl Job<'_> {
         }
         Box::pin(self.catch_up_turn(branch, tip, seen, onto_foreign)).await?;
         Ok(true)
+    }
+
+    /// Leave a catch-up conflict for the catch-up before the push, which gives
+    /// the agent a turn; the review round goes on, on the daemon's work.
+    /// Remember where the pushed commits start: `refresh` records the lease
+    /// next, from a tip that already holds them, and a ticket with no
+    /// remembered commit would otherwise take that lease as the seen commit at
+    /// the publish catch-up and force-push over the author.
+    async fn leave_conflict(&mut self, seen: &str) -> Result<()> {
+        self.ticket.remote_seen = Some(seen.to_owned());
+        self.save()?;
+        self.log("the pushed commits conflict; leaving the rebase for the publish step");
+        Ok(())
     }
 
     /// Record the foreign commits as part of the change and remember the tip,

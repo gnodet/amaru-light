@@ -242,8 +242,11 @@ before the push the agent resolves it. The change then goes through the
 checks again.
 Those commits are never dropped and never force-pushed over: the daemon
 verifies they survive the rebase, and blocks rather than force-push over them
-when the turns run out, when the agent drops them, or when someone pushes
-again in the race between the catch-up and the push. A later base rebase
+when the turns run out or when the agent drops them. When someone pushes again
+in the race between the catch-up and the push, the push is held off and the
+change goes back through the checks so the next round takes the new commits in;
+on the workflow path that repeats up to `MAX_PUBLISH_ROUNDS` before it blocks.
+A later base rebase
 (`freshen`) replays them onto the moved base like any other commit, keeping
 their content under new ids. Catching up runs before `freshen`, so the pushes
 come in before the base moves on. It is skipped only for stacked tickets,

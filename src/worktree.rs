@@ -232,15 +232,13 @@ impl Workspace {
     pub async fn fetch_pushed(&self, worktree: &Path, branch: &str) -> Result<Option<String>> {
         let remote_ref = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
         let refspec = format!("+refs/heads/{branch}:{remote_ref}");
-        if git(worktree, &["fetch", "--quiet", PUSH_REMOTE, &refspec])
-            .await
-            .is_err()
-        {
+        if let Err(e) = git(worktree, &["fetch", "--quiet", PUSH_REMOTE, &refspec]).await {
             // A fetch of a branch that is gone fails: ls-remote tells that
-            // apart from a real fetch failure, which must not be swallowed.
+            // apart from a real fetch failure, which must not be swallowed, and
+            // keeps git's own error as the cause.
             return match self.pushed(worktree, branch).await? {
                 None => Ok(None),
-                Some(_) => bail!("cannot fetch {branch} from {PUSH_REMOTE}"),
+                Some(_) => Err(e).context(format!("cannot fetch {branch} from {PUSH_REMOTE}")),
             };
         }
         let sha = git(worktree, &["rev-parse", &remote_ref]).await?;
@@ -471,18 +469,40 @@ impl Workspace {
     /// else's commits in when the daemon has rewritten its own since the last
     /// push, so that replaying the daemon's side would copy the base's commits
     /// instead. A commit that becomes empty (already applied) is dropped. True
-    /// when it applied cleanly; a pick that stops is aborted, leaving HEAD
-    /// unchanged.
+    /// when it applied cleanly; a pick that stops on a conflict is aborted,
+    /// leaving HEAD unchanged.
     pub async fn cherry_pick_range(&self, worktree: &Path, base: &str, tip: &str) -> Result<bool> {
         let range = format!("{base}..{tip}");
-        if git(worktree, &["cherry-pick", "--empty=drop", &range])
-            .await
-            .is_ok()
-        {
-            return Ok(true);
+        // Not `cherry-pick --empty=drop`: that option needs Git 2.45, newer
+        // than the Git 2.38 the project targets. Start the pick, then skip any
+        // commit that becomes empty (already applied) so the range still
+        // applies on older Git, where the pick stops on it instead.
+        let mut args: Vec<&str> = vec!["cherry-pick", &range];
+        loop {
+            if git(worktree, &args).await.is_ok() {
+                return Ok(true);
+            }
+            // A commit that became empty stops the pick with nothing staged;
+            // skip it and resume. A real conflict leaves changes to resolve:
+            // abort and report it.
+            if !self.stopped_on_empty(worktree).await? {
+                self.abort(worktree).await?;
+                return Ok(false);
+            }
+            args = vec!["cherry-pick", "--skip"];
         }
-        self.abort(worktree).await?;
-        Ok(false)
+    }
+
+    /// Whether a stopped cherry-pick sits on a commit that became empty
+    /// (already applied): the pick is in progress and nothing is staged. A
+    /// conflict instead leaves unmerged paths, so the index is not clean.
+    async fn stopped_on_empty(&self, worktree: &Path) -> Result<bool> {
+        if self.unfinished(worktree).await? != Some("a cherry-pick") {
+            return Ok(false);
+        }
+        Ok(git(worktree, &["diff", "--cached", "--quiet"])
+            .await
+            .is_ok())
     }
 
     /// Whether the worktree's HEAD holds, by patch id, every commit in

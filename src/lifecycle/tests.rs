@@ -3092,6 +3092,29 @@ async fn contributor_commit(fake: &Fake, branch: &str, file: &str, content: &str
     run_git(&work, &["rev-parse", "HEAD"]).await
 }
 
+/// The author rewrites the branch and force-pushes it: `file` is set to
+/// `content` on a single commit on top of `main`, dropping what was there, as
+/// an amend or rebase of their own commit would. Gives back the new tip.
+async fn contributor_force_push(fake: &Fake, branch: &str, file: &str, content: &str) -> String {
+    let work = author_clone(fake, branch).await;
+    run_git(&work, &["reset", "--hard", "origin/main"]).await;
+    std::fs::write(work.join(file), content).unwrap();
+    run_git(&work, &["add", file]).await;
+    let id = [
+        "-c",
+        "user.name=alice",
+        "-c",
+        "user.email=alice@example.com",
+    ];
+    run_git(
+        &work,
+        &[&id[..], &["commit", "--quiet", "-m", "author rewrite"]].concat(),
+    )
+    .await;
+    run_git(&work, &["push", "--quiet", "--force", "origin", branch]).await;
+    run_git(&work, &["rev-parse", "HEAD"]).await
+}
+
 /// Whether `commit` is in the history of `branch` on the upstream bare repo.
 async fn upstream_contains(fake: &Fake, branch: &str, commit: &str) -> bool {
     fake.upstream_git(&["merge-base", "--is-ancestor", commit, branch])
@@ -3328,6 +3351,105 @@ async fn unblocking_after_the_rebase_turns_run_out_catches_up() {
 }
 
 #[tokio::test]
+async fn in_flight_babysit_catches_up_a_conflicting_author_rewrite() {
+    // A babysit from before `remote_seen` was kept (in flight at the upgrade),
+    // with amaru's own review commit on the branch. The author rebases or amends
+    // their commit and force-pushes one that conflicts with amaru's work. The
+    // catch-up at the review round leaves the conflict for the publish step, but
+    // it must remember where the pushed commits start so the lease `refresh`
+    // records is not taken as the seen commit and force-pushed over the author.
+    let fake = Fake::new("").await;
+    // A first review round, so amaru has pushed a commit of its own.
+    let ticket = drive(&fake, claim_babysit(&fake).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let mut ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    // A ticket in flight at the upgrade has no remembered commit or lease.
+    ticket.remote_seen = None;
+    ticket.lease = None;
+    fake.svc.store.save(&mut ticket).unwrap();
+    // The author rewrites their commit and force-pushes, conflicting with
+    // amaru's renamed feature.txt.
+    let contrib = contributor_force_push(&fake, "pr-100", "feature.txt", "theirs\n").await;
+    // A new review round drives the catch-up before the publish.
+    fake.forge.add_feedback(feedback("line-9", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(
+        caught_up_by_agent(&fake),
+        "the conflict gets a catch-up agent turn, not a force-push"
+    );
+    assert!(
+        upstream_contains(&fake, "pr-100", &contrib).await,
+        "the author's rewritten commit survives"
+    );
+}
+
+#[tokio::test]
+async fn a_stacked_branch_pushed_to_during_a_round_still_pushes() {
+    // Someone pushes to a stacked ticket's branch during a review round, after
+    // the lease was taken. The force-push is rejected once; the next attempt
+    // must force over the branch's current tip (the daemon owns the branch),
+    // not expect the stale remembered commit forever (#153 for stacked tickets).
+    let fake = Fake::new("").await;
+    let first = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(first.state, State::AwaitingReview);
+    fake.forge.set_blocked_by(2, vec![1]);
+    let second = drive(&fake, fake.claim(2).await).await;
+    assert_eq!(second.stacked_on, Some(1));
+    let branch = second.branch.clone().unwrap();
+    // A review round: the agent makes a change, then an outside push lands on
+    // the branch before the push.
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    let second = review_turn_only(&fake, second).await;
+    assert_eq!(second.state, State::Checking);
+    fake.push_commit(&branch, "outside.txt", "outside\n").await;
+    // The first push is rejected because the lease no longer matches; the lease
+    // is cleared.
+    let mut job = Job::new(&fake.svc, second, None).unwrap();
+    assert!(
+        job.drive().await.is_err(),
+        "the outside push rejects the stale lease"
+    );
+    let second = job.into_ticket();
+    assert!(second.lease.is_none(), "the rejected lease is cleared");
+    // The retry forces over the branch's current tip and reaches review, rather
+    // than looping on the same stale lease or on `ContributorMoved`.
+    let second = drive(&fake, second).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+}
+
+#[tokio::test]
+async fn a_race_before_the_push_stops_with_contributor_moved() {
+    // Between the catch-up and the push, someone pushes to the branch. Because
+    // the push fetches the tip (not just `ls-remote`), the new commit is a local
+    // object and the push stops with `ContributorMoved` for the next round to
+    // take in, instead of failing on `fatal: bad object`.
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, claim_babysit(&fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    // A contributor commit lands in the race, after the catch-up.
+    let contrib = contributor_commit(&fake, "pr-100", "other.txt", "c\n").await;
+    let branch = ticket.head_ref.clone().unwrap();
+    let mut job = Job::new(&fake.svc, ticket, None).unwrap();
+    let target = job.target();
+    let err = Box::pin(job.push_branch(&target, &branch))
+        .await
+        .unwrap_err();
+    assert!(
+        err.is::<crate::lifecycle::ContributorMoved>(),
+        "a race is reported as ContributorMoved, not a raw git error: {err:#}"
+    );
+    assert!(
+        upstream_contains(&fake, "pr-100", &contrib).await,
+        "the branch was not force-pushed over"
+    );
+}
+
+#[tokio::test]
 async fn adopt_remembers_the_commit_taken_in_not_githubs_tip() {
     // GitHub updates `refs/pull/N/head` asynchronously: the worktree may come
     // from an older commit than `ls-remote` of the branch shows. Recording the
@@ -3445,7 +3567,8 @@ async fn the_lease_is_cleared_on_a_failed_force_push() {
         ticket.lease.is_none(),
         "the stale lease is cleared on failure"
     );
-    // The next attempt re-reads the branch and pushes.
+    // The next attempt expects the commit the daemon last saw (`remote_seen`),
+    // which still matches the branch tip here, and pushes.
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert!(pushed_onto_main(&fake, &branch).await);

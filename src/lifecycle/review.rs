@@ -592,7 +592,9 @@ impl Job<'_> {
     /// that would do so (someone pushed to the branch after the catch-up)
     /// stops with [`ContributorMoved`], so the next round catches up. When
     /// there is no lease, it falls back to the commit it last saw on the
-    /// branch, not to the current remote tip.
+    /// branch, not to the current remote tip. A stacked ticket is the
+    /// exception: its branch is the daemon's alone, so it forces over the
+    /// current tip rather than take a push to it in.
     pub(super) async fn push_branch(&mut self, target: &Target, branch: &str) -> Result<()> {
         let worktree = self.worktree()?;
         // Fetch the tip, not just `ls-remote` it, so a commit pushed after the
@@ -630,8 +632,9 @@ impl Job<'_> {
             .force_push(&worktree, target, branch, &expected)
             .await
         {
-            // Clear the stale lease so the next retry re-reads the remote via
-            // ls-remote instead of reusing the same value.
+            // Clear the stale lease so the next retry does not reuse it: it
+            // then falls back to the commit the daemon last saw (`remote_seen`),
+            // or to the branch's current tip for a stacked ticket.
             self.ticket.lease = None;
             self.save()?;
             return Err(e);
@@ -644,6 +647,15 @@ impl Job<'_> {
     /// taken in. It falls back to the commit the daemon last saw, then to the
     /// lease, for a ticket from before `remote_seen` was kept.
     async fn force_lease(&self, worktree: &std::path::Path, tip: &str) -> Result<String> {
+        // A stacked ticket's branch is the daemon's alone: `catch_up` skips it
+        // and `freshen` rewrites it with `--onto`, so it never takes someone
+        // else's commits in and never raises `ContributorMoved`. After a
+        // rejected lease the daemon forces over the branch's current tip, read
+        // fresh each retry, rather than expecting a remembered commit a push
+        // during the round made stale and never recovering from it.
+        if self.ticket.stacked_on.is_some() {
+            return Ok(self.ticket.lease.clone().unwrap_or_else(|| tip.to_owned()));
+        }
         // What the daemon last knew was on the branch: the commit it
         // remembered, or the lease when that is not kept yet.
         let seen = self
@@ -651,17 +663,12 @@ impl Job<'_> {
             .remote_seen
             .clone()
             .or_else(|| self.ticket.lease.clone());
-        // A stacked ticket's branch is the daemon's alone: `catch_up` skips it
-        // and `freshen` rewrites it with `--onto`, so raising `ContributorMoved`
-        // here would loop between PUBLISHING and CHECKING with nothing to
-        // resolve it. The lease still guards a real push someone else made.
-        if self.ticket.stacked_on.is_none()
-            && self
-                .svc
-                .workspace
-                .foreign(worktree, tip, seen.as_deref())
-                .await?
-                > 0
+        if self
+            .svc
+            .workspace
+            .foreign(worktree, tip, seen.as_deref())
+            .await?
+            > 0
         {
             return Err(super::ContributorMoved.into());
         }

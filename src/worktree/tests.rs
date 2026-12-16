@@ -587,3 +587,56 @@ async fn rebase_onto_aborts_on_a_conflict() {
     );
     assert_eq!(ws.unfinished(&wt).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn cherry_pick_range_drops_an_already_applied_commit() {
+    // A contributor commit whose change the daemon has already made is
+    // redundant: the range still applies, the redundant commit dropped and the
+    // rest picked, without `cherry-pick --empty=drop` (which needs Git 2.45).
+    let Fixture { dir, ws, target } = fixture().await;
+    let wt = new_branch(&ws, &target).await;
+    std::fs::write(wt.join("feature.txt"), "amaru\n").unwrap();
+    commit_everything(&ws, &wt, "amaru base").await;
+    ws.push(&wt, &target, "feat").await.unwrap();
+    let seen = ws.head(&wt).await.unwrap().trim().to_owned();
+
+    // The contributor pushes a commit the daemon also makes (redundant) and a
+    // new one on top.
+    contributor_push(dir.path(), "feat", "shared.txt", "shared\n").await;
+    let tip = contributor_push(dir.path(), "feat", "theirs.txt", "theirs\n").await;
+    ws.fetch_pushed(&wt, "feat").await.unwrap();
+
+    // The daemon has already added the same `shared.txt`.
+    std::fs::write(wt.join("shared.txt"), "shared\n").unwrap();
+    commit_everything(&ws, &wt, "amaru adds shared").await;
+
+    assert!(ws.cherry_pick_range(&wt, &seen, &tip).await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("theirs.txt")).unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(ws.unfinished(&wt).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn cherry_pick_range_aborts_on_a_conflict() {
+    // A real conflict is not an empty commit: it is aborted, leaving HEAD as it
+    // was, so the caller can give the agent a turn.
+    let Fixture { dir, ws, target } = fixture().await;
+    let wt = new_branch(&ws, &target).await;
+    std::fs::write(wt.join("feature.txt"), "amaru\n").unwrap();
+    commit_everything(&ws, &wt, "amaru base").await;
+    ws.push(&wt, &target, "feat").await.unwrap();
+    let seen = ws.head(&wt).await.unwrap().trim().to_owned();
+
+    // The contributor and the daemon change the same file to different values.
+    let tip = contributor_push(dir.path(), "feat", "feature.txt", "theirs\n").await;
+    ws.fetch_pushed(&wt, "feat").await.unwrap();
+    std::fs::write(wt.join("feature.txt"), "mine\n").unwrap();
+    commit_everything(&ws, &wt, "amaru edits feature").await;
+
+    let before = ws.head(&wt).await.unwrap();
+    assert!(!ws.cherry_pick_range(&wt, &seen, &tip).await.unwrap());
+    assert_eq!(ws.head(&wt).await.unwrap(), before, "a conflict is aborted");
+    assert_eq!(ws.unfinished(&wt).await.unwrap(), None);
+}
