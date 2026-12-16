@@ -20,6 +20,9 @@ pub enum State {
     Preparing,
     /// Analyzing the issue and commenting on it, instead of implementing.
     Analyzing,
+    /// Triaging the effort and, when it is wanted, writing a plan before the
+    /// implementation starts.
+    Planning,
     Implementing,
     Checking,
     SelfReview,
@@ -32,11 +35,12 @@ pub enum State {
 }
 
 impl State {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Queued,
         Self::Waiting,
         Self::Preparing,
         Self::Analyzing,
+        Self::Planning,
         Self::Implementing,
         Self::Checking,
         Self::SelfReview,
@@ -61,6 +65,7 @@ impl State {
             Self::Queued
                 | Self::Preparing
                 | Self::Analyzing
+                | Self::Planning
                 | Self::Implementing
                 | Self::Checking
                 | Self::SelfReview
@@ -83,6 +88,7 @@ impl State {
             Self::Waiting => "WAITING",
             Self::Preparing => "PREPARING",
             Self::Analyzing => "ANALYZING",
+            Self::Planning => "PLANNING",
             Self::Implementing => "IMPLEMENTING",
             Self::Checking => "CHECKING",
             Self::SelfReview => "SELF_REVIEW",
@@ -335,6 +341,11 @@ pub struct Effort {
     /// The levels the ticket already left behind as it escalated (#31).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escalations: Vec<Level>,
+    /// Whether the ticket already went back to planning once, after an
+    /// implement turn handed its work back for design it did not foresee
+    /// (#29). It re-plans at most once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replanned: bool,
 }
 
 /// Where an agent session lives: see `Ticket::session_pin`.
@@ -663,10 +674,10 @@ impl Ticket {
                 return false;
             }
         }
-        let (plan_needed, escalations) = self
+        let (plan_needed, escalations, replanned) = self
             .effort
             .as_ref()
-            .map(|e| (e.plan_needed, e.escalations.clone()))
+            .map(|e| (e.plan_needed, e.escalations.clone(), e.replanned))
             .unwrap_or_default();
         self.effort = Some(Box::new(Effort {
             level: to,
@@ -674,6 +685,7 @@ impl Ticket {
             source,
             reasons,
             escalations,
+            replanned,
         }));
         true
     }

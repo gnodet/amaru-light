@@ -294,6 +294,10 @@ impl Job<'_> {
         self.ticket.worktree = Some(path);
         Ok(if self.ticket.goal == Goal::Analyze {
             State::Analyzing
+        } else if self.needs_plan_phase() {
+            // A project that opts into effort or the plan phase triages and
+            // plans first; one that does not goes straight to implementing.
+            State::Planning
         } else {
             State::Implementing
         })
@@ -365,11 +369,15 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
+        vars.push(("plan".into(), self.plan_section()));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         let prompt = self.with_guidance(prompt)?;
         self.assess_default_effort()?;
         let agent = self.phase_agent(Phase::Implement)?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
+        if self.handover_to_plan(&report)? {
+            return Ok(State::Planning);
+        }
         self.accept(report).await?;
         self.commit_leftovers("Complete the agent's changes")
             .await?;
@@ -839,9 +847,42 @@ impl Job<'_> {
         let summary = t.summary.clone().unwrap_or_default();
         let decisions = decisions(&t.assumptions);
         format!(
-            "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
+            "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
             subject.markdown(self.project.jira.as_ref()),
+            self.effort_section(),
             self.verification(),
+        )
+    }
+
+    /// The effort the ticket ran at and whether it was planned, for the pull
+    /// request. Shown only when a project opted into the effort or plan phase,
+    /// so a project that did not keeps today's pull request body.
+    fn effort_section(&self) -> String {
+        let opted_in = self.project.plan != crate::settings::Adaptive::Off
+            || self.project.effort != crate::settings::EffortSettings::default();
+        if !opted_in {
+            return String::new();
+        }
+        let planned = !self.read_plan().trim().is_empty();
+        let Some(effort) = self.ticket.effort.as_deref() else {
+            return String::new();
+        };
+        let source = match effort.source {
+            crate::ticket::EffortSource::Default => "default",
+            crate::ticket::EffortSource::User => "you",
+            crate::ticket::EffortSource::Triage => "triage",
+            crate::ticket::EffortSource::Rules => "a rule",
+            crate::ticket::EffortSource::Escalated => "escalation",
+        };
+        let reason = effort
+            .reasons
+            .first()
+            .map(|r| format!(": {}", r.trim()))
+            .unwrap_or_default();
+        let level = self.ticket.effort_level(self.project);
+        format!(
+            "\n\n## Effort\n- Effort: {level} ({source}){reason}\n- Planned: {}",
+            if planned { "yes" } else { "no" }
         )
     }
 
