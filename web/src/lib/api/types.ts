@@ -6,6 +6,7 @@ export const TICKET_STATES = [
   'WAITING',
   'PREPARING',
   'ANALYZING',
+  'PLANNING',
   'IMPLEMENTING',
   'CHECKING',
   'SELF_REVIEW',

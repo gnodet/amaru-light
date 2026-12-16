@@ -1113,8 +1113,9 @@ async fn guidance_for_a_workflow_ticket_in_review_runs_a_turn_and_pushes() {
     let steps = fake.svc.store.steps(run.id).unwrap();
     let nodes: Vec<&str> = steps.iter().map(|s| s.node.as_str()).collect();
     let round = ["review_result", "address_review", "run_checks"];
-    assert_eq!(nodes[5..8], round);
-    assert_eq!(nodes[8..], ["self_review", "publish", "await_review"]);
+    // The plan step is first in the default workflow, shifting the round by one.
+    assert_eq!(nodes[6..9], round);
+    assert_eq!(nodes[9..], ["self_review", "publish", "await_review"]);
 }
 
 #[tokio::test]

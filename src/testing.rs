@@ -55,6 +55,15 @@ if [ -f "$dir/tamper" ]; then
 fi
 mkdir -p .amaru
 case "$prompt" in
+  *"You are triaging"*) if [ ! -f "$dir/triage-fail" ]; then
+      next=$(ls "$dir"/triage-* 2>/dev/null | sort | head -n 1)
+      if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
+      else echo '{"contract":2,"outcome":"completed","summary":"Triaged","level":"balanced","plan_needed":true,"reasons":["a normal change"],"files":[]}' > .amaru/result.json; fi
+    fi ;;
+  *"Write an implementation plan"*)
+    next=$(ls "$dir"/plan-* 2>/dev/null | sort | head -n 1)
+    if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
+    else echo '{"contract":2,"outcome":"completed","summary":"Planned","plan":"Scope: do the work. Files: src/x.rs. Tests: a unit test. Open questions: none.","files":[]}' > .amaru/result.json; fi ;;
   *'"contract": 2'*) echo step >> feature.txt; c add feature.txt; c commit -qm step
     next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
     if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
@@ -78,6 +87,8 @@ case "$prompt" in
     echo '{"status":"done","summary":"Added the tests","complete":true}' > .amaru/result.json ;;
   *"You are working on issue"*) echo done >> feature.txt; c add feature.txt; c commit -qm feature
     if [ -f "$dir/report-blocked" ]; then echo '{"status":"blocked","summary":"Needs a product decision","blocker":{"kind":"decision","detail":"Choose the API"}}' > .amaru/result.json
+    elif [ -f "$dir/handover-plan" ]; then rm "$dir/handover-plan"
+      echo '{"status":"done","summary":"The change needs design the plan missed","handover":{"to":"plan","reason":"the data model is unclear"}}' > .amaru/result.json
     elif [ -f "$dir/block" ]; then cp "$dir/block" .amaru/result.json
     else echo '{"status":"done","summary":"Added the feature","complete":true,"assumptions":["Kept the old name"]}' > .amaru/result.json; fi ;;
   *"Do not modify any file"*) if [ -f "$dir/findings" ]; then rm "$dir/findings"
@@ -959,8 +970,22 @@ impl Fake {
 
     /// Queue the result files of the next workflow step turns, in order.
     pub fn step_results(&self, results: &[&str]) {
+        self.queue("step", results);
+    }
+
+    /// Queue the result files of the next triage turns, in order (#29).
+    pub fn triage_results(&self, results: &[&str]) {
+        self.queue("triage", results);
+    }
+
+    /// Queue the result files of the next planner turns, in order (#29).
+    pub fn plan_results(&self, results: &[&str]) {
+        self.queue("plan", results);
+    }
+
+    fn queue(&self, prefix: &str, results: &[&str]) {
         for (n, result) in results.iter().enumerate() {
-            let path = self.dir.path().join(format!("agent/step-{n:02}"));
+            let path = self.dir.path().join(format!("agent/{prefix}-{n:02}"));
             std::fs::write(path, result).unwrap();
         }
     }
