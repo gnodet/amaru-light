@@ -49,6 +49,35 @@ fn claude_server(spec: &McpServerSpec) -> Value {
     }
 }
 
+/// Where omp reads a turn's MCP servers, under the worktree. Unlike
+/// Claude's file it is not inside `.amaru/`, so the worktree keeps it out of
+/// Git itself (`worktree::exclude`), and the turn removes it afterwards.
+pub const OMP_FILE: &str = ".omp/mcp.json";
+
+/// oh-my-pi: a `.omp/mcp.json` holding every server, with `--only-mcp` so
+/// the agent gets exactly the profile's and none of the user's own. omp
+/// expands `${NAME}` from its environment, so references stay as written,
+/// as for Claude Code; the server shape is the common `mcpServers` one.
+pub fn omp(servers: &[McpLaunch]) -> McpArgs {
+    let mut all = Map::new();
+    for s in servers {
+        all.insert(s.key.clone(), claude_server(&s.spec));
+    }
+    let keys = servers
+        .iter()
+        .map(|s| s.key.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    McpArgs {
+        args: vec!["--only-mcp".to_owned(), keys],
+        files: vec![(
+            OMP_FILE.to_owned(),
+            json!({ "mcpServers": all }).to_string(),
+        )],
+        ..McpArgs::default()
+    }
+}
+
 /// OpenCode: the servers in `OPENCODE_CONFIG_CONTENT`, which OpenCode
 /// merges over its own configuration.
 pub fn opencode(servers: &[McpLaunch]) -> McpArgs {

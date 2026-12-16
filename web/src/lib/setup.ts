@@ -136,6 +136,8 @@ export const UNATTENDED: Record<Driver, string[]> = {
   codex: ['--dangerously-bypass-approvals-and-sandbox'],
   bob: [],
   opencode: ['--auto'],
+  // omp's default approval mode is `yolo`, so nothing prompts.
+  omp: [],
 }
 
 /** What the runtime form holds. */
@@ -190,6 +192,7 @@ const DRIVER_NAMES: Record<Driver, string> = {
   codex: 'Codex',
   opencode: 'OpenCode',
   bob: 'IBM Bob',
+  omp: 'oh-my-pi',
 }
 
 /** One agent CLI the runtime step offers. */
@@ -208,7 +211,7 @@ export interface RuntimeOption {
 
 /** The runtimes first, then the known CLIs no runtime uses, in the design's order. */
 export function runtimeOptions(runtimes: Runtimes): RuntimeOption[] {
-  const order: Driver[] = ['claude', 'codex', 'opencode', 'bob']
+  const order: Driver[] = ['claude', 'codex', 'opencode', 'omp', 'bob']
   const configured = runtimes.configured.map((r) => ({
     name: r.name,
     driver: r.driver,
