@@ -22,7 +22,7 @@ const MAX_SECRET: usize = 16 * 1024;
 
 /// Variables a secret may not set: they would change how every process the
 /// daemon starts runs, or the daemon's own access.
-const RESERVED: [&str; 9] = [
+const RESERVED: [&str; 10] = [
     "PATH",
     "HOME",
     "USER",
@@ -32,6 +32,7 @@ const RESERVED: [&str; 9] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
 ];
 
 /// A runtime as the page sends it: the rest of [`AgentSettings`] keeps the
@@ -121,6 +122,7 @@ pub const fn default_command(driver: DriverKind) -> &'static str {
         DriverKind::Codex => "codex",
         DriverKind::Bob => "bob",
         DriverKind::OpenCode => "opencode",
+        DriverKind::Omp => "omp",
     }
 }
 

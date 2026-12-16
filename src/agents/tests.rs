@@ -30,6 +30,7 @@ fn account_dirs_stay_under_the_state_dir() {
     assert!(account_dir(Path::new("/state"), "default:claude").is_err());
     assert_eq!(account_variable(DriverKind::Claude), "CLAUDE_CONFIG_DIR");
     assert_eq!(account_variable(DriverKind::Codex), "CODEX_HOME");
+    assert_eq!(account_variable(DriverKind::Omp), "PI_CODING_AGENT_DIR");
 }
 
 #[test]
