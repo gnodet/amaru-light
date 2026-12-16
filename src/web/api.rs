@@ -35,6 +35,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}", get(ticket))
         .route("/api/tickets/{id}/events", get(events))
         .route("/api/tickets/{id}/pending", get(pending))
+        .route("/api/tickets/{id}/plan", get(plan))
         .route("/api/tickets/{id}/unblock", post(unblock))
         .route("/api/tickets/{id}/guide", post(guide))
         .route("/api/tickets/{id}/skip-checks", post(skip_checks))
@@ -351,6 +352,22 @@ async fn pending(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Pendi
         guidance: web.svc.store.pending_guidance(id)?,
         check_skips: web.svc.store.pending_check_skips(id)?,
     }))
+}
+
+/// The plan the plan phase wrote for the ticket, read from its worktree. It
+/// lives outside the branch, so it is here only while the worktree still is.
+async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
+    let ticket = web
+        .svc
+        .store
+        .get(id)?
+        .ok_or_else(|| ApiError::not_found(id))?;
+    let text = ticket
+        .worktree
+        .as_ref()
+        .and_then(|w| std::fs::read_to_string(w.join(crate::lifecycle::PLAN_FILE)).ok())
+        .filter(|p| !p.trim().is_empty());
+    Ok(Json(json!({ "plan": text })))
 }
 
 #[derive(Debug, Deserialize)]

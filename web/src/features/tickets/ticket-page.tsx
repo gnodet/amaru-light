@@ -19,6 +19,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { relative, stamp } from '@/lib/format'
 import { stateLabel } from '@/lib/tickets'
 import { TicketRunCard } from '@/features/workflows/ticket-run-card'
+import { EffortBlock } from './effort-block'
 import { FeedbackPanel } from './feedback-panel'
 import { GuideForm } from './guide-form'
 import { PendingPanel } from './pending-panel'
@@ -151,7 +152,10 @@ export function TicketPage({ id }: { id: number }) {
           <FeedbackPanel ticket={t} />
           <Timeline id={t.id} />
         </div>
-        <TicketDetails ticket={t} />
+        <div className="flex min-w-0 flex-col gap-6">
+          {t.goal === 'analyze' ? null : <EffortBlock ticket={t} />}
+          <TicketDetails ticket={t} />
+        </div>
       </div>
     </>
   )

@@ -141,7 +141,22 @@ export function guideHint(t: Pick<Ticket, 'state' | 'pr_number' | 'answer_on_pag
 
 /** `SameAgent` from the daemon reads as "same agent". */
 export function selfReviewLabel(value: SelfReview): string {
-  return { off: 'off', same_agent: 'same agent', other_agent: 'another agent' }[value]
+  return {
+    off: 'off',
+    on: 'on, at the ticket’s level',
+    adaptive: 'adaptive, assessed per change',
+    same_agent: 'same agent',
+    other_agent: 'another agent',
+  }[value]
+}
+
+/**
+ * Whether a person can still set the ticket's effort: only before it starts
+ * implementing (`before_implementation` in src/actions.rs). The daemon refuses
+ * it afterwards, so a running session is left alone.
+ */
+export function canSetEffort(state: TicketState): boolean {
+  return state === 'QUEUED' || state === 'WAITING' || state === 'PREPARING' || state === 'PLANNING'
 }
 
 /** `2 of 3`, or the count alone when the limit is unknown. */

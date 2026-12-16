@@ -534,6 +534,14 @@ through `POST /api/tickets/{id}/effort`; every decision is recorded as an
 `EFFORT_ASSESSED` event with its reasons. The `Triage` role judges a
 ticket's effort without doing the work.
 
+The web page shows this: the project settings list the `plan` and `effort`
+settings, the claim dialog and the ticket page offer the effort level and the
+plan choice (the ticket page's controls disable once implementation starts),
+the ticket's Effort block shows the level, its source, the reasons, any
+escalation and the plan, and the timeline reads the `EFFORT_ASSESSED` and
+`EFFORT_ESCALATED` events. The plan the planner wrote is served, while the
+worktree still holds it, from `GET /api/tickets/{id}/plan`.
+
 ### The plan phase
 
 When a project opts in (`plan: on`/`adaptive`, or several effort levels),
