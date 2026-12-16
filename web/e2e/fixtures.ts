@@ -70,6 +70,8 @@ const project: Project = {
   checks: ['check'],
   self_review: 'same_agent',
   reviewers: ['octocat'],
+  plan: 'off',
+  effort: { default: 'balanced', max: 'max', escalate: false },
   waiting_for_sign_in: [],
   jira_token_set: false,
   settings: {

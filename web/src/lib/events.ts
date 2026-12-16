@@ -1,7 +1,8 @@
 // How each kind of ticket event reads on the timeline. Pure data; the
 // Timeline component draws it.
 
-import type { TicketEvent } from './api/types'
+import type { EffortSource, TicketEvent } from './api/types'
+import { effortSourceLabel } from './effort'
 import { stateLabel } from './tickets'
 
 export type EventTone =
@@ -274,6 +275,38 @@ export function describe(e: TicketEvent): EventView {
       return v(
         'quiet',
         `Moved the pull request from \`${str(p.from)}\` to \`${str(p.to)}\`${p.because ? `: ${str(p.because)}` : ''}`,
+      )
+    case 'EFFORT_ASSESSED': {
+      const level = str(p.level)
+      const source = effortSourceLabel(str(p.source) as EffortSource)
+      const reasons = Array.isArray(p.reasons) ? p.reasons.map(str).filter(Boolean) : []
+      const phase = str(p.phase)
+      const verb = phase === 'claim' ? 'set' : phase === 'review' ? 'for review' : 'assessed'
+      const plan =
+        p.plan_needed === true ? ', plan needed' : p.plan_needed === false ? ', no plan' : ''
+      const failed = p.triage_failed ? ' · triage failed, using the default' : ''
+      const ceiling = p.ceiling_applied ? ' · clamped to the ceiling' : ''
+      return v('state', `Effort ${verb}: ${level} (from ${source})${plan}${failed}${ceiling}`, {
+        detail: reasons.length ? reasons.join('\n') : undefined,
+      })
+    }
+    case 'EFFORT_ESCALATED':
+      return v('state', `Effort raised from ${str(p.from)} to ${str(p.to)}: ${str(p.signal)}`, {
+        detail: str(p.reason) || undefined,
+      })
+    case 'PLAN_NEEDS_INPUT': {
+      const questions = Array.isArray(p.questions) ? p.questions.map(str).filter(Boolean) : []
+      return v('bad', 'The planner needs you to answer before it can plan', {
+        detail: questions.length ? questions.join('\n') : undefined,
+      })
+    }
+    case 'HANDOVER':
+      return v(
+        'state',
+        'Handed back to planning: the change needs design the plan did not foresee',
+        {
+          detail: str(p.reason) || undefined,
+        },
       )
     case 'SESSION_LOST':
       return v('quiet', 'The agent session could not be resumed; started a new one')

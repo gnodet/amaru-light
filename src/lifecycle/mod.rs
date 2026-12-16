@@ -51,6 +51,7 @@ pub use graph::{
     start as start_run, stopped_in, take_stopped, waits_on_page,
 };
 pub use mcp::McpChoice;
+pub use plan::PLAN_FILE;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
