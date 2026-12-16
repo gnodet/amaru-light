@@ -263,9 +263,9 @@ The states are `TicketState` in `src/ticket.rs`; the steps are in
 `src/lifecycle/steps.rs`.
 
 ```text
-QUEUED -> PREPARING -> IMPLEMENTING -> CHECKING -> [SELF_REVIEW] -> PUBLISHING
-                            ^              |
-                            +-- fails -----+
+QUEUED -> PREPARING -> [PLANNING] -> IMPLEMENTING -> CHECKING -> [SELF_REVIEW] -> PUBLISHING
+                                          ^              |
+                                          +-- fails -----+
 PUBLISHING -> AWAITING_REVIEW -> DONE (a human merged the pull request)
                   |      ^
                   v      | push and reply
@@ -276,6 +276,9 @@ AWAITING_REVIEW -> PUBLISHING (a stacked ticket whose base branch moved or
 QUEUED -> WAITING (a dependency has no pull request yet) -> QUEUED
 any state -> BLOCKED (reason posted on the issue) | CANCELLED (issue closed)
 ```
+
+`PLANNING` runs only when a project opts into the plan phase (`plan` or the
+effort agents); a project that does not keeps `PREPARING -> IMPLEMENTING`.
 
 In `ADDRESSING_REVIEW` the agent acts on new feedback, the branch is pushed,
 and each addressed item is answered. A line comment it answers also has its
@@ -529,8 +532,23 @@ before. A running session keeps its agent, so a profile change never breaks
 `--plan`/`--no-plan`, or the claim API) or, before implementation starts,
 through `POST /api/tickets/{id}/effort`; every decision is recorded as an
 `EFFORT_ASSESSED` event with its reasons. The `Triage` role judges a
-ticket's effort without doing the work (used from #29). The plan phase and
-the adaptive modes arrive in #29–#31; this release lays the foundations.
+ticket's effort without doing the work.
+
+### The plan phase
+
+When a project opts in (`plan: on`/`adaptive`, or several effort levels),
+a ticket runs `Job::plan_phase` (`src/lifecycle/plan.rs`) before
+implementing — as the `PLANNING` state on the classic path and the
+`SystemAction::Plan` step on the workflow path. It can run a triage turn
+(with `effort.triage`) that judges the level and whether a plan is needed,
+and a planner turn (with the plan agent) that writes a plan to
+`.amaru/plan.md`, kept out of the branch like the analysis file. Later
+implement turns carry the plan in their prompt and may hand the work back to
+plan once if they hit design the plan missed. Triage clamps to the ceiling
+and records an `EFFORT_ASSESSED { phase: "plan" }` event; a triage that
+fails falls back to `effort.default` so the work never stops. `plan: adaptive`
+and `review.self: adaptive` require a triage agent; the adaptive self review
+and escalation arrive in #30–#31.
 
 ## Project workflows
 
@@ -539,8 +557,8 @@ agent owns the implementation.
 
 A workflow is a graph of steps (`src/workflow/model.rs`): agent steps,
 human steps (an approval or a form), system steps that wrap the built-in
-pipeline's work (run checks, self review, publish, await and address the
-review, post an analysis), conditions, parallel splits and joins, and ends.
+pipeline's work (plan, run checks, self review, publish, await and address
+the review, post an analysis), conditions, parallel splits and joins, and ends.
 Connections follow an outcome: `completed`, `failed`, `blocked`,
 `needs_input` or `handover`. A condition's connections carry predicates
 over earlier steps' outputs (`src/workflow/predicate.rs`), data and never
