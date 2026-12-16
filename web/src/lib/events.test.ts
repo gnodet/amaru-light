@@ -156,6 +156,68 @@ it('reads Rust outcomes', () => {
   expect(outcome('None')).toBe('no result reported')
 })
 
+it('describes an assessed effort with its reasons', () => {
+  const v = describe(
+    event('EFFORT_ASSESSED', {
+      phase: 'plan',
+      level: 'balanced',
+      plan_needed: true,
+      source: 'triage',
+      reasons: ['touches several modules'],
+      ceiling_applied: false,
+    }),
+  )
+  expect(v.tone).toBe('state')
+  expect(v.text).toBe('Effort assessed: balanced (from triage), plan needed')
+  expect(v.detail).toBe('touches several modules')
+})
+
+it('notes a failed triage and a clamped ceiling on an assessed effort', () => {
+  const v = describe(
+    event('EFFORT_ASSESSED', {
+      phase: 'plan',
+      level: 'balanced',
+      plan_needed: false,
+      source: 'default',
+      ceiling_applied: true,
+      triage_failed: true,
+    }),
+  )
+  expect(v.text).toContain('triage failed, using the default')
+  expect(v.text).toContain('clamped to the ceiling')
+  expect(v.text).toContain('no plan')
+})
+
+it('describes an effort set from the web as a person set', () => {
+  const v = describe(event('EFFORT_ASSESSED', { phase: 'claim', level: 'max', source: 'user' }))
+  expect(v.text).toBe('Effort set: max (from a person)')
+})
+
+it('describes an escalation', () => {
+  const v = describe(
+    event('EFFORT_ESCALATED', {
+      from: 'lite',
+      to: 'balanced',
+      signal: 'fix rounds exhausted',
+      reason: 'escalated: fix rounds exhausted at lite',
+    }),
+  )
+  expect(v.tone).toBe('state')
+  expect(v.text).toBe('Effort raised from lite to balanced: fix rounds exhausted')
+  expect(v.detail).toContain('at lite')
+})
+
+it('describes the planner asking for input and a handover to plan', () => {
+  const needs = describe(event('PLAN_NEEDS_INPUT', { questions: ['Which API?', 'Which store?'] }))
+  expect(needs.tone).toBe('bad')
+  expect(needs.detail).toContain('Which API?')
+  const handover = describe(
+    event('HANDOVER', { from: 'implement', to: 'plan', reason: 'needs a migration' }),
+  )
+  expect(handover.text).toContain('Handed back to planning')
+  expect(handover.detail).toBe('needs a migration')
+})
+
 it('names the profile, its runtime and the resource versions a turn used', () => {
   const v = describe(
     event('PROFILE_APPLIED', {
