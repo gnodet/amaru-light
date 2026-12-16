@@ -4868,3 +4868,58 @@ async fn escalate_stops_at_the_ceiling_a_person_and_off() {
     let mut job = escalation_job(&off, &obase, State::Checking, lite);
     assert!(Box::pin(job.escalate("test")).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_timeout_escalates_while_building_but_blocks_elsewhere() {
+    use super::turn::Session;
+    use crate::{agent::TurnResult, process::Exit};
+    let fake = Fake::with_project("", ESCALATE).await;
+    let base = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(base.goal, crate::ticket::Goal::Implement);
+    let timed_out = TurnResult {
+        exit: Some(Exit::TimedOut),
+        ..Default::default()
+    };
+    let lite = || Effort {
+        level: Level::Lite,
+        source: EffortSource::Triage,
+        ..Effort::default()
+    };
+    // While implementing or fixing checks, a stronger agent might get past the
+    // wall, so a timeout struggles and the ticket can escalate (#31).
+    for state in [State::Implementing, State::Checking] {
+        let job = escalation_job(&fake, &base, state, lite());
+        assert!(
+            job.timed_out(&timed_out, Session::Ticket).is::<Struggle>(),
+            "{state:?} should struggle"
+        );
+    }
+    // The address-review turn runs the implement agent in the ticket session
+    // but from State::SelfReview: a timeout there must block, not escalate, so
+    // the reviewer's findings are not discarded.
+    let job = escalation_job(&fake, &base, State::SelfReview, lite());
+    assert!(
+        job.timed_out(&timed_out, Session::Ticket).is::<Blocked>(),
+        "a review timeout should block, not escalate"
+    );
+}
+
+#[tokio::test]
+async fn escalation_lets_the_stronger_agent_replan_again() {
+    let fake = Fake::with_project("", ESCALATE).await;
+    let base = drive(&fake, fake.claim(1).await).await;
+    // The weaker level had already used its one hand-back to plan.
+    let replanned = Effort {
+        level: Level::Lite,
+        source: EffortSource::Triage,
+        replanned: true,
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&fake, &base, State::Implementing, replanned);
+    assert!(Box::pin(job.escalate("test")).await.unwrap().is_some());
+    let effort = job.ticket().effort.as_ref().unwrap();
+    assert_eq!(effort.level, Level::Balanced);
+    // The re-plan flag is cleared, so the stronger agent gets its own chance to
+    // hand back to plan instead of being refused at once.
+    assert!(!effort.replanned, "escalation resets the re-plan flag");
+}

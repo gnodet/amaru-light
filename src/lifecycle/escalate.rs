@@ -79,13 +79,19 @@ impl Job<'_> {
 
     /// Clear the session so the next turn starts afresh with the stronger
     /// agent — a session cannot change its model or runtime — and reset the fix
-    /// budget and the second opinion. The branch and its commits are kept.
+    /// budget, the second opinion and the re-plan flag. The branch and its
+    /// commits are kept. The re-plan flag is reset so the stronger agent gets
+    /// its own chance to hand back to plan: otherwise it carries over from the
+    /// weaker level and `handover_to_plan` returns `Replan::Exhausted` at once.
     fn start_fresh_session(&mut self) {
         self.ticket.session_id = None;
         self.ticket.session_agent = None;
         self.ticket.session_pin = None;
         self.ticket.fix_rounds = 0;
         self.ticket.second_opinion = None;
+        if let Some(effort) = self.ticket.effort.as_mut() {
+            effort.replanned = false;
+        }
     }
 
     /// The levels to escalate from and to, or `None` when escalation does not
