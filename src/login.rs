@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -242,31 +243,217 @@ pub struct Readiness {
 /// not ready; an installed one whose status command is turned off is; one whose status command fails,
 /// cannot run or does not answer is not, because its turns would fail too.
 pub async fn readiness(agent: &AgentSettings) -> Readiness {
-    let (ready, detail) = if !crate::install::installed(agent) {
-        let detail = format!(
-            "{} is not installed; install it on the Agents page",
-            agent.command
-        );
-        (false, detail)
-    } else if agent.status_args().is_empty() {
-        (true, "no status command is set".to_owned())
-    } else {
-        let found = status(agent).await;
-        let detail = if found.detail.is_empty() {
-            match found.signed_in {
-                Some(true) => "signed in".to_owned(),
-                _ => "not signed in".to_owned(),
-            }
-        } else {
-            found.detail
-        };
-        (found.signed_in == Some(true), detail)
-    };
+    let (mut ready, mut detail) = installed_readiness(agent).await;
+    // A Vertex or Bedrock runtime is only ready with its cloud credentials in
+    // place: `claude auth status` reports the provider and exits 0 regardless.
+    if ready && let Some((present, cloud_detail)) = cloud_credentials(agent) {
+        ready = present;
+        detail = cloud_detail;
+    }
     Readiness {
         ready,
         detail,
         checked_at: crate::db::now(),
     }
+}
+
+/// Readiness from the install and the status command alone, before the cloud
+/// credentials of a Vertex or Bedrock runtime are taken into account.
+async fn installed_readiness(agent: &AgentSettings) -> (bool, String) {
+    if !crate::install::installed(agent) {
+        return (
+            false,
+            format!(
+                "{} is not installed; install it on the Agents page",
+                agent.command
+            ),
+        );
+    }
+    if agent.status_args().is_empty() {
+        return (true, "no status command is set".to_owned());
+    }
+    let found = status(agent).await;
+    let detail = if found.detail.is_empty() {
+        match found.signed_in {
+            Some(true) => "signed in".to_owned(),
+            _ => "not signed in".to_owned(),
+        }
+    } else {
+        found.detail
+    };
+    (found.signed_in == Some(true), detail)
+}
+
+/// Whether a runtime pointed at a cloud back end (Vertex AI or Bedrock) has
+/// credentials it can use. `None` for a runtime that reaches the Anthropic
+/// API directly, whose status command already tells.
+///
+/// This is a presence check, cheap and deterministic enough to run at every
+/// readiness poll: it does not call `gcloud` or `aws`, so credentials that
+/// exist but are expired or revoked still read as present here. Those surface
+/// on the first turn, which [`auth_failure`] spots from the error in the
+/// output. A runtime that needs the stronger, definitive check can point its
+/// `login_status` at a script that runs, for example,
+/// `gcloud auth application-default print-access-token` or
+/// `aws sts get-caller-identity`.
+fn cloud_credentials(agent: &AgentSettings) -> Option<(bool, String)> {
+    if switched_on(agent, "CLAUDE_CODE_USE_VERTEX") {
+        Some(vertex_credentials(agent))
+    } else if switched_on(agent, "CLAUDE_CODE_USE_BEDROCK") {
+        Some(bedrock_credentials(agent))
+    } else {
+        None
+    }
+}
+
+/// Whether the Google application default credentials are in place for Vertex.
+fn vertex_credentials(agent: &AgentSettings) -> (bool, String) {
+    if let Some(path) = env_value(agent, "GOOGLE_APPLICATION_CREDENTIALS") {
+        return if Path::new(&path).is_file() {
+            (
+                true,
+                format!("signed in to Vertex AI (credentials at {path})"),
+            )
+        } else {
+            (
+                false,
+                format!(
+                    "not signed in to Vertex AI: GOOGLE_APPLICATION_CREDENTIALS is set to {path}, which does not exist"
+                ),
+            )
+        };
+    }
+    if adc_file(agent).is_some_and(|f| f.is_file()) {
+        return (
+            true,
+            "signed in to Vertex AI (application default credentials)".to_owned(),
+        );
+    }
+    (
+        false,
+        "not signed in to Vertex AI: no Google application default credentials; run \
+         `gcloud auth application-default login` or set GOOGLE_APPLICATION_CREDENTIALS"
+            .to_owned(),
+    )
+}
+
+/// The well-known application-default-credentials file, honouring
+/// `CLOUDSDK_CONFIG` and `HOME`.
+fn adc_file(agent: &AgentSettings) -> Option<PathBuf> {
+    if let Some(config) = env_value(agent, "CLOUDSDK_CONFIG") {
+        return Some(PathBuf::from(config).join("application_default_credentials.json"));
+    }
+    env_value(agent, "HOME")
+        .map(|home| PathBuf::from(home).join(".config/gcloud/application_default_credentials.json"))
+}
+
+/// Whether AWS credentials are in place for Bedrock. Any of the usual sources
+/// the AWS SDK resolves is enough: a Bedrock API key, long-lived access keys,
+/// a named profile, a container or web-identity source, or a shared file.
+fn bedrock_credentials(agent: &AgentSettings) -> (bool, String) {
+    let set = |name: &str| env_value(agent, name).is_some();
+    let file = |name: &str| env_value(agent, name).is_some_and(|f| Path::new(&f).is_file());
+    let source = if set("AWS_BEARER_TOKEN_BEDROCK") {
+        Some("API key")
+    } else if set("AWS_ACCESS_KEY_ID") && set("AWS_SECRET_ACCESS_KEY") {
+        Some("AWS access keys")
+    } else if set("AWS_PROFILE")
+        || set("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+        || set("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+    {
+        Some("AWS credentials source")
+    } else if file("AWS_WEB_IDENTITY_TOKEN_FILE") {
+        Some("AWS web identity token")
+    } else if aws_credential_files(agent).iter().any(|f| f.is_file()) {
+        Some("AWS shared credentials")
+    } else {
+        None
+    };
+    match source {
+        Some(how) => (true, format!("signed in to Bedrock ({how})")),
+        None => (
+            false,
+            "not signed in to Bedrock: no AWS credentials; set AWS_ACCESS_KEY_ID and \
+             AWS_SECRET_ACCESS_KEY, set AWS_PROFILE, or configure ~/.aws/credentials"
+                .to_owned(),
+        ),
+    }
+}
+
+/// The shared AWS credentials and config files, honouring their environment
+/// overrides and `HOME`.
+fn aws_credential_files(agent: &AgentSettings) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Some(file) = env_value(agent, "AWS_SHARED_CREDENTIALS_FILE") {
+        files.push(PathBuf::from(file));
+    }
+    if let Some(file) = env_value(agent, "AWS_CONFIG_FILE") {
+        files.push(PathBuf::from(file));
+    }
+    if let Some(home) = env_value(agent, "HOME") {
+        files.push(PathBuf::from(&home).join(".aws/credentials"));
+        files.push(PathBuf::from(home).join(".aws/config"));
+    }
+    files
+}
+
+/// Markers in an agent turn's output that mean its cloud credentials were
+/// rejected — missing, expired or revoked — rather than an ordinary error.
+const AUTH_FAILURE_MARKERS: &[&str] = &[
+    // Google Vertex AI / application default credentials.
+    "could not load the default credentials",
+    "default credentials were not found",
+    "reauthentication is needed",
+    "invalid_grant",
+    // AWS / Bedrock.
+    "unable to locate credentials",
+    "the security token included in the request is expired",
+    "expiredtoken",
+    "the aws access key id you provided does not exist",
+    "unrecognizedclientexception",
+    "invalidclienttokenid",
+    // Either back end: an expired or revoked OAuth/bearer token.
+    "the access token is expired or revoked",
+];
+
+/// The first line of `text` that shows the credentials were rejected, if any.
+/// A failed turn that carries one is treated as a sign-out, not an ordinary
+/// error, so it waits for a sign-in instead of being retried with backoff.
+pub fn auth_failure(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if !AUTH_FAILURE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return None;
+    }
+    let line = text
+        .lines()
+        .find(|l| {
+            let l = l.to_lowercase();
+            AUTH_FAILURE_MARKERS.iter().any(|m| l.contains(m))
+        })
+        .unwrap_or_else(|| text.lines().next().unwrap_or_default());
+    Some(tail(line.trim(), 300))
+}
+
+/// A credential-related variable as the agent process would see it: the
+/// runtime's own `env` first, then the daemon's environment and the shared
+/// secrets set on the web page. Empty values count as unset.
+fn env_value(agent: &AgentSettings, name: &str) -> Option<String> {
+    agent
+        .env
+        .get(name)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| crate::process::env_var(name))
+}
+
+/// Whether a boolean runtime switch such as `CLAUDE_CODE_USE_VERTEX` is on.
+fn switched_on(agent: &AgentSettings, name: &str) -> bool {
+    env_value(agent, name).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// The latest readiness of each agent, shared by the scheduler, which

@@ -246,6 +246,87 @@ async fn an_agent_is_ready_only_when_signed_in() {
 }
 
 #[tokio::test]
+async fn vertex_is_ready_only_with_google_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    // `claude auth status` prints the provider and exits 0 even with no ADC.
+    let mut agent = shell("true", "echo 'API provider: Google Vertex AI'");
+    agent
+        .env
+        .insert("HOME".to_owned(), dir.path().display().to_string());
+    agent
+        .env
+        .insert("CLAUDE_CODE_USE_VERTEX".to_owned(), "1".to_owned());
+    // No credentials: the status command is happy but readiness is not.
+    let missing = readiness(&agent).await;
+    assert!(!missing.ready, "{}", missing.detail);
+    assert!(missing.detail.contains("Vertex"), "{}", missing.detail);
+    // A credentials file that does not exist is still not ready.
+    let creds = dir.path().join("adc.json");
+    agent.env.insert(
+        "GOOGLE_APPLICATION_CREDENTIALS".to_owned(),
+        creds.display().to_string(),
+    );
+    assert!(!readiness(&agent).await.ready);
+    // Once the file is there, the runtime is ready again.
+    std::fs::write(&creds, "{}").unwrap();
+    let ready = readiness(&agent).await;
+    assert!(ready.ready, "{}", ready.detail);
+    // The well-known ADC file counts too.
+    agent.env.remove("GOOGLE_APPLICATION_CREDENTIALS");
+    assert!(!readiness(&agent).await.ready);
+    let well_known = dir.path().join(".config/gcloud");
+    std::fs::create_dir_all(&well_known).unwrap();
+    std::fs::write(
+        well_known.join("application_default_credentials.json"),
+        "{}",
+    )
+    .unwrap();
+    assert!(readiness(&agent).await.ready);
+}
+
+#[tokio::test]
+async fn bedrock_is_ready_only_with_aws_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = shell("true", "echo 'API provider: AWS Bedrock'");
+    agent
+        .env
+        .insert("HOME".to_owned(), dir.path().display().to_string());
+    agent
+        .env
+        .insert("CLAUDE_CODE_USE_BEDROCK".to_owned(), "1".to_owned());
+    assert!(!readiness(&agent).await.ready);
+    agent
+        .env
+        .insert("AWS_ACCESS_KEY_ID".to_owned(), "AKIAEXAMPLE".to_owned());
+    // Only half the keys: still not ready.
+    assert!(!readiness(&agent).await.ready);
+    agent
+        .env
+        .insert("AWS_SECRET_ACCESS_KEY".to_owned(), "secret".to_owned());
+    assert!(readiness(&agent).await.ready);
+}
+
+#[test]
+fn spots_credential_errors_in_turn_output() {
+    assert!(auth_failure("the build failed: tests do not pass").is_none());
+    let vertex = auth_failure(
+        "API Error: Could not load the default credentials. Browse to \
+         https://cloud.google.com/docs/authentication/getting-started for more information.",
+    )
+    .expect("a Vertex credential error is spotted");
+    assert!(
+        vertex.contains("Could not load the default credentials"),
+        "{vertex}"
+    );
+    assert!(auth_failure("token response: invalid_grant").is_some());
+    assert!(auth_failure("Unable to locate credentials").is_some());
+    assert!(
+        auth_failure("ExpiredToken: The security token included in the request is expired")
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn sign_ins_report_only_changes() {
     let sign_ins = SignIns::default();
     let found = |ready| Readiness {

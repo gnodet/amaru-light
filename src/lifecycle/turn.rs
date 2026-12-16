@@ -306,9 +306,24 @@ impl Job<'_> {
         let settings = self
             .resolved(agent, self.ticket.session_id.as_deref())?
             .settings;
-        let found = login::readiness(&settings).await;
+        let mut found = login::readiness(&settings).await;
         if found.ready {
-            return Ok(());
+            // The status command can still report a cloud runtime as configured
+            // after its credentials stop working. An auth error in the turn's
+            // output is the proof they were rejected: treat it as a sign-out,
+            // so the failure waits for a sign-in instead of being retried,
+            // counted as a ticket error, or mistaken for a lost session.
+            match login::auth_failure(&result.text).or_else(|| login::auth_failure(&result.stderr))
+            {
+                Some(detail) => {
+                    found = login::Readiness {
+                        ready: false,
+                        detail,
+                        checked_at: crate::db::now(),
+                    };
+                }
+                None => return Ok(()),
+            }
         }
         let detail = found.detail.lines().next().unwrap_or_default().to_owned();
         self.svc.sign_ins.record(agent, found);
