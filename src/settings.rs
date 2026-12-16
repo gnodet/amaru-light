@@ -828,6 +828,24 @@ impl ProjectSettings {
             None => format!("{}#{number}", self.tickets_repo()),
         }
     }
+
+    /// The kind-aware reference to the project's issue `number`: a Jira key, an
+    /// issue of the `tickets_from` repository, or a GitHub issue of the
+    /// project's own repository. The one place that turns a bare number into
+    /// the thing the project's tracker knows it by.
+    pub fn issue_ref(&self, number: u64) -> crate::ticket::IssueRef {
+        use crate::ticket::IssueRef;
+        if let Some(jira) = &self.jira {
+            IssueRef::Jira(jira.key(number))
+        } else if let Some(from) = &self.tickets_from {
+            IssueRef::External {
+                repo: from.clone(),
+                number,
+            }
+        } else {
+            IssueRef::GitHub(number)
+        }
+    }
 }
 
 fn default_base() -> String {

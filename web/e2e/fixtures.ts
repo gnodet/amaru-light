@@ -430,6 +430,8 @@ const worktrees: Worktrees = {
 // Resolve responses for the claim dialog, keyed by the `ref` query param.
 const resolveResponses: Record<string, ResolvedRef> = {
   [`${REPO}#200`]: {
+    repo: REPO,
+    name: `${REPO}#200`,
     kind: 'issue',
     title: 'Improve error handling in the API layer',
     author: 'octocat',
@@ -437,6 +439,8 @@ const resolveResponses: Record<string, ResolvedRef> = {
   },
   // The daemon's own pull request: own work, so the selector is hidden.
   [`${REPO}#210`]: {
+    repo: REPO,
+    name: `${REPO}#210`,
     kind: 'pull_request',
     title: 'Retry failed webhook deliveries',
     author: 'acme-bot',
@@ -446,6 +450,8 @@ const resolveResponses: Record<string, ResolvedRef> = {
   // An issue whose own pull request is on the daemon's repository: the selector
   // is hidden and the notice says the daemon will continue it.
   [`${REPO}#211`]: {
+    repo: REPO,
+    name: `${REPO}#211`,
     kind: 'issue',
     title: 'Back off webhook retries exponentially',
     author: 'octocat',
@@ -456,6 +462,8 @@ const resolveResponses: Record<string, ResolvedRef> = {
   },
   // An issue whose existing pull request is external (a fork): a real choice.
   [`${REPO}#201`]: {
+    repo: REPO,
+    name: `${REPO}#201`,
     kind: 'issue',
     title: 'Add rate limiting to the webhook endpoint',
     author: 'octocat',
@@ -465,6 +473,8 @@ const resolveResponses: Record<string, ResolvedRef> = {
     external: true,
   },
   [`${REPO}#202`]: {
+    repo: REPO,
+    name: `${REPO}#202`,
     kind: 'issue',
     title: 'Document the webhook retry policy',
     author: 'octocat',
@@ -476,6 +486,8 @@ const resolveResponses: Record<string, ResolvedRef> = {
   },
   // An external pull request whose author forbids maintainer edits: takeover only.
   [`${REPO}#260`]: {
+    repo: REPO,
+    name: `${REPO}#260`,
     kind: 'pull_request',
     title: 'Fix flaky test in CI',
     author: 'contributor',
@@ -485,6 +497,8 @@ const resolveResponses: Record<string, ResolvedRef> = {
   },
   // An external pull request whose author allows maintainer edits: babysit too.
   [`${REPO}#261`]: {
+    repo: REPO,
+    name: `${REPO}#261`,
     kind: 'pull_request',
     title: 'Speed up the webhook signature check',
     author: 'contributor',

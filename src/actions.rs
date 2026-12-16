@@ -21,15 +21,16 @@ pub enum Claimed {
 
 /// Resolved reference: the project and number, with a hint about whether
 /// the input was explicitly a PR URL.
-struct Ref<'a> {
-    project: &'a ProjectSettings,
-    number: u64,
-    hint: RefHint,
+pub(crate) struct Ref<'a> {
+    pub project: &'a ProjectSettings,
+    pub number: u64,
+    pub hint: RefHint,
 }
 
 /// Find the project and number of `owner/name#42`, a GitHub issue/PR URL,
-/// or a Jira key such as `CAMEL-12345`.
-fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<'a>> {
+/// or a Jira key such as `CAMEL-12345`. The web preview and the claim share
+/// it, so both treat a reference's kind the same way.
+pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<'a>> {
     let reference = reference.trim();
     if let Some((project, number)) = svc.settings.jira_issue(reference) {
         return Ok(Ref {
@@ -40,19 +41,32 @@ fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<'a>> {
     }
     let parsed = parse_reference(reference)
         .context("expected owner/name#number, a GitHub URL, or a Jira key")?;
-    let project = svc
-        .settings
-        .project(&parsed.repo)
-        .or_else(|| svc.settings.tests_for(&parsed.repo))
-        .with_context(|| format!("{} is not a configured project", parsed.repo))?;
-    if parsed.hint != RefHint::PullRequest {
-        check_tickets_from(project, &parsed.repo, parsed.number)?;
+    if let Some(project) = svc.settings.project(&parsed.repo) {
+        if parsed.hint == RefHint::PullRequest {
+            // A pull request of the project's own repository. For a Jira or
+            // `tickets_from` project adopting one is not supported, so refuse
+            // here, in the preview and in the claim alike.
+            check_adopt_supported(project)?;
+        } else {
+            check_tickets_from(project, &parsed.repo, parsed.number)?;
+        }
+        return Ok(Ref {
+            project,
+            number: parsed.number,
+            hint: parsed.hint,
+        });
     }
-    Ok(Ref {
-        project,
-        number: parsed.number,
-        hint: parsed.hint,
-    })
+    // The reference names the source repository of a `tickets_from` project.
+    // Both its issues and its pull requests are tickets of the project, so a
+    // pull request URL makes an issue-kind claim, not an adoption.
+    if let Some(project) = svc.settings.tests_for(&parsed.repo) {
+        return Ok(Ref {
+            project,
+            number: parsed.number,
+            hint: RefHint::Issue,
+        });
+    }
+    bail!("{} is not a configured project", parsed.repo)
 }
 
 fn check_tickets_from(project: &ProjectSettings, repo: &str, number: u64) -> Result<()> {
@@ -63,6 +77,18 @@ fn check_tickets_from(project: &ProjectSettings, repo: &str, number: u64) -> Res
         bail!(
             "{repo} takes its tickets from Jira: claim {} instead",
             jira.key(number)
+        );
+    }
+    Ok(())
+}
+
+/// Refuse to adopt a pull request for a project whose tickets live in an
+/// external tracker: the daemon would have no issue to tie the adoption to.
+fn check_adopt_supported(project: &ProjectSettings) -> Result<()> {
+    if project.tickets_from.is_some() || project.jira.is_some() {
+        bail!(
+            "{} uses an external issue tracker; adopting a pull request is not supported",
+            project.repo
         );
     }
     Ok(())
@@ -203,12 +229,9 @@ async fn claim_pr(
     adopt_mode: Option<AdoptMode>,
 ) -> Result<Claimed> {
     let repo = &project.repo;
-    if project.tickets_from.is_some() || project.jira.is_some() {
-        bail!(
-            "{repo} uses an external issue tracker; \
-             adopt is not yet supported (see #163)"
-        );
-    }
+    // The claim's issue-not-found fallback can reach this for an external
+    // tracker; refuse, as `resolve_ref` does for a pull request URL.
+    check_adopt_supported(project)?;
     if let Some(existing) = svc.store.open_ticket(repo, &Kind::PullRequest, pr_number)? {
         return Ok(Claimed::Exists(Box::new(existing)));
     }
@@ -800,6 +823,39 @@ mod tests {
         assert_eq!(dropped.id, adopted.id);
         let still = fake.svc.store.get(ticket.id).unwrap().unwrap();
         assert_eq!(still.state, State::Queued);
+    }
+
+    /// A pull request URL of a `tickets_from` project's source repository is
+    /// an issue-kind (`External`) ticket, not an adoption: the source's pull
+    /// requests are valid tickets of the project.
+    #[tokio::test]
+    async fn tickets_from_source_pull_request_is_an_external_claim() {
+        let fake = Fake::with_project("", "tickets_from: org/lib\n").await;
+        let url = "https://github.com/org/lib/pull/7";
+        let Claimed::Queued(ticket) = claim(&fake.svc, url, opts(None, None)).await.unwrap() else {
+            unreachable!("the source pull request is an external issue-kind ticket")
+        };
+        assert_eq!(ticket.kind, Kind::External("org/lib".into()));
+        assert_eq!(ticket.origin, Origin::Manual);
+        assert_eq!(ticket.number, 7);
+    }
+
+    /// Adopting a pull request stays unsupported for a Jira project; the claim
+    /// refuses it, as the web preview now does too.
+    #[tokio::test]
+    async fn refuses_to_adopt_a_pull_request_for_a_jira_project() {
+        let fake = Fake::jira().await;
+        let err = claim(
+            &fake.svc,
+            "https://github.com/me/app/pull/7",
+            opts(None, Some(AdoptMode::Takeover)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("adopting a pull request is not supported"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

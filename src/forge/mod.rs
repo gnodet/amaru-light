@@ -6,6 +6,7 @@
 pub mod github;
 pub mod jira;
 
+use crate::ticket::IssueRef;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -179,6 +180,15 @@ pub struct ResolvedRef {
     pub title: String,
     pub author: String,
     pub open: bool,
+    /// The configured project's repository (`owner/name`), so the dialog can
+    /// find the project even when the input was a Jira key rather than a
+    /// GitHub reference.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// How the reference is named: `CAMEL-7`, `owner/name#7` for a
+    /// `tickets_from` issue, or `owner/name#7` for a pull request.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// Issue numbers this PR closes (`Fixes #N`, `Closes #N`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closes: Vec<u64>,
@@ -331,10 +341,12 @@ pub trait Forge: Send + Sync {
     async fn retarget_pr(&self, _repo: &str, _pr_number: u64, _new_base: &str) -> Result<()> {
         Ok(())
     }
-    /// Open pull requests whose body references `issue_number` with a
-    /// closing keyword (`Fixes #N`, `Closes #N`, …).
-    async fn prs_for_issue(&self, repo: &str, issue_number: u64) -> Result<Vec<PullRequest>> {
-        let _ = (repo, issue_number);
+    /// Open pull requests of `repo` that address `issue`, each in the way its
+    /// kind is referenced: a GitHub issue by a closing keyword and `#N`, a
+    /// `tickets_from` issue by `Tests for owner/name#N`, a Jira issue by its
+    /// key in the title or after a closing keyword. See [`pr_addresses`].
+    async fn prs_for_issue(&self, repo: &str, issue: &IssueRef) -> Result<Vec<PullRequest>> {
+        let _ = (repo, issue);
         Ok(Vec::new())
     }
     /// Labels on a pull request. Used by `maintain_adopted` instead of
@@ -515,9 +527,187 @@ pub fn body_closes(body: &str) -> Vec<u64> {
     found
 }
 
+/// Closing keywords a pull request body uses to link an issue, lowercase.
+const CLOSING_KEYWORDS: [&str; 9] = [
+    "fixes", "fixed", "fix", "closes", "closed", "close", "resolves", "resolved", "resolve",
+];
+
+/// A byte that keeps a word going: a letter, digit or `-`, so `hot-fix` and
+/// `app-12` are single tokens. Matches the trailing class of [`word_at_start`].
+const fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+/// For each standalone occurrence of `keyword` in `body` (already lowercase),
+/// the text right after it, trimmed of leading whitespace. The keyword must
+/// start on a word boundary, so it is not matched inside `hotfix` or `hot-fix`.
+fn spans_after<'a>(body: &'a str, keyword: &str) -> impl Iterator<Item = &'a str> {
+    let len = keyword.len();
+    body.match_indices(keyword)
+        .filter(move |(at, _)| *at == 0 || !is_word_byte(body.as_bytes()[at - 1]))
+        .map(move |(at, _)| body[at + len..].trim_start())
+}
+
+/// For each closing keyword standing on its own in `body` (already lowercase),
+/// the text right after it, trimmed.
+fn after_closing_keywords(body: &str) -> Vec<&str> {
+    CLOSING_KEYWORDS
+        .iter()
+        .flat_map(|keyword| spans_after(body, keyword))
+        .collect()
+}
+
+/// Whether `text` begins with `token` followed by a word boundary, so `app-1`
+/// does not match inside `app-12`. A trailing digit, letter or `-` keeps the
+/// token going; anything else (or the end) ends it.
+fn word_at_start(text: &str, token: &str) -> bool {
+    match text.strip_prefix(token) {
+        Some(rest) => !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-'),
+        None => false,
+    }
+}
+
+/// Whether a pull request with this `title` and `body`, opened on `repo`,
+/// addresses `issue`. Pure, so the real forge and the test double share it and
+/// the fake cannot accept what GitHub would refuse. Inputs are matched, never
+/// trusted: they are not put in a prompt.
+pub(crate) fn pr_addresses(title: &str, body: &str, repo: &str, issue: &IssueRef) -> bool {
+    let body = body.to_lowercase();
+    match issue {
+        IssueRef::GitHub(n) => closes_github(&body, &repo.to_lowercase(), *n),
+        IssueRef::External { repo: from, number } => {
+            tests_external(&body, &from.to_lowercase(), *number)
+        }
+        IssueRef::Jira(key) => mentions_jira(&title.to_lowercase(), &body, &key.to_lowercase()),
+    }
+}
+
+/// A GitHub issue of the pull request's own repository: a closing keyword
+/// followed by `#N`, `{repo}#N`, or the issue's URL. The same repository only,
+/// so `other/repo#N` (another repository's issue) is not accepted.
+fn closes_github(body: &str, repo: &str, n: u64) -> bool {
+    let hash_n = format!("#{n}");
+    let repo_ref = format!("{repo}#{n}");
+    let url = format!("https://github.com/{repo}/issues/{n}");
+    let refs = [repo_ref.as_str(), url.as_str(), hash_n.as_str()];
+    after_closing_keywords(body)
+        .iter()
+        .any(|after| refs.iter().any(|r| ends_number(after, r)))
+}
+
+/// A `tickets_from` issue or pull request of the source repository `from`: a
+/// closing keyword or `Tests for`, followed by `{from}#N` or its URL.
+fn tests_external(body: &str, from: &str, n: u64) -> bool {
+    let repo_ref = format!("{from}#{n}");
+    let issue_url = format!("https://github.com/{from}/issues/{n}");
+    let pull_url = format!("https://github.com/{from}/pull/{n}");
+    let refs = [repo_ref.as_str(), issue_url.as_str(), pull_url.as_str()];
+    let matches = |after: &str| refs.iter().any(|r| ends_number(after, r));
+    after_closing_keywords(body).iter().any(|a| matches(a))
+        || spans_after(body, "tests for").any(matches)
+}
+
+/// A Jira issue: the title starts with the key (`APP-1:`, `APP-1 `, `[APP-1]`),
+/// or a closing keyword is followed by the key or its Markdown link `[KEY](`.
+fn mentions_jira(title: &str, body: &str, key: &str) -> bool {
+    let bare = title.trim_start();
+    let bare = bare.strip_prefix('[').unwrap_or(bare);
+    if word_at_start(bare, key) {
+        return true;
+    }
+    let md = format!("[{key}](");
+    after_closing_keywords(body)
+        .iter()
+        .any(|after| word_at_start(after, key) || after.starts_with(&md))
+}
+
+/// Whether `after` begins with `reference` and does not run straight into
+/// another digit, so `#5` does not match `#50`.
+fn ends_number(after: &str, reference: &str) -> bool {
+    match after.strip_prefix(reference) {
+        Some(rest) => !rest.starts_with(|c: char| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_prs_match_same_repo_closing_references() {
+        let issue = IssueRef::GitHub(5);
+        assert!(pr_addresses("", "Fixes #5", "me/app", &issue));
+        assert!(pr_addresses("", "closes me/app#5", "me/app", &issue));
+        assert!(pr_addresses(
+            "",
+            "Resolves https://github.com/me/app/issues/5",
+            "me/app",
+            &issue
+        ));
+        // Case-insensitive on the repository.
+        assert!(pr_addresses("", "Fixes ME/App#5", "me/app", &issue));
+        // Another repository's issue, or a different number, do not.
+        assert!(!pr_addresses("", "Fixes other/app#5", "me/app", &issue));
+        assert!(!pr_addresses("", "Fixes #50", "me/app", &issue));
+        assert!(!pr_addresses("", "see #5", "me/app", &issue));
+        // A keyword inside a word is not a closing keyword.
+        assert!(!pr_addresses("", "hotfix #5", "me/app", &issue));
+        assert!(!pr_addresses("", "hot-fix #5", "me/app", &issue));
+    }
+
+    #[test]
+    fn external_prs_match_tests_for_the_source_repository() {
+        let issue = IssueRef::External {
+            repo: "org/lib".into(),
+            number: 5,
+        };
+        assert!(pr_addresses(
+            "",
+            "Tests for org/lib#5",
+            "org/lib-tests",
+            &issue
+        ));
+        assert!(pr_addresses(
+            "",
+            "Tests for https://github.com/org/lib/pull/5",
+            "org/lib-tests",
+            &issue
+        ));
+        assert!(pr_addresses("", "Fixes org/lib#5", "org/lib-tests", &issue));
+        // A bare `#5` names this repository, not the source one.
+        assert!(!pr_addresses("", "Fixes #5", "org/lib-tests", &issue));
+        // `tests for` must stand on its own word, not end a longer one.
+        assert!(!pr_addresses(
+            "",
+            "protests for org/lib#5",
+            "org/lib-tests",
+            &issue
+        ));
+    }
+
+    #[test]
+    fn jira_prs_match_the_key_in_title_or_closing_reference() {
+        let issue = IssueRef::Jira("APP-1".into());
+        assert!(pr_addresses("APP-1: do the thing", "", "me/app", &issue));
+        assert!(pr_addresses("[APP-1] do the thing", "", "me/app", &issue));
+        assert!(pr_addresses(
+            "do the thing",
+            "Fixes [APP-1](https://jira/browse/APP-1)",
+            "me/app",
+            &issue
+        ));
+        assert!(pr_addresses(
+            "do the thing",
+            "Closes APP-1",
+            "me/app",
+            &issue
+        ));
+        // A longer key, a GitHub-style reference, or a mere mention do not.
+        assert!(!pr_addresses("APP-12: other", "", "me/app", &issue));
+        assert!(!pr_addresses("do the thing", "Fixes #1", "me/app", &issue));
+        assert!(!pr_addresses("see APP-1 for context", "", "me/app", &issue));
+    }
 
     #[test]
     fn fork_targets_push_to_the_fork() {

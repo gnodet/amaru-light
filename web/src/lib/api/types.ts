@@ -28,6 +28,10 @@ export interface ResolvedRef {
   title: string
   author: string
   open: boolean
+  /** The configured project's repository (`owner/name`). */
+  repo?: string
+  /** How the reference is named: `CAMEL-7`, or `owner/name#7`. */
+  name?: string
   closes?: number[]
   /** Open PR numbers that reference this issue with a closing keyword. */
   existing_prs?: number[]

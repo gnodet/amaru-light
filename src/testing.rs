@@ -5,13 +5,13 @@ use crate::{
     db::Store,
     forge::{
         Feedback, Forge, ForkError, Issue, IssueComment, NewPullRequest, NotAnIssue, PullRequest,
-        Reaction, RefKind, ResolvedRef, Selector, Target, TicketSource, body_closes,
+        Reaction, RefKind, ResolvedRef, Selector, Target, TicketSource, body_closes, pr_addresses,
     },
     lifecycle::Services,
     process,
     prompts::Prompts,
     settings::Settings,
-    ticket::{Origin, Ticket},
+    ticket::{IssueRef, Origin, Ticket},
     worktree::Workspace,
 };
 use anyhow::{Result, bail};
@@ -193,8 +193,9 @@ pub struct ForgeState {
     pub heads: Vec<String>,
     /// Comments people made on issues, by issue number.
     pub issue_comments: Vec<(u64, IssueComment)>,
-    /// Pull requests created outside Amaru, by issue number they reference.
-    pub external_prs: Vec<(u64, PullRequest)>,
+    /// Pull requests created outside Amaru, with the title and body the real
+    /// search and matcher read, so the fake accepts only what GitHub would.
+    pub external_prs: Vec<ExternalPr>,
     /// Repos the bot can push to. When empty, `can_push` uses the trait
     /// default (true for all).
     pub pushable_repos: Vec<String>,
@@ -218,6 +219,15 @@ pub struct ForgeState {
     pub pr_labels_error: Option<String>,
     /// PRs retargeted to a new base, as `(pr_number, new_base)`.
     pub retargets: Vec<(u64, String)>,
+}
+
+/// A pull request the forge knows about, opened outside Amaru, with the title
+/// and body [`pr_addresses`] matches against.
+#[derive(Clone, Debug)]
+pub struct ExternalPr {
+    pub title: String,
+    pub body: String,
+    pub pr: PullRequest,
 }
 
 #[derive(Debug, Default)]
@@ -283,6 +293,24 @@ impl FakeForge {
         state.prs.push(pr);
         state.pr_states.push(PrState::default());
     }
+    /// Record a pull request opened outside Amaru that closes GitHub issue
+    /// `issue` (`Fixes #issue`), as the real search would find it.
+    pub fn add_external_pr(&self, issue: u64, pr: PullRequest) {
+        self.add_candidate_pr(
+            &format!("PR #{}", pr.number),
+            &format!("Fixes #{issue}"),
+            pr,
+        );
+    }
+    /// Record a pull request with an explicit title and body, so a test can
+    /// exercise the kind-aware matcher (a Jira key in the title, `Tests for`…).
+    pub fn add_candidate_pr(&self, title: &str, body: &str, pr: PullRequest) {
+        self.state().external_prs.push(ExternalPr {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            pr,
+        });
+    }
     /// Whether `number` names a pull request rather than an issue.
     fn is_pr(&self, number: u64) -> bool {
         let state = self.state();
@@ -290,7 +318,7 @@ impl FakeForge {
             .checked_sub(100)
             .and_then(|i| usize::try_from(i).ok())
             .is_some_and(|i| i < state.prs.len());
-        own || state.external_prs.iter().any(|(_, p)| p.number == number)
+        own || state.external_prs.iter().any(|e| e.pr.number == number)
     }
     pub fn set_blocked_by(&self, number: u64, by: Vec<u64>) {
         self.update_issue(number, |i| i.blocked_by = by);
@@ -510,13 +538,13 @@ impl Forge for FakeForge {
         Ok(self.pr_for(index))
     }
     async fn pr(&self, _: &str, number: u64) -> Result<PullRequest> {
-        if let Some((_, pr)) = self
+        if let Some(e) = self
             .state()
             .external_prs
             .iter()
-            .find(|(_, p)| p.number == number)
+            .find(|e| e.pr.number == number)
         {
-            return Ok(pr.clone());
+            return Ok(e.pr.clone());
         }
         let mut pr = self.pr_for(usize::try_from(number - 100)?);
         let next = {
@@ -566,13 +594,13 @@ impl Forge for FakeForge {
             .push((pr_number, new_base.to_owned()));
         Ok(())
     }
-    async fn prs_for_issue(&self, _: &str, issue_number: u64) -> Result<Vec<PullRequest>> {
+    async fn prs_for_issue(&self, repo: &str, issue: &IssueRef) -> Result<Vec<PullRequest>> {
         let state = self.state();
         Ok(state
             .external_prs
             .iter()
-            .filter(|(n, _)| *n == issue_number)
-            .map(|(_, pr)| pr.clone())
+            .filter(|e| pr_addresses(&e.title, &e.body, repo, issue))
+            .map(|e| e.pr.clone())
             .collect())
     }
     async fn pr_labels(&self, _: &str, pr_number: u64) -> Result<Vec<String>> {
@@ -964,7 +992,7 @@ mod tests {
             number: 50,
             ..fake.forge.pr("me/app", pr).await.unwrap()
         };
-        fake.forge.state().external_prs.push((1, external));
+        fake.forge.add_external_pr(1, external);
         assert!(fake.forge.issue("me/app", 50).await.is_err());
         assert!(fake.forge.issue("me/app", 1).await.is_ok());
         fake.forge.state().pull_requests = true;

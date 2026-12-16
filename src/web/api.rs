@@ -460,17 +460,20 @@ async fn gh_login(web: &Web) -> Option<String> {
         .cloned()
 }
 
-async fn enrich(web: &Web, repo: &str, number: u64, r: &mut crate::forge::ResolvedRef) {
+async fn enrich(
+    web: &Web,
+    project: &ProjectSettings,
+    number: u64,
+    r: &mut crate::forge::ResolvedRef,
+) {
     use crate::forge::RefKind;
+    let repo = &project.repo;
     if r.kind == RefKind::PullRequest && !r.author.is_empty() {
         enrich_pr(web, repo, number, r).await;
     }
     if r.kind == RefKind::Issue {
-        enrich_issue(web, repo, number, r).await;
+        enrich_issue(web, project, number, r).await;
     }
-    let Some(project) = web.svc.settings.project(repo) else {
-        return;
-    };
     let kind = match r.kind {
         RefKind::PullRequest => crate::ticket::Kind::PullRequest,
         RefKind::Issue => crate::ticket::Kind::issues_of(project),
@@ -517,9 +520,16 @@ async fn enrich_pr(web: &Web, repo: &str, number: u64, r: &mut crate::forge::Res
     }
 }
 
-async fn enrich_issue(web: &Web, repo: &str, number: u64, r: &mut crate::forge::ResolvedRef) {
+async fn enrich_issue(
+    web: &Web,
+    project: &ProjectSettings,
+    number: u64,
+    r: &mut crate::forge::ResolvedRef,
+) {
+    let repo = &project.repo;
     // The details only fill in the preview; it shows without them.
-    let prs = match web.svc.forge.prs_for_issue(repo, number).await {
+    let issue = project.issue_ref(number);
+    let prs = match web.svc.forge.prs_for_issue(repo, &issue).await {
         Ok(prs) => prs,
         Err(e) => {
             crate::scheduler::log(&format!(
@@ -530,12 +540,7 @@ async fn enrich_issue(web: &Web, repo: &str, number: u64, r: &mut crate::forge::
     };
     let open: Vec<_> = prs.into_iter().filter(|pr| pr.open).collect();
     r.existing_prs = open.iter().map(|pr| pr.number).collect();
-    let push_repo = web
-        .svc
-        .settings
-        .project(repo)
-        .and_then(|p| p.fork.as_deref())
-        .unwrap_or(repo);
+    let push_repo = project.fork.as_deref().unwrap_or(repo);
     (r.own, r.external) = classify_existing_prs(&open, push_repo);
     for pr in &open {
         if crate::actions::on_push_repo(&pr.head_repo, push_repo)
@@ -575,18 +580,29 @@ async fn can_push_to(web: &Web, pr: &crate::forge::PullRequest, repo: &str) -> b
 }
 
 async fn resolve(State(web): State<Web>, Query(q): Query<ResolveQuery>) -> Response {
-    let Some(parsed) = crate::app::parse_reference(&q.reference) else {
-        return ApiError::bad("Invalid reference. Use owner/name#42 or a GitHub URL.")
-            .into_response();
+    // The same resolution as the claim, so the preview and the claim agree on
+    // a reference's project, number and kind (Jira, `tickets_from`, GitHub).
+    let r = match actions::resolve_ref(&web.svc, &q.reference) {
+        Ok(r) => r,
+        Err(e) => return ApiError::bad(&format!("{e:#}")).into_response(),
     };
-    if web.svc.settings.project(&parsed.repo).is_none() {
-        return ApiError::bad(&format!("{} is not a configured project", parsed.repo))
-            .into_response();
-    }
-    match web.svc.source.resolve(&parsed.repo, parsed.number).await {
-        Ok(mut r) => {
-            enrich(&web, &parsed.repo, parsed.number, &mut r).await;
-            Json(r).into_response()
+    let (project, number, hint) = (r.project, r.number, r.hint);
+    match web.svc.source.resolve(&project.repo, number).await {
+        Ok(mut resolved) => {
+            // An issue-kind claim is previewed as an issue even when the source
+            // repository's number is a pull request: a `tickets_from` source
+            // pull request is an `External` ticket, not an adoption, so the
+            // preview must match what the claim does (`resolve_ref`).
+            if hint == crate::app::RefHint::Issue {
+                resolved.kind = crate::forge::RefKind::Issue;
+            }
+            resolved.repo = project.repo.clone();
+            resolved.name = match resolved.kind {
+                crate::forge::RefKind::PullRequest => format!("{}#{number}", project.repo),
+                crate::forge::RefKind::Issue => project.issue_name(number),
+            };
+            enrich(&web, project, number, &mut resolved).await;
+            Json(resolved).into_response()
         }
         Err(e) => ApiError::rejected(&e).into_response(),
     }

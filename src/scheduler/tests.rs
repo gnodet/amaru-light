@@ -700,7 +700,7 @@ async fn asks_how_to_adopt_the_pull_request_of_a_claimed_issue() {
     let fake = Fake::new("").await;
     fake.forge.update_issue(1, |_| {});
     fake.forge.update_issue(2, |_| {});
-    fake.forge.state().external_prs.push((1, external_pr(50)));
+    fake.forge.add_external_pr(1, external_pr(50));
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     assert_eq!(
@@ -731,7 +731,7 @@ async fn a_dependency_satisfied_by_an_external_pr_lets_the_issue_start() {
     let fake = Fake::new("").await;
     fake.forge.update_issue(1, |_| {});
     fake.forge.update_issue(2, |i| i.blocked_by = vec![1]);
-    fake.forge.state().external_prs.push((1, external_pr(50)));
+    fake.forge.add_external_pr(1, external_pr(50));
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     let states = states(&fake);
@@ -752,7 +752,7 @@ async fn a_waiting_ticket_wakes_when_its_dependency_gets_an_external_pr() {
     settle(&scheduler).await;
     let waiting = open(&fake, 2).unwrap();
     assert_eq!(waiting.state, State::Waiting);
-    fake.forge.state().external_prs.push((1, external_pr(50)));
+    fake.forge.add_external_pr(1, external_pr(50));
     settle(&scheduler).await;
     settle(&scheduler).await;
     let ticket = open(&fake, 2).unwrap();
@@ -768,7 +768,7 @@ async fn a_closed_external_pr_does_not_satisfy_a_dependency() {
     let mut closed = external_pr(50);
     closed.open = false;
     closed.merged = true;
-    fake.forge.state().external_prs.push((1, closed));
+    fake.forge.add_external_pr(1, closed);
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     // Issue 1 starts (no dependency), but issue 2 cannot: its dependency

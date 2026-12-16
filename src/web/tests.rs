@@ -1326,19 +1326,13 @@ async fn issue_with_pull_requests() -> (Fake, Router) {
     fake.forge.state().pushable_repos = vec!["me/app".into()];
     let mut closed = closing_pr(40, "stranger/app", false);
     closed.open = false;
-    {
-        let mut forge = fake.forge.state();
-        forge
-            .external_prs
-            .push((1, closing_pr(50, "me/app", false)));
-        forge.external_prs.push((1, closed));
-        forge
-            .external_prs
-            .push((2, closing_pr(51, "stranger/app", false)));
-        forge
-            .external_prs
-            .push((3, closing_pr(52, "stranger/app", true)));
-    }
+    fake.forge
+        .add_external_pr(1, closing_pr(50, "me/app", false));
+    fake.forge.add_external_pr(1, closed);
+    fake.forge
+        .add_external_pr(2, closing_pr(51, "stranger/app", false));
+    fake.forge
+        .add_external_pr(3, closing_pr(52, "stranger/app", true));
     (fake, app)
 }
 
@@ -1413,7 +1407,7 @@ async fn refuses_to_resolve_bad_or_foreign_references() {
         body["error"]
             .as_str()
             .unwrap()
-            .contains("Invalid reference")
+            .contains("expected owner/name#number")
     );
     let (status, body) = resolve(&app, "other/repo#1").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1423,6 +1417,103 @@ async fn refuses_to_resolve_bad_or_foreign_references() {
             .unwrap()
             .contains("not a configured project")
     );
+}
+
+/// A Jira key and its browse URL both resolve, with the project's repository
+/// and the key as the reference's name.
+#[tokio::test]
+async fn resolves_a_jira_key() {
+    let fake = Fake::jira().await;
+    fake.forge.update_issue(1, |i| i.key = Some("APP-1".into()));
+    let app = router(Arc::clone(&fake.svc), None);
+    for reference in ["APP-1", "https://jira.example.com/browse/APP-1"] {
+        let (status, body) = resolve(&app, reference).await;
+        assert_eq!(status, StatusCode::OK, "{reference}: {body}");
+        assert_eq!(body["kind"], "issue", "{reference}");
+        assert_eq!(body["title"], "Add a feature", "{reference}");
+        assert_eq!(body["repo"], "me/app", "{reference}");
+        assert_eq!(body["name"], "APP-1", "{reference}");
+    }
+}
+
+/// A Jira project refuses GitHub references: an `owner/name#N` issue (claim the
+/// key instead) and a pull request URL (adopting is unsupported). A key of
+/// another project does not resolve.
+#[tokio::test]
+async fn refuses_github_references_for_a_jira_project() {
+    let fake = Fake::jira().await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = resolve(&app, "me/app#1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("claim APP-1 instead")
+    );
+
+    let (status, body) = resolve(&app, "https://github.com/me/app/pull/100").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("adopting a pull request is not supported")
+    );
+
+    let (status, _) = resolve(&app, "OTHER-1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The existing-ticket warning and the existing-pull-request list both respect
+/// the Jira kind: a pull request found by its key is listed, one that merely
+/// closes GitHub's `#1` is not.
+#[tokio::test]
+async fn resolves_a_jira_key_with_its_ticket_and_pull_requests() {
+    let fake = Fake::jira().await;
+    fake.forge.update_issue(1, |i| i.key = Some("APP-1".into()));
+    let app = router(Arc::clone(&fake.svc), None);
+
+    // A pull request that closes GitHub's #1 is not APP-1's.
+    fake.forge
+        .add_external_pr(1, closing_pr(60, "me/app", false));
+    let (_, body) = resolve(&app, "APP-1").await;
+    assert!(body.get("existing_prs").is_none(), "{body}");
+
+    // One whose title starts with the key is.
+    fake.forge
+        .add_candidate_pr("APP-1: do it", "", closing_pr(61, "me/app", false));
+    let (_, body) = resolve(&app, "APP-1").await;
+    assert_eq!(body["existing_prs"], json!([61]), "{body}");
+
+    // An open Jira ticket for it surfaces as the existing ticket.
+    let mut ticket = fake.claim(1).await;
+    ticket.key = Some("APP-1".into());
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (_, body) = resolve(&app, "APP-1").await;
+    assert_eq!(body["existing_ticket"]["id"], ticket.id, "{body}");
+}
+
+/// A `tickets_from` project resolves a reference to its source repository,
+/// naming it `owner/name#N` against the project's own repo.
+#[tokio::test]
+async fn resolves_a_tickets_from_source_reference() {
+    let fake = Fake::with_project("", "tickets_from: org/lib\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = resolve(&app, "org/lib#5").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "issue");
+    assert_eq!(body["repo"], "me/app");
+    assert_eq!(body["name"], "org/lib#5");
+
+    // A pull request of the source repository is a ticket of the project, not
+    // an adoption: the preview shows it as an issue-kind reference, matching the
+    // claim, even though the source number is a pull request.
+    add_pr(&fake);
+    let (status, body) = resolve(&app, "https://github.com/org/lib/pull/100").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "issue", "{body}");
+    assert_eq!(body["name"], "org/lib#100", "{body}");
 }
 
 mod mcp;
