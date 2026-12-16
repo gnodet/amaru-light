@@ -635,6 +635,8 @@ mod tests {
             head_repo: head_repo.to_owned(),
             maintainer_can_modify: false,
             mergeable: None,
+            updated_at: String::new(),
+            review_comments: 0,
         }
     }
 

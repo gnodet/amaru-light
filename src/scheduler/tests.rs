@@ -692,6 +692,8 @@ fn external_pr(number: u64) -> crate::forge::PullRequest {
         head_repo: String::new(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     }
 }
 

@@ -6,10 +6,28 @@ use super::{
     body_dependencies,
 };
 use crate::process;
+use crate::scheduler::lock;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How many conditional-GET responses the ETag cache keeps, and the total size
+/// of the bodies it holds, before it evicts the least recently used one. A
+/// long-running daemon must stay flat in both: per-commit check-run URLs would
+/// grow the entry count without bound, and a handful of large bodies (a check
+/// run's output summary runs to tens of KB, an intake page carries 100 issue
+/// bodies) would grow memory even under the entry cap. Whichever limit a store
+/// crosses first triggers eviction.
+const CACHE_CAP: usize = 1000;
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long the review-threads gate trusts a stored result before it queries
+/// again, even when the pull request looks unchanged. Ten minutes bounds how
+/// long any change the `updated_at`/head gate might miss can go unseen.
+const THREAD_REFRESH: Duration = Duration::from_secs(600);
 
 /// Talks to GitHub with `gh api`.
 #[derive(Clone, Debug)]
@@ -22,6 +40,94 @@ pub struct GitHub {
     fork_poll: Duration,
     /// Take pull requests as tickets too, not only issues.
     pull_requests: bool,
+    /// How long the review-threads gate reuses a stored result.
+    thread_refresh: Duration,
+    /// Conditional-GET responses by argument list: the ETag to revalidate
+    /// with and the body to return on a 304. Held behind an `Arc` so clones
+    /// (the forge and the ticket tracker) share one cache.
+    cache: Arc<Mutex<EtagCache>>,
+    /// The review threads last read per `(repo, pr)`, to skip the GraphQL
+    /// query while the pull request has not changed.
+    threads: Arc<Mutex<ThreadGates>>,
+}
+
+/// The review-threads gate, keyed by `(repo, pr)`.
+type ThreadGates = HashMap<(String, u64), ThreadGate>;
+
+/// An LRU cache of conditional-GET responses, bounded by entry count and by
+/// the total size of the bodies it stores.
+#[derive(Debug, Default)]
+struct EtagCache {
+    entries: HashMap<String, CacheEntry>,
+    /// Bumps on every store and hit; the smallest marks the least recently
+    /// used entry.
+    tick: u64,
+    /// The sum of every entry's stored bytes, kept in step with `entries` so
+    /// eviction does not re-measure.
+    bytes: usize,
+}
+
+/// One cached response: the raw JSON text as `gh` returned it, parsed only on
+/// a hit. Storing the text rather than a parsed `serde_json::Value` keeps the
+/// footprint close to the wire size, which a `Value` would multiply, and makes
+/// the byte budget an accurate bound.
+#[derive(Debug)]
+struct CacheEntry {
+    etag: String,
+    body: String,
+    used: u64,
+}
+
+impl CacheEntry {
+    const fn size(&self) -> usize {
+        self.etag.len() + self.body.len()
+    }
+}
+
+impl EtagCache {
+    /// The cached `(etag, body)` for `key`, marked most recently used. The
+    /// caller carries both into the request, so a 304 can return the body
+    /// even if a concurrent `store` evicts this entry while `gh` runs.
+    fn peek(&mut self, key: &str) -> Option<(String, String)> {
+        self.tick += 1;
+        let used = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.used = used;
+        Some((entry.etag.clone(), entry.body.clone()))
+    }
+
+    /// Store a fresh response, evicting least-recently-used entries while
+    /// either the entry cap or the byte budget is exceeded.
+    fn store(&mut self, key: String, etag: String, body: String) {
+        self.tick += 1;
+        let used = self.tick;
+        let entry = CacheEntry { etag, body, used };
+        self.bytes += entry.size();
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.bytes -= old.size();
+        }
+        while self.entries.len() > CACHE_CAP || self.bytes > CACHE_BYTES {
+            let lru = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone());
+            match lru.and_then(|k| self.entries.remove(&k)) {
+                Some(old) => self.bytes -= old.size(),
+                None => break,
+            }
+        }
+    }
+}
+
+/// What the review-threads gate remembers for one pull request.
+#[derive(Debug)]
+struct ThreadGate {
+    updated_at: String,
+    head_sha: String,
+    review_comments: u64,
+    fetched_at: Instant,
+    threads: Vec<Feedback>,
 }
 
 fn text(value: &Value) -> String {
@@ -63,6 +169,8 @@ fn to_pr(raw: &Value) -> Result<PullRequest> {
         merged: raw["merged_at"].is_string() || raw["merged"] == true,
         author: text(&raw["user"]["login"]),
         head_sha: text(&raw["head"]["sha"]),
+        updated_at: text(&raw["updated_at"]),
+        review_comments: raw["review_comments"].as_u64().unwrap_or(0),
         head_ref: text(&raw["head"]["ref"]),
         head_repo: text(&raw["head"]["repo"]["full_name"]),
         maintainer_can_modify: raw["maintainer_can_modify"] == true,
@@ -180,14 +288,60 @@ fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// The HTTP status code from the first line of `gh api --include` output, for
+/// example `304` from `HTTP/2.0 304 Not Modified`. `gh` prints only the final
+/// response's headers, so there is a single status line to read.
+fn status_code(output: &str) -> Option<u16> {
+    let mut parts = output.lines().next()?.split_whitespace();
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
+/// Split `gh api --include` output into its `ETag` header, if any, and the
+/// body after the blank line that ends the headers. `gh` ends each header with
+/// `\r\n`, but `process::run`'s line reader and `str::lines` both strip the
+/// trailing `\r`, so lines here carry none.
+fn split_headers(output: &str) -> (Option<String>, String) {
+    let mut etag = None;
+    let mut lines = output.lines();
+    for line in lines.by_ref() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("etag")
+        {
+            etag = Some(value.trim().to_owned());
+        }
+    }
+    (etag, lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// The error for a `gh api` call that neither returned a 2xx nor a 304: `gh`'s
+/// own stderr, or its exit when stderr is empty.
+fn gh_failed(key: &str, output: &process::Output) -> anyhow::Error {
+    let stderr = output.stderr.trim();
+    let detail = if stderr.is_empty() {
+        format!("{:?}", output.exit)
+    } else {
+        stderr.to_owned()
+    };
+    anyhow::anyhow!("gh api {key} failed: {detail}")
+}
+
 impl GitHub {
-    pub const fn new(program: String) -> Self {
+    pub fn new(program: String) -> Self {
         Self {
             program,
             timeout: Duration::from_secs(120),
             fork_wait: Duration::from_secs(300),
             fork_poll: Duration::from_secs(5),
             pull_requests: false,
+            thread_refresh: THREAD_REFRESH,
+            cache: Arc::default(),
+            threads: Arc::default(),
         }
     }
 
@@ -272,6 +426,104 @@ impl GitHub {
         serde_json::from_str(&out).context("gh api returned invalid JSON")
     }
 
+    /// Run `gh` capturing stdout and the tail of stderr, without failing on a
+    /// non-zero exit: `get` reads a 304 from the response itself, which `gh`
+    /// reports with exit status 1.
+    async fn run_raw(&self, args: &[&str]) -> Result<(process::Output, String)> {
+        let spec = process::Spec {
+            program: self.program.clone(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            cwd: std::env::temp_dir(),
+            timeout: self.timeout,
+            ..process::Spec::default()
+        };
+        let mut stdout = String::new();
+        let output = process::run(&spec, None, &mut |line| {
+            stdout.push_str(line);
+            stdout.push('\n');
+        })
+        .await?;
+        Ok((output, stdout))
+    }
+
+    /// A GET through `gh api --include`, cached by ETag. Sends
+    /// `If-None-Match` when the argument list is already cached; on a 304 it
+    /// returns the cached body, on a 200 it stores the new ETag and body. A
+    /// 304 on an authenticated request does not count against GitHub's
+    /// primary rate limit, so an idle poll is almost free.
+    ///
+    /// Writes, GraphQL and `repository()` keep using [`Self::api`]: the fork
+    /// wait loop needs a fresh answer, not a cached one.
+    async fn get(&self, args: &[&str]) -> Result<Value> {
+        let key = args.join(" ");
+        // Take the ETag and its body together, up front: a 304 returns this
+        // body whatever the cache holds by the time `gh` comes back, so a
+        // concurrent `store` that evicted the entry cannot turn a 304 into an
+        // error.
+        let cached = lock(&self.cache).peek(&key);
+        let mut full = vec!["api".to_owned(), "--include".to_owned()];
+        full.extend(args.iter().map(|a| (*a).to_owned()));
+        if let Some((etag, _)) = &cached {
+            full.push("-H".to_owned());
+            full.push(format!("If-None-Match: {etag}"));
+        }
+        let argv: Vec<&str> = full.iter().map(String::as_str).collect();
+        let (output, stdout) = self.run_raw(&argv).await?;
+        self.interpret(key, cached, &output, &stdout)
+    }
+
+    /// Turn a `gh api --include` result into a value, updating the cache: a 304
+    /// parses and returns the body text captured before the request (an error
+    /// when none was cached) and re-stores it to keep the entry warm, a 2xx
+    /// stores the fresh ETag and body text, and anything else surfaces `gh`'s
+    /// own error.
+    fn interpret(
+        &self,
+        key: String,
+        cached: Option<(String, String)>,
+        output: &process::Output,
+        stdout: &str,
+    ) -> Result<Value> {
+        match status_code(stdout) {
+            Some(304) => {
+                let (etag, body) = cached.with_context(|| {
+                    format!("gh api {key}: 304 Not Modified but the cache has no body")
+                })?;
+                // Parse the cached text on the hit; it was validated when it was
+                // stored, so this does not reject a response the cache accepted.
+                let value: Value = serde_json::from_str(&body)
+                    .context("a cached gh api response is not valid JSON")?;
+                // Re-store so a long-lived, frequently-revalidated entry is not
+                // the one a later `store` evicts.
+                lock(&self.cache).store(key, etag, body);
+                Ok(value)
+            }
+            // A 2xx only when `gh` exited 0. GitHub prints the status line and
+            // headers before the body, so a connection dropped (or a timeout
+            // fired) after the headers leaves a 200 status line with no body and
+            // a non-zero exit. Caching that as `null` would serve it on every
+            // later 304, hiding a failing check or a blocker until the resource
+            // changes; so it must surface as an error instead, exactly as
+            // `api()` (through `process::capture`) did before this cache.
+            Some(code) if (200..300).contains(&code) && output.success() => {
+                let (etag, body) = split_headers(stdout);
+                // A successful GET through `get` always returns JSON (an object
+                // or an array); an empty body is a truncated response, never a
+                // real answer, so it is never cached.
+                if body.trim().is_empty() {
+                    bail!("gh api {key}: {code} with an empty body");
+                }
+                let value: Value =
+                    serde_json::from_str(&body).context("gh api returned invalid JSON")?;
+                if let Some(etag) = etag {
+                    lock(&self.cache).store(key, etag, body);
+                }
+                Ok(value)
+            }
+            _ => Err(gh_failed(&key, output)),
+        }
+    }
+
     async fn list_issues(&self, repo: &str, filter: &[&str]) -> Result<Vec<Value>> {
         let path = format!("repos/{repo}/issues");
         let mut args = vec![
@@ -284,7 +536,7 @@ impl GitHub {
             "per_page=100",
         ];
         args.extend_from_slice(filter);
-        Ok(items(&self.api(&args).await?).to_vec())
+        Ok(items(&self.get(&args).await?).to_vec())
     }
 
     /// Open issues this one is blocked by, from GitHub and from its body.
@@ -293,8 +545,15 @@ impl GitHub {
             "repos/{repo}/issues/{}/dependencies/blocked_by",
             issue.number
         );
-        // Older GitHub servers have no dependency API; the body still counts.
-        let linked = self.api(&[path.as_str()]).await.unwrap_or(Value::Null);
+        // Cached so an idle poll of a ticket in review stays conditional.
+        // Older GitHub servers have no dependency API: a 404 means "no linked
+        // blockers", the body still counts. Any other error propagates, so a
+        // failed call never silently reads as unblocked.
+        let linked = match self.get(&[path.as_str()]).await {
+            Ok(value) => value,
+            Err(e) if format!("{e:#}").contains("HTTP 404") => Value::Null,
+            Err(e) => return Err(e),
+        };
         let mut open: Vec<u64> = items(&linked)
             .iter()
             .filter(|i| i["state"] == "open")
@@ -309,7 +568,7 @@ impl GitHub {
     }
 
     async fn raw_issue(&self, repo: &str, number: u64) -> Result<Value> {
-        self.api(&[&format!("repos/{repo}/issues/{number}")]).await
+        self.get(&[&format!("repos/{repo}/issues/{number}")]).await
     }
 
     async fn complete(&self, repo: &str, raw: Vec<Value>) -> Result<Vec<Issue>> {
@@ -513,13 +772,21 @@ impl Forge for GitHub {
     }
 
     async fn pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
-        to_pr(&self.api(&[&format!("repos/{repo}/pulls/{number}")]).await?)
+        let pr = to_pr(&self.get(&[&format!("repos/{repo}/pulls/{number}")]).await?)?;
+        // Once a pull request is closed or merged it is no longer polled, so
+        // drop its review-threads gate entry: the map then holds only the open
+        // pull requests still being watched, and a long-running daemon stays
+        // flat instead of keeping one entry per pull request it ever saw.
+        if !pr.open {
+            lock(&self.threads).remove(&(repo.to_owned(), number));
+        }
+        Ok(pr)
     }
 
     async fn feedback(&self, repo: &str, pr: &PullRequest) -> Result<Vec<Feedback>> {
         let n = pr.number;
         let mut found = self.reviews(repo, n).await?;
-        found.extend(self.review_threads(repo, n).await?);
+        found.extend(self.review_threads_cached(repo, pr).await?);
         for c in self
             .list(&format!("repos/{repo}/issues/{n}/comments"))
             .await?
@@ -629,7 +896,7 @@ impl Forge for GitHub {
 
     async fn pr_labels(&self, repo: &str, pr_number: u64) -> Result<Vec<String>> {
         let result = self
-            .api(&[&format!("repos/{repo}/issues/{pr_number}/labels")])
+            .get(&[&format!("repos/{repo}/issues/{pr_number}/labels")])
             .await?;
         Ok(items(&result)
             .iter()
@@ -683,8 +950,47 @@ fn has_issue_ref(text: &str, hash_n: &str) -> bool {
 
 impl GitHub {
     async fn list(&self, path: &str) -> Result<Vec<Value>> {
-        let value = self.api(&[&format!("{path}?per_page=100")]).await?;
+        let value = self.get(&[&format!("{path}?per_page=100")]).await?;
         Ok(items(&value).to_vec())
+    }
+
+    /// Line-comment threads, reusing the last read while the pull request has
+    /// not changed: GraphQL has no ETag, so an idle poll would pay full cost
+    /// otherwise. The gate keys on `updated_at`, the head sha and the
+    /// line-comment count, and expires after `thread_refresh`; it only ever
+    /// reuses the GraphQL result, never a REST call, so a comment, a review, a
+    /// failing check or a conflict is still seen on the next tick. The entry is
+    /// recorded only after the query succeeds, so a failed query leaves the
+    /// gate as it was.
+    ///
+    /// The `review_comments` count catches a line-comment reply that GitHub
+    /// does not always reflect in `updated_at`; the `thread_refresh` ceiling
+    /// still bounds anything neither signal moves, such as a person resolving a
+    /// thread (which leaves both unchanged).
+    async fn review_threads_cached(&self, repo: &str, pr: &PullRequest) -> Result<Vec<Feedback>> {
+        let key = (repo.to_owned(), pr.number);
+        let reuse = lock(&self.threads).get(&key).and_then(|gate| {
+            let fresh = gate.updated_at == pr.updated_at
+                && gate.head_sha == pr.head_sha
+                && gate.review_comments == pr.review_comments
+                && gate.fetched_at.elapsed() < self.thread_refresh;
+            fresh.then(|| gate.threads.clone())
+        });
+        if let Some(threads) = reuse {
+            return Ok(threads);
+        }
+        let threads = self.review_threads(repo, pr.number).await?;
+        lock(&self.threads).insert(
+            key,
+            ThreadGate {
+                updated_at: pr.updated_at.clone(),
+                head_sha: pr.head_sha.clone(),
+                review_comments: pr.review_comments,
+                fetched_at: Instant::now(),
+                threads: threads.clone(),
+            },
+        );
+        Ok(threads)
     }
 
     /// Reviews that carry feedback: a body, or "changes requested".
@@ -728,7 +1034,7 @@ impl GitHub {
             return Ok(Vec::new());
         }
         let runs = self
-            .api(&[&format!(
+            .get(&[&format!(
                 "repos/{repo}/commits/{sha}/check-runs?per_page=100"
             )])
             .await?;

@@ -506,6 +506,8 @@ async fn a_dependency_with_an_external_pr_does_not_block() {
         head_repo: String::new(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     };
     fake.forge.state().external_prs.push((1, ext));
     let ticket = drive(&fake, fake.claim(2).await).await;
@@ -529,6 +531,8 @@ async fn a_fork_project_sees_an_external_pr_on_its_dependency() {
         head_repo: String::new(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     };
     fake.forge.state().external_prs.push((1, ext));
     let ticket = drive(&fake, fake.claim(2).await).await;
@@ -549,6 +553,8 @@ fn pr_50_for_issue_1(fake: &Fake) {
         head_repo: "me/app".into(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     };
     fake.forge.state().external_prs.push((1, ext));
 }
@@ -643,6 +649,8 @@ async fn existing_pr_from_fork_also_blocks_for_mode_choice() {
         head_repo: "stranger/app".into(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     };
     fake.forge.state().external_prs.push((1, ext));
     let ticket = drive(&fake, fake.claim(1).await).await;
@@ -725,6 +733,8 @@ async fn existing_pr_with_failing_push_check_still_blocks_for_mode() {
         head_repo: "stranger/app".into(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     };
     fake.forge.state().external_prs.push((1, ext));
     let ticket = drive(&fake, fake.claim(1).await).await;

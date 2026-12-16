@@ -70,7 +70,7 @@ lifecycle, one ticket at a time.
 | Lifecycle | One ticket's steps, its session and review rounds | `src/lifecycle/` |
 | Workflows | Versioned step graphs per project, and the runs that follow them | `src/workflow/`, `src/lifecycle/graph.rs`, `src/db/workflows.rs` |
 | Ticket source | List, claim, comment on and label issues; dependencies | GitHub through `gh`, Jira through its REST API and `curl` (`src/forge/`) |
-| Forge | Push branches, open pull requests, read reviews and checks, reply and resolve review threads, re-request reviews | GitHub through `gh` (`src/forge/github.rs`) |
+| Forge | Push branches, open pull requests, read reviews and checks (through ETag-conditional GETs), reply and resolve review threads, re-request reviews | GitHub through `gh` (`src/forge/github.rs`) |
 | Agent drivers | Start and resume sessions, stream events, cancel | Claude Code, Codex, IBM Bob and OpenCode (`src/agent/`) |
 | Workspace | Mirror clone, one worktree per ticket, retention | Git worktrees (`src/worktree.rs`, `src/cleanup.rs`) |
 | Checks | The project's commands, with timeouts | `sh -c` (`src/checks.rs`) |
@@ -82,6 +82,19 @@ lifecycle, one ticket at a time.
 
 The daemon acts as a separate bot GitHub account; its token comes from
 `GH_TOKEN`, either in the daemon's environment or stored as a secret.
+
+Polling a ticket in review is kept cheap. Every REST GET the poll makes
+(`GitHub::get`) carries an `If-None-Match` ETag, so an unchanged resource
+answers `304 Not Modified`, which does not count against GitHub's primary rate
+limit. The one call with no ETag, the GraphQL `reviewThreads` query, is skipped
+while the pull request's `updated_at`, head commit and line-comment count are
+unchanged (and the last read is younger than a ten-minute refresh), so an idle
+tick makes no full-cost call. The gate never skips a REST call: comments,
+reviews, checks and conflicts are still read every tick, as before. The ETag
+cache stores each response as its raw JSON text and is bounded by both a fixed
+entry cap and a byte budget (least-recently-used eviction), and a pull request's
+gate entry is dropped once it is seen closed or merged, so a long-running daemon
+stays flat.
 
 Settings have one owner each. The daemon file (optional) declares bootstrap
 keys and, for installations managed as code, runtimes, projects and policy

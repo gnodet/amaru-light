@@ -1281,6 +1281,8 @@ fn closing_pr(
         head_repo: head_repo.into(),
         maintainer_can_modify,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     }
 }
 

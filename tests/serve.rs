@@ -149,6 +149,28 @@ impl World {
         .await;
     }
 
+    /// Wait for one more conditional (304) poll of `pr` than there are now, so
+    /// the ETag cache is warm: the pull request has been fetched once to store
+    /// its ETag and once more to revalidate it. Called again after a push, it
+    /// waits past the 200 the new head produces for the next 304.
+    async fn warm(&self, pr: u64) {
+        let line = format!("GET /repos/me/app/pulls/{pr}");
+        let was = self.conditional(&line);
+        self.until("the pull request cache warms", |w| {
+            w.conditional(&line) > was
+        })
+        .await;
+    }
+
+    /// How many times `line` (a `METHOD /path`) was answered with `304`.
+    fn conditional(&self, line: &str) -> usize {
+        self.hub
+            .not_modified()
+            .iter()
+            .filter(|r| *r == line)
+            .count()
+    }
+
     /// Ask the daemon to retry ticket `id` now, as the Retry button does.
     async fn retry(&self, id: &Value) {
         let url = format!("http://127.0.0.1:{}/api/tickets/{id}/retry", self.port);
@@ -823,6 +845,227 @@ async fn rebases_a_pull_request_that_conflicts_with_main() {
     let upstream = world.hub.repo_path("me/app");
     assert_eq!(git(&upstream, &["show", "main:feature.txt"]).await, "done");
     world.wait_for(number, "DONE").await;
+    check_invariants(&world);
+}
+
+/// How many address_review rounds the agent has run.
+fn rounds(world: &World) -> usize {
+    kinds(world)
+        .iter()
+        .filter(|k| *k == "address_review")
+        .count()
+}
+
+/// After the cache is warm, a reviewer's conversation comment is still picked
+/// up and answered on the next tick: the issue-comments GET returns a fresh
+/// 200 once the comment lands, though idle polls were 304s.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_a_comment_after_a_warm_cache() {
+    let mut world = World::new(&DEFAULT).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.warm(pr).await;
+    world
+        .hub
+        .add_comment("me/app", pr, "me", "Please tweak it")
+        .unwrap();
+    world.answered(pr).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// A `COMMENTED` review (a body, no verdict) is answered after a warm cache:
+/// the reviews GET returns 200 again once the review lands.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_a_commented_review_after_a_warm_cache() {
+    let mut world = World::new(&DEFAULT).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.warm(pr).await;
+    let review = Comment {
+        state: Some("COMMENTED".to_owned()),
+        ..by("me", "Consider renaming this")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// A second `CHANGES_REQUESTED` review, after the first round pushed and the
+/// cache went warm again, is still addressed. This is what #264 missed when it
+/// skipped the reviews call on inferred state; the ETag never skips it.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_a_second_change_request_after_a_warm_cache() {
+    let mut world = World::new(&DEFAULT).await;
+    let one = json!({ "when": "address_review", "summary": "Round one",
+        "files": { "one.txt": "1\n" } });
+    let two = json!({ "when": "address_review", "summary": "Round two",
+        "files": { "two.txt": "2\n" } });
+    world.scenario(&json!({ "turns": [one, two] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+
+    world.warm(pr).await;
+    let first = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please change one thing")
+    };
+    world.hub.add_review("me/app", pr, first).unwrap();
+    world
+        .until("the first round runs", |w| rounds(w) >= 1)
+        .await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+
+    // The push from the first round made the pull request change; wait for the
+    // cache to warm again, then request changes a second time.
+    world.warm(pr).await;
+    let second = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please change another thing")
+    };
+    world.hub.add_review("me/app", pr, second).unwrap();
+    world
+        .until("the second round runs", |w| rounds(w) >= 2)
+        .await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// A push to `main` that conflicts is rebased after a warm cache: the pull
+/// request GET returns a fresh `mergeable: false` once the base moves, even
+/// though the review-threads query stays skipped.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn rebases_a_conflict_after_a_warm_cache() {
+    let mut world = World::new(&DEFAULT).await;
+    let rebase = json!({ "when": "address_review", "run": ["git rebase -X theirs upstream/main"] });
+    world.scenario(&json!({ "turns": [rebase] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+
+    world.warm(pr).await;
+    let theirs = world
+        .hub
+        .push("me/app", "main", &[("feature.txt", "theirs\n")])
+        .await
+        .unwrap();
+    world.answered(pr).await;
+
+    let fork = world.hub.repo_path("bot/app");
+    let branch = ticket["branch"].as_str().unwrap();
+    git(&fork, &["merge-base", "--is-ancestor", &theirs, branch]).await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    check_invariants(&world);
+}
+
+/// Once the cache is warm, an idle tick of a ticket in review makes no
+/// full-cost GitHub call: every REST GET is a conditional 304 and the GraphQL
+/// review-threads query is skipped.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn an_idle_tick_makes_only_conditional_calls() {
+    let mut world = World::new(&DEFAULT).await;
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.warm(pr).await;
+    // Let intake and every poll endpoint warm too before measuring.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Measure the same window for both lists, so a request that got a 304 once
+    // earlier cannot excuse a full 200 of the same request in this window.
+    let requests_before = world.hub.requests().len();
+    let not_modified_before = world.hub.not_modified().len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let new = world.hub.requests().split_off(requests_before);
+    let new_304 = world.hub.not_modified().split_off(not_modified_before);
+    assert_idle_window(&new, new_304);
+    check_invariants(&world);
+}
+
+/// Assert that every GitHub request in an idle window was a conditional GET
+/// answered with a 304: no writes, no `graphql`, and the new requests and the
+/// new 304s are the same multiset.
+fn assert_idle_window(new: &[String], mut new_304: Vec<String>) {
+    assert!(!new.is_empty(), "the daemon kept polling");
+    for request in new {
+        assert!(
+            !request.contains("/graphql"),
+            "an idle tick ran the review-threads query: {request}"
+        );
+        assert!(
+            request.starts_with("GET "),
+            "an idle tick made a write call: {request}"
+        );
+    }
+    let mut made = new.to_vec();
+    made.sort();
+    new_304.sort();
+    assert_eq!(
+        made, new_304,
+        "every idle GET in the window was a conditional 304"
+    );
+}
+
+/// A line comment added after the cache is warm is still addressed: the line
+/// comment moves the pull request's `updated_at`, so the gated review-threads
+/// query runs again and sees it on the next tick.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_a_line_comment_after_a_warm_cache() {
+    let mut world = World::new(&DEFAULT).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.warm(pr).await;
+    let line = Comment {
+        path: Some("feature.txt".to_owned()),
+        line: Some(1),
+        ..by("me", "Say more on this line")
+    };
+    world.hub.add_line_comment("me/app", pr, line).unwrap();
+    world.answered(pr).await;
+    assert!(rounds(&world) >= 1, "the line comment was addressed");
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// A failing check that lands after the cache is warm starts a fix round: the
+/// check-runs GET is never gated, so a new result on the unchanged head (which
+/// does not move `updated_at`) is still seen on the next tick.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn fixes_a_failing_check_after_a_warm_cache() {
+    let mut world = World::new(&DEFAULT).await;
+    let fix = json!({ "when": "address_review", "summary": "Addressed the check",
+        "files": { "more.txt": "more\n" } });
+    world.scenario(&json!({ "turns": [fix] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.warm(pr).await;
+
+    // CI reports a failure on the pull request's current head, without moving
+    // its updated_at, as GitHub does when a check finishes.
+    let fork = world.hub.repo_path("bot/app");
+    let branch = ticket["branch"].as_str().unwrap();
+    let sha = git(&fork, &["rev-parse", branch]).await;
+    world
+        .hub
+        .add_check("me/app", &sha, "ci", "failure")
+        .unwrap();
+
+    world.answered(pr).await;
+    assert!(rounds(&world) >= 1, "the failing check started a fix round");
+    world.wait_for(number, "AWAITING_REVIEW").await;
     check_invariants(&world);
 }
 

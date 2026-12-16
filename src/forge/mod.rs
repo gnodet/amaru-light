@@ -73,6 +73,17 @@ pub struct PullRequest {
     #[serde(default)]
     pub author: String,
     pub head_sha: String,
+    /// When the pull request last changed, as an RFC 3339 time. Used to gate
+    /// the review-threads query, which has no ETag: an unchanged `updated_at`
+    /// (with an unchanged head) lets the forge reuse the threads it last read.
+    #[serde(default)]
+    pub updated_at: String,
+    /// How many line comments the pull request has. Also gates the
+    /// review-threads query: GitHub does not always move `updated_at` for a
+    /// line-comment reply, but this count rises with every one, so a reply is
+    /// seen on the next tick rather than only after the refresh interval.
+    #[serde(default)]
+    pub review_comments: u64,
     /// The branch name of the pull request's head.
     #[serde(default)]
     pub head_ref: String,

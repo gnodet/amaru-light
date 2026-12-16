@@ -337,6 +337,8 @@ impl FakeForge {
             head_repo: "me/app".into(),
             maintainer_can_modify: false,
             mergeable,
+            updated_at: String::new(),
+            review_comments: 0,
         }
     }
     fn resolve_ref(&self, number: u64) -> ResolvedRef {
