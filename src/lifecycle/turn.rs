@@ -1,6 +1,6 @@
 //! One agent turn: run, keep the session, and read the result file.
 
-use super::{Cancelled, Job, Resolved, blocked};
+use super::{Cancelled, Job, Resolved, blocked, struggle};
 use crate::{
     agent::{Agent, AgentEvent, Turn, TurnResult, Workplace},
     contract::{self, Report, StepReport},
@@ -341,7 +341,7 @@ impl Job<'_> {
             self.ticket.session_agent = Some(agent.to_owned());
             self.save()?;
         }
-        self.judge(&result)?;
+        self.judge(&result, mode)?;
         Ok(result)
     }
 
@@ -369,14 +369,10 @@ impl Job<'_> {
     }
 
     /// Turn a failed run into the right stop.
-    fn judge(&self, result: &TurnResult) -> Result<()> {
+    fn judge(&self, result: &TurnResult, mode: Session) -> Result<()> {
         match result.exit {
             Some(Exit::Cancelled) => Err(Cancelled.into()),
-            Some(Exit::TimedOut) => Err(blocked(format!(
-                "the agent did not finish within {}, even after being resumed {MAX_TIMEOUT_RESUMES} times{}",
-                self.project.step_timeout,
-                last_notice(result)
-            ))),
+            Some(Exit::TimedOut) => Err(self.timed_out(result, mode)),
             // Not blocked: the daemon retries in the same session, which is
             // what gets an agent past a dropped connection, and blocks the
             // ticket after a few stalls in a row.
@@ -398,6 +394,23 @@ impl Job<'_> {
                 Err(anyhow::anyhow!("the agent failed: {}", tail(detail, 1_000)))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The stop for a turn that ran out of time. A classic implement turn may
+    /// get past the wall with a stronger agent, so it struggles rather than
+    /// blocks and the ticket escalates when it can (#31); the plan phase, the
+    /// reviews and the workflow steps block as before.
+    fn timed_out(&self, result: &TurnResult, mode: Session) -> anyhow::Error {
+        let message = format!(
+            "the agent did not finish within {}, even after being resumed {MAX_TIMEOUT_RESUMES} times{}",
+            self.project.step_timeout,
+            last_notice(result)
+        );
+        if self.step.is_none() && mode == Session::Ticket && self.ticket.goal == Goal::Implement {
+            struggle(message)
+        } else {
+            blocked(message)
         }
     }
 
