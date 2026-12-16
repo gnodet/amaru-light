@@ -1,7 +1,7 @@
 //! Guidance from the operator: free-form directions that a ticket's agent
 //! receives in its own session, to get it past a point where it is stuck.
 
-use super::{Job, StepEnd, turn::Session, turn::as_refs};
+use super::{Job, Phase, StepEnd, turn::Session, turn::as_refs};
 use crate::{
     db::Guidance,
     forge::{Feedback, FeedbackKind},
@@ -166,7 +166,7 @@ impl Job<'_> {
         self.log("giving the agent the operator's guidance");
         self.deliver(&guidance)?;
         self.ticket.fix_rounds = 0;
-        let agent = self.agent()?;
+        let agent = self.phase_agent(Phase::Implement)?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.forget_check_failure();
         let (report, challenges) = self.settle(report).await?;

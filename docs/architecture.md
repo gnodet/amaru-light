@@ -387,6 +387,26 @@ file, or finds the guard's config file edited, `Live::reload` drops the
 model and checks run the command, which reads the new settings, until the
 next start loads the model again.
 
+## Effort and the agent per phase
+
+A project can scale how much effort it spends on a ticket (`effort` in the
+project file, `EffortSettings` in `src/settings.rs`). A ticket has an effort
+`Level` (`lite < balanced < max`): its own when set, else the project's
+`default`, clamped to `max` unless a person chose it. The level is only ever
+raised, through `Ticket::raise_effort`, and a person's level is final except
+for a rule forcing `max` on a risky path.
+
+Each phase — plan, implement, review — picks its agent with
+`Services::phase_agent`: a person's choice for the ticket (implement only),
+then the `effort.agents.<phase>[level]` map, then the agent that phase used
+before. A running session keeps its agent, so a profile change never breaks
+`--resume`. A person sets a ticket's effort at claim (`--effort`,
+`--plan`/`--no-plan`, or the claim API) or, before implementation starts,
+through `POST /api/tickets/{id}/effort`; every decision is recorded as an
+`EFFORT_ASSESSED` event with its reasons. The `Triage` role judges a
+ticket's effort without doing the work (used from #29). The plan phase and
+the adaptive modes arrive in #29–#31; this release lays the foundations.
+
 ## Project workflows
 
 The engine owns the lifecycle, the project defines the workflow, and the

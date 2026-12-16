@@ -430,6 +430,8 @@ async fn start_on_issue(
         analyze: false,
         agent: body.agent.as_deref().filter(|a| !a.is_empty()),
         adopt_mode: None,
+        effort: None,
+        plan: None,
     };
     let ticket = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => t,
