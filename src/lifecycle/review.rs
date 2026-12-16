@@ -718,6 +718,16 @@ impl Job<'_> {
         self.ticket.addressing_feedback.clear();
         self.record_round(&left_open)?;
         self.post_replies(number, &round).await?;
+        self.post_feedback_note(number, &round.assumptions).await?;
+        if self.project.review.rerequest {
+            self.rerequest(pr, &round).await;
+        }
+        Ok(())
+    }
+
+    /// Post the "Amaru addressed the latest feedback" note on the pull request,
+    /// with the agent's decisions and a line when the checks were skipped.
+    async fn post_feedback_note(&self, number: u64, assumptions: &[String]) -> Result<()> {
         let repo = self.ticket.repo.clone();
         let summary = self.ticket.summary.clone().unwrap_or_default();
         let skipped = if self.ticket.checks_skipped_by.is_some() {
@@ -725,13 +735,9 @@ impl Job<'_> {
         } else {
             ""
         };
-        let decisions = super::steps::decisions(&round.assumptions);
+        let decisions = super::steps::decisions(assumptions);
         let note = format!("Amaru addressed the latest feedback:\n\n{summary}{decisions}{skipped}");
-        self.svc.source.comment(&repo, number, &note).await?;
-        if self.project.review.rerequest {
-            self.rerequest(pr, &round).await;
-        }
-        Ok(())
+        self.svc.source.comment(&repo, number, &note).await
     }
 
     /// Re-request a review from each person whose review feedback the agent
@@ -823,6 +829,7 @@ mod tests {
             line: None,
             node_id: None,
             thread_node_id: None,
+            thread_resolved: false,
             on_pr: None,
         }
     }
