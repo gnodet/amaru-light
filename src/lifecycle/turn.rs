@@ -8,7 +8,7 @@ use crate::{
     process::Exit,
     process::tail,
     settings::AgentSettings,
-    ticket::Goal,
+    ticket::{Goal, State},
 };
 use anyhow::Result;
 use serde_json::json;
@@ -400,14 +400,19 @@ impl Job<'_> {
     /// The stop for a turn that ran out of time. A classic implement turn may
     /// get past the wall with a stronger agent, so it struggles rather than
     /// blocks and the ticket escalates when it can (#31); the plan phase, the
-    /// reviews and the workflow steps block as before.
-    fn timed_out(&self, result: &TurnResult, mode: Session) -> anyhow::Error {
+    /// reviews (including the address-review turn, which also runs the implement
+    /// agent in the ticket session) and the workflow steps block as before.
+    pub(super) fn timed_out(&self, result: &TurnResult, mode: Session) -> anyhow::Error {
         let message = format!(
             "the agent did not finish within {}, even after being resumed {MAX_TIMEOUT_RESUMES} times{}",
             self.project.step_timeout,
             last_notice(result)
         );
-        if self.step.is_none() && mode == Session::Ticket && self.ticket.goal == Goal::Implement {
+        if self.step.is_none()
+            && mode == Session::Ticket
+            && self.ticket.goal == Goal::Implement
+            && matches!(self.ticket.state, State::Implementing | State::Checking)
+        {
             struggle(message)
         } else {
             blocked(message)
