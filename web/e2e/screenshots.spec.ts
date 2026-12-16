@@ -100,6 +100,11 @@ const SCREENS: Screen[] = [
     path: '/',
     setup: (page) => openClaimDialog(page, 'acme/widgets#261'),
   },
+  {
+    name: 'workflow-condition-edge',
+    path: '/#/projects/acme/widgets/workflows/wf-review',
+    setup: openConditionEdge,
+  },
 ]
 
 interface Screen {
@@ -149,6 +154,23 @@ async function openClaimDialog(page: Page, reference: string) {
   await page.getByPlaceholder('owner/name#42').fill(reference)
   await page.waitForResponse((r) => r.url().includes('/api/resolve'))
   await page.waitForLoadState('networkidle')
+}
+
+/** Open the drawer of the condition branch that uses a CEL expression. */
+async function openConditionEdge(page: Page) {
+  // The condition's branches fan out from one point, so their click targets
+  // overlap; dispatch a bubbling click straight at the CEL edge's path, which
+  // React Flow's root listener turns into an edge selection, free of geometry.
+  await page.locator('.react-flow__edge[data-id="approved-fix"]').waitFor({ state: 'attached' })
+  await page.evaluate(() => {
+    const edge = document.querySelector('.react-flow__edge[data-id="approved-fix"]')
+    const target = edge?.querySelector('.react-flow__edge-interaction') ?? edge
+    target?.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true, view: window }),
+    )
+  })
+  // The CEL editor, which only this branch (not the default one) shows.
+  await page.getByRole('textbox', { name: 'CEL expression' }).waitFor()
 }
 
 for (const screen of SCREENS.filter((s) => !only || only.includes(s.name))) {

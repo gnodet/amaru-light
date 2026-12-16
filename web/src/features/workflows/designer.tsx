@@ -327,6 +327,7 @@ function Editor({ version, readOnly, selected, onSelect, onDirty, renderActions 
       ) : null}
       {edge ? (
         <EdgeDrawer
+          key={edge.id}
           edge={edge}
           graph={graph}
           issues={by.edges.get(edge.id) ?? []}

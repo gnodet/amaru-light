@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Cable, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -112,7 +113,18 @@ function TestRow({
   )
 }
 
-function ConditionEditor({
+export type ConditionMode = 'default' | 'predicate' | 'cel'
+
+/** Which editor an edge opens in. A CEL edge keeps its mode even when the
+ * expression is cleared to an empty string (`cel != null`), so the editor
+ * does not vanish as the author types. */
+export function conditionMode(edge: WorkflowEdge): ConditionMode {
+  if (edge.cel != null) return 'cel'
+  if (edge.when) return 'predicate'
+  return 'default'
+}
+
+function PredicateEditor({
   edge,
   graph,
   onChange,
@@ -132,14 +144,9 @@ function ConditionEditor({
     )
   }
   const paths = conditionPaths(graph)
-  const set = (next: TestRows) => onChange({ ...edge, when: rowsPredicate(next) })
+  const set = (next: TestRows) => onChange({ ...edge, when: rowsPredicate(next), cel: null })
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-body-sm text-muted-foreground">
-        {rows.tests.length === 0
-          ? 'No condition: this is the default branch, taken when no other holds.'
-          : 'Taken when the tests hold, in the order the branches were drawn.'}
-      </p>
       {rows.tests.length > 1 ? (
         <ChoiceField
           label="Holds when"
@@ -177,6 +184,75 @@ function ConditionEditor({
         <Plus />
         Add a test
       </Button>
+    </div>
+  )
+}
+
+function CelEditor({
+  edge,
+  onChange,
+  readOnly,
+}: {
+  edge: WorkflowEdge
+  onChange: (edge: WorkflowEdge) => void
+  readOnly: boolean
+}) {
+  return (
+    <TextField
+      label="CEL expression"
+      value={edge.cel ?? ''}
+      onChange={(cel) => onChange({ ...edge, cel, when: null })}
+      disabled={readOnly}
+      multiline
+      mono
+      placeholder='check.passed == true && steps["my-step"].verdict == "approve"'
+      hint='A CEL expression. Step outputs are variables named after the step, or steps["id"] when the id contains hyphens.'
+    />
+  )
+}
+
+function ConditionEditor({
+  edge,
+  graph,
+  onChange,
+  readOnly,
+}: {
+  edge: WorkflowEdge
+  graph: Graph
+  onChange: (edge: WorkflowEdge) => void
+  readOnly: boolean
+}) {
+  const [mode, setModeState] = useState<ConditionMode>(() => conditionMode(edge))
+  const setMode = (m: ConditionMode) => {
+    setModeState(m)
+    if (m === 'default') onChange({ ...edge, when: null, cel: null })
+    else if (m === 'cel') onChange({ ...edge, when: null, cel: edge.cel ?? '' })
+    else onChange({ ...edge, cel: null })
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      <ChoiceField
+        label="Condition type"
+        value={mode}
+        onChange={setMode}
+        disabled={readOnly}
+        options={[
+          { value: 'default', label: 'Default branch' },
+          { value: 'predicate', label: 'Test conditions' },
+          { value: 'cel', label: 'CEL expression' },
+        ]}
+        hint={
+          mode === 'default'
+            ? 'Taken when no other branch holds.'
+            : mode === 'cel'
+              ? 'A CEL expression evaluated against step outputs.'
+              : 'Taken when the tests hold, in the order the branches were drawn.'
+        }
+      />
+      {mode === 'predicate' ? (
+        <PredicateEditor edge={edge} graph={graph} onChange={onChange} readOnly={readOnly} />
+      ) : null}
+      {mode === 'cel' ? <CelEditor edge={edge} onChange={onChange} readOnly={readOnly} /> : null}
     </div>
   )
 }

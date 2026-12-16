@@ -237,7 +237,7 @@ export function toFlow(
 export function edgeLabel(edge: WorkflowEdge): string | undefined {
   if (edge.label) return edge.label
   const on = edge.on ?? 'completed'
-  if (edge.when) return 'when …'
+  if (edge.when || edge.cel != null) return 'when …'
   return on === 'completed' ? undefined : EDGE_LABEL[on]
 }
 

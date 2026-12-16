@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { AgentNode, Graph, StepRun } from './api/workflow-types'
 import {
   conditionPaths,
+  edgeLabel,
   freshId,
   fromFlow,
   issuesBy,
@@ -157,6 +158,14 @@ describe('conditions', () => {
     expect(parseValue('3', 'gt')).toBe(3)
     expect(parseValue('a, 2', 'in')).toEqual(['a', 2])
     expect(valueText(['a', 2])).toBe('a, 2')
+  })
+
+  it('shows "when …" for edges with a CEL expression', () => {
+    expect(edgeLabel({ id: 'e', from: 'a', to: 'b', cel: 'a.x == true' })).toBe('when …')
+    expect(edgeLabel({ id: 'e', from: 'a', to: 'b', cel: '' })).toBe('when …')
+    expect(edgeLabel({ id: 'e', from: 'a', to: 'b', cel: 'a.x == true', label: 'custom' })).toBe(
+      'custom',
+    )
   })
 })
 
