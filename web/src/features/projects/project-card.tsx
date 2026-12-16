@@ -265,7 +265,7 @@ function Review({ project: p }: { project: Project }) {
       <Setting name="Fixes failed CI" yaml="review.fix_ci">
         <YesNo value={r.fix_ci} yes="Yes" no="No" />
       </Setting>
-      <Setting name="Resolves every thread" yaml="review.resolve_threads">
+      <Setting name="Offers unanswered comments again" yaml="review.resolve_threads">
         <YesNo value={r.resolve_threads} yes="Yes" no="No" />
       </Setting>
       <Setting name="Reaction" yaml="review.reaction">

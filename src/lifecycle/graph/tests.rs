@@ -649,8 +649,9 @@ async fn the_default_workflow_offers_an_unanswered_comment_again() {
 }
 
 /// Through the Default workflow, a line comment skipped twice is recorded with
-/// `FEEDBACK_LEFT_OPEN` attached to the run and step that addressed it, so the
-/// run monitor shows it under the address step.
+/// `FEEDBACK_LEFT_OPEN` attached to the run and step that answered the round.
+/// `answer_review` runs inside the `publish` step (`publish_step` -> `publish`
+/// -> `answer_review`), so the run monitor shows the event under `publish`.
 #[tokio::test]
 async fn a_comment_skipped_twice_records_the_run_and_step() {
     let fake = Fake::with_project("", "review: {reviewers: [me], resolve_threads: true}\n").await;
@@ -674,7 +675,17 @@ async fn a_comment_skipped_twice_records_the_run_and_step() {
         .expect("FEEDBACK_LEFT_OPEN is recorded");
     assert_eq!(left.payload["feedback"][0], "line-8");
     assert!(left.run_id.is_some(), "the event records the run");
-    assert!(left.step_id.is_some(), "the event records the step");
+    let step_id = left.step_id.expect("the event records the step");
+    let run = last_run(&fake, &ticket);
+    let node = fake
+        .svc
+        .store
+        .steps(run.id)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == step_id)
+        .map(|s| s.node);
+    assert_eq!(node.as_deref(), Some("publish"), "answered inside publish");
 }
 
 #[tokio::test]

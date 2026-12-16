@@ -747,7 +747,7 @@ async fn offers_an_unanswered_comment_again() {
         .turns()
         .iter()
         .filter_map(|t| t["prompt"].as_str())
-        .any(|p| p.contains("left unanswered in the last round"));
+        .any(|p| p.contains("left unanswered in an earlier round"));
     assert!(marked, "the agent is told the nit was left unanswered");
     world.wait_for(number, "AWAITING_REVIEW").await;
     reply_landed_and_resolved(&world, pr, on_line);

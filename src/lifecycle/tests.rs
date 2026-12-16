@@ -2793,7 +2793,7 @@ async fn an_unanswered_line_comment_is_offered_again() {
     assert!(
         fake.prompts()
             .iter()
-            .any(|p| p.contains("line-8") && p.contains("left unanswered in the last round")),
+            .any(|p| p.contains("line-8") && p.contains("left unanswered in an earlier round")),
         "the agent is told line-8 was left unanswered"
     );
 }
@@ -2833,6 +2833,38 @@ async fn a_comment_skipped_twice_is_left_open() {
     // The next poll offers nothing and the ticket keeps waiting, not blocked.
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+}
+
+/// A round that only offers a comment again does not count against
+/// `max_rounds`: a nit offered once more must not block the ticket on what was,
+/// after all, an approval. With `max_rounds: 1`, the reviewer's round counts but
+/// the offer-again round does not, so the comment is handled rather than blocked.
+#[tokio::test]
+async fn offered_again_rounds_do_not_count_against_max_rounds() {
+    let fake = Fake::with_project(
+        "",
+        "review: {reviewers: [me], resolve_threads: true, max_rounds: 1}\n",
+    )
+    .await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // The default agent always answers line-7, never line-8.
+    fake.forge.add_feedback(feedback("line-8", "me"));
+    // Round 1 (reviewer's) counts; line-8 is offered again.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.review_rounds, 1);
+    assert_eq!(ticket.unanswered_feedback, ["line-8"]);
+    // The offer-again round does not count, so the ticket is not blocked after
+    // one round: line-8 is skipped a second time and handled.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(
+        ticket.review_rounds, 1,
+        "the offer-again round did not count"
+    );
+    assert!(ticket.handled_feedback.contains(&"line-8".to_owned()));
 }
 
 /// A person who resolves the thread of a skipped comment settles it: it is no
@@ -2876,18 +2908,39 @@ async fn a_refused_resolve_is_not_offered_again() {
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
 }
 
-/// A follow-up left in a thread that is already resolved is still read: only a
-/// comment the agent itself skipped is dropped once its thread is resolved.
+/// A follow-up left in a thread that is already resolved is still read and, if
+/// the agent skips it, recorded at once rather than silently dropped. Offering
+/// it again would be pointless: `actionable` drops a comment whose thread is
+/// resolved, so a second offer would vanish on the next poll with nothing to
+/// tell the operator.
 #[tokio::test]
 async fn a_follow_up_in_a_resolved_thread_is_still_read() {
     let fake = resolving().await;
     let ticket = drive(&fake, fake.claim(1).await).await;
+    // A reviewer's follow-up in a thread that is already resolved; the default
+    // agent answers only line-7, so line-9 is skipped.
     let mut follow_up = feedback("line-9", "me");
     follow_up.thread_resolved = true;
     fake.forge.add_feedback(follow_up);
+    // Round 1: it is read and offered to the agent.
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     assert_eq!(ticket.state, State::AddressingReview, "{:?}", ticket.reason);
     assert_eq!(ticket.addressing_feedback, ["line-9"]);
+    // Skipped in an already-resolved thread: handled and recorded at once, not
+    // offered again (which would be dropped silently on the next poll).
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.handled_feedback.contains(&"line-9".to_owned()));
+    assert!(ticket.unanswered_feedback.is_empty());
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    let left = events
+        .iter()
+        .find(|e| e.kind == "FEEDBACK_LEFT_OPEN")
+        .expect("the skipped follow-up is recorded, not dropped");
+    assert_eq!(left.payload["feedback"][0], "line-9");
+    // Nothing more is offered on the next poll.
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
 }
 
 /// A pull request adopted before babysit and takeover existed has no mode:
