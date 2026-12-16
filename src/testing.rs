@@ -122,9 +122,12 @@ case "$prompt" in
     fi
     touch second.txt; c add second.txt; c commit -qm address
     echo '{"status":"done","summary":"Addressed"}' > .amaru/result.json ;;
-  *"project check"*) touch fixed.txt; c add fixed.txt; c commit -qm fix
-    if [ -f "$dir/fix-result" ]; then cp "$dir/fix-result" .amaru/result.json; rm "$dir/fix-result"
-    else echo '{"status":"done","summary":"Fixed"}' > .amaru/result.json; fi ;;
+  *"project check"*) if [ -f "$dir/weak-cannot-fix" ] && [ "${FAKE_AGENT:-claude}" != other ]; then
+      echo '{"status":"done","summary":"Tried but could not fix the check"}' > .amaru/result.json
+    else touch fixed.txt; c add fixed.txt; c commit -qm fix
+      if [ -f "$dir/fix-result" ]; then cp "$dir/fix-result" .amaru/result.json; rm "$dir/fix-result"
+      else echo '{"status":"done","summary":"Fixed"}' > .amaru/result.json; fi
+    fi ;;
   *"pushed new commits to the branch"*) c rebase --abort 2>/dev/null; c cherry-pick --abort 2>/dev/null
     if [ ! -f "$dir/drop-contributor" ]; then
       cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)

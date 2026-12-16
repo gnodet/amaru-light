@@ -4,6 +4,7 @@
 mod analyze;
 mod branch;
 pub(crate) mod context;
+mod escalate;
 mod graph;
 mod guide;
 mod history;

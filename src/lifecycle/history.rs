@@ -759,6 +759,6 @@ impl Job<'_> {
         ];
         let prompt = self.svc.prompts.render("repair", &vars);
         let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
-        self.accept(report).await
+        self.accept(report).await.map(|_| ())
     }
 }

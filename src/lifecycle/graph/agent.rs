@@ -251,6 +251,13 @@ const fn session(mode: SessionMode) -> Session {
     }
 }
 
+/// Whether a step's agent follows the ticket's effort level: an agent step with
+/// no explicit `agent`. A step that names its agent is the author's choice, and
+/// never escalates onto another one (#31).
+fn follows_level(node: &Node) -> bool {
+    matches!(&node.kind, NodeKind::Agent(a) if a.agent.is_empty())
+}
+
 impl Job<'_> {
     pub(super) async fn agent_step(&mut self, t: &Task<'_>, spec: &AgentStep) -> Result<Exec> {
         self.timeout = spec
@@ -266,6 +273,17 @@ impl Job<'_> {
         self.commit_leftovers("Complete the agent's changes")
             .await?;
         if let Some(why) = invalid {
+            // A step whose agent follows the level, challenged to exhaustion, is
+            // a struggling level: redo it at a stronger one, retrying this step
+            // with the new agent in a fresh session (#31). A step with an
+            // explicit agent keeps it, and fails as before.
+            if follows_level(t.node)
+                && Box::pin(self.escalate("challenged to exhaustion"))
+                    .await?
+                    .is_some()
+            {
+                return Ok(Exec::Yield);
+            }
             let error = format!("the agent's result was not valid: {why}");
             return Ok(Exec::Ended(Box::new(Outcome::failed(error))));
         }
@@ -359,7 +377,12 @@ impl Job<'_> {
         vars.push(("step".into(), t.node.name.clone()));
         vars.extend(contract_vars(&spec.contract));
         vars.push(("before".into(), self.before(t)?));
-        vars.push(("handover".into(), self.handed_over(t)?));
+        // Both the step-to-step handover context and, after an escalation, the
+        // note the stronger agent reads (#31).
+        vars.push((
+            "handover".into(),
+            format!("{}{}", self.handed_over(t)?, self.escalation_handover()),
+        ));
         vars.push(("answers".into(), self.answers(t)?));
         vars.push(("plan".into(), self.plan_section()));
         // Last, so a prior output that happens to contain a `{{...}}` of its

@@ -442,11 +442,10 @@ impl Job<'_> {
         Ok(worktree)
     }
 
-    /// Have the agent work on the issue, in its session when it already began.
-    pub(super) async fn implement(&mut self, brief: &Brief) -> Result<()> {
-        let resumed =
-            !brief.first && self.ticket.session_id.is_some() && self.ticket.summary.is_some();
-        Box::pin(self.prepare_agent_input()).await?;
+    /// The implement, continue or test prompt, with the plan and, after an
+    /// escalation, the note the stronger agent reads (#31); the workflow's
+    /// step-to-step notes ride in `brief.notes`.
+    fn implement_prompt(&self, brief: &Brief, resumed: bool) -> Result<String> {
         let mut vars = self.issue_vars();
         let name = match (resumed, self.tested_repo().is_some()) {
             (true, _) => "continue",
@@ -458,15 +457,32 @@ impl Job<'_> {
             self.ticket.summary.clone().unwrap_or_default(),
         ));
         vars.push(("plan".into(), self.plan_section()));
+        vars.push(("handover".into(), self.escalation_handover()));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars)) + &brief.notes;
-        let prompt = self.with_guidance(prompt)?;
+        self.with_guidance(prompt)
+    }
+
+    /// Have the agent work on the issue, in its session when it already began.
+    /// `true` when a struggling level was escalated (#31): the caller redoes the
+    /// implementation step with the stronger agent in a fresh session.
+    pub(super) async fn implement(&mut self, brief: &Brief) -> Result<bool> {
+        let resumed =
+            !brief.first && self.ticket.session_id.is_some() && self.ticket.summary.is_some();
+        Box::pin(self.prepare_agent_input()).await?;
+        let prompt = self.implement_prompt(brief, resumed)?;
         self.assess_default_effort()?;
         let agent = self.phase_agent(Phase::Implement)?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
-        self.accept(report).await?;
+        // `accept` escalates a struggling level challenged to exhaustion; the
+        // step then redoes the implementation with the stronger agent.
+        let escalated = self.accept(report).await?.is_some();
         self.commit_leftovers("Complete the agent's changes")
             .await?;
-        self.require_commits().await
+        if escalated {
+            return Ok(true);
+        }
+        self.require_commits().await?;
+        Ok(false)
     }
 
     /// Stop the ticket when its branch has nothing on top of the base, with
@@ -682,13 +698,24 @@ impl Job<'_> {
     /// counted already.
     async fn fix_checks(&mut self, failure: &checks::Failure) -> Result<StepEnd> {
         if self.out_of_fix_rounds() {
+            // Redo the implementation at a stronger level first; the second
+            // opinion stays as the last resort at the ceiling (#31). Escalation
+            // resumes the fix loop (State::Checking) with the stronger agent.
+            if Box::pin(self.escalate("the fix rounds ran out"))
+                .await?
+                .is_some()
+            {
+                return Ok(StepEnd::NeedsFix);
+            }
             return Box::pin(self.second_opinion(failure)).await;
         }
         let what = format!("the output of `{}`", failure.name);
         Box::pin(self.screen_or_block(GuardInput::Checks, &what, &failure.output)).await?;
+        let handover = self.escalation_handover();
         let vars = [
             ("check", failure.command.as_str()),
             ("output", failure.output.as_str()),
+            ("handover", handover.as_str()),
         ];
         let prompt = self.svc.prompts.render("fix_checks", &vars);
         let agent = self.phase_agent(Phase::Implement)?;

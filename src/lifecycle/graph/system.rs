@@ -82,7 +82,11 @@ impl Job<'_> {
             self.save()?;
         }
         if brief.first || !Box::pin(self.guide(&brief.notes)).await? {
-            Box::pin(self.implement(&brief)).await?;
+            // A struggling level escalated (#31): redo this step from the top,
+            // with the stronger agent in the fresh session escalation set up.
+            if Box::pin(self.implement(&brief)).await? {
+                return Ok(Exec::Yield);
+            }
         }
         // Saved with the ticket when the step ends: a later step that says
         // nothing about it must not make the work complete.
