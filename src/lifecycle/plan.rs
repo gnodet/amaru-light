@@ -278,19 +278,20 @@ impl Job<'_> {
 
     /// When an implement turn hands its work back to plan, go back to the plan
     /// phase once: mark a plan needed, drop the stale plan, and remember it so
-    /// the ticket does not loop. Returns whether it re-plans.
-    pub(super) fn handover_to_plan(&mut self, report: &Report) -> Result<bool> {
+    /// the ticket does not loop.
+    pub(super) fn handover_to_plan(&mut self, report: &Report) -> Result<Replan> {
         let Some(handover) = report
             .handover
             .as_ref()
             .filter(|h| h.to.trim().eq_ignore_ascii_case("plan"))
         else {
-            return Ok(false);
+            return Ok(Replan::No);
         };
         // The implement turn always assessed the effort first, so it is set.
         let Some(effort) = self.ticket.effort.as_mut().filter(|e| !e.replanned) else {
-            self.log("the agent asked to plan again, but it already did once: going on");
-            return Ok(false);
+            // A second handover after a re-plan: the level is out of its depth.
+            self.log("the agent asked to plan again, but it already did once");
+            return Ok(Replan::Exhausted);
         };
         effort.plan_needed = Some(true);
         effort.replanned = true;
@@ -301,6 +302,16 @@ impl Job<'_> {
             &json!({ "from": "implement", "to": "plan", "reason": handover.reason }),
         )?;
         self.log("the agent handed the work back to plan: planning again");
-        Ok(true)
+        Ok(Replan::Yes)
     }
+}
+
+/// What an implement turn's handover to plan comes to.
+pub(super) enum Replan {
+    /// Go back to the plan phase and re-plan.
+    Yes,
+    /// Already re-planned once: the level struggles, so escalate if it can.
+    Exhausted,
+    /// Not a handover to plan.
+    No,
 }

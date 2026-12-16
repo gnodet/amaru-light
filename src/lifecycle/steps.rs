@@ -1,12 +1,12 @@
 //! The steps from a laimed issue to an open pull request.
 
 use super::{
-    Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, effort_assessed, plan::LEVELS, risk,
-    try_label, turn::Session, turn::as_refs,
+    Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, effort_assessed, plan::LEVELS,
+    plan::Replan, risk, try_label, turn::Session, turn::as_refs,
 };
 use crate::{
     checks::{self, Progress},
-    contract::Status,
+    contract::{Report, Status},
     forge::{NewPullRequest, PullRequest, Target},
     lifecycle::risk::RiskAssessment,
     settings::{GuardInput, Level, SelfReview},
@@ -379,19 +379,34 @@ impl Job<'_> {
             self.ticket.summary.clone().unwrap_or_default(),
         ));
         vars.push(("plan".into(), self.plan_section()));
+        vars.push(("handover".into(), self.handover_section()));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         let prompt = self.with_guidance(prompt)?;
         self.assess_default_effort()?;
         let agent = self.phase_agent(Phase::Implement)?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
-        if self.handover_to_plan(&report)? {
-            return Ok(State::Planning);
+        if let Some(next) = Box::pin(self.after_implement_turn(&report)).await? {
+            return Ok(next);
         }
-        self.accept(report).await?;
+        // `accept` returns the escalated state when a struggling level was
+        // challenged to exhaustion; otherwise the checks run next.
+        let next = self.accept(report).await?.unwrap_or(State::Checking);
         self.commit_leftovers("Complete the agent's changes")
             .await?;
         self.require_commits().await?;
-        Ok(State::Checking)
+        Ok(next)
+    }
+
+    /// Go back to plan, or escalate a struggling level, after an implement
+    /// turn (#31); `None` to accept the report and run the checks.
+    async fn after_implement_turn(&mut self, report: &Report) -> Result<Option<State>> {
+        match self.handover_to_plan(report)? {
+            Replan::Yes => Ok(Some(State::Planning)),
+            // A second handover after the re-plan means this level is out of
+            // its depth: redo the implementation at a stronger one.
+            Replan::Exhausted => Box::pin(self.escalate("a second handover to plan")).await,
+            Replan::No => Ok(None),
+        }
     }
 
     /// Stop the ticket when its branch has nothing on top of the base.
@@ -490,7 +505,7 @@ impl Job<'_> {
                 "check `{}` failed on this commit; the agent fixes it",
                 failure.name
             ));
-            return self.fix_checks(&failure).await;
+            return Box::pin(self.fix_checks(&failure)).await;
         }
         progress.failure = None;
         if let Some(failure) = self.run_checks(&worktree, &mut progress).await? {
@@ -568,7 +583,7 @@ impl Job<'_> {
             self.log("the agent fixes it once it has a worker slot");
             return Ok(StepEnd::NeedsFix);
         }
-        self.fix_checks(&failure).await
+        Box::pin(self.fix_checks(&failure)).await
     }
 
     /// Run a failed local check again, with the checks after it, before
@@ -601,13 +616,24 @@ impl Job<'_> {
     /// counted already.
     async fn fix_checks(&mut self, failure: &checks::Failure) -> Result<StepEnd> {
         if self.out_of_fix_rounds() {
+            // Redo the implementation at a stronger level first; the second
+            // opinion stays as the last resort at the ceiling (#31). Escalation
+            // resumes the fix loop (State::Checking) with the stronger agent.
+            if Box::pin(self.escalate("the fix rounds ran out"))
+                .await?
+                .is_some()
+            {
+                return Ok(StepEnd::NeedsFix);
+            }
             return Box::pin(self.second_opinion(failure)).await;
         }
         let what = format!("the output of `{}`", failure.name);
         Box::pin(self.screen_or_block(GuardInput::Checks, &what, &failure.output)).await?;
+        let handover = self.handover_section();
         let vars = [
             ("check", failure.command.as_str()),
             ("output", failure.output.as_str()),
+            ("handover", handover.as_str()),
         ];
         let prompt = self.svc.prompts.render("fix_checks", &vars);
         let agent = self.phase_agent(Phase::Implement)?;
