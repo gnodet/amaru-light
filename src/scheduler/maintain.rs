@@ -23,7 +23,7 @@ impl Scheduler {
         if !issue.open && !Self::tests_elsewhere(&ticket) {
             return self.closed(ticket).await;
         }
-        self.maintain_states(&mut ticket, &issue).await
+        Box::pin(self.maintain_states(&mut ticket, &issue)).await
     }
 
     async fn maintain_states(

@@ -227,6 +227,14 @@ and a ticket that would babysit an issue's pull request blocks and asks
 again. A push that fails because the access is gone blocks the ticket too,
 instead of retrying.
 
+The contributor keeps pushing to that branch, so before every babysit push
+the daemon fetches its current tip (`Ticket::babysit_head_sha` remembers
+what it last saw) and rebases Amaru's commits onto any the contributor
+added, telling the agent about them. The push is a `--force-with-lease`
+against that tip, so a commit the contributor made meanwhile is built on,
+never overwritten; a rebase that conflicts blocks the ticket with the files
+to resolve.
+
 Takeover works on a bot-owned branch and opens its own pull request. Its
 body supersedes the original (`Ticket::supersedes`); a takeover that came
 from an issue also closes the issue, as the pull request it continues

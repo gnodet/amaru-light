@@ -97,6 +97,7 @@ async fn claims_an_issue_numbered_like_an_adopted_pull_request() {
         origin: crate::ticket::Origin::Adopted,
         adopt_mode: crate::ticket::AdoptMode::Takeover,
         head_ref: None,
+        head_sha: None,
         push_to: None,
     };
     let adopted = fake.svc.store.claim_pr(&adopt).unwrap().unwrap();

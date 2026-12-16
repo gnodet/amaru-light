@@ -225,6 +225,69 @@ impl Workspace {
             .map(str::to_owned))
     }
 
+    /// Fetch `branch` from `origin` into the worktree's objects, giving back
+    /// the commit it points at, or `None` when `origin` has no such branch.
+    /// Unlike `pushed`, this brings the commits across so the branch can be
+    /// rebased onto or compared with the worktree's HEAD.
+    ///
+    /// A missing branch is told apart from a failed fetch with `ls-remote`
+    /// first: only the first is `None`; a network, auth or timeout failure is
+    /// propagated instead of being read as "no such branch".
+    pub async fn fetch_branch(
+        &self,
+        worktree: &Path,
+        target: &Target,
+        branch: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_remotes(target, Some(worktree)).await?;
+        if self.pushed(worktree, branch).await?.is_none() {
+            // `origin` has no such branch yet.
+            return Ok(None);
+        }
+        let refspec = format!("refs/heads/{branch}");
+        git(worktree, &["fetch", "--quiet", PUSH_REMOTE, &refspec]).await?;
+        Ok(Some(
+            git(worktree, &["rev-parse", "FETCH_HEAD"])
+                .await?
+                .trim()
+                .to_owned(),
+        ))
+    }
+
+    /// The subjects of the commits `include` has that `exclude` does not,
+    /// newest first, as `<short-sha> <subject>` lines.
+    pub async fn commits_between(
+        &self,
+        worktree: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> Result<Vec<String>> {
+        let range = format!("{exclude}..{include}");
+        Ok(lines(
+            &git(worktree, &["log", "--format=%h %s", &range]).await?,
+        ))
+    }
+
+    /// The files the commits in `exclude..include` changed, for the change's
+    /// scope: the contributor's new files belong to the pull request.
+    pub async fn changed_between(
+        &self,
+        worktree: &Path,
+        exclude: &str,
+        include: &str,
+    ) -> Result<Vec<String>> {
+        let args = [
+            "-c",
+            "core.quotePath=off",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            exclude,
+            include,
+        ];
+        Ok(lines(&git(worktree, &args).await?))
+    }
+
     /// The commit the worktree's HEAD points at.
     pub async fn head(&self, worktree: &Path) -> Result<String> {
         Ok(git(worktree, &["rev-parse", "HEAD"])
@@ -237,6 +300,12 @@ impl Workspace {
     pub async fn ahead(&self, worktree: &Path, base_ref: &str) -> Result<u64> {
         let range = format!("{base_ref}..HEAD");
         let out = git(worktree, &["rev-list", "--count", &range]).await?;
+        out.trim().parse().context("unexpected rev-list output")
+    }
+
+    /// The number of commits in `range` (any `rev-list` range, e.g. `a..b`).
+    pub async fn count(&self, worktree: &Path, range: &str) -> Result<u64> {
+        let out = git(worktree, &["rev-list", "--count", range]).await?;
         out.trim().parse().context("unexpected rev-list output")
     }
 
@@ -343,8 +412,9 @@ impl Workspace {
 
     /// Push the worktree's HEAD over a rewritten `branch` on `origin`, for
     /// example after a rebase onto the base. The push only goes through when
-    /// `origin` still has the branch at `expected`, the commit the daemon
-    /// pushed last: work someone else pushed meanwhile is never lost.
+    /// `origin` still has the branch at `expected` — the commit the daemon
+    /// last pushed, or, when babysitting, the tip it rebased its work onto:
+    /// work someone else pushed meanwhile is never lost.
     pub async fn force_push(
         &self,
         worktree: &Path,
@@ -428,6 +498,33 @@ impl Workspace {
     pub async fn merge_base(&self, worktree: &Path, a: &str, b: &str) -> Result<String> {
         let out = git(worktree, &["merge-base", a, b]).await?;
         Ok(out.trim().to_owned())
+    }
+
+    /// Replay the worktree's own commits since `base` onto `onto`
+    /// (`git rebase --onto onto base`), so only `base..HEAD` is moved and the
+    /// commits up to `base` are dropped rather than replayed. `None` when it
+    /// applied cleanly; `Some(files)` with the unmerged files on a conflict,
+    /// in which case the rebase is aborted and the branch is left as it was.
+    /// Any other rebase failure (no unmerged files to show) is propagated,
+    /// rather than reported as a conflict that names none.
+    pub async fn rebase_onto_conflicts(
+        &self,
+        worktree: &Path,
+        onto: &str,
+        base: &str,
+    ) -> Result<Option<Vec<String>>> {
+        if git(worktree, &["rebase", "--quiet", "--onto", onto, base])
+            .await
+            .is_ok()
+        {
+            return Ok(None);
+        }
+        let conflicts = lines(&git(worktree, &["diff", "--name-only", "--diff-filter=U"]).await?);
+        self.abort(worktree).await?;
+        if conflicts.is_empty() {
+            anyhow::bail!("git rebase --onto {onto} {base} failed without conflicting files");
+        }
+        Ok(Some(conflicts))
     }
 
     /// Abort the git operation the worktree is in the middle of, if any:

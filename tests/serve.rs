@@ -1219,6 +1219,325 @@ async fn babysits_a_contributor_pull_request_on_its_own_branch() {
     check_invariants(&world);
 }
 
+/// Alice's commit `contributor` is still on her branch, with Amaru's docs
+/// rebased on top, and no new pull request opened.
+async fn kept_contributor_commit(world: &World, contributor: &str) {
+    assert!(
+        contains(world, "alice/app", ALICE_BRANCH, contributor).await,
+        "Alice's commit is still on her branch"
+    );
+    let fork = world.hub.repo_path("alice/app");
+    assert_eq!(
+        git(&fork, &["show", &format!("{ALICE_BRANCH}:extra.txt")]).await,
+        "more"
+    );
+    assert_eq!(
+        git(&fork, &["show", &format!("{ALICE_BRANCH}:docs.txt")]).await,
+        "docs"
+    );
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
+    no_other_branches(world).await;
+}
+
+/// While Amaru babysits Alice's pull request, Alice pushes another commit to
+/// her branch. When a review comes in, Amaru builds its answer on top of her
+/// commit instead of overwriting it, and tells the agent about it (#244).
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_keeps_a_contributor_commit_pushed_during_review() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&json!({ "turns": [docs_turn()] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+
+    // Alice pushes another commit to her branch after Amaru adopted it.
+    let contributor = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &[("extra.txt", "more\n")])
+        .await
+        .unwrap();
+
+    // A review comes in; Amaru addresses it on Alice's branch.
+    let (review, on_line) = review(&world, pr);
+    world.answered(pr).await;
+    // Babysit: the bot can neither author nor push to `me/app`, so GitHub
+    // refuses to resolve the thread and it stays open.
+    check_answers(&world, pr, review, on_line, false);
+    kept_contributor_commit(&world, &contributor).await;
+
+    // The agent was told the contributor added a commit.
+    let prompt = world.turns()[0]["prompt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        prompt.contains("contributor pushed"),
+        "the agent is told: {prompt}"
+    );
+
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(pr, "DONE").await;
+    check_invariants(&world);
+}
+
+/// Alice's branch sits on top of the real `main` commit (not a replayed copy),
+/// and its diff against that commit holds only the pull request's files: no
+/// copy of `main`'s `other.txt` leaked onto the branch.
+async fn rebased_onto_main(world: &World, main_commit: &str) {
+    assert!(
+        contains(world, "alice/app", ALICE_BRANCH, main_commit).await,
+        "the branch descends from main's commit, not a copy of it"
+    );
+    let fork = world.hub.repo_path("alice/app");
+    let range = format!("{main_commit}..{ALICE_BRANCH}");
+    let diff = git(&fork, &["diff", "--name-only", &range]).await;
+    assert!(
+        diff.contains("docs.txt"),
+        "the review's file is there: {diff}"
+    );
+    assert!(!diff.contains("other.txt"), "main is not replayed: {diff}");
+}
+
+/// When `main` moves while Amaru babysits, the publish rebases the branch onto
+/// the new `main`; the catch-up must not mistake Amaru's own rebase for a
+/// contributor push and replay `main`'s commits onto the contributor's old
+/// tip (#244, regression).
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_rebases_onto_a_moved_main_without_replaying_it() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&json!({ "turns": [docs_turn()] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+
+    // `main` moves after Amaru adopted the pull request, before the review.
+    let main_commit = world
+        .hub
+        .push("me/app", "main", &[("other.txt", "main\n")])
+        .await
+        .unwrap();
+
+    // A review comes in; Amaru addresses it on Alice's branch.
+    let (review, on_line) = review(&world, pr);
+    world.answered(pr).await;
+    // Babysit: the bot can neither author nor push to `me/app`, so GitHub
+    // refuses to resolve the thread and it stays open.
+    check_answers(&world, pr, review, on_line, false);
+    rebased_onto_main(&world, &main_commit).await;
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
+
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(pr, "DONE").await;
+    check_invariants(&world);
+}
+
+/// After the review round, Alice's branch holds her new file and the PR's files
+/// only (no copy of `main`'s own file), sitting on the real `main` commit.
+async fn built_on_the_rebased_base(world: &World, main_commit: &str) {
+    let fork = world.hub.repo_path("alice/app");
+    assert_eq!(
+        git(&fork, &["show", &format!("{ALICE_BRANCH}:g.txt")]).await,
+        "g"
+    );
+    assert!(
+        contains(world, "alice/app", ALICE_BRANCH, main_commit).await,
+        "the branch descends from main's commit"
+    );
+    let range = format!("{main_commit}..{ALICE_BRANCH}");
+    let diff = git(&fork, &["diff", "--name-only", &range]).await;
+    assert!(
+        !diff.contains("other.txt"),
+        "main's file is not replayed: {diff}"
+    );
+    assert!(
+        diff.contains("g.txt") && diff.contains("docs.txt"),
+        "{diff}"
+    );
+}
+
+/// When the daemon rebases a babysat branch onto a moved, conflicting base — an
+/// agent rebase turn — and the contributor pushes before the next publish, the
+/// catch-up must replay only Amaru's own commits (`HEAD~count`), not the base's
+/// or the contributor's. Otherwise the ticket blocks on a conflict nobody
+/// caused (#244, regression). This is the agent-rebase-turn variant.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_rebases_after_the_agent_resolved_a_moved_base() {
+    let mut world = World::new(&DEFAULT).await;
+    // The daemon's rebase onto the moved base conflicts; the agent resolves it,
+    // keeping its own side. The first rebase turn stalls so Alice can push.
+    let review_turn = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    let rebase = json!({ "when": "rebase", "run": ["git rebase -X theirs upstream/main"] });
+    let mut stalling = rebase.clone();
+    stalling["stall"] = json!(5);
+    world.scenario(&json!({ "turns": [review_turn, stalling, rebase] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+
+    // `main` moves with a change that conflicts with Alice's file, plus a file
+    // of its own.
+    let moved = &[("feature.txt", "theirs\n"), ("other.txt", "main\n")];
+    let main_commit = world.hub.push("me/app", "main", moved).await.unwrap();
+
+    // The review comes in; during the agent's stalling rebase turn, Alice pushes
+    // another file to her branch.
+    let _ = review(&world, pr);
+    let rebasing = |w: &World| kinds(w).iter().any(|k| k == "rebase");
+    world.until("the rebase turn starts", rebasing).await;
+    world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &[("g.txt", "g\n")])
+        .await
+        .unwrap();
+
+    // The round finishes without blocking (a blocked ticket never answers).
+    world.answered(pr).await;
+    built_on_the_rebased_base(&world, &main_commit).await;
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
+    check_invariants(&world);
+}
+
+/// Delete the babysat worktree at `path` and prune its stale registration from
+/// the mirror, so the daemon re-creates it from the pull request's head.
+/// (`Workspace::adopt` fetches into the branch before it prunes, so the prune
+/// must happen first for the re-create to succeed.)
+async fn drop_worktree(path: &str) {
+    std::fs::remove_dir_all(path).unwrap();
+    let parent = Path::new(path).parent().unwrap().parent().unwrap();
+    git(&parent.join("mirror"), &["worktree", "prune"]).await;
+}
+
+/// A babysat worktree deleted and re-created from the pull request's head
+/// starts from the contributor's current tip, not from `babysit_head_sha`.
+/// The catch-up must take `HEAD` as the baseline (nothing to replay) rather
+/// than replay the contributor's commits onto themselves (#244, regression).
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_builds_on_a_re_created_worktree() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&json!({ "turns": [docs_turn()] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    let ticket = world.wait_for(pr, "AWAITING_REVIEW").await;
+    let path = ticket["worktree"].as_str().expect("worktree").to_owned();
+    world.kill().await;
+
+    // The contributor advances the branch while the daemon is down, and the
+    // worktree is lost (cleanup, or a new machine).
+    let one = [("extra.txt", "one\n")];
+    let two = [("extra.txt", "two\n")];
+    world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &one)
+        .await
+        .unwrap();
+    let tip = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &two)
+        .await
+        .unwrap();
+    drop_worktree(&path).await;
+    world.start();
+
+    let _ = review(&world, pr);
+    world.answered(pr).await;
+    assert!(
+        contains(&world, "alice/app", ALICE_BRANCH, &tip).await,
+        "the branch keeps the contributor's commits, not replays of them"
+    );
+    check_invariants(&world);
+}
+
+/// When the contributor pushes a conflicting commit while Amaru's review turn
+/// runs, the publish-time catch-up cannot rebase Amaru's work onto it, so the
+/// ticket blocks with the conflicting file and the contributor's tip is left
+/// untouched (#244 step 5, the conflict path).
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_blocks_on_a_conflicting_contributor_push() {
+    let mut world = World::new(&DEFAULT).await;
+    // The turn stalls, giving the contributor time to push before the push.
+    let turn = json!({ "when": "address_review", "stall": 5,
+        "files": { "feature.txt": "amaru\n" } });
+    world.scenario(&json!({ "turns": [turn] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+
+    let _ = review(&world, pr);
+    let running = |w: &World| kinds(w).iter().any(|k| k == "address_review");
+    world.until("the review turn starts", running).await;
+    let theirs = [("feature.txt", "alice\n")];
+    let tip = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &theirs)
+        .await
+        .unwrap();
+
+    let ticket = world.wait_for(pr, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("feature.txt"),
+        "names the conflict: {reason}"
+    );
+    assert_eq!(
+        head(&world, "alice/app", ALICE_BRANCH).await,
+        tip,
+        "the contributor's tip is left untouched"
+    );
+}
+
+/// The files a contributor's commits change join the scope, so a scope turn
+/// never asks the agent about them and `leave_out` cannot drop them from the
+/// contributor's own pull request (#244, round-1 blocker 2). The agent reports
+/// only its own file, as a real agent would.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysit_keeps_the_contributors_file_in_scope() {
+    let mut world = World::new(&DEFAULT).await;
+    let turn = json!({
+        "when": "address_review",
+        "files": { "docs.txt": "docs\n" },
+        "result": { "status": "done", "summary": "Added docs", "complete": true,
+            "files": ["docs.txt"] },
+    });
+    world.scenario(&json!({ "turns": [turn] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+
+    // The contributor adds a file before the review turn.
+    let tip = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &[("extra.txt", "more\n")])
+        .await
+        .unwrap();
+    let _ = review(&world, pr);
+    world.answered(pr).await;
+
+    // No stray-files turn ran, and the contributor's file is still there.
+    assert_eq!(kinds(&world), ["address_review"], "no scope turn");
+    assert!(contains(&world, "alice/app", ALICE_BRANCH, &tip).await);
+    let fork = world.hub.repo_path("alice/app");
+    let extra = format!("{ALICE_BRANCH}:extra.txt");
+    assert_eq!(git(&fork, &["show", &extra]).await, "more");
+}
+
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn takes_over_a_stale_pull_request_it_cannot_push_to() {

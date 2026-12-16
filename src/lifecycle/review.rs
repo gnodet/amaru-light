@@ -87,6 +87,29 @@ fn rerequest_logins(round: &ReviewRound, bot: Option<&str>, pr_author: &str) -> 
     logins
 }
 
+/// A note for the agent about commits the contributor pushed to a babysat
+/// pull request since its last turn, which Amaru's work now builds on; empty
+/// when there were none. Only the short SHAs are named, not the subjects: the
+/// subjects are the contributor's untrusted text (AGENTS.md: it would have to
+/// go through the prompt guard), and the agent reads the commits in its
+/// worktree. The SHAs are given on one line, so a branch update that merges
+/// many base commits does not flood the prompt.
+fn contributor_note(commits: &[String]) -> String {
+    if commits.is_empty() {
+        return String::new();
+    }
+    let shas: Vec<&str> = commits
+        .iter()
+        .filter_map(|c| c.split_whitespace().next())
+        .collect();
+    format!(
+        "The contributor pushed {} commit(s) to the pull request's branch since your last turn \
+         ({}); your work now builds on them. Read them in your worktree.\n\n",
+        commits.len(),
+        shas.join(", ")
+    )
+}
+
 /// The pull request conflicts with its base: feedback that asks for a rebase.
 /// Its id names the head commit, so a branch that conflicts again after a
 /// rebase is new feedback.
@@ -290,7 +313,7 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
     } else if ticket.stacked_on.is_some() && stacked_base_moved(svc, project, &ticket).await? {
         republish_stacked(svc, &mut ticket)?;
     } else {
-        return handle_feedback(svc, project, ticket, &pr).await;
+        return Box::pin(handle_feedback(svc, project, ticket, &pr)).await;
     }
     Ok(ticket)
 }
@@ -482,6 +505,7 @@ impl Job<'_> {
     /// afresh.
     async fn start_round(&mut self, pr: &PullRequest, feedback: Vec<Feedback>) -> Result<String> {
         self.refresh().await?;
+        let note = Box::pin(self.babysit_catch_up()).await?;
         Box::pin(self.prepare_input(Some(pr))).await?;
         self.write_review_context(&feedback).await?;
         self.acknowledge(&feedback).await?;
@@ -493,7 +517,18 @@ impl Job<'_> {
             assumptions: Vec::new(),
         }));
         self.save()?;
-        Ok(prompt)
+        Ok(format!("{note}{prompt}"))
+    }
+
+    /// For a babysat pull request, rebase Amaru's work onto any commits the
+    /// contributor pushed since the last turn, so this turn builds on them,
+    /// and describe them for the agent. Empty for any other ticket.
+    async fn babysit_catch_up(&mut self) -> Result<String> {
+        if self.ticket.adopt_mode != Some(crate::ticket::AdoptMode::Babysit) {
+            return Ok(String::new());
+        }
+        let incorporated = Box::pin(self.catch_up_babysit()).await?;
+        Ok(contributor_note(&incorporated))
     }
 
     /// Write the review feedback and the branch's diff for the agent, after
@@ -581,11 +616,9 @@ impl Job<'_> {
 
     /// Push the branch. A branch the agent rewrote, as by a rebase onto the
     /// base, replaces the one on `origin` only while that is still at the
-    /// lease, where it was before the agent changed it.
-    ///
-    /// For babysit mode on the first push, there is no lease: the daemon
-    /// falls back to the remote tip. Work the contributor pushed between
-    /// the adopt and the first publish may be overwritten.
+    /// lease, where it was before the agent changed it. Babysit does not go
+    /// through here: it pushes with `Job::babysit_push`, which leases against
+    /// the contributor's tip.
     pub(super) async fn push_branch(&mut self, target: &Target, branch: &str) -> Result<()> {
         let worktree = self.worktree()?;
         let workspace = &self.svc.workspace;

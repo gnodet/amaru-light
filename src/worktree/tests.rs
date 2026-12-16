@@ -461,3 +461,106 @@ async fn leaves_files_out_of_the_branch() {
     );
     assert!(!leave("fix.txt").await);
 }
+
+/// Push one commit changing `file` to `content` onto `branch` of the fork,
+/// as a contributor would, from a fresh clone of it. Gives back the new sha.
+async fn contributor_push(dir: &Path, branch: &str, file: &str, content: &str) -> String {
+    let work = dir.join(format!("contrib-{}", branch.replace('/', "-")));
+    let fork = dir.join("remotes/bot/app.git");
+    run(
+        dir,
+        &[
+            "clone",
+            "--quiet",
+            &fork.to_string_lossy(),
+            &work.to_string_lossy(),
+        ],
+    )
+    .await;
+    run(&work, &["checkout", "--quiet", branch]).await;
+    std::fs::write(work.join(file), content).unwrap();
+    run(&work, &["add", file]).await;
+    run(
+        &work,
+        &[&ID[..], &["commit", "--quiet", "-m", "contributor change"]].concat(),
+    )
+    .await;
+    run(&work, &["push", "--quiet", "origin", branch]).await;
+    run(&work, &["rev-parse", "HEAD"]).await.trim().to_owned()
+}
+
+#[tokio::test]
+async fn fetches_and_rebases_onto_a_contributor_commit() {
+    let Fixture { dir, ws, target } = fixture().await;
+    let branch = "amaru/adopt-5";
+    let wt = ws.create(&target, branch, "upstream/main").await.unwrap();
+    // The branch as it was adopted: one commit, pushed to the fork.
+    std::fs::write(wt.join("shared.txt"), "one\n").unwrap();
+    ws.commit_leftovers(&wt, "contributor base", |_| true)
+        .await
+        .unwrap();
+    ws.push(&wt, &target, branch).await.unwrap();
+    let adopted = ws.head(&wt).await.unwrap();
+    // Amaru builds its own work on that base.
+    std::fs::write(wt.join("amaru.txt"), "amaru\n").unwrap();
+    ws.commit_leftovers(&wt, "amaru work", |_| true)
+        .await
+        .unwrap();
+    // The contributor pushes another commit to a different file.
+    let remote = contributor_push(dir.path(), branch, "contrib.txt", "two\n").await;
+
+    let fetched = ws.fetch_branch(&wt, &target, branch).await.unwrap();
+    assert_eq!(fetched.as_deref(), Some(remote.as_str()));
+    let between = ws.commits_between(&wt, &adopted, &remote).await.unwrap();
+    assert_eq!(between.len(), 1, "the one contributor commit: {between:?}");
+    let changed = ws.changed_between(&wt, &adopted, &remote).await.unwrap();
+    assert_eq!(changed, ["contrib.txt".to_owned()], "for the scope");
+    assert_eq!(
+        ws.rebase_onto_conflicts(&wt, &remote, &adopted)
+            .await
+            .unwrap(),
+        None,
+        "the commits touch different files"
+    );
+    // Amaru's work now builds on the contributor's commit.
+    assert!(ws.contains(&wt, &remote).await.unwrap());
+    assert!(wt.join("contrib.txt").exists());
+    assert!(wt.join("amaru.txt").exists());
+}
+
+#[tokio::test]
+async fn reports_the_files_a_contributor_commit_conflicts_with() {
+    let Fixture { dir, ws, target } = fixture().await;
+    let branch = "amaru/adopt-6";
+    let wt = ws.create(&target, branch, "upstream/main").await.unwrap();
+    std::fs::write(wt.join("shared.txt"), "one\n").unwrap();
+    ws.commit_leftovers(&wt, "contributor base", |_| true)
+        .await
+        .unwrap();
+    ws.push(&wt, &target, branch).await.unwrap();
+    // Amaru and the contributor both change the same file.
+    std::fs::write(wt.join("shared.txt"), "amaru\n").unwrap();
+    ws.commit_leftovers(&wt, "amaru work", |_| true)
+        .await
+        .unwrap();
+    let adopted = {
+        // The base Amaru's commit sits on: the contributor's original tip.
+        let log = run(&wt, &["rev-parse", "HEAD~1"]).await;
+        log.trim().to_owned()
+    };
+    let remote = contributor_push(dir.path(), branch, "shared.txt", "contributor\n").await;
+
+    let fetched = ws.fetch_branch(&wt, &target, branch).await.unwrap();
+    assert_eq!(fetched.as_deref(), Some(remote.as_str()));
+    let conflicts = ws
+        .rebase_onto_conflicts(&wt, &remote, &adopted)
+        .await
+        .unwrap();
+    assert_eq!(conflicts.as_deref(), Some(&["shared.txt".to_owned()][..]));
+    // The aborted rebase leaves Amaru's branch as it was.
+    assert!(!ws.contains(&wt, &remote).await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("shared.txt")).unwrap(),
+        "amaru\n"
+    );
+}

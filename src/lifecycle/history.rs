@@ -31,6 +31,7 @@ impl Job<'_> {
             return Ok(false);
         }
         self.remember_lease().await?;
+        self.remember_babysit_commits().await?;
         if self
             .rebase_or_onto(&worktree, &base, fork.as_deref())
             .await?
@@ -269,6 +270,38 @@ impl Job<'_> {
         self.save()
     }
 
+    /// Before a babysat branch is rewritten (by `freshen` or `repair_history`),
+    /// count how many of Amaru's own commits sit on top of the tip it last saw.
+    /// The catch-up uses this to replay only those commits when the rewrite
+    /// leaves `babysit_head_sha` no longer an ancestor of `HEAD`.
+    ///
+    /// Recorded once per round (while none is kept) and only while the tip is
+    /// still an ancestor of `HEAD`, so the count is Amaru's own commits and not
+    /// the whole rewritten history. Not folded into `remember_lease`: the lease
+    /// is taken earlier (by `refresh` before a review turn), so that guard would
+    /// skip this.
+    pub(super) async fn remember_babysit_commits(&mut self) -> Result<()> {
+        if self.ticket.adopt_mode != Some(crate::ticket::AdoptMode::Babysit)
+            || self.ticket.babysit_commits.is_some()
+        {
+            return Ok(());
+        }
+        let Some(seen) = self.ticket.babysit_head_sha.clone() else {
+            return Ok(());
+        };
+        let worktree = self.worktree()?;
+        if !self.svc.workspace.contains(&worktree, &seen).await? {
+            return Ok(());
+        }
+        let count = self
+            .svc
+            .workspace
+            .count(&worktree, &format!("{seen}..HEAD"))
+            .await?;
+        self.ticket.babysit_commits = u32::try_from(count).ok();
+        self.save()
+    }
+
     /// Put the branch's history in order before it is pushed: a rebase or
     /// merge left half done goes back to the agent, and is aborted when the
     /// agent does not finish it; merge commits are rebased away, by the
@@ -282,6 +315,7 @@ impl Job<'_> {
             return Ok(());
         }
         self.remember_lease().await?;
+        self.remember_babysit_commits().await?;
         if self.svc.workspace.rebase(&worktree, &base).await? {
             self.log(&format!("rebased the merge commits away onto {base}"));
             self.event("BRANCH_REBASED", &json!({ "onto": base, "by": "amaru" }))?;
