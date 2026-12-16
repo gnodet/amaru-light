@@ -8,6 +8,7 @@ mod guide;
 mod history;
 mod mcp;
 mod opinion;
+mod plan;
 mod profile;
 mod resolve;
 mod review;
@@ -625,8 +626,9 @@ impl<'a> Job<'a> {
         let end = match self.ticket.state {
             State::Queued => return self.prepare().await,
             State::Preparing => return self.create_worktree().await,
-            State::Analyzing => return self.analyze().await,
-            State::Implementing => return self.implement().await,
+            State::Analyzing => return Box::pin(self.analyze()).await,
+            State::Planning => return Box::pin(self.plan()).await,
+            State::Implementing => return Box::pin(self.implement()).await,
             State::Checking => Box::pin(self.check()).await?,
             State::SelfReview => Box::pin(self.self_review()).await?,
             State::Publishing => Box::pin(self.publish()).await?,

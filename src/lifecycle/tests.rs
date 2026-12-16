@@ -3081,3 +3081,180 @@ async fn phase_agent_keeps_the_session_agent() {
 
 // The end-to-end drive scenarios (effort agents per phase, and a claimed
 // effort) live in tests/serve.rs, run by `make itest` against simhub.
+
+/// Whether an `EFFORT_ASSESSED` event with the given source was recorded.
+fn has_effort_event(fake: &Fake, ticket: &Ticket, source: &str) -> bool {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "EFFORT_ASSESSED" && e.payload["source"] == source)
+}
+
+/// How many times the ticket entered `PLANNING`.
+fn planning_transitions(fake: &Fake, ticket: &Ticket) -> usize {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "STATE" && e.payload["to"] == "PLANNING")
+        .count()
+}
+
+/// Whether any agent turn's prompt contained `needle`.
+fn any_prompt(fake: &Fake, needle: &str) -> bool {
+    fake.prompts().iter().any(|p| p.contains(needle))
+}
+
+const ADAPTIVE: &str = "plan: adaptive\neffort:\n  triage: claude\n";
+
+#[tokio::test]
+async fn plans_a_vague_issue_at_adaptive_effort() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // The ticket went through PLANNING, with a triage and a planner turn.
+    assert_eq!(planning_transitions(&fake, &ticket), 1);
+    assert!(any_prompt(&fake, "You are triaging"));
+    assert!(any_prompt(&fake, "Write an implementation plan"));
+    // The implement prompt carries the plan.
+    assert!(any_prompt(&fake, "## The plan"));
+    // Triage set the effort, recorded for the plan phase.
+    assert!(has_effort_event(&fake, &ticket, "triage"));
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.source, crate::ticket::EffortSource::Triage);
+    assert_eq!(effort.plan_needed, Some(true));
+    // The plan is kept out of the branch.
+    let worktree = ticket.worktree.clone().unwrap();
+    assert!(!file(&worktree, ".amaru/plan.md").trim().is_empty());
+    // The pull request body names the effort and that it was planned.
+    let body = fake.forge.state().prs[0].body.clone();
+    assert!(body.contains("Effort: balanced (triage)"), "{body}");
+    assert!(body.contains("Planned: yes"), "{body}");
+}
+
+#[tokio::test]
+async fn skips_the_plan_for_an_issue_that_does_not_need_one() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    // Triage judges the issue already carries a plan: no planner turn.
+    fake.triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Has a plan","level":"lite","#,
+        r#""plan_needed":false,"reasons":["the issue already lists the steps"],"files":[]}"#
+    )]);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(any_prompt(&fake, "You are triaging"));
+    assert!(!any_prompt(&fake, "Write an implementation plan"));
+    assert!(!any_prompt(&fake, "## The plan"));
+    assert_eq!(ticket.effort.as_ref().unwrap().plan_needed, Some(false));
+    assert!(fake.forge.state().prs[0].body.contains("Planned: no"));
+}
+
+#[tokio::test]
+async fn a_plain_project_has_no_plan_phase() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(planning_transitions(&fake, &ticket), 0);
+    assert!(!any_prompt(&fake, "You are triaging"));
+    assert!(!any_prompt(&fake, "Write an implementation plan"));
+    // A project that did not opt in keeps today's pull request body.
+    assert!(!fake.forge.state().prs[0].body.contains("## Effort"));
+}
+
+#[tokio::test]
+async fn a_failed_triage_falls_back_to_the_default() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    std::fs::write(fake.dir.path().join("agent/triage-fail"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // The work went on despite triage failing.
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.source, crate::ticket::EffortSource::Default);
+    assert!(effort.reasons.iter().any(|r| r.contains("triage failed")));
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "EFFORT_ASSESSED" && e.payload["triage_failed"] == true)
+    );
+    assert!(
+        fake.forge
+            .state()
+            .comments
+            .iter()
+            .any(|(_, c)| c.contains("could not triage"))
+    );
+}
+
+#[tokio::test]
+async fn a_persons_effort_and_plan_skip_triage() {
+    use crate::actions::{self, ClaimOpts, Claimed};
+    use crate::settings::Level;
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let opts = ClaimOpts {
+        analyze: false,
+        agent: None,
+        adopt_mode: None,
+        effort: Some(Level::Max),
+        plan: Some(true),
+    };
+    let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
+        unreachable!("a new issue is queued");
+    };
+    let ticket = drive(&fake, *ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // A person set the level: no triage turn, but the plan they asked for runs.
+    assert!(!any_prompt(&fake, "You are triaging"));
+    assert!(any_prompt(&fake, "Write an implementation plan"));
+    assert_eq!(
+        ticket.effort.as_ref().unwrap().source,
+        crate::ticket::EffortSource::User
+    );
+}
+
+#[tokio::test]
+async fn the_planner_can_ask_the_person_a_question() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    fake.plan_results(&[concat!(
+        r#"{"contract":2,"outcome":"needs_input","summary":"Too vague","#,
+        r#""questions":[{"text":"Which database?","essential":true}],"files":[]}"#
+    )]);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // The ticket stops for the person, with the question on the issue.
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.blocked_from, Some(State::Planning));
+    assert!(
+        fake.forge
+            .state()
+            .comments
+            .iter()
+            .any(|(_, c)| c.contains("Which database?"))
+    );
+}
+
+#[tokio::test]
+async fn a_handover_to_plan_replans_once() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    // The first implement turn hands the work back to plan.
+    std::fs::write(fake.dir.path().join("agent/handover-plan"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // It re-planned exactly once, and recorded the handover.
+    assert!(ticket.effort.as_ref().unwrap().replanned);
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "HANDOVER").count(),
+        1,
+        "exactly one handover"
+    );
+    // Two planner turns: the first plan, then the re-plan after the handover.
+    let plans = fake
+        .prompts()
+        .iter()
+        .filter(|p| p.contains("Write an implementation plan"))
+        .count();
+    assert_eq!(plans, 2);
+}

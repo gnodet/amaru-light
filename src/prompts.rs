@@ -6,9 +6,11 @@
 use crate::contract;
 use std::path::PathBuf;
 
-const BUILT_IN: [(&str, &str); 20] = [
+const BUILT_IN: [(&str, &str); 22] = [
     ("role", include_str!("../prompts/role.md")),
     ("challenge", include_str!("../prompts/challenge.md")),
+    ("triage_plan", include_str!("../prompts/triage_plan.md")),
+    ("plan", include_str!("../prompts/plan.md")),
     ("rebase", include_str!("../prompts/rebase.md")),
     ("repair", include_str!("../prompts/repair.md")),
     ("scope", include_str!("../prompts/scope.md")),

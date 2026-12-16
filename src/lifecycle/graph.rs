@@ -48,6 +48,7 @@ enum Flow {
 const fn mirror(node: &Node) -> State {
     match &node.kind {
         NodeKind::System(s) => match s.action {
+            SystemAction::Plan => State::Planning,
             SystemAction::RunChecks => State::Checking,
             SystemAction::SelfReview => State::SelfReview,
             SystemAction::Publish | SystemAction::PostAnalysis => State::Publishing,

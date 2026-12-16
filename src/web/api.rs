@@ -442,8 +442,8 @@ struct EffortBody {
     plan: Option<bool>,
 }
 
-/// Set a ticket's effort while it is still queued, waiting or preparing;
-/// refused with 409 once it has started implementing.
+/// Set a ticket's effort while it is still queued, waiting, preparing or
+/// planning; refused with 409 once it has started implementing.
 async fn set_effort(
     State(web): State<Web>,
     Path(id): Path<i64>,

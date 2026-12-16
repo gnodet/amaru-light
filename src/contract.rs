@@ -3,6 +3,7 @@
 //! The daemon never parses the agent's prose. Each step ends with the agent
 //! writing `.amaru/result.json` in the worktree, which is validated here.
 
+use crate::settings::Level;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -103,6 +104,12 @@ pub struct Report {
     pub question: Option<String>,
     #[serde(default)]
     pub replies: Vec<Reply>,
+    /// Where the work belongs instead, when the agent hands it off: the plan
+    /// phase uses this to let an implement turn ask for another plan (#29).
+    /// Boxed so the common no-handover report stays small in the futures that
+    /// carry it across the lifecycle.
+    #[serde(default)]
+    pub handover: Option<Box<StepHandover>>,
 }
 
 /// Appended to the prompt of a workflow's agent step: the result shape
@@ -204,6 +211,18 @@ pub struct StepReport {
     pub handover: Option<StepHandover>,
     #[serde(default)]
     pub replies: Vec<Reply>,
+    /// The effort a triage turn judged the ticket is worth (#29).
+    #[serde(default)]
+    pub level: Option<Level>,
+    /// Whether a triage turn judged the ticket needs a plan (#29).
+    #[serde(default)]
+    pub plan_needed: Option<bool>,
+    /// A triage turn's reasons for its judgement (#29).
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    /// The plan a planner turn wrote, in Markdown (#29).
+    #[serde(default)]
+    pub plan: Option<String>,
 }
 
 impl StepReport {
@@ -230,6 +249,7 @@ impl StepReport {
             blocker: self.blocker.clone(),
             question,
             replies: self.replies.clone(),
+            handover: self.handover.clone().map(Box::new),
         }
     }
 }
@@ -246,6 +266,22 @@ pub fn read_step(worktree: &Path) -> Result<StepReport> {
     }
     if report.summary.trim().is_empty() {
         anyhow::bail!("{RESULT_FILE} has an empty summary");
+    }
+    Ok(report)
+}
+
+/// Read and validate a triage turn's result: a contract-2 report that, when
+/// it completes, must name a `level` and say whether a plan is `plan_needed`.
+/// A missing field is challenged like an invalid result (#29).
+pub fn read_triage(worktree: &Path) -> Result<StepReport> {
+    let report = read_step(worktree)?;
+    if report.outcome == StepOutcome::Completed {
+        if report.level.is_none() {
+            anyhow::bail!("{RESULT_FILE} must report \"level\": lite, balanced or max");
+        }
+        if report.plan_needed.is_none() {
+            anyhow::bail!("{RESULT_FILE} must report \"plan_needed\": true or false");
+        }
     }
     Ok(report)
 }
