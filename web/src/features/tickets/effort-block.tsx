@@ -64,7 +64,7 @@ function EffortEdit({ ticket: t }: { ticket: Ticket }) {
   const editable = canSetEffort(t.state)
   const level = t.effort?.level ?? project?.effort?.default ?? 'balanced'
   const plan = t.effort?.plan_needed == null ? 'auto' : t.effort.plan_needed ? 'yes' : 'no'
-  const save = (body: { level?: Level; plan?: boolean }) =>
+  const save = (body: { level?: Level; plan?: boolean | null }) =>
     setEffort.mutate(body, {
       onSuccess: () => toast.success('Effort updated; it applies before implementation starts'),
       onError: (e) => toast.error('Could not change the effort', errorText(e)),
@@ -94,9 +94,7 @@ function EffortEdit({ ticket: t }: { ticket: Ticket }) {
         <Select
           value={plan}
           disabled={disabled}
-          onValueChange={(v) => {
-            if (v !== 'auto') save({ plan: v === 'yes' })
-          }}
+          onValueChange={(v) => save({ plan: v === 'auto' ? null : v === 'yes' })}
         >
           <SelectTrigger id="effort-plan" aria-label="Plan phase">
             <SelectValue />
@@ -121,8 +119,10 @@ function EffortEdit({ ticket: t }: { ticket: Ticket }) {
 /** The ticket's effort: its level, where it came from, the reasons, any escalation, and the plan. */
 export function EffortBlock({ ticket: t }: { ticket: Ticket }) {
   const e = t.effort
-  // Nothing to show or set once the ticket is terminal without an assessed effort.
-  if (!e && !canSetEffort(t.state)) return null
+  // Analyze tickets never implement: show the effort only if it was set on them,
+  // and never the editor. Others also show while effort can still be set.
+  const analyze = t.goal === 'analyze'
+  if (!e && (analyze || !canSetEffort(t.state))) return null
   const review = e?.review
   return (
     <section aria-labelledby="effort-title" className="flex flex-col gap-3">
@@ -165,9 +165,11 @@ export function EffortBlock({ ticket: t }: { ticket: Ticket }) {
             Not assessed yet; it runs at the project default until triage or a person sets it.
           </p>
         )}
-        <div className="border-t border-border pt-3">
-          <EffortEdit ticket={t} />
-        </div>
+        {analyze ? null : (
+          <div className="border-t border-border pt-3">
+            <EffortEdit ticket={t} />
+          </div>
+        )}
       </Card>
     </section>
   )
