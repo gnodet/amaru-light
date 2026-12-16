@@ -50,12 +50,24 @@ if [ -f "$dir/fail" ]; then
   echo '{"type":"result","is_error":true,"result":"API overloaded","session_id":"sess-1"}'; exit 2
 fi
 c() { git -c user.name=agent -c user.email=agent@example.com "$@"; }
+# Which diff trigger (if any) a review test asked the implement turn to make.
+which_diff() { for k in docs migrate spread; do [ -f "$dir/diff-$k" ] && { echo "$k"; return; }; done; }
+# Make the change for a diff trigger and echo the JSON list of its files (#30).
+diff_change() { case "$1" in
+    docs) mkdir -p docs; printf 'line a\nline b\nline c\n' >> docs/guide.md; c add docs/guide.md; c commit -qm docs; echo '["docs/guide.md"]' ;;
+    migrate) mkdir -p src/db; printf '// a migration step\n' >> src/db/migrate.rs; c add src/db/migrate.rs; c commit -qm migrate; echo '["src/db/migrate.rs"]' ;;
+    spread) for d in a b c d; do mkdir -p "src/$d"; printf 'one\ntwo\nthree\n' >> "src/$d/f.rs"; c add "src/$d/f.rs"; done; c commit -qm spread; echo '["src/a/f.rs","src/b/f.rs","src/c/f.rs","src/d/f.rs"]' ;;
+  esac; }
 if [ -f "$dir/tamper" ]; then
   git remote set-url origin "file://$dir/nowhere.git"
   git remote set-url --push upstream "file://$dir/nowhere.git"
 fi
 mkdir -p .amaru
 case "$prompt" in
+  *"assessing a change for review"*)
+    next=$(ls "$dir"/reviewtriage-* 2>/dev/null | sort | head -n 1)
+    if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
+    else echo '{"contract":2,"outcome":"completed","summary":"Reviewed the risk","level":"balanced","reasons":["a normal change"],"files":[]}' > .amaru/result.json; fi ;;
   *"You are triaging"*) if [ ! -f "$dir/triage-fail" ]; then
       next=$(ls "$dir"/triage-* 2>/dev/null | sort | head -n 1)
       if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
@@ -65,10 +77,14 @@ case "$prompt" in
     next=$(ls "$dir"/plan-* 2>/dev/null | sort | head -n 1)
     if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
     else echo '{"contract":2,"outcome":"completed","summary":"Planned","plan":"Scope: do the work. Files: src/x.rs. Tests: a unit test. Open questions: none.","files":[]}' > .amaru/result.json; fi ;;
-  *'"contract": 2'*) echo step >> feature.txt; c add feature.txt; c commit -qm step
-    next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
-    if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
-    else echo '{"contract":2,"outcome":"completed","summary":"Did the step"}' > .amaru/result.json; fi ;;
+  *'"contract": 2'*) d=$(which_diff)
+    if [ -n "$d" ]; then files=$(diff_change "$d")
+      echo "{\"contract\":2,\"outcome\":\"completed\",\"summary\":\"Made the change\",\"files\":$files}" > .amaru/result.json
+    else echo step >> feature.txt; c add feature.txt; c commit -qm step
+      next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
+      if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
+      else echo '{"contract":2,"outcome":"completed","summary":"Did the step"}' > .amaru/result.json; fi
+    fi ;;
   *"did not accept your report"*) if [ -f "$dir/insist" ]; then cp "$dir/block" .amaru/result.json
     else echo '{"status":"done","summary":"Continued"}' > .amaru/result.json; fi ;;
   *"cannot push the branch"*) if [ ! -f "$dir/stubborn" ]; then c rebase --abort 2>/dev/null; c merge --abort 2>/dev/null
@@ -88,11 +104,16 @@ case "$prompt" in
     echo '{"status":"done","summary":"Added the tests","complete":true}' > .amaru/result.json ;;
   *"Continue your work on issue"*) echo more >> feature.txt; c add feature.txt; c commit -qm more
     echo '{"status":"done","summary":"Finished","complete":true}' > .amaru/result.json ;;
-  *"You are working on issue"*) if [ ! -f "$dir/no-commit" ]; then echo done >> feature.txt; c add feature.txt; c commit -qm feature; fi
-    if [ -f "$dir/mute" ]; then rm "$dir/mute"
-    elif [ -f "$dir/report-blocked" ]; then echo '{"status":"blocked","summary":"Needs a product decision","blocker":{"kind":"decision","detail":"Choose the API"}}' > .amaru/result.json
-    elif [ -f "$dir/block" ]; then cp "$dir/block" .amaru/result.json
-    else echo '{"status":"done","summary":"Added the feature","complete":true,"assumptions":["Kept the old name"]}' > .amaru/result.json; fi ;;
+  *"You are working on issue"*) d=$(which_diff)
+    if [ -n "$d" ]; then files=$(diff_change "$d")
+      echo "{\"status\":\"done\",\"summary\":\"Made the change\",\"complete\":true,\"files\":$files}" > .amaru/result.json
+    else
+      if [ ! -f "$dir/no-commit" ]; then echo done >> feature.txt; c add feature.txt; c commit -qm feature; fi
+      if [ -f "$dir/mute" ]; then rm "$dir/mute"
+      elif [ -f "$dir/report-blocked" ]; then echo '{"status":"blocked","summary":"Needs a product decision","blocker":{"kind":"decision","detail":"Choose the API"}}' > .amaru/result.json
+      elif [ -f "$dir/block" ]; then cp "$dir/block" .amaru/result.json
+      else echo '{"status":"done","summary":"Added the feature","complete":true,"assumptions":["Kept the old name"]}' > .amaru/result.json; fi
+    fi ;;
   *"Do not modify any file"*) if [ -f "$dir/findings" ]; then rm "$dir/findings"
       echo '{"status":"blocked","summary":"The name is wrong"}' > .amaru/result.json
     else echo '{"status":"done","summary":"Looks good"}' > .amaru/result.json; fi ;;
@@ -1127,6 +1148,11 @@ impl Fake {
     /// Queue the result files of the next planner turns, in order (#29).
     pub fn plan_results(&self, results: &[&str]) {
         self.queue("plan", results);
+    }
+
+    /// Queue the result files of the next review-triage turns, in order (#30).
+    pub fn review_triage_results(&self, results: &[&str]) {
+        self.queue("reviewtriage", results);
     }
 
     fn queue(&self, prefix: &str, results: &[&str]) {

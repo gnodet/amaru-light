@@ -625,6 +625,45 @@ impl Workspace {
         Ok((text, total))
     }
 
+    /// Added and deleted line counts per changed file against `base_ref`, from
+    /// `git diff --numstat <base>...HEAD`: `(path, added, deleted)`. A binary
+    /// file reports `-` counts, which are read as zero. The adaptive self
+    /// review (#30) measures the change from this.
+    pub async fn numstat(
+        &self,
+        worktree: &Path,
+        base_ref: &str,
+    ) -> Result<Vec<(String, u32, u32)>> {
+        let range = format!("{base_ref}...HEAD");
+        let args = [
+            "-c",
+            "core.quotePath=off",
+            "diff",
+            "--numstat",
+            "--no-renames",
+            &range,
+        ];
+        let out = git(worktree, &args).await?;
+        let mut rows = Vec::new();
+        for line in out.lines() {
+            let mut cols = line.split('\t');
+            let (Some(added), Some(deleted), Some(path)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            rows.push((
+                path.to_owned(),
+                added.trim().parse().unwrap_or(0),
+                deleted.trim().parse().unwrap_or(0),
+            ));
+        }
+        Ok(rows)
+    }
+
     /// Delete a ticket's worktree with everything in it, build output
     /// included, and make the clone forget it. The branch stays. A worktree
     /// that is already gone, or that git no longer knows, is not an error.

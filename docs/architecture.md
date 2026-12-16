@@ -671,8 +671,28 @@ and a planner turn (with the plan agent) that writes a plan to
 implement turns carry the plan in their prompt. Triage clamps to the ceiling
 and records an `EFFORT_ASSESSED { phase: "plan" }` event; a triage that
 fails falls back to `effort.default` so the work never stops. `plan: adaptive`
-and `review.self: adaptive` require a triage agent; the adaptive self review
-and escalation arrive in #30–#31.
+and `review.self: adaptive` require a triage agent; escalation arrives in #31.
+
+### The adaptive self review
+
+With `review.self: adaptive`, the self-review step first weighs the actual
+change with deterministic rules (`src/lifecycle/risk.rs`, no network calls):
+the diff size, how many directories it spreads into, dependency manifests,
+risky paths (`effort.risk_paths` globs), whether it only touches tests, docs
+or deletions, and what the agent reported (decisions, check-fix rounds,
+challenges). The rules give a `floor` (never below the ticket's level, forced
+to `max` on a risky path) and a `score` that falls in a Low, Middle or High
+band. A Low-band change with a `lite` floor is trivial: the review is skipped
+and the ticket counts as reviewed. A High band, or a forced risky path, goes
+to `max` with no extra turn. Only the middle band runs a triage turn
+(`prompts/triage_review.md`, `effort.triage`). The level is then
+`max(floor, triage)`, clamped to `effort.max` except where a risk path forces
+`max`, applied through `raise_effort` and recorded as an
+`EFFORT_ASSESSED { phase: "review" }` event. The review itself runs the
+`effort.agents.review[level]` profile, with the self-review prompt framed for
+the level (lighter at `lite`, more thorough at `max`). The pull-request body
+says how the change was reviewed. Both the classic path (`steps.rs::self_review`)
+and the workflow path (`graph/system.rs::review_step`) share this code.
 
 ### Deciding effort vs applying it
 

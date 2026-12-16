@@ -13,6 +13,7 @@ mod plan;
 mod profile;
 mod resolve;
 mod review;
+mod risk;
 mod scope;
 mod screen;
 mod settle;

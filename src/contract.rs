@@ -302,6 +302,18 @@ pub fn read_triage(worktree: &Path) -> Result<StepReport> {
     Ok(report)
 }
 
+/// Read and validate a review-triage turn's result: a contract-2 report that,
+/// when it completes, must name a `level`. A review triage judges only how much
+/// review a change needs, so (unlike the plan triage) it reports no
+/// `plan_needed`. A missing level is challenged like an invalid result (#30).
+pub fn read_review_triage(worktree: &Path) -> Result<StepReport> {
+    let report = read_step(worktree)?;
+    if report.outcome == StepOutcome::Completed && report.level.is_none() {
+        anyhow::bail!("{RESULT_FILE} must report \"level\": lite, balanced or max");
+    }
+    Ok(report)
+}
+
 pub fn path(worktree: &Path) -> PathBuf {
     worktree.join(RESULT_FILE)
 }

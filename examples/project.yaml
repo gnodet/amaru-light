@@ -24,7 +24,10 @@ checks:
 max_fix_rounds: 3
 
 review:
-  self: off                # off | same_agent | other_agent | on (adaptive arrives in #30)
+  self: off                # off | same_agent | other_agent | on | adaptive
+  # adaptive: Amaru weighs the actual diff before reviewing — it skips a trivial
+  # change, reviews a risky one at `max`, and asks a triage turn only when the
+  # change is unclear. It needs effort.triage, and reviews with effort.agents.review.
   respond: true            # act on reviews received on the pull request
   reviewers: [my-user]     # only these logins' feedback reaches the agent
   max_rounds: 5
@@ -47,7 +50,11 @@ workspace:
 #   max: max               # the ceiling the daemon never raises past on its own
 #   triage: profile:triage # the agent that triages effort and the plan (required for adaptive)
 #   escalate: false        # let a ticket raise its own effort when it struggles (#31)
-#   risk_paths: []         # globs that force the maximum effort when touched (#30)
+#   risk_paths:            # globs that force a `max` review when the change touches them
+#     - src/db/migrate.rs  #   an exact path
+#     - src/lifecycle/**   #   everything under a directory
+#     - "**/Cargo.toml"    #   a file anywhere in the tree
+#     - "**/*.lock"
 #   agents:                # the agent per phase and level; omit to keep the ticket's
 #     implement:
 #       max: profile:senior-engineer

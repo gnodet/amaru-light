@@ -505,6 +505,25 @@ impl Job<'_> {
         Ok(report)
     }
 
+    /// A review-triage turn (#30): a separate session that judges how much
+    /// review a change needs and reads a contract-2 result with its `level`.
+    pub(super) async fn review_triage_turn(
+        &mut self,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<StepReport> {
+        let report = self
+            .turn_reading(
+                agent,
+                prompt,
+                Session::Separate,
+                contract::read_review_triage,
+            )
+            .await?;
+        self.remember_files(&report.files);
+        Ok(report)
+    }
+
     /// A planner turn (#29): a separate session that reads a contract-2 result
     /// with the plan it wrote.
     pub(super) async fn plan_turn(&mut self, agent: &str, prompt: &str) -> Result<StepReport> {
