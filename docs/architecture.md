@@ -547,7 +547,7 @@ implement turns carry the plan in their prompt and may hand the work back to
 plan once if they hit design the plan missed. Triage clamps to the ceiling
 and records an `EFFORT_ASSESSED { phase: "plan" }` event; a triage that
 fails falls back to `effort.default` so the work never stops. `plan: adaptive`
-and `review.self: adaptive` require a triage agent; escalation arrives in #31.
+and `review.self: adaptive` require a triage agent.
 
 ### The adaptive self review
 
@@ -606,6 +606,32 @@ how it runs.
 Ticket effort and a profile's model `reasoning_effort` (above) stay two
 independent dimensions: the engine validates each against the profile,
 runtime and driver on its own, and never infers one from the other.
+
+### Escalation
+
+With `effort.escalate: true`, a ticket whose implementation struggles at its
+level redoes it at the next one instead of blocking (`Job::escalate`,
+`src/lifecycle/escalate.rs`). The signals are the ones the engine already
+tracks: the fix rounds run out (`steps.rs::fix_checks`, before the second
+opinion), the agent is challenged to exhaustion (`settle.rs` on the classic
+path, `graph/agent.rs` on the workflow path), a classic implement turn times
+out (a `Struggle` from `turn.rs::judge`, handled in `drive`'s `stop`), or an
+implement turn hands its work back to plan a second time after the re-plan.
+Escalation raises the level through `raise_effort` (recording an
+`EFFORT_ESCALATED { from, to, signal, reason }` event), pushes the old level
+onto `effort.escalations` so each level is left at most once, and starts a fresh
+session — a session cannot change its model or runtime — clearing the session
+id, agent and pin and resetting the fix rounds and the second opinion. The
+branch and its commits are kept; a handover note of what was tried, the failure
+and the plan is written to `.amaru/handover.md` (out of the branch like the
+plan) and carried in the next implement, fix or step prompt. The level only
+ever rises and never passes `effort.max`, so at the ceiling the second opinion
+stays the last resort before the ticket blocks. A ticket whose agent a person
+chose, a workflow step with an explicit `agent`, a person's level, and a
+terminal ticket are never escalated: the choice wins. The fix-round signal is
+shared by both paths (the workflow's `run_checks` fixes through the same
+`fix_checks`); the workflow's challenge signal retries the agent step with the
+stronger agent.
 
 ## Project workflows
 
