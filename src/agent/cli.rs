@@ -2,7 +2,7 @@
 //! it keeps its files. Each driver's file holds its own [`Cli`], and the
 //! daemon asks [`DriverKind::cli`] instead of telling the drivers apart.
 
-use super::{Driver, Refusal, bob, claude, codex, opencode};
+use super::{Driver, Refusal, bob, claude, codex, omp, opencode};
 use crate::settings::DriverKind;
 use serde::Serialize;
 use serde_json::Value;
@@ -132,6 +132,7 @@ impl DriverKind {
             Self::Codex => &codex::CLI,
             Self::Bob => &bob::CLI,
             Self::OpenCode => &opencode::CLI,
+            Self::Omp => &omp::CLI,
         }
     }
 }
@@ -150,7 +151,8 @@ mod tests {
             DriverKind::Claude => Some(DriverKind::Codex),
             DriverKind::Codex => Some(DriverKind::Bob),
             DriverKind::Bob => Some(DriverKind::OpenCode),
-            DriverKind::OpenCode => None,
+            DriverKind::OpenCode => Some(DriverKind::Omp),
+            DriverKind::Omp => None,
         }
     }
 

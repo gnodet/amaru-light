@@ -561,11 +561,11 @@ export interface LoginStatus {
   key_end?: string
 }
 
-export type Driver = 'claude' | 'codex' | 'bob' | 'opencode'
+export type Driver = 'claude' | 'codex' | 'bob' | 'opencode' | 'omp'
 
 /** Why an install failed, and what to do (`Diagnosis` in src/install.rs). */
 export interface Diagnosis {
-  kind: 'permission' | 'network' | 'npm_missing' | 'not_on_path' | 'failed'
+  kind: 'permission' | 'network' | 'npm_missing' | 'bun_missing' | 'not_on_path' | 'failed'
   summary: string
   hint: string
 }
