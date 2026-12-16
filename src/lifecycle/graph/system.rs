@@ -8,7 +8,6 @@
 use super::Exec;
 use crate::{
     lifecycle::{Job, StepEnd, analyze::read_analysis, blocked},
-    settings::SelfReview,
     ticket::State,
     workflow::{
         model::SystemAction,
@@ -64,7 +63,7 @@ impl Job<'_> {
 
     /// A second look at the change, as the project's `review.self` says.
     async fn review_step(&mut self) -> Result<Exec> {
-        if self.project.review.self_review == SelfReview::Off || self.ticket.self_reviewed {
+        if !self.project.review.self_review.is_on() || self.ticket.self_reviewed {
             return Ok(ended(&[("changed", json!(false))]));
         }
         if Box::pin(self.self_review()).await? == StepEnd::Changed {

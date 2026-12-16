@@ -26,12 +26,13 @@ fn is_in_use(e: &anyhow::Error) -> bool {
 fn seeds_the_built_in_roles_once() {
     let (dir, store) = store();
     let roles = store.roles().unwrap();
-    assert_eq!(roles.len(), 7);
+    assert_eq!(roles.len(), 8);
     assert!(roles.iter().all(|r| r.builtin));
     assert!(roles.iter().any(|r| r.id == "code-reviewer"));
+    assert!(roles.iter().any(|r| r.id == "triage"));
     drop(store);
     let again = Store::open(&dir.path().join("db.sqlite")).unwrap();
-    assert_eq!(again.roles().unwrap().len(), 7);
+    assert_eq!(again.roles().unwrap().len(), 8);
 }
 
 #[test]

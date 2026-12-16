@@ -1,11 +1,11 @@
 //! The steps from a laimed issue to an open pull request.
 
-use super::{Job, StepEnd, WORKING_LABEL, blocked, try_label, turn::Session, turn::as_refs};
+use super::{Job, Phase, StepEnd, WORKING_LABEL, blocked, try_label, turn::Session, turn::as_refs};
 use crate::{
     checks::{self, Progress},
     contract::Status,
     forge::{NewPullRequest, PullRequest, Target},
-    settings::{GuardInput, SelfReview},
+    settings::GuardInput,
     ticket::{Goal, Kind, State, slug},
 };
 use anyhow::{Context, Result};
@@ -347,7 +347,9 @@ impl Job<'_> {
         ));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         let prompt = self.with_guidance(prompt)?;
-        let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
+        self.assess_default_effort()?;
+        let agent = self.phase_agent(Phase::Implement)?;
+        let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.accept(report).await?;
         self.commit_leftovers("Complete the agent's changes")
             .await?;
@@ -370,7 +372,7 @@ impl Job<'_> {
     }
 
     /// The classic lifecycle's next state after a shared step ended.
-    pub(super) fn next_state(&self, end: StepEnd) -> State {
+    pub(super) const fn next_state(&self, end: StepEnd) -> State {
         match end {
             StepEnd::ChecksPassed => self.after_checks(),
             StepEnd::ReviewPassed => State::Publishing,
@@ -379,9 +381,30 @@ impl Job<'_> {
         }
     }
 
+    /// On the ticket's first implement turn with no effort set yet, record
+    /// the project's default as the ticket's effort and announce it. A
+    /// person's level, or one the daemon raised, is left alone.
+    fn assess_default_effort(&mut self) -> Result<()> {
+        if self.ticket.effort.is_some() {
+            return Ok(());
+        }
+        let level = self.ticket.effort_level(self.project);
+        let effort = crate::ticket::Effort {
+            level,
+            source: crate::ticket::EffortSource::Default,
+            ..crate::ticket::Effort::default()
+        };
+        self.event(
+            "EFFORT_ASSESSED",
+            &super::effort_assessed("implement", &effort, false),
+        )?;
+        self.ticket.effort = Some(Box::new(effort));
+        self.save()
+    }
+
     /// The state after the checks pass.
-    fn after_checks(&self) -> State {
-        let review = self.project.review.self_review != SelfReview::Off;
+    const fn after_checks(&self) -> State {
+        let review = self.project.review.self_review.is_on();
         if review && !self.ticket.self_reviewed {
             State::SelfReview
         } else {
@@ -550,7 +573,7 @@ impl Job<'_> {
             ("output", failure.output.as_str()),
         ];
         let prompt = self.svc.prompts.render("fix_checks", &vars);
-        let agent = self.agent()?;
+        let agent = self.phase_agent(Phase::Implement)?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.forget_check_failure();
         self.accept(report).await?;
@@ -560,14 +583,7 @@ impl Job<'_> {
 
     /// An independent reviewer session looks at the change before it is published.
     pub(super) async fn self_review(&mut self) -> Result<StepEnd> {
-        let reviewer = match self.project.review.self_review {
-            SelfReview::OtherAgent => self.project.review.reviewer_agent.clone(),
-            _ => None,
-        };
-        let reviewer = match reviewer {
-            Some(reviewer) => reviewer,
-            None => self.agent()?,
-        };
+        let reviewer = self.phase_agent(Phase::Review)?;
         let prompt = self
             .svc
             .prompts
@@ -582,7 +598,8 @@ impl Job<'_> {
             .svc
             .prompts
             .render("address_self_review", &[("findings", &review.summary)]);
-        let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
+        let agent = self.phase_agent(Phase::Implement)?;
+        let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.accept(report).await?;
         self.commit_leftovers("Address the review findings").await?;
         Ok(StepEnd::Changed)

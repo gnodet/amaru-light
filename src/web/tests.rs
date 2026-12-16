@@ -124,6 +124,62 @@ async fn chooses_agents_for_tickets_and_projects() {
     assert_eq!(body["agent"], "claude");
 }
 
+/// The payload of the most recent EFFORT_ASSESSED event for a ticket.
+fn last_effort(fake: &Fake, id: i64) -> Value {
+    fake.svc
+        .store
+        .events(id, 0)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "EFFORT_ASSESSED")
+        .unwrap()
+        .payload
+}
+
+#[tokio::test]
+async fn sets_the_effort_from_claim_and_endpoint() {
+    use crate::{settings::Level, ticket::EffortSource};
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let effort = |id| fake.svc.store.get(id).unwrap().unwrap().effort.unwrap();
+    // Claiming with an effort level stores it as the person's choice.
+    let claim = r#"{"issue":"me/app#4","effort":"max"}"#;
+    let (status, body) = call(&app, post("/api/tickets", claim)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    assert_eq!(effort(id).source, EffortSource::User);
+    // The endpoint changes it while queued, tagged "endpoint", not "claim".
+    let (status, _) = call(
+        &app,
+        post(&format!("/api/tickets/{id}/effort"), r#"{"level":"lite"}"#),
+    )
+    .await;
+    assert_eq!((status, effort(id).level), (StatusCode::OK, Level::Lite));
+    assert_eq!(last_effort(&fake, id)["phase"], "endpoint");
+}
+
+#[tokio::test]
+async fn refuses_the_effort_endpoint_after_implementation() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let mut ticket = fake.claim(4).await;
+    ticket.state = crate::ticket::State::Implementing;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let path = format!("/api/tickets/{}/effort", ticket.id);
+    let (status, body) = call(&app, post(&path, r#"{"level":"max"}"#)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("can no longer change")
+    );
+    // An unknown ticket is a 404.
+    let (status, _) = call(&app, post("/api/tickets/99/effort", r#"{"level":"max"}"#)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn shows_the_settings_files_without_secrets() {
     let fake = Fake::new("").await;
@@ -1011,7 +1067,7 @@ async fn creates_edits_and_deletes_roles() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);
     let (_, roles) = call(&app, get("/api/roles")).await;
-    assert_eq!(roles.as_array().unwrap().len(), 7);
+    assert_eq!(roles.as_array().unwrap().len(), 8);
     let (status, _) = send(&app, "/api/roles", r#"{"name":"  "}"#).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, role) = send(&app, "/api/roles", r#"{"name":"Release Manager"}"#).await;

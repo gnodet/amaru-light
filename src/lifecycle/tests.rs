@@ -562,6 +562,8 @@ async fn claim_with(
         analyze: false,
         agent: None,
         adopt_mode,
+        effort: None,
+        plan: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -669,6 +671,8 @@ async fn claim_takeover(fake: &Fake) -> Ticket {
             analyze: false,
             agent: None,
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+            effort: None,
+            plan: None,
         },
     )
     .await
@@ -2675,6 +2679,8 @@ async fn adopt_pr_on(fake: &Fake) -> Ticket {
             analyze: false,
             agent: None,
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+            effort: None,
+            plan: None,
         },
     )
     .await
@@ -3019,3 +3025,59 @@ async fn merging_a_parent_queues_its_dependents_for_maintenance() {
         "dependent not queued: {queued:?}"
     );
 }
+
+#[tokio::test]
+async fn phase_agent_follows_precedence() {
+    let extra = "effort:\n  agents:\n    implement: {balanced: other}\n    plan: {balanced: other}\n    review: {max: other}\n";
+    let fake = Fake::with_project("", extra).await;
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let ticket = fake.claim(1).await;
+    // Implement and plan take the balanced entry of their maps.
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &ticket, Phase::Implement)
+            .unwrap(),
+        "other"
+    );
+    assert_eq!(
+        fake.svc.phase_agent(project, &ticket, Phase::Plan).unwrap(),
+        "other"
+    );
+    // Review has no balanced entry: it falls back to the ticket's own agent.
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &ticket, Phase::Review)
+            .unwrap(),
+        "claude"
+    );
+    // A person's choice for the ticket wins for implement.
+    crate::actions::choose_agent(&fake.svc, ticket.id, "claude", "test").unwrap();
+    let chosen = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &chosen, Phase::Implement)
+            .unwrap(),
+        "claude"
+    );
+}
+
+#[tokio::test]
+async fn phase_agent_keeps_the_session_agent() {
+    let extra = "effort:\n  agents:\n    implement: {balanced: other}\n";
+    let fake = Fake::with_project("", extra).await;
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let mut ticket = fake.claim(1).await;
+    ticket.session_id = Some("sess-1".into());
+    ticket.session_agent = Some("claude".into());
+    // A running session keeps its agent, so a profile change cannot break
+    // `--resume`: the effort map does not move it to `other`.
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &ticket, Phase::Implement)
+            .unwrap(),
+        "claude"
+    );
+}
+
+// The end-to-end drive scenarios (effort agents per phase, and a claimed
+// effort) live in tests/serve.rs, run by `make itest` against simhub.

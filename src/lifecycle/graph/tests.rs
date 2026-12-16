@@ -823,3 +823,25 @@ async fn a_workflow_step_leaves_out_rejected_comments_and_referenced_issues() {
     assert!(prompt.contains("- referenced-issues/3.md"), "{prompt}");
     assert!(has_event(&fake, &ticket, "GUARD_REJECTED"));
 }
+
+#[tokio::test]
+async fn a_workflow_keeps_an_explicit_agent_and_maps_an_empty_one() {
+    let extra = "effort:\n  agents:\n    implement: {balanced: other}\n";
+    let fake = Fake::with_project("", extra).await;
+    let flow = json!({
+        "start": "mapped",
+        "nodes": [
+            agent("mapped", &json!({})),
+            agent("explicit", &json!({"agent": "claude"})),
+            end("done", "success"),
+        ],
+        "edges": [edge("mapped", "explicit"), edge("explicit", "done")],
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Done);
+    let turns = fake.turns();
+    // The node with no agent takes the ticket's implement agent from the map.
+    assert!(turns[0].starts_with("other"), "{turns:?}");
+    // The node that names its agent keeps it.
+    assert!(turns[1].starts_with("claude"), "{turns:?}");
+}

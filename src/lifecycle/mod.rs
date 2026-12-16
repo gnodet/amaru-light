@@ -143,6 +143,90 @@ impl Services {
             _ => None,
         })
     }
+
+    /// The agent for `phase` of `ticket`: a person's choice for the ticket
+    /// (implement only), else `effort.agents.<phase>[level]`, else today's
+    /// agent for that phase.
+    pub fn phase_agent(
+        &self,
+        project: &ProjectSettings,
+        ticket: &Ticket,
+        phase: Phase,
+    ) -> Result<String> {
+        let level = ticket.effort_level(project);
+        let map = match phase {
+            Phase::Plan => &project.effort.agents.plan,
+            Phase::Implement => &project.effort.agents.implement,
+            Phase::Review => &project.effort.agents.review,
+        };
+        let mapped = map.get(&level).cloned();
+        match phase {
+            Phase::Implement => self.implement_agent(project, ticket, mapped),
+            Phase::Review => match mapped {
+                Some(agent) => Ok(agent),
+                None => self.review_agent(project, ticket),
+            },
+            Phase::Plan => mapped.map_or_else(|| self.ticket_agent(project, ticket), Ok),
+        }
+    }
+
+    /// The implement agent: a person's choice for the ticket wins, then a
+    /// running session keeps its agent so a profile change does not break
+    /// `--resume`; only an escalation (#31) starts a new session.
+    fn implement_agent(
+        &self,
+        project: &ProjectSettings,
+        ticket: &Ticket,
+        mapped: Option<String>,
+    ) -> Result<String> {
+        let chosen = self.store.chosen_agent(&AgentScope::Ticket(ticket.id))?;
+        if let Some(agent) = self.defined(chosen)? {
+            return Ok(agent);
+        }
+        if ticket.session_id.is_some() {
+            let owner = ticket.session_agent.clone();
+            return Ok(self
+                .defined(owner)?
+                .unwrap_or_else(|| project.agent.clone()));
+        }
+        mapped.map_or_else(|| self.default_agent(project), Ok)
+    }
+
+    /// The review agent when the effort map names none: the independent
+    /// reviewer for `other_agent`, else the ticket's own agent.
+    fn review_agent(&self, project: &ProjectSettings, ticket: &Ticket) -> Result<String> {
+        if project.review.self_review == SelfReview::OtherAgent
+            && let Some(reviewer) = &project.review.reviewer_agent
+        {
+            return Ok(reviewer.clone());
+        }
+        self.ticket_agent(project, ticket)
+    }
+}
+
+/// A phase of a ticket's work that can run under its own agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Plan,
+    Implement,
+    Review,
+}
+
+/// The payload of an `EFFORT_ASSESSED` event: the effort a `phase` runs with,
+/// and whether the project's ceiling trimmed it.
+pub fn effort_assessed(
+    phase: &str,
+    effort: &crate::ticket::Effort,
+    ceiling_applied: bool,
+) -> serde_json::Value {
+    json!({
+        "phase": phase,
+        "level": effort.level,
+        "plan_needed": effort.plan_needed,
+        "source": effort.source,
+        "reasons": effort.reasons,
+        "ceiling_applied": ceiling_applied,
+    })
 }
 
 /// `agent` and, when the project reviews with another agent, its reviewer.
@@ -153,6 +237,13 @@ pub(crate) fn with_reviewer(project: &ProjectSettings, agent: String) -> Vec<Str
         && !names.contains(reviewer)
     {
         names.push(reviewer.clone());
+    }
+    // The effort agents may run any phase of the ticket, so the account and
+    // sign-in checks must cover them too.
+    for extra in project.effort_agents() {
+        if !names.iter().any(|n| n == extra) {
+            names.push(extra.to_owned());
+        }
     }
     names
 }
@@ -273,6 +364,11 @@ impl<'a> Job<'a> {
     /// The agent that works on this ticket now.
     fn agent(&self) -> Result<String> {
         self.svc.ticket_agent(self.project, &self.ticket)
+    }
+
+    /// The agent for `phase` of this ticket.
+    fn phase_agent(&self, phase: Phase) -> Result<String> {
+        self.svc.phase_agent(self.project, &self.ticket, phase)
     }
 
     fn target(&self) -> Target {

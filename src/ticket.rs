@@ -3,7 +3,7 @@
 use crate::{
     contract::Reply,
     forge::Feedback,
-    settings::{JiraSettings, ProjectSettings},
+    settings::{JiraSettings, Level, ProjectSettings},
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
@@ -304,6 +304,39 @@ pub enum AdoptMode {
     Takeover,
 }
 
+/// Who decided a ticket's effort level.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortSource {
+    /// The project's default, with nothing else set.
+    #[default]
+    Default,
+    /// A person, at claim or from the web page. Their level is final.
+    User,
+    /// The triage agent (#29).
+    Triage,
+    /// A rule, such as a risky path (#30).
+    Rules,
+    /// A ticket that raised its own effort after struggling (#31).
+    Escalated,
+}
+
+/// A ticket's effort level and why it has it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Effort {
+    pub level: Level,
+    /// Whether the ticket plans before implementing; `None` until assessed (#29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_needed: Option<bool>,
+    #[serde(default)]
+    pub source: EffortSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// The levels the ticket already left behind as it escalated (#31).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalations: Vec<Level>,
+}
+
 /// Where an agent session lives: see `Ticket::session_pin`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionPin {
@@ -480,6 +513,11 @@ pub struct Ticket {
     /// could not fix, since the fix budget was last reset.
     #[serde(default)]
     pub second_opinion: Option<String>,
+    /// How much effort the ticket is worth, and why. Absent until a person
+    /// or the daemon sets it; the project's default stands in meanwhile.
+    /// Boxed, as every step moves the ticket around.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Box<Effort>>,
     /// How far the checks of the branch's commit got, while they run: a
     /// restarted daemon resumes them rather than running them all again.
     #[serde(default)]
@@ -588,6 +626,45 @@ impl Ticket {
     /// number, or the Jira key.
     pub fn label(&self) -> String {
         self.key.clone().unwrap_or_else(|| self.number.to_string())
+    }
+
+    /// The ticket's effort level: its own, else the project's default,
+    /// clamped to the project's ceiling unless a person set it on purpose.
+    pub fn effort_level(&self, project: &ProjectSettings) -> Level {
+        match &self.effort {
+            Some(effort) if effort.source == EffortSource::User => effort.level,
+            Some(effort) => effort.level.min(project.effort.max),
+            None => project.effort.default.min(project.effort.max),
+        }
+    }
+
+    /// Raise the ticket's effort to `to`, recording `source` and `reasons`.
+    /// It never lowers the level, and never overrides a person's level,
+    /// except a rule forcing the maximum on a risky path. Returns whether
+    /// anything changed. Every later change to the level goes through here.
+    pub fn raise_effort(&mut self, to: Level, source: EffortSource, reasons: Vec<String>) -> bool {
+        let forced_max = source == EffortSource::Rules && to == Level::Max;
+        if let Some(current) = &self.effort {
+            if to <= current.level {
+                return false;
+            }
+            if current.source == EffortSource::User && !forced_max {
+                return false;
+            }
+        }
+        let (plan_needed, escalations) = self
+            .effort
+            .as_ref()
+            .map(|e| (e.plan_needed, e.escalations.clone()))
+            .unwrap_or_default();
+        self.effort = Some(Box::new(Effort {
+            level: to,
+            plan_needed,
+            source,
+            reasons,
+            escalations,
+        }));
+        true
     }
 }
 
@@ -739,6 +816,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.kind, Kind::GitHub);
+    }
+
+    #[test]
+    fn effort_level_defaults_and_clamps() {
+        let mut project: ProjectSettings =
+            serde_yaml::from_str("repo: me/app\nagent: claude\n").unwrap();
+        project.effort.default = Level::Balanced;
+        project.effort.max = Level::Balanced;
+        let mut ticket = Ticket::default();
+        // No effort set: the project's default, inside the ceiling.
+        assert_eq!(ticket.effort_level(&project), Level::Balanced);
+        // A level the daemon set is clamped to the ceiling.
+        ticket.effort = Some(Box::new(Effort {
+            level: Level::Max,
+            source: EffortSource::Triage,
+            ..Effort::default()
+        }));
+        assert_eq!(ticket.effort_level(&project), Level::Balanced);
+        // A person may go above the ceiling on purpose.
+        ticket.effort = Some(Box::new(Effort {
+            level: Level::Max,
+            source: EffortSource::User,
+            ..Effort::default()
+        }));
+        assert_eq!(ticket.effort_level(&project), Level::Max);
+    }
+
+    #[test]
+    fn raise_effort_only_raises_and_respects_a_person() {
+        let mut ticket = Ticket::default();
+        // Establishes the level when none is set.
+        assert!(ticket.raise_effort(Level::Balanced, EffortSource::Triage, vec![]));
+        // Raises.
+        assert!(ticket.raise_effort(Level::Max, EffortSource::Triage, vec![]));
+        // Never lowers, nor repeats.
+        assert!(!ticket.raise_effort(Level::Lite, EffortSource::Triage, vec![]));
+        assert!(!ticket.raise_effort(Level::Max, EffortSource::Triage, vec![]));
+        assert_eq!(ticket.effort.as_ref().unwrap().level, Level::Max);
+
+        // A person's level is final, except a rule forcing the maximum.
+        let mut ticket = Ticket {
+            effort: Some(Box::new(Effort {
+                level: Level::Lite,
+                source: EffortSource::User,
+                ..Effort::default()
+            })),
+            ..Ticket::default()
+        };
+        assert!(!ticket.raise_effort(Level::Max, EffortSource::Triage, vec![]));
+        assert_eq!(ticket.effort.as_ref().unwrap().level, Level::Lite);
+        assert!(ticket.raise_effort(Level::Max, EffortSource::Rules, vec!["risky path".into()]));
+        assert_eq!(ticket.effort.as_ref().unwrap().level, Level::Max);
+    }
+
+    #[test]
+    fn reads_a_row_saved_before_effort_existed() {
+        // A ticket JSON written before the effort field must still load.
+        let json = r#"{"id":1,"repo":"me/app","number":7,"title":"t","origin":"manual",
+            "state":"QUEUED","reason":null,"branch":null,"base":null,"stacked_on":null,
+            "worktree":null,"session_id":null,"pr_number":null,"fix_rounds":0,
+            "review_rounds":0,"handled_feedback":[],"blocked_at":null}"#;
+        let ticket: Ticket = serde_json::from_str(json).unwrap();
+        assert!(ticket.effort.is_none());
     }
 
     #[test]
