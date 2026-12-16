@@ -5,7 +5,7 @@ You are writing tests in {{repo}}, in a git worktree on branch `{{branch}}`. Thi
 {{body}}
 
 {{latest}} When {{issue}} is a pull request, read its change with `gh pr diff {{number}} --repo {{source}}`.
-
+{{plan}}
 Design and write the tests that {{issue}} needs:
 
 - Read this repository's AGENTS.md or CLAUDE.md, and the existing tests, before you add anything; follow their layout and conventions.

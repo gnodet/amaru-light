@@ -54,6 +54,7 @@ export const KIND_LABEL: Record<NodeKind, string> = {
 }
 
 export const SYSTEM_LABEL: Record<SystemAction, string> = {
+  plan: 'Plan',
   implement: 'Implement issue',
   run_checks: 'Run checks',
   self_review: 'Self review',

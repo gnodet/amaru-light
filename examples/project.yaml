@@ -36,14 +36,16 @@ review:
 workspace:
   keep_blocked: 7d         # e.g. 0, 7d or forever
 
-# plan: off                # off only for now; the plan phase arrives in #29
+# Whether a ticket plans before it implements. A plan phase triages the
+# effort and, when a plan is wanted, writes one the implement turn follows.
+# plan: off                # off | on (always plan) | adaptive (triage decides)
 
 # How much effort to spend per ticket. A project that omits this behaves as
 # before: every ticket runs at the balanced level with its usual agent.
 # effort:
 #   default: balanced      # lite | balanced | max — the level a ticket starts at
 #   max: max               # the ceiling the daemon never raises past on its own
-#   triage: profile:triage # the agent that judges a ticket's effort (used from #29)
+#   triage: profile:triage # the agent that triages effort and the plan (required for adaptive)
 #   escalate: false        # let a ticket raise its own effort when it struggles (#31)
 #   risk_paths: []         # globs that force the maximum effort when touched (#30)
 #   agents:                # the agent per phase and level; omit to keep the ticket's

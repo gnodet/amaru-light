@@ -66,27 +66,30 @@ const fn pipeline() -> [(&'static str, &'static str, NodeKind); 7] {
     ]
 }
 
-/// Where the designer draws each step: the pipeline left to right, the
-/// review's outcomes stacked after its condition.
+/// Where the designer draws each step: the plan and the pipeline left to
+/// right, the review's outcomes stacked after its condition.
 fn place(id: &str) -> Position {
     let (x, y) = match id {
-        "implement" => (0.0, 0.0),
-        "run_checks" => (300.0, 0.0),
-        "self_review" => (600.0, 0.0),
-        "publish" => (900.0, 0.0),
-        "await_review" => (1200.0, 0.0),
-        "review_result" => (1500.0, 0.0),
-        "merged" => (1800.0, -130.0),
-        "closed" => (1800.0, 0.0),
-        _ => (1800.0, 130.0),
+        "plan" => (0.0, 0.0),
+        "implement" => (300.0, 0.0),
+        "run_checks" => (600.0, 0.0),
+        "self_review" => (900.0, 0.0),
+        "publish" => (1200.0, 0.0),
+        "await_review" => (1500.0, 0.0),
+        "review_result" => (1800.0, 0.0),
+        "merged" => (2100.0, -130.0),
+        "closed" => (2100.0, 0.0),
+        _ => (2100.0, 130.0),
     };
     Position { x, y }
 }
 
 fn nodes() -> Vec<Node> {
     let end = |result| NodeKind::Terminal(TerminalStep { result });
-    let steps = pipeline().into_iter();
-    let mut nodes: Vec<Node> = steps.map(|(id, name, kind)| node(id, name, kind)).collect();
+    let mut nodes = vec![node("plan", "Plan", system(SystemAction::Plan, None))];
+    for (id, name, kind) in pipeline() {
+        nodes.push(node(id, name, kind));
+    }
     nodes.push(node("merged", "Merged", end(TerminalResult::Success)));
     nodes.push(node("closed", "Closed", end(TerminalResult::Cancelled)));
     nodes
@@ -95,7 +98,7 @@ fn nodes() -> Vec<Node> {
 /// The built-in Default workflow.
 pub fn default_graph() -> Graph {
     Graph {
-        start: "implement".into(),
+        start: "plan".into(),
         nodes: nodes(),
         edges: edges(),
     }
@@ -103,6 +106,7 @@ pub fn default_graph() -> Graph {
 
 fn edges() -> Vec<Edge> {
     let line = [
+        ("plan", "implement"),
         ("implement", "run_checks"),
         ("run_checks", "self_review"),
         ("self_review", "publish"),

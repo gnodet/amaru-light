@@ -477,6 +477,27 @@ impl Job<'_> {
         Ok(report)
     }
 
+    /// A triage turn (#29): a separate session that reads a contract-2 result
+    /// with the effort it judged. A missing field is challenged through the
+    /// same re-ask path as a missing result.
+    pub(super) async fn triage_turn(&mut self, agent: &str, prompt: &str) -> Result<StepReport> {
+        let report = self
+            .turn_reading(agent, prompt, Session::Separate, contract::read_triage)
+            .await?;
+        self.remember_files(&report.files);
+        Ok(report)
+    }
+
+    /// A planner turn (#29): a separate session that reads a contract-2 result
+    /// with the plan it wrote.
+    pub(super) async fn plan_turn(&mut self, agent: &str, prompt: &str) -> Result<StepReport> {
+        let report = self
+            .turn_reading(agent, prompt, Session::Separate, contract::read_step)
+            .await?;
+        self.remember_files(&report.files);
+        Ok(report)
+    }
+
     /// Run a turn and read its result file with `read`, asking the agent
     /// again when the file is missing or invalid.
     async fn turn_reading<T>(

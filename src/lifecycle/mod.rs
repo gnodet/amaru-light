@@ -9,6 +9,7 @@ mod guide;
 mod history;
 mod mcp;
 mod opinion;
+mod plan;
 mod profile;
 mod resolve;
 mod review;
@@ -317,6 +318,9 @@ enum StepEnd {
     ReviewPassed,
     /// The agent changed the branch: it goes through the checks again.
     Changed,
+    /// The agent handed the work back to plan: the classic pipeline returns to
+    /// `State::Planning` to plan again (`Job::handover_to_plan`, #29).
+    Replan,
     /// A check failed, and the agent fixes it once the ticket holds a
     /// worker slot.
     NeedsFix,
@@ -712,6 +716,7 @@ impl<'a> Job<'a> {
             State::Queued => return self.prepare().await,
             State::Preparing => return self.create_worktree().await,
             State::Analyzing => return Box::pin(self.analyze()).await,
+            State::Planning => return Box::pin(self.plan()).await,
             State::Implementing => Box::pin(self.implement(&Brief::default())).await?,
             State::Checking => Box::pin(self.check()).await?,
             State::SelfReview => Box::pin(self.self_review()).await?,

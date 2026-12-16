@@ -7,6 +7,7 @@ export type EdgeOn = 'completed' | 'failed' | 'blocked' | 'needs_input' | 'hando
 export type FieldType = 'text' | 'number' | 'boolean' | 'choice'
 export type SessionMode = 'continue' | 'fresh'
 export type SystemAction =
+  | 'plan'
   | 'implement'
   | 'run_checks'
   | 'self_review'
