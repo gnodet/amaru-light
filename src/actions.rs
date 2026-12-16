@@ -507,6 +507,7 @@ fn set_user_effort(
         reasons: vec![format!("set from the {phase}")],
         escalations: Vec::new(),
         replanned: false,
+        review: None,
     };
     svc.store.event(
         ticket.id,

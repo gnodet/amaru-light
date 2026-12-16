@@ -1288,6 +1288,98 @@ async fn a_workflow_step_leaves_out_rejected_comments_and_referenced_issues() {
     assert!(has_event(&fake, &ticket, "GUARD_REJECTED"));
 }
 
+// --- The adaptive self review (#30) on the workflow path (Default). ---
+
+/// A project whose self review weighs the change, with the given extra lines.
+const ADAPTIVE_REVIEW: &str =
+    "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n";
+
+/// Queue a plan-phase triage that sets `lite` and asks for no plan.
+fn lite_plan_triage(fake: &Fake) {
+    fake.triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Small","level":"lite","#,
+        r#""plan_needed":false,"reasons":["a small change"],"files":[]}"#
+    )]);
+}
+
+fn review_prompts(fake: &Fake, needle: &str) -> usize {
+    fake.prompts().iter().filter(|p| p.contains(needle)).count()
+}
+
+#[tokio::test]
+async fn the_default_workflow_skips_the_review_of_a_trivial_change() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    map(&fake, "", DEFAULT_ID);
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-docs"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(ticket.self_reviewed);
+    assert_eq!(review_prompts(&fake, "Review the changes on branch"), 0);
+    assert!(
+        ticket
+            .effort
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .skipped
+    );
+}
+
+#[tokio::test]
+async fn the_default_workflow_triages_a_middle_band_review() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    map(&fake, "", DEFAULT_ID);
+    lite_plan_triage(&fake);
+    // The review triage judges the middle-band change worth a balanced review.
+    fake.review_triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"A normal change","#,
+        r#""level":"balanced","reasons":["a normal change"],"files":[]}"#
+    )]);
+    std::fs::write(fake.dir.path().join("agent/diff-spread"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(review_prompts(&fake, "assessing a change for review"), 1);
+    assert_eq!(review_prompts(&fake, "Review the changes on branch"), 1);
+    assert_eq!(
+        ticket
+            .effort
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .level,
+        crate::settings::Level::Balanced
+    );
+}
+
+#[tokio::test]
+async fn the_default_workflow_forces_max_on_a_risky_path() {
+    let extra = "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n  risk_paths: [src/db/migrate.rs]\n";
+    let fake = Fake::with_project("", extra).await;
+    map(&fake, "", DEFAULT_ID);
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-migrate"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(review_prompts(&fake, "assessing a change for review"), 0);
+    assert_eq!(review_prompts(&fake, "Review the changes on branch"), 1);
+    assert_eq!(
+        ticket
+            .effort
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .level,
+        crate::settings::Level::Max
+    );
+}
+
 #[tokio::test]
 async fn a_workflow_step_records_its_own_profile_with_its_cost() {
     let fake = Fake::new("").await;

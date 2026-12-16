@@ -351,6 +351,23 @@ pub struct Effort {
     /// (#29). It re-plans at most once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replanned: bool,
+    /// What the adaptive self review decided about the change (#30): the level
+    /// it reviewed at, its reasons, and whether it skipped the review as
+    /// trivial. `None` until the review step assesses the diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewEffort>,
+}
+
+/// What the adaptive self review (#30) made of the actual change: the level it
+/// reviewed at (or would have), the reasons behind it, and whether it skipped
+/// the review as a trivial change.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReviewEffort {
+    pub level: Level,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
 }
 
 /// Where an agent session lives: see `Ticket::session_pin`.
@@ -680,10 +697,15 @@ impl Ticket {
     }
 
     /// The ticket's effort level: its own, else the project's default,
-    /// clamped to the project's ceiling unless a person set it on purpose.
+    /// clamped to the project's ceiling unless a person set it on purpose, or
+    /// a rule forces the maximum on a risky path (#30).
     pub fn effort_level(&self, project: &ProjectSettings) -> Level {
         match &self.effort {
             Some(effort) if effort.source == EffortSource::User => effort.level,
+            // A risk path forcing the maximum overrides the ceiling too.
+            Some(effort) if effort.source == EffortSource::Rules && effort.level == Level::Max => {
+                Level::Max
+            }
             Some(effort) => effort.level.min(project.effort.max),
             None => project.effort.default.min(project.effort.max),
         }
@@ -703,19 +725,14 @@ impl Ticket {
                 return false;
             }
         }
-        let (plan_needed, escalations, replanned) = self
+        // Raise the level in place, keeping the plan, escalation and review
+        // history; only the level, its source and its reasons change.
+        let effort = self
             .effort
-            .as_ref()
-            .map(|e| (e.plan_needed, e.escalations.clone(), e.replanned))
-            .unwrap_or_default();
-        self.effort = Some(Box::new(Effort {
-            level: to,
-            plan_needed,
-            source,
-            reasons,
-            escalations,
-            replanned,
-        }));
+            .get_or_insert_with(|| Box::new(Effort::default()));
+        effort.level = to;
+        effort.source = source;
+        effort.reasons = reasons;
         true
     }
 }

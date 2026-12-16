@@ -4582,3 +4582,106 @@ async fn a_handover_to_plan_replans_once() {
         .count();
     assert_eq!(plans, 2);
 }
+
+// --- The adaptive self review (#30) on the classic path. ---
+
+/// A project whose self review weighs the actual change (`review.self:
+/// adaptive`), with a triage agent for the middle band.
+const ADAPTIVE_REVIEW: &str =
+    "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n";
+
+/// How many agent turns had a prompt containing `needle`.
+fn prompt_count(fake: &Fake, needle: &str) -> usize {
+    fake.prompts().iter().filter(|p| p.contains(needle)).count()
+}
+
+/// Queue a plan-phase triage that sets `lite` and asks for no plan, so each
+/// review test starts from a known, low level with no planner turn.
+fn lite_plan_triage(fake: &Fake) {
+    fake.triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Small","level":"lite","#,
+        r#""plan_needed":false,"reasons":["a small change"],"files":[]}"#
+    )]);
+}
+
+/// Whether a `SELF_REVIEW` event with the given status was recorded.
+fn self_review_status(fake: &Fake, ticket: &Ticket, status: &str) -> bool {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "SELF_REVIEW" && e.payload["status"] == status)
+}
+
+#[tokio::test]
+async fn an_adaptive_review_skips_a_trivial_change() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-docs"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(ticket.self_reviewed);
+    // No review turn and no review triage turn ran.
+    assert_eq!(prompt_count(&fake, "Review the changes on branch"), 0);
+    assert_eq!(prompt_count(&fake, "assessing a change for review"), 0);
+    assert!(self_review_status(&fake, &ticket, "Skipped"));
+    let review = ticket.effort.as_ref().unwrap().review.as_ref().unwrap();
+    assert!(review.skipped);
+    // The pull request says the review was skipped.
+    assert!(fake.forge.state().prs[0].body.contains("Reviewed: skipped"));
+}
+
+#[tokio::test]
+async fn an_adaptive_review_triages_a_middle_band_change() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    lite_plan_triage(&fake);
+    // The review triage judges the middle-band change worth a balanced review.
+    fake.review_triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"A normal change","#,
+        r#""level":"balanced","reasons":["a normal change"],"files":[]}"#
+    )]);
+    std::fs::write(fake.dir.path().join("agent/diff-spread"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // Exactly one review triage turn, then the review itself.
+    assert_eq!(prompt_count(&fake, "assessing a change for review"), 1);
+    assert_eq!(prompt_count(&fake, "Review the changes on branch"), 1);
+    assert!(has_effort_event_for_phase(&fake, &ticket, "review"));
+    let review = ticket.effort.as_ref().unwrap().review.as_ref().unwrap();
+    assert!(!review.skipped);
+    assert_eq!(review.level, crate::settings::Level::Balanced);
+    assert!(
+        fake.forge.state().prs[0]
+            .body
+            .contains("Reviewed at balanced")
+    );
+}
+
+#[tokio::test]
+async fn an_adaptive_review_forces_max_on_a_risky_path() {
+    let extra = "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n  risk_paths: [src/db/migrate.rs]\n";
+    let fake = Fake::with_project("", extra).await;
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-migrate"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // A risky path forces `max` with no review triage turn.
+    assert_eq!(prompt_count(&fake, "assessing a change for review"), 0);
+    assert_eq!(prompt_count(&fake, "Review the changes on branch"), 1);
+    assert!(has_effort_event_for_phase(&fake, &ticket, "review"));
+    let review = ticket.effort.as_ref().unwrap().review.as_ref().unwrap();
+    assert_eq!(review.level, crate::settings::Level::Max);
+    assert!(review.reasons.iter().any(|r| r.contains("risky path")));
+    assert!(fake.forge.state().prs[0].body.contains("Reviewed at max"));
+}
+
+/// Whether an `EFFORT_ASSESSED` event was recorded for the given phase.
+fn has_effort_event_for_phase(fake: &Fake, ticket: &Ticket, phase: &str) -> bool {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "EFFORT_ASSESSED" && e.payload["phase"] == phase)
+}
