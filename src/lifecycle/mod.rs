@@ -276,14 +276,19 @@ impl<'a> Job<'a> {
     }
 
     fn target(&self) -> Target {
-        Target {
-            upstream: self.project.repo.clone(),
-            fork: self
-                .ticket
-                .push_to
-                .clone()
-                .or_else(|| self.project.fork.clone()),
-        }
+        let upstream = self.project.repo.clone();
+        let fork = match &self.ticket.push_to {
+            // Babysitting a branch on the upstream itself (a maintainer's PR):
+            // push there, not to a fork. `push_target` stores the upstream here
+            // when the PR's head is on it; reading it as `fork: None` keeps
+            // `ensure_fork` a no-op and sends the branch to the upstream, where
+            // the pull request's head lives. Repairs tickets already stored
+            // with `push_to = <upstream>`, so no migration is needed.
+            Some(r) if r.eq_ignore_ascii_case(&upstream) => None,
+            Some(r) => Some(r.clone()),
+            None => self.project.fork.clone(),
+        };
+        Target { upstream, fork }
     }
 
     /// Make sure the project's fork exists, creating it when it is missing.

@@ -197,7 +197,9 @@ pub struct AdoptPr {
     pub adopt_mode: crate::ticket::AdoptMode,
     /// The branch name on the remote the PR comes from.
     pub head_ref: Option<String>,
-    /// The repository to push to when it differs from the project's fork.
+    /// The repository the pull request's branch is on, when it differs from
+    /// the project's fork. The upstream repository here means "push to the
+    /// upstream, no fork" (a maintainer's PR); `Job::target()` reads it so.
     pub push_to: Option<String>,
 }
 

@@ -361,8 +361,11 @@ pub struct Ticket {
     pub branch: Option<String>,
     /// The branch this ticket's branch starts from and targets.
     pub base: Option<String>,
-    /// The repository to push to when it differs from the project's fork,
-    /// for example when adopting a fork PR with maintainer edits allowed.
+    /// The repository the adopted pull request's branch is on, when it differs
+    /// from the project's fork, for example when adopting a fork PR with
+    /// maintainer edits allowed. The upstream repository here means "push to
+    /// the upstream, no fork" (a maintainer's PR on the upstream branch);
+    /// `Job::target()` reads it as `fork: None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_to: Option<String>,
     /// The branch name on the remote for an adopted PR: the daemon pushes
