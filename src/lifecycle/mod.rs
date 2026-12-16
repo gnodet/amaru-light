@@ -8,6 +8,7 @@ mod backport;
 mod branch;
 mod build;
 pub(crate) mod context;
+mod escalate;
 mod graph;
 mod guide;
 mod history;

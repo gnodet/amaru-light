@@ -3,7 +3,7 @@ You are working on {{work}} of {{repo}}, in a git worktree on branch `{{branch}}
 # {{title}}
 
 {{body}}
-{{plan}}
+{{plan}}{{handover}}
 Implement this issue completely:
 
 - Read the relevant code and the repository's AGENTS.md or CLAUDE.md before you change anything.
