@@ -1082,6 +1082,7 @@ mod tests {
             url: "https://example.com/pr/100".into(),
             open: true,
             merged: false,
+            author: String::new(),
             head_sha: "abc".into(),
             head_ref: "feature".into(),
             head_repo: "me/app".into(),
