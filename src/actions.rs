@@ -369,7 +369,8 @@ fn enqueue(
                 svc.store.save(&mut ticket)?;
             }
             let mut ticket = setup(svc, ticket, opts.analyze, agent)?;
-            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan)?;
+            // claim's `--plan`/`--no-plan` only ever sets; it never clears.
+            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
             Ok(Claimed::Queued(ticket))
         }
         None => {
@@ -411,7 +412,7 @@ fn set_user_effort(
     ticket: &mut Ticket,
     phase: &str,
     effort: Option<Level>,
-    plan: Option<bool>,
+    plan: Option<Option<bool>>,
 ) -> Result<()> {
     if effort.is_none() && plan.is_none() {
         return Ok(());
@@ -420,7 +421,8 @@ fn set_user_effort(
         .settings
         .project(&ticket.repo)
         .with_context(|| format!("{} is not a configured project", ticket.repo))?;
-    let plan_needed = plan.or_else(|| ticket.effort.as_ref().and_then(|e| e.plan_needed));
+    // Given: set or clear it. Absent: keep what the ticket had.
+    let plan_needed = plan.unwrap_or_else(|| ticket.effort.as_ref().and_then(|e| e.plan_needed));
     let level = effort.unwrap_or_else(|| ticket.effort_level(project));
     let effort = Effort {
         level,
@@ -456,7 +458,7 @@ pub fn set_effort(
     svc: &Services,
     id: i64,
     level: Option<Level>,
-    plan: Option<bool>,
+    plan: Option<Option<bool>>,
 ) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
     if !before_implementation(ticket.state) {
