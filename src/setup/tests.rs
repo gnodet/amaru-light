@@ -106,6 +106,25 @@ async fn installs_opencode_instructions_in_its_config_dir() {
     assert_eq!(read(config.join("AGENTS.md")), "Open the PR.\n");
 }
 
+#[tokio::test]
+async fn installs_omp_instructions_in_its_agent_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("omp");
+    std::fs::write(dir.path().join("omp.md"), "Open the PR.\n").unwrap();
+    let default = agent("one", "omp", &home, "    instructions: omp.md\n");
+    let moved = format!(
+        "{}      PI_CODING_AGENT_DIR: {}\n    instructions: omp.md\n",
+        agent("two", "omp", &home, ""),
+        agent_dir.display()
+    );
+    let s = settings(dir.path(), &format!("{default}{moved}"));
+    assert_eq!(prepare(&s).await, 0);
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+    assert_eq!(read(home.join(".omp/agent/AGENTS.md")), "Open the PR.\n");
+    assert_eq!(read(agent_dir.join("AGENTS.md")), "Open the PR.\n");
+}
+
 #[test]
 fn a_missing_instructions_file_or_empty_step_fails_at_load() {
     let dir = tempfile::tempdir().unwrap();
