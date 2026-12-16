@@ -8,6 +8,7 @@ mod bob;
 mod claude;
 mod codex;
 pub mod mcp;
+mod omp;
 mod opencode;
 
 use crate::{
@@ -145,6 +146,7 @@ impl Agent {
             DriverKind::Codex => Box::new(codex::Codex),
             DriverKind::Bob => Box::<bob::Bob>::default(),
             DriverKind::OpenCode => Box::new(opencode::OpenCode),
+            DriverKind::Omp => Box::new(omp::Omp),
         };
         Self { settings, driver }
     }

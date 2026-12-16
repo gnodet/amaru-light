@@ -71,7 +71,7 @@ lifecycle, one ticket at a time.
 | Workflows | Versioned step graphs per project, and the runs that follow them | `src/workflow/`, `src/lifecycle/graph.rs`, `src/db/workflows.rs` |
 | Ticket source | List, claim, comment on and label issues; dependencies | GitHub through `gh`, Jira through its REST API and `curl` (`src/forge/`) |
 | Forge | Push branches, open pull requests, read reviews and checks (through ETag-conditional GETs), reply and resolve review threads, re-request reviews | GitHub through `gh` (`src/forge/github.rs`) |
-| Agent drivers | Start and resume sessions, stream events, cancel | Claude Code, Codex, IBM Bob and OpenCode (`src/agent/`) |
+| Agent drivers | Start and resume sessions, stream events, cancel | Claude Code, Codex, IBM Bob, OpenCode and oh-my-pi (`src/agent/`) |
 | Workspace | Mirror clone, one worktree per ticket, retention | Git worktrees (`src/worktree.rs`, `src/cleanup.rs`) |
 | Checks | The project's commands, with timeouts | `sh -c` (`src/checks.rs`) |
 | Store | Tickets, states, session IDs, the event log, and the settings set on the web page | SQLite (`src/db.rs`) |
@@ -112,6 +112,7 @@ running job keeps the one it started with. `SIGHUP` reads the file again. See
 | `codex` | `codex exec --json` | `codex exec --json resume <session>` |
 | `bob` | `bob run --format stream-json --trust` | `--resume <session>` |
 | `opencode` | `opencode run --standalone --format json` | `--session <session>` |
+| `omp` | `omp --mode json` | `--resume <session>` |
 
 A runtime reaches a self-hosted, OpenAI-compatible endpoint the way its
 CLI supports it. Claude Code and Codex read the endpoint from variables
@@ -137,16 +138,18 @@ as `${NAME}`. Only a turn under a profile gets servers: the enabled ones
 it uses on the project (`Services::mcp_choice` in `src/lifecycle/mcp.rs`),
 cron agent jobs included. With Claude Code those are exactly its servers
 (`--strict-mcp-config`, even when the list is empty), so a profile no
-longer gets the servers of the account's own Claude settings; Codex and
-OpenCode merge them over their own configuration. A turn of a runtime name
-keeps the CLI's own configuration. Each turn takes the servers as they are
-when it starts, also in a running ticket.
+longer gets the servers of the account's own Claude settings; omp likewise
+gets exactly the profile's through `--only-mcp`; Codex and OpenCode merge
+them over their own configuration. A turn of a runtime name keeps the CLI's
+own configuration. Each turn takes the servers as they are when it starts,
+also in a running ticket.
 
 | Driver | How the turn gets its servers |
 | --- | --- |
 | `claude` | `.amaru/mcp.json` (Git-ignored, mode 0600, removed after the turn) through `--mcp-config` and `--strict-mcp-config`; `${NAME}` stays as written |
 | `codex` | `-c mcp_servers.<id>={...}`; secrets by name (`env_vars`, `env_http_headers`, `bearer_token_env_var`) |
 | `opencode` | `OPENCODE_CONFIG_CONTENT`, with `{env:NAME}` |
+| `omp` | `.omp/mcp.json` (Git-ignored, mode 0600, removed after the turn) through `--only-mcp`; `${NAME}` stays as written |
 | `bob` | none: Bob reads servers only from its own settings files, so each is left out with a reason |
 
 Secret values never reach an argument, a prompt or an event: the CLI reads
@@ -496,7 +499,7 @@ project's Workflows tab, and a live monitor for each run.
 | `scheduler.rs`, `scheduler/` | Intake, the run loop, keeping tickets in step with GitHub, taking work only for signed-in agents |
 | `lifecycle/` | Steps, turns, review rounds, analysis, guidance, screening |
 | `workflow/`, `db/workflows.rs`, `lifecycle/graph.rs`, `lifecycle/graph/` | Workflow graphs, their checks and planning; versions, runs and requests in the store; running a ticket through its workflow |
-| `agent/` | Claude Code, Codex, IBM Bob and OpenCode drivers |
+| `agent/` | Claude Code, Codex, IBM Bob, OpenCode and oh-my-pi drivers |
 | `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl` |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
 | `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
