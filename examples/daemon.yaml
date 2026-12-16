@@ -50,6 +50,24 @@ agents:
   #     key_env: LLM_API_KEY
   #     models: [qwen3-coder]
   #     provider: custom          # the default
+  # Claude Code through Google Vertex AI (or AWS Bedrock). Readiness requires
+  # the cloud credentials to be in place, not only the switch: a Vertex runtime
+  # with no Google application default credentials (and a Bedrock one with no
+  # AWS credentials) is reported as not signed in instead of failing every
+  # turn. The presence check does not detect credentials that exist but have
+  # expired or been revoked; those surface on the first turn and are treated as
+  # a sign-out. For a stronger, definitive check at readiness time, point
+  # `login_status` at a script that also exercises the credentials, for example
+  # `claude auth status --text && gcloud auth application-default print-access-token`.
+  # vertex:
+  #   driver: claude
+  #   command: claude
+  #   args: [--permission-mode, bypassPermissions]
+  #   env:
+  #     CLAUDE_CODE_USE_VERTEX: "1"
+  #     ANTHROPIC_VERTEX_PROJECT_ID: my-gcp-project
+  #     CLOUD_ML_REGION: global
+  #     # GOOGLE_APPLICATION_CREDENTIALS: /path/to/service-account.json
 
 projects:
   - project.yaml
