@@ -266,6 +266,90 @@ pub fn lookup(steps: &[Step], node: &str, field: &str) -> Option<Value> {
     outcome.outputs.get(field).cloned()
 }
 
+/// Whether an edge's condition holds: a predicate, a CEL expression, or
+/// neither (the default branch, handled by the caller). A CEL expression
+/// that fails to compile or evaluate returns `Err` with its message: the
+/// edge is not taken, and the caller records the error on the step.
+fn edge_holds(
+    edge: &super::model::Edge,
+    read: &impl Fn(&str, &str) -> Option<Value>,
+    steps: &[Step],
+) -> Result<bool, String> {
+    if let Some(w) = &edge.when {
+        return Ok(w.holds(read));
+    }
+    if let Some(expr) = &edge.cel {
+        return eval_cel(expr, steps);
+    }
+    Ok(false)
+}
+
+fn is_cel_identifier(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn step_to_cel_map(outcome: &Outcome) -> std::collections::HashMap<String, cel::Value> {
+    let mut map = std::collections::HashMap::<String, cel::Value>::new();
+    if let Ok(kind) = serde_json::to_value(outcome.kind)
+        && let Ok(v) = cel::to_value(&kind)
+    {
+        map.insert("outcome".into(), v);
+    }
+    // Outputs are `serde_json::Value`s read from the agent's result.json:
+    // string keys and finite numbers, which `cel::to_value` always converts
+    // (it only fails on a non-string map key or a non-finite float, neither
+    // of which a `serde_json::Value` can hold). The `Ok` guard is therefore
+    // never taken in practice; if it were, omitting the key would surface as
+    // a NoSuchKey error, which the caller records as a `cel_error`.
+    for (k, v) in &outcome.outputs {
+        if let Ok(cv) = cel::to_value(v) {
+            map.insert(k.clone(), cv);
+        }
+    }
+    map
+}
+
+/// Evaluate a CEL expression against the step outputs. Each completed
+/// node's latest outputs are available under a `steps` map
+/// (`steps["node-id"].field`) and, when the node id is a valid CEL
+/// identifier, also as a direct variable (`node.field`). A compile or
+/// evaluation error, or a result that is not a boolean, returns `Err`;
+/// the caller treats that as "the branch does not hold".
+fn eval_cel(expr: &str, steps: &[Step]) -> Result<bool, String> {
+    let program = cel::Program::compile(expr).map_err(|e| e.to_string())?;
+    let mut ctx = cel::Context::default();
+    let mut latest: std::collections::HashMap<&str, &Step> = std::collections::HashMap::new();
+    for step in steps.iter().filter(|s| s.status == StepStatus::Done) {
+        let entry = latest.entry(&step.node).or_insert(step);
+        if step.id > entry.id {
+            *entry = step;
+        }
+    }
+    let mut steps_map = std::collections::HashMap::<String, cel::Value>::new();
+    for step in latest.into_values() {
+        if let Some(outcome) = &step.outcome {
+            let map = step_to_cel_map(outcome);
+            steps_map.insert(step.node.clone(), map.clone().into());
+            if is_cel_identifier(&step.node) {
+                ctx.add_variable_from_value(&step.node, map);
+            }
+        }
+    }
+    // `steps` names this map; it is added last so it wins, and validation
+    // rejects a node with that id (or a CEL keyword) when the workflow uses
+    // CEL, so a direct `<node>` variable never clashes with it.
+    ctx.add_variable_from_value("steps", steps_map);
+    match program.execute(&ctx) {
+        Ok(cel::Value::Bool(b)) => Ok(b),
+        Ok(_) => Err("the expression did not evaluate to true or false".to_owned()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 impl Work<'_> {
     /// Whether a failed step gets another attempt; it is created if so.
     fn retry(&mut self, step: &Step, outcome: &Outcome) -> bool {
@@ -384,10 +468,17 @@ impl Work<'_> {
         let steps = &self.steps;
         let read = |n: &str, f: &str| lookup(steps, n, f);
         let edges: Vec<_> = self.graph.outgoing(id).collect();
+        let mut cel_error: Option<String> = None;
         let chosen = edges
             .iter()
-            .find(|e| e.when.as_ref().is_some_and(|w| w.holds(&read)))
-            .or_else(|| edges.iter().find(|e| e.when.is_none()))
+            .find(|e| match edge_holds(e, &read, steps) {
+                Ok(holds) => holds,
+                Err(err) => {
+                    cel_error.get_or_insert(err);
+                    false
+                }
+            })
+            .or_else(|| edges.iter().find(|e| !super::validate::has_condition(e)))
             .map(|e| (e.id.clone(), e.to.clone()));
         let Some((edge, to)) = chosen else {
             self.finish(
@@ -398,6 +489,9 @@ impl Work<'_> {
         };
         let mut outputs = Map::new();
         outputs.insert("edge".into(), json!(edge));
+        if let Some(err) = cel_error {
+            outputs.insert("cel_error".into(), json!(err));
+        }
         self.done(id, visit, outputs);
         self.enter(&to, Some(id));
     }

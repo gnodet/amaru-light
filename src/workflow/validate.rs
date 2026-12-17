@@ -2,6 +2,7 @@
 //! stops a version from being published.
 
 use super::model::{AgentStep, EdgeOn, Field, FieldType, Graph, Node, NodeKind};
+use cel::common::ast::{EntryExpr, Expr, IdedEntryExpr, IdedExpr, LiteralValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -68,6 +69,7 @@ pub fn validate(graph: &Graph, agent_known: &dyn Fn(&str) -> bool) -> Vec<Issue>
     issues.extend(cycles(graph));
     issues.extend(forks(graph));
     issues.extend(conditions(graph));
+    issues.extend(cel_node_ids(graph));
     issues
 }
 
@@ -237,10 +239,16 @@ fn edge_kinds(graph: &Graph, node: &Node) -> Vec<Issue> {
                 "Work can only be handed to an agent step.",
             ));
         }
-        if e.when.is_some() && !matches!(node.kind, NodeKind::Condition) {
+        if has_condition(e) && !matches!(node.kind, NodeKind::Condition) {
             issues.push(Issue::edge(
                 &e.id,
                 "Only a condition's branches have conditions.",
+            ));
+        }
+        if e.when.is_some() && e.cel.is_some() {
+            issues.push(Issue::edge(
+                &e.id,
+                "Use either a predicate or a CEL expression, not both.",
             ));
         }
     }
@@ -426,6 +434,11 @@ fn readable(node: &Node) -> Vec<String> {
     out
 }
 
+/// Whether an edge has a condition (predicate or CEL).
+pub const fn has_condition(e: &super::model::Edge) -> bool {
+    e.when.is_some() || e.cel.is_some()
+}
+
 /// A condition has one default branch and reads values that exist.
 fn conditions(graph: &Graph) -> Vec<Issue> {
     let mut issues = Vec::new();
@@ -435,23 +448,221 @@ fn conditions(graph: &Graph) -> Vec<Issue> {
         .filter(|n| matches!(n.kind, NodeKind::Condition))
     {
         let out: Vec<_> = graph.outgoing(&node.id).collect();
-        if out.iter().filter(|e| e.when.is_none()).count() != 1 {
+        if out.iter().filter(|e| !has_condition(e)).count() != 1 {
             issues.push(Issue::node(
                 &node.id,
                 "A condition needs exactly one default branch.",
             ));
         }
-        for e in out {
-            for t in e.when.iter().flat_map(|w| w.tests()) {
-                let known = t.target().is_some_and(|(n, f)| {
-                    graph
-                        .node(n)
-                        .is_some_and(|n| readable(n).iter().any(|r| r == f))
-                });
-                if !known {
-                    issues.push(Issue::edge(&e.id, format!("Nothing reports {}.", t.path)));
-                }
-            }
+        for e in &out {
+            issues.extend(predicate_issues(graph, e));
+            issues.extend(cel_issues(graph, e));
+        }
+    }
+    issues
+}
+
+/// CEL's index operator, as in `steps["id"]`.
+const CEL_INDEX: &str = "_[_]";
+
+/// A CEL expression must compile, name only steps that exist, and read only
+/// values some step reports. A node id that is not a bare CEL identifier
+/// (one with a hyphen, like `agent-2`) cannot be read as `agent-2.field` —
+/// that parses as a subtraction and names the unknown variable `agent` — so
+/// it is reported here and must be read through the `steps["agent-2"]` map.
+fn cel_issues(graph: &Graph, e: &super::model::Edge) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let Some(expr) = &e.cel else {
+        return issues;
+    };
+    let program = match cel::Program::compile(expr) {
+        Ok(p) => p,
+        Err(err) => {
+            issues.push(Issue::edge(&e.id, format!("Invalid CEL expression: {err}")));
+            return issues;
+        }
+    };
+    // Top-level variables (`node.field`) must name a step, or be the `steps`
+    // map. Comprehension-bound names are not reported: `references` omits them.
+    for var in program.references().variables() {
+        if var != "steps" && graph.node(var).is_none() {
+            issues.push(Issue::edge(
+                &e.id,
+                format!(
+                    "The CEL expression reads {var:?}, which is not a step. Use steps[\"id\"] for an id with a hyphen."
+                ),
+            ));
+        }
+    }
+    // Walk the tree for `steps["id"]` keys that name no step, and for
+    // `node.field` / `steps["id"].field` whose field no step reports.
+    visit_cel(program.expression(), &mut |expr| {
+        cel_reference_issue(graph, &e.id, expr, &mut issues);
+    });
+    issues
+}
+
+/// Report a `steps["id"]` with an unknown id, or a `node.field` /
+/// `steps["id"].field` whose field no step reports.
+fn cel_reference_issue(graph: &Graph, edge: &str, expr: &IdedExpr, issues: &mut Vec<Issue>) {
+    if let Expr::Select(select) = &expr.expr {
+        if !select.test
+            && let Some(id) = operand_step_id(&select.operand)
+            && let Some(node) = graph.node(id)
+            && !readable(node).iter().any(|r| r == &select.field)
+        {
+            issues.push(Issue::edge(
+                edge,
+                format!("Nothing reports {id}.{}.", select.field),
+            ));
+        }
+    } else if let Some(id) = steps_index_key(expr)
+        && graph.node(id).is_none()
+    {
+        issues.push(Issue::edge(
+            edge,
+            format!("The CEL expression reads steps[{id:?}], which is not a step."),
+        ));
+    }
+}
+
+/// The step id an operand reads directly: a bare identifier other than the
+/// `steps` map, or a `steps["id"]` index.
+fn operand_step_id(operand: &IdedExpr) -> Option<&str> {
+    match &operand.expr {
+        Expr::Ident(name) if name != "steps" => Some(name),
+        _ => steps_index_key(operand),
+    }
+}
+
+/// The string id of a `steps["id"]` index, if `expr` is one.
+fn steps_index_key(expr: &IdedExpr) -> Option<&str> {
+    let Expr::Call(call) = &expr.expr else {
+        return None;
+    };
+    if call.func_name != CEL_INDEX || call.target.is_some() || call.args.len() != 2 {
+        return None;
+    }
+    let Expr::Ident(base) = &call.args[0].expr else {
+        return None;
+    };
+    if base != "steps" {
+        return None;
+    }
+    match &call.args[1].expr {
+        Expr::Literal(LiteralValue::String(s)) => Some(s.inner()),
+        _ => None,
+    }
+}
+
+/// Visit every sub-expression of a compiled CEL expression, depth first.
+fn visit_cel<'e>(expr: &'e IdedExpr, visit: &mut impl FnMut(&'e IdedExpr)) {
+    visit(expr);
+    for child in cel_children(&expr.expr) {
+        visit_cel(child, visit);
+    }
+}
+
+/// The direct sub-expressions of a CEL node.
+fn cel_children(expr: &Expr) -> Vec<&IdedExpr> {
+    let mut out = Vec::new();
+    match expr {
+        Expr::Call(call) => {
+            out.extend(call.target.as_deref());
+            out.extend(&call.args);
+        }
+        Expr::Comprehension(c) => out.extend([
+            &c.iter_range,
+            &c.accu_init,
+            &c.loop_cond,
+            &c.loop_step,
+            &c.result,
+        ]),
+        Expr::List(list) => out.extend(&list.elements),
+        Expr::Map(map) => out.extend(entry_children(&map.entries)),
+        Expr::Struct(s) => out.extend(entry_children(&s.entries)),
+        Expr::Select(select) => out.push(&select.operand),
+        Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
+    }
+    out
+}
+
+fn entry_children(entries: &[IdedEntryExpr]) -> Vec<&IdedExpr> {
+    let mut out = Vec::new();
+    for entry in entries {
+        match &entry.expr {
+            EntryExpr::MapEntry(e) => out.extend([&e.key, &e.value]),
+            EntryExpr::StructField(f) => out.push(&f.value),
+        }
+    }
+    out
+}
+
+/// Names a node id must avoid when the workflow uses CEL: the `steps`
+/// outputs map, and CEL's own keywords, none of which can be read as a bare
+/// `id.field` variable (and `steps` would shadow the outputs map).
+const CEL_CLASHING_IDS: &[&str] = &[
+    "steps",
+    "true",
+    "false",
+    "null",
+    "in",
+    "as",
+    "break",
+    "const",
+    "continue",
+    "else",
+    "for",
+    "function",
+    "if",
+    "import",
+    "let",
+    "loop",
+    "package",
+    "namespace",
+    "return",
+    "var",
+    "void",
+    "while",
+];
+
+/// When any connection uses CEL, reject node ids that clash with the step
+/// outputs map or with a CEL keyword.
+fn cel_node_ids(graph: &Graph) -> Vec<Issue> {
+    if !graph.edges.iter().any(|e| e.cel.is_some()) {
+        return Vec::new();
+    }
+    graph
+        .nodes
+        .iter()
+        .filter(|n| CEL_CLASHING_IDS.contains(&n.id.as_str()))
+        .map(|n| {
+            let why = if n.id == "steps" {
+                "clashes with the step outputs map"
+            } else {
+                "is a CEL keyword"
+            };
+            Issue::node(
+                &n.id,
+                format!(
+                    "A step id cannot be {:?} when a connection uses CEL: it {why}.",
+                    n.id
+                ),
+            )
+        })
+        .collect()
+}
+
+fn predicate_issues(graph: &Graph, e: &super::model::Edge) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for t in e.when.iter().flat_map(|w| w.tests()) {
+        let known = t.target().is_some_and(|(n, f)| {
+            graph
+                .node(n)
+                .is_some_and(|n| readable(n).iter().any(|r| r == f))
+        });
+        if !known {
+            issues.push(Issue::edge(&e.id, format!("Nothing reports {}.", t.path)));
         }
     }
     issues

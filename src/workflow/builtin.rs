@@ -35,6 +35,7 @@ fn edge(from: &str, to: &str, when: Option<Predicate>) -> Edge {
         to: to.into(),
         on: EdgeOn::Completed,
         when,
+        cel: None,
         label: String::new(),
     }
 }
