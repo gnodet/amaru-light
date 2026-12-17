@@ -1,3 +1,5 @@
+import type { AdoptMode } from '@/lib/api/types'
+
 /** Derived state for the claim dialog's adoption-mode selector. */
 
 export interface AdoptChoice {
@@ -25,4 +27,41 @@ export function adoptChoice(ref: {
 }): AdoptChoice {
   const adopts = ref.isPr || ref.hasExistingPr
   return { show: adopts && !ref.own, implicitBabysit: adopts && ref.own }
+}
+
+/** What the claim dialog's reference allows. */
+export interface ClaimContext {
+  isPr: boolean
+  hasExistingPr: boolean
+  own: boolean
+  /** An existing ticket waits for a person to choose an adoption mode. */
+  awaitingMode: boolean
+}
+
+/** Whether "Analyze only" can apply: an analysis is of an issue, and a
+ * ticket that waits for an adoption mode is settled by choosing one. */
+export function canAnalyze(ctx: ClaimContext): boolean {
+  return !ctx.isPr && !ctx.awaitingMode
+}
+
+/**
+ * The adoption choice once "Analyze only" is taken into account: an analysis
+ * changes no code and adopts no pull request, so it asks for no mode and
+ * sends none (the daemon refuses `analyze` together with a mode).
+ */
+export function claimChoice(ctx: ClaimContext, analyze: boolean): AdoptChoice {
+  if (analyze && canAnalyze(ctx)) return { show: false, implicitBabysit: false }
+  return adoptChoice(ctx)
+}
+
+/** The `analyze` and `adopt_mode` fields of the claim request. */
+export function claimModes(
+  ctx: ClaimContext,
+  values: { analyze: boolean; adopt_mode: '' | AdoptMode },
+): { analyze: boolean; adopt_mode?: AdoptMode } {
+  const analyze = values.analyze && canAnalyze(ctx)
+  if (analyze) return { analyze, adopt_mode: undefined }
+  const choice = adoptChoice(ctx)
+  const chosen = choice.show ? values.adopt_mode : ''
+  return { analyze, adopt_mode: chosen || (choice.implicitBabysit ? 'babysit' : undefined) }
 }
