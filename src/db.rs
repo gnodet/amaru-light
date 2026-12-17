@@ -3,7 +3,7 @@
 //! Every state change is saved before the side effect that follows it, so a
 //! restarted daemon resumes each ticket from its last saved state.
 
-use crate::ticket::{Kind, Origin, State, Ticket};
+use crate::ticket::{Goal, Kind, Origin, State, Ticket};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -186,6 +186,14 @@ pub struct Listed {
     pub updated_at: String,
 }
 
+/// The fields needed to queue an issue as a ticket (`Store::claim_issue`).
+pub struct NewIssue<'a> {
+    pub kind: &'a Kind,
+    pub issue: &'a crate::forge::Issue,
+    pub goal: Goal,
+    pub origin: Origin,
+}
+
 /// The fields needed to adopt a pull request as a ticket.
 pub struct AdoptPr {
     pub repo: String,
@@ -250,9 +258,20 @@ impl std::error::Error for Conflict {}
 /// read at, moving it to the next version.
 fn write_ticket(c: &Connection, ticket: &Ticket) -> Result<()> {
     let data = serde_json::to_string(ticket)?;
-    let changed = c.execute(
-        "UPDATE tickets SET state = ?1, data = ?2, updated_at = ?3, version = version + 1
-         WHERE id = ?4 AND version = ?5",
+    let changed = update_ticket_row(c, ticket, &data)?;
+    if changed == 0 {
+        return Err(Conflict { id: ticket.id }.into());
+    }
+    Ok(())
+}
+
+/// Run the row's UPDATE, turning a `tickets_open_item` violation (a finished
+/// ticket brought back while another unfinished ticket holds its item) into a
+/// clear reason instead of a bare SQLite error.
+fn update_ticket_row(c: &Connection, ticket: &Ticket, data: &str) -> Result<usize> {
+    match c.execute(
+        "UPDATE tickets SET state = ?1, data = ?2, updated_at = ?3,
+         version = version + 1 WHERE id = ?4 AND version = ?5",
         params![
             ticket.state.as_str(),
             data,
@@ -260,11 +279,35 @@ fn write_ticket(c: &Connection, ticket: &Ticket) -> Result<()> {
             ticket.id,
             ticket.version
         ],
-    )?;
-    if changed == 0 {
-        return Err(Conflict { id: ticket.id }.into());
+    ) {
+        Ok(changed) => Ok(changed),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            Err(anyhow!(
+                "{} already has another unfinished ticket",
+                ticket.reference()
+            ))
+        }
+        Err(e) => Err(e.into()),
     }
-    Ok(())
+}
+
+/// Unsettled tickets of `repo` share an item once they take `kind`, with each
+/// other or with a ticket that already has it, and the `tickets_open_item`
+/// index would refuse the change. Keep the newest unfinished one of each item
+/// and cancel the others, as the migration that built the index did.
+fn cancel_unsettled_duplicates(c: &Connection, repo: &str, kind: &str) -> Result<usize> {
+    let terminal = terminal_states();
+    let same_item = "(t.kind IS NULL OR t.kind = ?2)";
+    let find = format!(
+        "SELECT t.id, MAX(n.id) FROM tickets t JOIN tickets n
+         ON n.repo = t.repo COLLATE NOCASE AND (n.kind IS NULL OR n.kind = ?2)
+         AND n.number = t.number AND n.id > t.id AND n.state NOT IN ({terminal})
+         WHERE t.repo = ?1 COLLATE NOCASE AND {same_item}
+         AND t.state NOT IN ({terminal}) GROUP BY t.id"
+    );
+    migrate::cancel_shadowed(c, &find, params![repo, kind])
 }
 
 fn insert_event(
@@ -360,21 +403,37 @@ impl Store {
     }
 
     /// Add the row of a new ticket, unless an unfinished ticket for the
-    /// same item exists; returns its id.
+    /// same item exists, whatever its goal; returns its id. The check and the
+    /// insert run under separate locks, so two claims can both pass the
+    /// check: the `tickets_open_item` index then refuses the second insert,
+    /// which is reported the same way, as already claimed.
     fn insert(&self, repo: &str, kind: &Kind, number: u64) -> Result<Option<i64>> {
         if self.open_ticket(repo, kind, number)?.is_some() {
             return Ok(None);
         }
-        let id = self.with(|c| {
+        self.insert_row(repo, kind, number)
+    }
+
+    /// Insert the row of a new ticket, or `None` when the `tickets_open_item`
+    /// index refuses it: another claim of the item won the race.
+    fn insert_row(&self, repo: &str, kind: &Kind, number: u64) -> Result<Option<i64>> {
+        self.with(|c| {
             let at = now();
-            c.execute(
+            let inserted = c.execute(
                 "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?5)",
                 params![repo, number, kind.name(), State::Queued.as_str(), at],
-            )?;
-            Ok(c.last_insert_rowid())
-        })?;
-        Ok(Some(id))
+            );
+            match inserted {
+                Ok(_) => Ok(Some(c.last_insert_rowid())),
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 
     /// Queue a pull request for adoption: creates a ticket from a PR number,
@@ -389,33 +448,39 @@ impl Store {
         ticket.pr_number = Some(pr.number);
         ticket.branch = Some(pr.branch.clone());
         ticket.base = Some(pr.base.clone());
-        ticket.adopt_mode = Some(pr.adopt_mode);
+        let d = ticket.impl_data_mut_or_err()?;
+        d.adopt_mode = Some(pr.adopt_mode);
+        if pr.adopt_mode == crate::ticket::AdoptMode::Takeover {
+            d.supersedes = Some(pr.number);
+        }
         ticket.head_ref.clone_from(&pr.head_ref);
         ticket.push_to.clone_from(&pr.push_to);
-        if pr.adopt_mode == crate::ticket::AdoptMode::Takeover {
-            ticket.supersedes = Some(pr.number);
-        }
         let claimed = serde_json::json!({ "origin": pr.origin, "pr": pr.number, "adopt_mode": pr.adopt_mode });
         self.save_with_event(&mut ticket, None, "CLAIMED", &claimed)?;
         Ok(Some(ticket))
     }
 
-    /// Queue an issue of the given kind, keeping its Jira key, unless an
-    /// unfinished ticket for it already exists.
-    pub fn claim_issue(
-        &self,
-        repo: &str,
-        kind: &Kind,
-        issue: &crate::forge::Issue,
-        origin: Origin,
-    ) -> Result<Option<Ticket>> {
-        let Some(id) = self.insert(repo, kind, issue.number)? else {
+    /// Queue an issue of the given kind and goal, keeping its Jira key, unless
+    /// an unfinished ticket for it already exists, whatever its goal.
+    /// `--analyze` passes `Goal::Analyze` so the ticket is created with its
+    /// goal from the start.
+    pub fn claim_issue(&self, repo: &str, new: &NewIssue) -> Result<Option<Ticket>> {
+        let Some(id) = self.insert(repo, new.kind, new.issue.number)? else {
             return Ok(None);
         };
-        let mut ticket = Ticket::new(id, repo.into(), issue.number, issue.title.clone(), origin);
-        ticket.kind = kind.clone();
-        ticket.key.clone_from(&issue.key);
-        let claimed = serde_json::json!({ "origin": origin });
+        let mut ticket = Ticket::new(
+            id,
+            repo.into(),
+            new.issue.number,
+            new.issue.title.clone(),
+            new.origin,
+        );
+        ticket.kind = new.kind.clone();
+        ticket.key.clone_from(&new.issue.key);
+        if new.goal == Goal::Analyze {
+            ticket.set_analyze();
+        }
+        let claimed = serde_json::json!({ "origin": new.origin, "goal": new.goal.as_str() });
         self.save_with_event(&mut ticket, None, "CLAIMED", &claimed)?;
         Ok(Some(ticket))
     }
@@ -432,12 +497,16 @@ impl Store {
             other => other.clone(),
         };
         self.with(|c| {
-            Ok(c.execute(
+            let tx = c.unchecked_transaction()?;
+            cancel_unsettled_duplicates(&tx, repo, &kind.name())?;
+            let settled = tx.execute(
                 "UPDATE tickets SET kind = ?2, data = json_set(data, '$.kind', ?2),
                  version = version + 1
                  WHERE repo = ?1 COLLATE NOCASE AND kind IS NULL",
                 params![repo, kind.name()],
-            )?)
+            )?;
+            tx.commit()?;
+            Ok(settled)
         })
     }
 
@@ -950,6 +1019,161 @@ mod tests {
         assert!(!store.branch_done("me/app", branch).unwrap());
     }
 
+    fn issue(number: u64) -> crate::forge::Issue {
+        crate::forge::Issue {
+            number,
+            title: "t".into(),
+            ..crate::forge::Issue::default()
+        }
+    }
+
+    fn claim_analysis(store: &Store, number: u64) -> Option<Ticket> {
+        let issue = issue(number);
+        let new = NewIssue {
+            kind: &Kind::GitHub,
+            issue: &issue,
+            goal: Goal::Analyze,
+            origin: Origin::Manual,
+        };
+        store.claim_issue("me/app", &new).unwrap()
+    }
+
+    /// The goal is stored once, as the tag of the payload: an analysis reads
+    /// back as one, and the row has no flat `goal` key.
+    #[test]
+    fn an_analysis_round_trips_with_its_goal_in_the_payload() {
+        let (_dir, store) = store();
+        let ticket = claim_analysis(&store, 1).unwrap();
+        let stored = store.get(ticket.id).unwrap().unwrap();
+        assert_eq!(stored.goal(), Goal::Analyze);
+        assert_eq!(stored.data, crate::ticket::TicketData::Analyze);
+        let json: Value = store
+            .with(|c| {
+                let data: String =
+                    c.query_row("SELECT data FROM tickets WHERE id = ?1", [ticket.id], |r| {
+                        r.get(0)
+                    })?;
+                Ok(serde_json::from_str(&data)?)
+            })
+            .unwrap();
+        assert_eq!(json["data"]["goal"], "analyze");
+        assert!(json.get("goal").is_none(), "{json}");
+    }
+
+    /// The `tickets_open_item` index refuses a second unfinished ticket for an
+    /// item even when the code check is bypassed.
+    #[test]
+    fn the_index_refuses_a_duplicate_open_item() {
+        let (_dir, store) = store();
+        store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        let raw = store.with(|c| {
+            c.execute(
+                "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
+                 VALUES ('ME/app', 1, 'github', 'QUEUED', '{}', '', '')",
+                [],
+            )?;
+            Ok(())
+        });
+        assert!(raw.is_err(), "the index must refuse a duplicate open item");
+    }
+
+    /// A claim that passed the duplicate check but lost the race to another
+    /// claim of the item is reported as already claimed, not as an error.
+    #[test]
+    fn a_lost_race_is_already_claimed() {
+        let (_dir, store) = store();
+        let first = store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        // The other claim inserts between this one's check and its insert.
+        let lost = store.insert_row("me/app", &Kind::GitHub, 1).unwrap();
+        assert_eq!(lost, None);
+        let open = store
+            .open_ticket("me/app", &Kind::GitHub, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.id, first.id);
+        assert_eq!(store.listed(10).unwrap().len(), 1);
+    }
+
+    /// One unfinished ticket per item, whatever its goal: an analysis and an
+    /// implementation of one issue would share a branch and a worktree.
+    #[test]
+    fn an_analysis_and_an_implementation_of_one_item_do_not_coexist() {
+        let (_dir, store) = store();
+        store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        assert!(claim_analysis(&store, 1).is_none());
+        let (_dir2, store) = self::store();
+        claim_analysis(&store, 2).unwrap();
+        assert!(
+            store
+                .claim("me/app", 2, "t", Origin::Manual)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Two unfinished tickets of an item whose kind is not settled yet do
+    /// not collide in the index; settling their kind keeps the newest and
+    /// cancels the other instead of failing the reload.
+    #[test]
+    fn settling_kinds_cancels_a_duplicate_open_item() {
+        let (_dir, store) = store();
+        let mut old = store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        old.state = State::Cancelled;
+        store.save(&mut old).unwrap();
+        let new = store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        store.unsettle_kinds().unwrap();
+        store
+            .with(|c| {
+                let revive = "UPDATE tickets SET state = 'QUEUED',
+                    data = json_set(data, '$.state', 'QUEUED') WHERE id = ?1";
+                Ok(c.execute(revive, [old.id])?)
+            })
+            .unwrap();
+        assert_eq!(store.settle_kinds("me/app", &Kind::GitHub).unwrap(), 2);
+        let old = store.get(old.id).unwrap().unwrap();
+        assert_eq!(old.state, State::Cancelled);
+        assert_eq!(store.get(new.id).unwrap().unwrap().state, State::Queued);
+        assert_eq!(event_kinds(&store, old.id).last().unwrap(), "CANCELLED");
+    }
+
+    /// Bringing back a cancelled ticket while another unfinished ticket holds
+    /// its item is refused with a clear error, not a bare SQLite one.
+    #[test]
+    fn reviving_a_ticket_into_a_taken_item_is_refused() {
+        let (_dir, store) = store();
+        let mut old = store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        old.state = State::Cancelled;
+        store.save(&mut old).unwrap();
+        store
+            .claim("me/app", 1, "t", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        old.state = State::Queued;
+        let error = format!("{:#}", store.save(&mut old).unwrap_err());
+        assert!(
+            error.contains("already has another unfinished ticket"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn keeps_the_jira_key_of_a_claimed_issue() {
         let (_dir, store) = store();
@@ -960,7 +1184,15 @@ mod tests {
             ..crate::forge::Issue::default()
         };
         let ticket = store
-            .claim_issue("apache/camel", &Kind::Jira, &issue, Origin::Manual)
+            .claim_issue(
+                "apache/camel",
+                &NewIssue {
+                    kind: &Kind::Jira,
+                    issue: &issue,
+                    goal: Goal::Implement,
+                    origin: Origin::Manual,
+                },
+            )
             .unwrap()
             .unwrap();
         let stored = store.get(ticket.id).unwrap().unwrap();
@@ -993,7 +1225,15 @@ mod tests {
             title: "Issue".into(),
             ..crate::forge::Issue::default()
         };
-        let claimed = store.claim_issue("me/demo", &Kind::Jira, &issue, Origin::Manual);
+        let claimed = store.claim_issue(
+            "me/demo",
+            &NewIssue {
+                kind: &Kind::Jira,
+                issue: &issue,
+                goal: Goal::Implement,
+                origin: Origin::Manual,
+            },
+        );
         let claimed = claimed.unwrap().unwrap();
         assert_ne!(adopted.id, claimed.id);
         let found = |kind: &Kind| store.open_ticket("me/demo", kind, 12).unwrap().unwrap().id;
@@ -1059,7 +1299,15 @@ mod tests {
             number: 4,
             ..crate::forge::Issue::default()
         };
-        let again = store.claim_issue("me/app", &jira, &issue, Origin::Manual);
+        let again = store.claim_issue(
+            "me/app",
+            &NewIssue {
+                kind: &jira,
+                issue: &issue,
+                goal: Goal::Implement,
+                origin: Origin::Manual,
+            },
+        );
         assert!(again.unwrap().is_none());
         ticket.kind = Kind::default();
         ticket.state = State::Done;
@@ -1087,7 +1335,15 @@ mod tests {
             number: 4,
             ..crate::forge::Issue::default()
         };
-        let done = store.claim_issue("me/tests", &lib, &issue, Origin::Manual);
+        let done = store.claim_issue(
+            "me/tests",
+            &NewIssue {
+                kind: &lib,
+                issue: &issue,
+                goal: Goal::Implement,
+                origin: Origin::Manual,
+            },
+        );
         let mut done = done.unwrap().unwrap();
         done.state = State::Done;
         store.save(&mut done).unwrap();
@@ -1309,7 +1565,10 @@ mod tests {
         assert_eq!(ticket.pr_number, Some(42));
         assert_eq!(ticket.branch.as_deref(), Some("fix-bug"));
         assert_eq!(ticket.base.as_deref(), Some("main"));
-        assert_eq!(ticket.adopt_mode, Some(crate::ticket::AdoptMode::Babysit));
+        assert_eq!(
+            ticket.impl_data().unwrap().adopt_mode,
+            Some(crate::ticket::AdoptMode::Babysit)
+        );
         assert_eq!(ticket.head_ref.as_deref(), Some("feature/fix"));
         assert_eq!(ticket.push_to.as_deref(), Some("contributor/demo"));
         assert!(store.claim_pr(&adopt("Again".into())).unwrap().is_none());
