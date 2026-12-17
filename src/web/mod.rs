@@ -12,6 +12,7 @@ mod config;
 mod costs;
 mod cron;
 mod disk;
+mod host;
 mod mcp;
 mod profiles;
 mod roles;
@@ -45,6 +46,8 @@ struct Web {
     svc: Arc<Services>,
     live: Arc<Live>,
     token: Option<String>,
+    /// The token hosts present on `/host/v1/*`, if any.
+    host_token: Option<String>,
     /// Account sign-ins started from the page, by account id.
     logins: Arc<Logins>,
     /// Runtime installs and uninstalls started from the page, by runtime.
@@ -59,6 +62,7 @@ impl Clone for Web {
             svc: self.live.current(),
             live: Arc::clone(&self.live),
             token: self.token.clone(),
+            host_token: self.host_token.clone(),
             logins: Arc::clone(&self.logins),
             installs: Arc::clone(&self.installs),
         }
@@ -82,10 +86,17 @@ pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
 
 /// Build the routes, with `token` required by the API when set.
 pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
+    live_router_with(live, token, host::host_token())
+}
+
+/// Build the routes, with `token` required by the API and `host_token` by
+/// the host routes.
+fn live_router_with(live: Arc<Live>, token: Option<String>, host_token: Option<String>) -> Router {
     let web = Web {
         svc: live.current(),
         live,
         token,
+        host_token,
         logins: Arc::default(),
         installs: Arc::default(),
     };
@@ -102,8 +113,12 @@ pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
         .merge(config::routes())
         .merge(setup::routes())
         .merge(costs::routes())
+        .merge(host::api_routes())
         .layer(middleware::from_fn_with_state(web.clone(), guard));
-    assets::routes().merge(api).with_state(web)
+    assets::routes()
+        .merge(api)
+        .merge(host::routes(web.clone()))
+        .with_state(web)
 }
 
 /// Listen on `web.listen` and serve the page in the background until `stop`
@@ -115,6 +130,12 @@ pub async fn start(
     let settings = Arc::clone(&live.current().settings);
     let listen = settings.daemon.web.listen.clone();
     let addr: SocketAddr = listen.parse().context("invalid web.listen")?;
+    if settings.daemon.hosts.enabled && host::host_token().is_none() {
+        anyhow::bail!(
+            "hosts.enabled needs {}: set it to the token hosts present",
+            host::HOST_TOKEN_ENV
+        );
+    }
     let token = token::choose(&settings.state_dir(), &addr, crate::app::env(TOKEN_ENV))?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
