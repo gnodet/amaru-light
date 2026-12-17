@@ -165,7 +165,7 @@ async fn leaves_its_own_pull_requests_alone() {
     fake.push_pull(100, "ticket.txt", "x").await;
     fake.update_pull(100, |p| p.labels = vec!["needs-review".into()]);
     let mut ticket = fake.claim(1).await;
-    ticket.pr_number = Some(100);
+    ticket.set_pr(100);
     fake.svc.store.save(&mut ticket).unwrap();
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.claim_reviews().await.unwrap();
@@ -655,7 +655,7 @@ async fn a_pull_request_a_ticket_works_on_gets_no_review_ticket() {
     let fake = Fake::new("").await;
     fake.push_pull(300, "parser.txt", "new").await;
     let mut issue = fake.claim(1).await;
-    issue.pr_number = Some(300);
+    issue.set_pr(300);
     fake.svc.store.save(&mut issue).unwrap();
     let claimed = claim(&fake.svc, "me/app#300", review_only()).await.unwrap();
     let Claimed::Exists(owner) = claimed else {
@@ -694,7 +694,7 @@ async fn an_issue_waits_to_adopt_a_pull_request_under_review() {
     assert_eq!(blocked.state, State::Blocked);
     let reason = blocked.reason.clone().unwrap();
     assert!(reason.contains("reviews PR #300"), "{reason}");
-    assert_eq!(blocked.pr_number, None);
+    assert_eq!(blocked.pr(), None);
     crate::actions::cancel(&fake.svc, review.id).await.unwrap();
     let ticket = resume(&fake.svc, blocked.id).await.unwrap();
     let ticket = fake.drive(ticket).await;

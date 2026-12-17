@@ -6,7 +6,7 @@ use crate::{
     forge::Issue,
     lifecycle::{BLOCKED_LABEL, ReviewEnd, Services, effort_assessed, unblock},
     settings::{Level, ProjectSettings},
-    ticket::{AdoptMode, Effort, EffortSource, Goal, Kind, Origin, State, Ticket},
+    ticket::{AdoptMode, Effort, EffortSource, Goal, Kind, Origin, PrRef, State, Ticket},
 };
 use anyhow::{Context, Result, bail};
 
@@ -282,11 +282,11 @@ async fn claimed_again(
 /// missing, so it can go on without adopting from scratch. Babysit needs the
 /// head branch to push to and push access to it; takeover supersedes the
 /// original pull request. The pull request to adopt is the original the ticket
-/// took over (`supersedes`), or its own `pr_number` when it never opened one —
+/// took over (`supersedes`), or its own [`Ticket::pr`] when it never opened one —
 /// never a pull request the daemon opened itself.
 async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode) -> Result<()> {
     let supersedes = ticket.impl_data_mut_or_err()?.supersedes;
-    let Some(original) = supersedes.or(ticket.pr_number) else {
+    let Some(original) = ticket.superseded_pr().or_else(|| ticket.pr()) else {
         return Ok(());
     };
     match mode {
@@ -295,7 +295,7 @@ async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode)
         // `prs_for_issue` finds only pull requests that close the issue: the
         // taken-over work claims to, until an agent turn says otherwise.
         AdoptMode::Takeover if supersedes.is_none() => {
-            ticket.impl_data_mut_or_err()?.supersedes = Some(original);
+            ticket.impl_data_mut_or_err()?.supersedes = Some(original.number);
             ticket.complete = true;
         }
         AdoptMode::Takeover => {}
@@ -307,18 +307,19 @@ async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode)
 /// Settle babysit on an already-adopted ticket: push to the contributor's
 /// branch of pull request `original`, after the push-access check. A ticket
 /// that had taken over switches to building on the contributor's pull request.
-async fn settle_babysit(svc: &Services, ticket: &mut Ticket, original: u64) -> Result<()> {
+async fn settle_babysit(svc: &Services, ticket: &mut Ticket, original: PrRef) -> Result<()> {
     let project = svc
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let pr = svc.forge.pr(&ticket.repo, original).await?;
+    let pr = svc.forge.pr(&original.repo, original.number).await?;
     let Some(push_to) = push_target(svc, project, &pr).await? else {
         bail!(
-            "cannot babysit {repo}#{original}: the daemon cannot push to {head}. Choose \
+            "cannot babysit {repo}#{number}: the daemon cannot push to {head}. Choose \
              takeover with `amaru claim {reference} --takeover`, or give it write access there \
              and choose babysit again",
-            repo = ticket.repo,
+            repo = original.repo,
+            number = original.number,
             head = pr.head_repo,
             reference = ticket.reference(),
         );
@@ -326,7 +327,7 @@ async fn settle_babysit(svc: &Services, ticket: &mut Ticket, original: u64) -> R
     ticket.head_ref = Some(pr.head_ref.clone()).filter(|r| !r.is_empty());
     ticket.push_to = push_to;
     if ticket.impl_data_mut_or_err()?.supersedes.take().is_some() {
-        ticket.pr_number = Some(original);
+        ticket.set_pr(original.number);
         ticket.complete = false;
     }
     Ok(())
@@ -695,7 +696,7 @@ fn refuse_finished(ticket: &Ticket) -> Result<()> {
             ticket.reference()
         );
     }
-    if ticket.state == State::Done && ticket.pr_number.is_some() {
+    if ticket.state == State::Done && ticket.has_pr() {
         bail!("the pull request has merged; open a new issue for follow-up work");
     }
     Ok(())
@@ -704,22 +705,23 @@ fn refuse_finished(ticket: &Ticket) -> Result<()> {
 /// Fail when `ticket`, about to go on, would work on a pull request that another
 /// one reviews, or review one that another works on.
 fn refuse_reviewed_and_worked_on(svc: &Services, ticket: &Ticket) -> Result<()> {
-    let Some(pr) = ticket.pr_number else {
+    let Some(pr) = ticket.pr() else {
         return Ok(());
     };
-    let Some(other) = svc.store.pull_owner(&ticket.repo, pr, ticket.id)? else {
+    let Some(other) = svc.store.pull_owner(&pr.repo, pr.number, ticket.id)? else {
         return Ok(());
     };
     let reviews = |t: &Ticket| t.goal() == Goal::Review;
     if reviews(ticket) || reviews(&other) {
         bail!(
-            "ticket {} {} pull request #{pr}: cancel it first",
+            "ticket {} {} pull request #{}: cancel it first",
             other.id,
             if reviews(&other) {
                 "reviews"
             } else {
                 "works on"
-            }
+            },
+            pr.number
         );
     }
     Ok(())
@@ -738,7 +740,7 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
     refuse_reviewed_and_worked_on(svc, ticket)?;
     let next = if ticket.goal() == Goal::Review {
         State::Queued
-    } else if ticket.pr_number.is_some() {
+    } else if ticket.has_pr() {
         State::AddressingReview
     } else if ticket.worktree.is_some() {
         State::Implementing
@@ -1040,8 +1042,8 @@ async fn taken_up_in(svc: &Services, ticket: &Ticket) -> Result<State> {
     if ticket.goal() == Goal::Review {
         return Ok(State::Queued);
     }
-    if let Some(pr) = ticket.pr_number
-        && !svc.forge.pr(&ticket.repo, pr).await?.open
+    if let Some(pr) = ticket.pr()
+        && !svc.forge.pr(&pr.repo, pr.number).await?.open
     {
         return Ok(State::Queued);
     }
@@ -1393,7 +1395,7 @@ mod tests {
             unreachable!("a new PR is adopted")
         };
         assert_eq!(ticket.origin, Origin::Adopted);
-        assert_eq!(ticket.pr_number, Some(100));
+        assert_eq!(ticket.pr_number(), Some(100));
         assert_eq!(
             ticket.impl_data().unwrap().adopt_mode,
             Some(AdoptMode::Takeover)
@@ -1640,7 +1642,7 @@ mod tests {
         let ticket = fake.claim(5).await;
         let mut cancelled = ticket.clone();
         cancelled.state = State::Cancelled;
-        cancelled.pr_number = Some(100);
+        cancelled.set_pr(100);
         cancelled.addressing_feedback = vec!["line-7".into()];
         fake.svc.store.save(&mut cancelled).unwrap();
         let t = guide(&fake.svc, ticket.id, "take another look", "op")

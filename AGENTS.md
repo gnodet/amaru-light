@@ -112,8 +112,12 @@ cd web && npm run format      # fix web formatting (Prettier)
   ticket works on an existing pull request, whatever its number names),
   and look a ticket up with its kind (`Store::open_ticket(repo, kind,
   number)`).
-  Never compare `number` with `pr_number`, and never pass it to a call
-  that only accepts one kind.
+  Never compare `number` with the pull request's number, and never pass
+  it to a call that only accepts one kind. Reach the ticket's own issue or
+  pull request through `Ticket::forge_item()` (comments and labels go
+  through `lifecycle::comment_on`, `try_label` and `try_unlabel`) and its
+  pull request through `Ticket::pr()`: both carry the repository, so do
+  not pair `ticket.repo` with a number by hand.
 - Outside `src/settings.rs` and the settings API (`src/web/api.rs`), never
   read `project.jira` or `project.tickets_from` to decide what to do.
   Ask the project's issue provider (`ProjectSettings::provider()`, the

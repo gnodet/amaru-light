@@ -62,7 +62,6 @@ impl Job<'_> {
     /// Post `analysis` on the issue.
     pub(super) async fn comment_analysis(&self, analysis: &str) -> Result<()> {
         let body = format!("Amaru's analysis of this issue:\n\n{}", analysis.trim());
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-        self.svc.source.comment(&repo, number, &body).await
+        super::comment_on(self.svc, self.ticket.forge_item().as_ref(), &body).await
     }
 }

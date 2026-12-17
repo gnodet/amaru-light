@@ -479,8 +479,12 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let number = ticket.pr_number.context("ticket has no pull request")?;
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    // Scoped to the fetch: held across the awaits below, it would push this
+    // future over the size limit.
+    let pr = {
+        let own = ticket.pr().context("ticket has no pull request")?;
+        svc.forge.pr(&own.repo, own.number).await?
+    };
     if pr.merged {
         super::pr_base::take_landing(&mut ticket, &pr);
         finish(svc, &mut ticket, &pr.head_sha).await?;
@@ -534,14 +538,12 @@ async fn base_changed(
 /// remote. Once it does, an integration branch is deleted (a git push). One
 /// forge call per poll, only while a retarget is pending.
 async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
-    let (Some(_), Some(pr), Some(base)) = (
-        &ticket.retarget_pending,
-        ticket.pr_number,
-        ticket.base.clone(),
-    ) else {
+    let (Some(_), Some(pr), Some(base)) =
+        (&ticket.retarget_pending, ticket.pr(), ticket.base.clone())
+    else {
         return Ok(());
     };
-    match svc.forge.retarget_pr(&ticket.repo, pr, &base).await {
+    match svc.forge.retarget_pr(&pr.repo, pr.number, &base).await {
         Ok(()) => {
             ticket.retarget_pending = None;
             if !ticket.is_stacked() {
@@ -554,8 +556,9 @@ async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         }
         Err(e) => {
             crate::scheduler::log(&format!(
-                "{}: cannot retarget PR #{pr} to {base} yet: {e:#}",
-                ticket.reference()
+                "{}: cannot retarget PR #{} to {base} yet: {e:#}",
+                ticket.reference(),
+                pr.number
             ));
             Ok(())
         }
@@ -784,11 +787,8 @@ impl Job<'_> {
     /// answered, so an interruption on the way (guidance, skipped checks, a
     /// restart) does not lose it.
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
-        let number = self
-            .ticket
-            .pr_number
-            .context("ticket has no pull request")?;
-        let pr = self.svc.forge.pr(&self.ticket.repo, number).await?;
+        let own = self.ticket.pr().context("ticket has no pull request")?;
+        let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let feedback = Box::pin(self.screened_feedback(&pr)).await?;
         if feedback.is_empty() {
             self.ticket.review = None;
