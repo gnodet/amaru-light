@@ -37,7 +37,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub use graph::{answer, run_graph, start as start_run, sync_run};
+pub use graph::{answer, run_graph, start as start_run, sync_run, waits_on_page};
 pub use mcp::McpChoice;
 pub use resolve::Resolved;
 use review::release;
@@ -571,9 +571,30 @@ impl<'a> Job<'a> {
     }
 
     async fn block(&mut self, reason: &str) -> Result<()> {
-        let run = self.step.map(|(run, step)| (run, Some(step)));
-        block(self.svc, self.project, &mut self.ticket, reason, run).await
+        self.block_for(reason, Answer::Anywhere).await
     }
+
+    async fn block_for(&mut self, reason: &str, answer: Answer) -> Result<()> {
+        let run = self.step.map(|(run, step)| (run, Some(step)));
+        let why = Why { reason, answer };
+        block(self.svc, self.project, &mut self.ticket, &why, run).await
+    }
+}
+
+/// Why a ticket stops, and where a person can answer it.
+pub(crate) struct Why<'a> {
+    pub reason: &'a str,
+    pub answer: Answer,
+}
+
+/// Where a person can answer a blocked ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// Unblocking it, guidance or a reviewer's comment lets it go on.
+    Anywhere,
+    /// Only an answer on the web page does: a workflow approval, or a form
+    /// with required fields. The reason says so.
+    OnPage,
 }
 
 /// Stop a ticket with a reason for the human: record where it stopped, label
@@ -584,9 +605,10 @@ pub(crate) async fn block(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &mut Ticket,
-    reason: &str,
+    why: &Why<'_>,
     run: Option<(i64, Option<i64>)>,
 ) -> Result<()> {
+    let reason = why.reason;
     let from = ticket.state;
     ticket.blocked_from = Some(from);
     ticket.blocked_at = Some(now());
@@ -602,7 +624,7 @@ pub(crate) async fn block(
     ticket.state = State::Blocked;
     let payload = json!({ "from": from, "to": State::Blocked });
     svc.store.save_with_event(ticket, run, "STATE", &payload)?;
-    let body = block_comment(project, ticket, reason, labelled);
+    let body = block_comment(project, ticket, reason, labelled, why.answer);
     svc.source
         .comment(&ticket.repo, ticket.number, body.trim_end())
         .await?;
@@ -619,10 +641,12 @@ fn block_comment(
     ticket: &Ticket,
     reason: &str,
     labelled: bool,
+    answer: Answer,
 ) -> String {
-    // A ticket that waits for a choice of mode says how to choose in its
-    // reason; unblocking it any other way would only ask again.
-    let choosing = ticket.awaiting_mode.is_some();
+    // A ticket that waits for a choice of mode, or for an answer on the web
+    // page, says how to answer in its reason; unblocking it any other way
+    // would only ask again.
+    let choosing = ticket.awaiting_mode.is_some() || answer == Answer::OnPage;
     let next = if choosing {
         String::new()
     } else if labelled {

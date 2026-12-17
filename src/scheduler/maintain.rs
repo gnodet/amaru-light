@@ -3,7 +3,10 @@
 use super::{Scheduler, has_label, lock, log};
 use crate::{
     forge::IssueComment,
-    lifecycle::{BLOCKED_LABEL, finish, poll_review, sync_run, unblock, waiting_for},
+    lifecycle::{
+        BLOCKED_LABEL, finish, poll_review, sync_run, try_label, unblock, waiting_for,
+        waits_on_page,
+    },
     settings::Retention,
     ticket::{State, Ticket},
 };
@@ -40,9 +43,7 @@ impl Scheduler {
                 if ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
                     && !has_label(issue, BLOCKED_LABEL) =>
             {
-                unblock(ticket);
-                log(&format!("{} unblocked", ticket.reference()));
-                self.svc().store.save(ticket)
+                self.label_removed(ticket.clone()).await
             }
             State::Blocked => self.clean_up(ticket.clone()).await,
             State::Waiting => self.wake(ticket.clone(), &issue.blocked_by).await,
@@ -57,7 +58,7 @@ impl Scheduler {
         }
     }
 
-    async fn maintain_adopted(&self, mut ticket: Ticket) -> Result<()> {
+    async fn maintain_adopted(&self, ticket: Ticket) -> Result<()> {
         let pr_number = match ticket.pr_number {
             Some(n) => n,
             None if ticket.number_is_pr() => ticket.number,
@@ -72,11 +73,7 @@ impl Scheduler {
             && !self.still_labelled(&ticket, BLOCKED_LABEL).await?;
         match ticket.state {
             State::Blocked if self.answered(&ticket).await? => Ok(()),
-            State::Blocked if label_removed => {
-                unblock(&mut ticket);
-                log(&format!("{} unblocked", ticket.reference()));
-                self.svc().store.save(&mut ticket)
-            }
+            State::Blocked if label_removed => self.label_removed(ticket).await,
             State::Blocked => self.clean_up(ticket).await,
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
             State::AwaitingReview => {
@@ -85,6 +82,26 @@ impl Scheduler {
             }
             _ => Ok(()),
         }
+    }
+
+    /// A person took the blocked label off: the ticket goes on, unless its
+    /// workflow waits for an answer on the web page (an approval, a
+    /// required form), which removing the label does not give. The label
+    /// then goes back, and the comment that blocked it already says how to
+    /// answer.
+    async fn label_removed(&self, mut ticket: Ticket) -> Result<()> {
+        let svc = self.svc();
+        if waits_on_page(&svc, ticket.id)?.is_some() {
+            try_label(&svc, &mut ticket, BLOCKED_LABEL).await;
+            log(&format!(
+                "{}: the workflow waits for an answer on the web page; blocked label put back",
+                ticket.reference()
+            ));
+            return Ok(());
+        }
+        unblock(&mut ticket);
+        log(&format!("{} unblocked", ticket.reference()));
+        svc.store.save(&mut ticket)
     }
 
     /// Whether `label` is still on the item the ticket labels: its own
@@ -130,8 +147,10 @@ impl Scheduler {
 
     /// Resume a blocked ticket that one of the project's reviewers answered
     /// on its issue: their comments since it stopped become guidance for the
-    /// agent. Comments by anyone else, by the bot, and the daemon's own
-    /// comments (which start with "Amaru"), are ignored. True when it resumed.
+    /// agent (`actions::guide`, which keeps a ticket whose workflow waits
+    /// for an answer on the web page blocked). Comments by anyone else, by
+    /// the bot, and the daemon's own comments (which start with "Amaru"),
+    /// are ignored. True when it took comments.
     async fn answered(&self, ticket: &Ticket) -> Result<bool> {
         let Some(since) = ticket.blocked_at.as_deref() else {
             return Ok(false);
@@ -157,9 +176,22 @@ impl Scheduler {
         let by = format!("{} on the issue", first.author);
         let text: Vec<&str> = replies.iter().map(|c| c.body.trim()).collect();
         let text = cut(&text.join("\n\n"), crate::actions::MAX_GUIDANCE);
-        crate::actions::guide(&self.svc(), ticket.id, &text, &by).await?;
-        log(&format!("{}: resumed by {by}", ticket.reference()));
+        let guided = crate::actions::guide(&self.svc(), ticket.id, &text, &by).await?;
+        log(&format!("{}: guidance from {by}", ticket.reference()));
+        self.taken(guided, &replies)?;
         Ok(true)
+    }
+
+    /// A ticket still blocked after its reviewers' comments became guidance
+    /// (its workflow waits for an answer on the web page) reads comments
+    /// after the newest one taken at the next poll, so that it does not take
+    /// these again.
+    fn taken(&self, mut guided: Ticket, replies: &[IssueComment]) -> Result<()> {
+        if guided.state != State::Blocked {
+            return Ok(());
+        }
+        guided.blocked_at = replies.iter().map(|c| c.created_at.clone()).max();
+        self.svc().store.save(&mut guided)
     }
 
     /// A closed issue ends its ticket. Merging a pull request that says
