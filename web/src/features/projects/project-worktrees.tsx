@@ -5,6 +5,8 @@ import { ErrorState } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { USAGE } from '@/features/disk/disk-page'
+import { SizeValue } from '@/features/disk/size-value'
+import { bySize, total, useWorktreeSizes } from '@/features/disk/sizes'
 import { worktreesQuery } from '@/lib/api/queries'
 import type { Worktree } from '@/lib/api/types'
 import { size } from '@/lib/format'
@@ -12,18 +14,19 @@ import { spanLabel } from '@/lib/settings'
 import { useProject } from './project-context'
 import { Section } from './section'
 
-/** The project's worktrees on disk, largest first. */
+/** The project's worktrees on disk. */
 export function projectWorktrees(all: Worktree[] | undefined, repo: string): Worktree[] {
-  return (all ?? [])
-    .filter((w) => w.repo.toLowerCase() === repo.toLowerCase())
-    .toSorted((a, b) => b.bytes - a.bytes)
+  return (all ?? []).filter((w) => w.repo.toLowerCase() === repo.toLowerCase())
 }
 
 export function ProjectWorktrees() {
   const { project: p } = useProject()
   const query = useQuery(worktreesQuery)
-  const mine = projectWorktrees(query.data?.worktrees, p.repo)
-  const total = mine.reduce((n, w) => n + w.bytes, 0)
+  const listed = projectWorktrees(query.data?.worktrees, p.repo)
+  const sizes = useWorktreeSizes(listed)
+  // Largest first, as the sizes come in.
+  const mine = bySize(listed, sizes)
+  const sum = total(mine, sizes)
   const keep = p.settings.workspace.keep_blocked
   return (
     <Section
@@ -50,7 +53,8 @@ export function ProjectWorktrees() {
       ) : (
         <>
           <p className="mb-2 text-label text-muted-foreground">
-            {mine.length} {mine.length === 1 ? 'worktree' : 'worktrees'}, {size(total)}
+            {mine.length} {mine.length === 1 ? 'worktree' : 'worktrees'},{' '}
+            {sum.partial ? `at least ${size(sum.bytes)} (measuring…)` : size(sum.bytes)}
           </p>
           <ul className="flex flex-col divide-y divide-border">
             {mine.map((w) => (
@@ -75,7 +79,9 @@ export function ProjectWorktrees() {
                   </span>
                 </div>
                 <Badge tone={USAGE[w.usage].tone}>{USAGE[w.usage].label}</Badge>
-                <span className="w-20 text-right tabular-nums">{size(w.bytes)}</span>
+                <span className="w-20 text-right tabular-nums">
+                  <SizeValue path={w.path} sizes={sizes} />
+                </span>
               </li>
             ))}
           </ul>
