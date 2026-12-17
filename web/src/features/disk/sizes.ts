@@ -32,16 +32,25 @@ export function useWorktreeSizes(worktrees: readonly Worktree[]): Sizes {
   })
 }
 
-/** The bytes known of some worktrees, and whether some are not known yet. */
+/**
+ * The bytes known of some worktrees, and whether some are not known: still
+ * being measured, or failed (a failed re-measure keeps its old bytes, which
+ * no longer count).
+ */
 export function total(ws: readonly Worktree[], sizes: Sizes): { bytes: number; partial: boolean } {
   let bytes = 0
   let partial = false
   for (const w of ws) {
     const b = sizes.bytes.get(w.path)
-    if (b === undefined || sizes.pending.has(w.path)) partial = true
-    bytes += b ?? 0
+    if (b === undefined || sizes.pending.has(w.path) || sizes.failed.has(w.path)) partial = true
+    if (!sizes.failed.has(w.path)) bytes += b ?? 0
   }
   return { bytes, partial }
+}
+
+/** Whether some of these worktrees are being measured now. */
+export function measuring(ws: readonly Worktree[], sizes: Sizes): boolean {
+  return ws.some((w) => sizes.pending.has(w.path))
 }
 
 /** Largest first; those not measured yet last, in the order listed. */

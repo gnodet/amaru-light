@@ -35,7 +35,7 @@ import type { Worktree, WorktreeUsage } from '@/lib/api/types'
 import { plural, size } from '@/lib/format'
 import { stateLabel } from '@/lib/tickets'
 import { SizeValue } from './size-value'
-import { bySize, type Sizes, total, useWorktreeSizes } from './sizes'
+import { bySize, measuring, type Sizes, total, useWorktreeSizes } from './sizes'
 
 export const USAGE: Record<WorktreeUsage, { label: string; tone: 'info' | 'warning' | 'muted' }> = {
   active: { label: 'In use', tone: 'info' },
@@ -289,8 +289,8 @@ export function DiskPage() {
   const all = data ? bySize(data.worktrees, sizes) : []
   const leftover = all.filter((w) => w.usage === 'leftover')
   const blocked = all.filter((w) => w.usage === 'blocked')
-  const measuring = all.length > 0 && sizes.pending.size > 0
-  const busy = query.isFetching || measuring
+  const inProgress = measuring(all, sizes)
+  const busy = query.isFetching || inProgress
 
   return (
     <>
@@ -328,17 +328,17 @@ export function DiskPage() {
             <Tile
               value={sizeOf(all, sizes)}
               label={`in ${plural(all.length, 'worktree', 'worktrees')}`}
-              busy={total(all, sizes).partial && all.length > 0}
+              busy={measuring(all, sizes)}
             />
             <Tile
               value={sizeOf(leftover, sizes)}
               label={`left over (${leftover.length})`}
-              busy={total(leftover, sizes).partial && leftover.length > 0}
+              busy={measuring(leftover, sizes)}
             />
             <Tile
               value={sizeOf(blocked, sizes)}
               label={`blocked tickets (${blocked.length})`}
-              busy={total(blocked, sizes).partial && blocked.length > 0}
+              busy={measuring(blocked, sizes)}
             />
           </div>
           {data.disk ? (
@@ -349,7 +349,7 @@ export function DiskPage() {
           ) : null}
           <CleanCard leftover={leftover} blocked={blocked} sizes={sizes} />
           <Retention />
-          {measuring ? <Measuring done={all.length - sizes.pending.size} of={all.length} /> : null}
+          {inProgress ? <Measuring done={all.length - sizes.pending.size} of={all.length} /> : null}
           {all.length ? (
             <WorktreeTable worktrees={all} sizes={sizes} />
           ) : (
