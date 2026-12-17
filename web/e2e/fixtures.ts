@@ -7,6 +7,8 @@ import type {
   Account,
   CronJob,
   CronLog,
+  Effort,
+  EffortSettings,
   Runtime,
   Runtimes,
   Info,
@@ -49,6 +51,15 @@ const agent: AgentOption = {
   runtime: 'claude',
 }
 
+const effort: EffortSettings = {
+  default: 'balanced',
+  max: 'max',
+  triage: 'claude',
+  escalate: true,
+  risk_paths: ['src/auth/**'],
+  agents: { implement: { max: 'claude' }, review: { max: 'claude' } },
+}
+
 const project: Project = {
   repo: REPO,
   fork: null,
@@ -65,8 +76,8 @@ const project: Project = {
   checks: ['check'],
   self_review: 'same_agent',
   reviewers: ['octocat'],
-  plan: 'off',
-  effort: { default: 'balanced', max: 'max', escalate: false },
+  plan: 'adaptive',
+  effort,
   waiting_for_sign_in: [],
   jira_token_set: false,
   settings: {
@@ -99,6 +110,8 @@ const project: Project = {
       reaction: 'eyes',
       rerequest: true,
     },
+    plan: 'adaptive',
+    effort,
     workspace: { keep_blocked: '7d' },
   },
   source: 'web',
@@ -219,9 +232,35 @@ function ticket(
   }
 }
 
+const assessed: Effort = {
+  level: 'balanced',
+  source: 'triage',
+  reasons: ['Touches several modules', 'The settings page has existing tests to follow'],
+  plan_needed: true,
+}
+
+const escalated: Effort = {
+  level: 'max',
+  source: 'escalated',
+  reasons: ['Lite could not get the checks to pass'],
+  escalations: ['balanced'],
+}
+
+const PLAN_MD = `## Scope
+Add a Theme setting to Settings › Appearance: light, dark or system.
+
+## Steps
+1. Add a \`theme\` field to the settings store.
+2. Read it in the root layout and set \`data-theme\`.
+3. Add a segmented control to the settings page.
+
+## Risks
+- The system option must follow OS changes live.`
+
 const tickets: Ticket[] = [
   ticket(1, 'IMPLEMENTING', 'Add a dark mode toggle to the settings page', 2, {
     body: 'The settings page should let people choose light, dark or the system theme.',
+    effort: assessed,
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
     pr_number: 210,
@@ -254,12 +293,16 @@ const tickets: Ticket[] = [
     labels: [],
     summary: 'Compared the two plugin-API shapes.',
   }),
+  ticket(7, 'IMPLEMENTING', 'Harden the webhook signature check', 8, {
+    body: 'The HMAC check should be constant-time and cover the timestamp.',
+    effort: escalated,
+  }),
 ]
 
 const counts: TicketCounts = {
-  by_state: { IMPLEMENTING: 1, AWAITING_REVIEW: 2, BLOCKED: 1, QUEUED: 1, DONE: 1 },
+  by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 2, BLOCKED: 1, QUEUED: 1, DONE: 1 },
   total: tickets.length,
-  by_agent: { claude: 5 },
+  by_agent: { claude: 6 },
   waiting: 1,
 }
 
@@ -1055,6 +1098,7 @@ export const ANSWERS: Record<string, Answer> = {
     tickets.flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
+      [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? PLAN_MD : null }],
       [
         `/api/tickets/${t.id}/events`,
         (url: URL) => {

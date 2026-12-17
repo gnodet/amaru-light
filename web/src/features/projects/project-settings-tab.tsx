@@ -5,6 +5,7 @@ import {
   CircleDot,
   FolderGit2,
   Funnel,
+  Gauge,
   GitBranch,
   Inbox,
   KeyRound,
@@ -40,6 +41,7 @@ import {
   AccountsFields,
   AgentFields,
   ChecksFields,
+  EffortFields,
   IntakeFields,
   RepositoryFields,
   ReviewFields,
@@ -102,6 +104,13 @@ const AREAS: {
     description: () => 'Before and after the pull request opens.',
   },
   {
+    key: 'effort',
+    title: 'Plan & effort',
+    icon: Gauge,
+    description: () =>
+      'How much each ticket gets: whether it plans first, its level, and the agent per phase.',
+  },
+  {
     key: 'workspace',
     title: 'Workspace',
     icon: FolderGit2,
@@ -145,6 +154,8 @@ function fields(
       return <ChecksFields {...props} />
     case 'review':
       return <ReviewFields {...props} options={options} />
+    case 'effort':
+      return <EffortFields {...props} options={options} />
     case 'workspace':
       return <WorkspaceFields {...props} />
   }

@@ -12,10 +12,16 @@ const SCREENS: Screen[] = [
   { name: 'discussions', path: '/#/discussions' },
   { name: 'discussion', path: '/#/tickets/6' },
   { name: 'new-discussion', path: '/', setup: openDiscussionDialog },
+  { name: 'ticket-escalated', path: '/#/tickets/7' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
   { name: 'project-settings', path: '/#/projects/acme/widgets/settings' },
+  {
+    name: 'project-settings-effort',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-effort').scrollIntoViewIfNeeded(),
+  },
   { name: 'project-settings-file', path: '/#/projects/acme/gadgets/settings' },
   {
     name: 'project-wizard',
