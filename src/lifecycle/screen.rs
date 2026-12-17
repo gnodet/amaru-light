@@ -6,6 +6,7 @@ use crate::{
     forge::{Feedback, FeedbackKind, Issue, notice},
     guard::{Guard, Verdict, fingerprint},
     settings::{GuardInput, GuardOnError},
+    ticket::PrRef,
 };
 use anyhow::Result;
 use serde_json::json;
@@ -229,7 +230,7 @@ impl Job<'_> {
     /// address, and a person decides (`hold`).
     pub(super) async fn screen_feedback(
         &mut self,
-        pr: u64,
+        pr: &PrRef,
         feedback: Vec<Feedback>,
     ) -> Result<Vec<Feedback>> {
         let mut kept = Vec::with_capacity(feedback.len());
@@ -266,7 +267,12 @@ impl Job<'_> {
     }
 
     /// Mark a rejected item handled, and say so where it was left.
-    async fn turn_down(&mut self, pr: u64, item: &Feedback, rejection: &Rejection) -> Result<()> {
+    async fn turn_down(
+        &mut self,
+        pr: &PrRef,
+        item: &Feedback,
+        rejection: &Rejection,
+    ) -> Result<()> {
         self.ticket.handled_feedback.push(item.id.clone());
         self.save()?;
         let note = format!(
@@ -274,8 +280,7 @@ impl Job<'_> {
             notice::REJECTED,
             rejection.reason
         );
-        let repo = self.ticket.repo.clone();
-        super::review::reply(self.svc, &repo, pr, item, &note).await
+        super::review::reply(self.svc, &pr.repo, pr.number, item, &note).await
     }
 
     /// Keep a reviewer's rejected item on the ticket for a person to read; the

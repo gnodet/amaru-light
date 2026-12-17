@@ -300,16 +300,18 @@ fn conflict(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> Option<Fee
     })
 }
 
+/// The actionable feedback on `pr`, the ticket's own pull request `own` as
+/// the forge returned it, and on the pull request it supersedes.
 pub(super) async fn pending(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &Ticket,
-    pr: &PullRequest,
+    (own, pr): (&PrRef, &PullRequest),
 ) -> Result<Pending> {
     let Received {
         feedback: mut all,
         reviews,
-    } = svc.forge.feedback(&ticket.repo, pr).await?;
+    } = svc.forge.feedback(&own.repo, pr).await?;
     all.extend(conflict(ticket, &project.base_branch, pr));
     all.extend(carried_over(svc, ticket, pr).await?);
     let follow_ups = svc.store.follow_ups(ticket.id)?;
@@ -335,18 +337,15 @@ pub(super) async fn pending(
 /// pull request, its reviews, line comments, comments and checks) until the
 /// original closes.
 async fn carried_over(svc: &Services, ticket: &Ticket, pr: &PullRequest) -> Result<Vec<Feedback>> {
-    let Some(original) = ticket
-        .impl_data()
-        .and_then(|d| d.supersedes)
-        .filter(|n| *n != pr.number)
-    else {
+    let Some(original) = ticket.superseded_pr().filter(|o| o.number != pr.number) else {
         return Ok(Vec::new());
     };
-    let old = svc.forge.pr(&ticket.repo, original).await?;
+    let old = svc.forge.pr(&original.repo, original.number).await?;
     if !old.open {
         return Ok(Vec::new());
     }
-    let received = svc.forge.feedback(&ticket.repo, &old).await?;
+    let received = svc.forge.feedback(&original.repo, &old).await?;
+    let original = original.number;
     Ok(received
         .feedback
         .into_iter()
@@ -515,7 +514,7 @@ pub async fn new_reviews(svc: &Services, ticket: &Ticket) -> Result<Vec<String>>
     }
     let round = ticket.review.iter().flat_map(|r| &r.feedback);
     let known: BTreeSet<&str> = round.map(|f| f.id.as_str()).collect();
-    let found = pending(svc, project, ticket, &pr).await?.actionable;
+    let found = pending(svc, project, ticket, (&own, &pr)).await?.actionable;
     let new = found.into_iter().filter(|f| {
         !matches!(f.kind, FeedbackKind::FailedCheck | FeedbackKind::Conflict)
             && !known.contains(f.id.as_str())
@@ -602,9 +601,10 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         // Boxed like the other sub-futures: it can drop the integration branch
         // and the merge worktree of the ticket's parents.
         Box::pin(retry_retarget(svc, &mut ticket)).await?;
+        let own = ticket.pr().context("ticket has no pull request")?;
         // Boxed to keep `poll_review`'s own future small: it holds the grown
         // `PullRequest` across this await, like the other review sub-futures.
-        return Box::pin(handle_feedback(svc, project, ticket, &pr)).await;
+        return Box::pin(handle_feedback(svc, project, ticket, (&own, &pr))).await;
     }
     Ok(ticket)
 }
@@ -750,7 +750,7 @@ async fn handle_feedback(
     svc: &Services,
     project: &ProjectSettings,
     mut ticket: Ticket,
-    pr: &PullRequest,
+    (own, pr): (&PrRef, &PullRequest),
 ) -> Result<Ticket> {
     let Pending {
         actionable: feedback,
@@ -759,7 +759,7 @@ async fn handle_feedback(
         notices,
         decision,
         ..
-    } = pending(svc, project, &ticket, pr).await?;
+    } = pending(svc, project, &ticket, (own, pr)).await?;
     skip_notices(svc, &mut ticket, notices)?;
     report_ignored(svc, &ticket, &ignored)?;
     approval::keep_notes(svc, &ticket, pr.number, &notes)?;
@@ -934,7 +934,7 @@ impl Job<'_> {
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
         let own = self.ticket.pr().context("ticket has no pull request")?;
         let pr = self.svc.forge.pr(&own.repo, own.number).await?;
-        let (feedback, notes) = Box::pin(self.screened_feedback(&pr)).await?;
+        let (feedback, notes) = Box::pin(self.screened_feedback(&own, &pr)).await?;
         if feedback.is_empty() {
             self.ticket.review = None;
             // The feedback disappeared between the poll and here: clear the
@@ -1076,6 +1076,7 @@ impl Job<'_> {
     /// an approval that no poll saw.
     async fn screened_feedback(
         &mut self,
+        own: &PrRef,
         pr: &PullRequest,
     ) -> Result<(Vec<Feedback>, Vec<Feedback>)> {
         let Pending {
@@ -1083,10 +1084,10 @@ impl Job<'_> {
             notes,
             follow_ups: mut others,
             ..
-        } = pending(self.svc, self.project, &self.ticket, pr).await?;
+        } = pending(self.svc, self.project, &self.ticket, (own, pr)).await?;
         approval::keep_notes(self.svc, &self.ticket, pr.number, &notes)?;
         others.extend(notes.into_iter().map(|n| (n, FollowUpStatus::Open)));
-        let feedback = self.screen_feedback(pr.number, feedback).await?;
+        let feedback = self.screen_feedback(own, feedback).await?;
         let notes = approval::referred_to(&feedback, others);
         let what = |n: &Feedback| format!("{:?} `{}` by {}", n.kind, n.id, n.author);
         let notes = self.keep_passed(GuardInput::Review, notes, what, |n| &n.body);
@@ -1287,11 +1288,11 @@ impl Job<'_> {
     /// make the agent address the same feedback again. With
     /// `review.resolve_threads` on, a line comment the agent left unanswered
     /// is offered once more instead of being handled (see `answer_round`).
-    pub(super) async fn answer_review(&mut self, pr: &PullRequest) -> Result<()> {
+    /// `own` is the ticket's pull request, and `pr` the forge's view of it.
+    pub(super) async fn answer_review(&mut self, (own, pr): (&PrRef, &PullRequest)) -> Result<()> {
         let Some(round) = self.ticket.review.take() else {
             return Ok(());
         };
-        let number = pr.number;
         let left_open = if self.project.review.resolve_threads {
             self.answer_round(&round)
         } else {
@@ -1307,18 +1308,17 @@ impl Job<'_> {
         };
         self.ticket.addressing_feedback.clear();
         self.record_round(&left_open)?;
-        self.post_replies(number, &round).await?;
-        self.post_feedback_note(number, &round.assumptions).await?;
+        self.post_replies(own, &round).await?;
+        self.post_feedback_note(own, &round.assumptions).await?;
         if self.project.review.rerequest {
-            self.rerequest(pr, &round).await;
+            self.rerequest((own, pr), &round).await;
         }
         Ok(())
     }
 
     /// Post the "Amaru addressed the latest feedback" note on the pull request,
     /// with the agent's decisions and a line when the checks were skipped.
-    async fn post_feedback_note(&self, number: u64, assumptions: &[String]) -> Result<()> {
-        let repo = self.ticket.repo.clone();
+    async fn post_feedback_note(&self, own: &PrRef, assumptions: &[String]) -> Result<()> {
         let summary = self.ticket.summary.clone().unwrap_or_default();
         let skipped = if self.ticket.checks_skipped_by.is_some() {
             "\n\nThe person who runs Amaru skipped the project checks for this change."
@@ -1333,7 +1333,10 @@ impl Job<'_> {
         // On the pull request, through the forge: the ticket source would read
         // the number as one of its own issues (in Jira, or the `tickets_from`
         // repository).
-        self.svc.forge.comment_on_pr(&repo, number, &note).await
+        self.svc
+            .forge
+            .comment_on_pr(&own.repo, own.number, &note)
+            .await
     }
 
     /// Re-request a review from each person whose review feedback the agent
@@ -1343,20 +1346,20 @@ impl Job<'_> {
     /// `REVIEW_REREQUEST_SKIPPED`, and the ticket goes on. Requesting needs
     /// triage access: an account known to lack it makes no call, since the
     /// project's access check says so, once (`access::check`). One call per round, only when there is a login.
-    async fn rerequest(&self, pr: &PullRequest, round: &ReviewRound) {
+    async fn rerequest(&self, (own, pr): (&PrRef, &PullRequest), round: &ReviewRound) {
         let bot = self.svc.settings.daemon.bot_login.as_deref();
         let logins = rerequest_logins(round, bot, &pr.author);
         if logins.is_empty() {
             return;
         }
-        let repo = &self.ticket.repo;
+        let repo = &own.repo;
         if self.svc.below_triage(repo).await {
             return;
         }
         match self
             .svc
             .forge
-            .request_review(repo, pr.number, &logins)
+            .request_review(&own.repo, own.number, &logins)
             .await
         {
             Ok(()) => self.note_event("REVIEW_REREQUESTED", &json!({ "reviewers": logins })),
@@ -1396,14 +1399,13 @@ impl Job<'_> {
     /// ticket. An item with no matching reply is left untouched: the agent did
     /// not handle it, so its thread stays open. With `review.resolve_threads`
     /// on, such an item is offered again by `answer_round` rather than handled.
-    async fn post_replies(&self, pr: u64, round: &ReviewRound) -> Result<()> {
-        let repo = &self.ticket.repo;
+    async fn post_replies(&self, own: &PrRef, round: &ReviewRound) -> Result<()> {
         for item in &round.feedback {
             let Some(reply) = round.replies.iter().find(|r| r.thread_id == item.id) else {
                 continue;
             };
-            let on = item.on_pr.unwrap_or(pr);
-            self::reply(self.svc, repo, on, item, &reply.body).await?;
+            let on = reply_target(&self.ticket, own, item)?;
+            self::reply(self.svc, &on.repo, on.number, item, &reply.body).await?;
             if item.kind == FeedbackKind::LineComment
                 && let Some(thread_id) = &item.thread_node_id
                 && let Err(e) = self.svc.forge.resolve_thread(thread_id).await
@@ -1413,6 +1415,21 @@ impl Job<'_> {
         }
         Ok(())
     }
+}
+
+/// The pull request a reply to `item` goes to: the ticket's own, or for
+/// feedback carried over from the pull request a takeover supersedes
+/// (`on_pr`), that one.
+fn reply_target(ticket: &Ticket, own: &PrRef, item: &Feedback) -> Result<PrRef> {
+    let Some(on) = item.on_pr else {
+        return Ok(own.clone());
+    };
+    ticket
+        .superseded_pr()
+        .filter(|s| s.number == on)
+        .with_context(|| {
+            format!("feedback from pull request #{on}, which the ticket does not supersede")
+        })
 }
 
 #[cfg(test)]
@@ -1439,6 +1456,34 @@ mod tests {
             review: None,
             url: None,
         }
+    }
+
+    /// A reply goes to the ticket's own pull request, or to the superseded
+    /// one for feedback carried over from it; never to another number.
+    #[test]
+    fn replies_go_to_the_pull_request_the_feedback_came_from() {
+        let mut ticket = Ticket::new(
+            1,
+            "me/app".into(),
+            7,
+            "t".into(),
+            crate::ticket::Origin::Adopted,
+        );
+        ticket.impl_data_mut_or_err().unwrap().supersedes = Some(50);
+        ticket.work_on_pull(100);
+        let own = ticket.pr().unwrap();
+        let mut feedback = item("c1", FeedbackKind::Comment, "rev", false);
+        assert_eq!(reply_target(&ticket, &own, &feedback).unwrap(), own);
+        feedback.on_pr = Some(50);
+        assert_eq!(
+            reply_target(&ticket, &own, &feedback).unwrap(),
+            PrRef {
+                repo: "me/app".into(),
+                number: 50
+            }
+        );
+        feedback.on_pr = Some(60);
+        assert!(reply_target(&ticket, &own, &feedback).is_err());
     }
 
     fn round(feedback: Vec<Feedback>, replied: &[&str]) -> ReviewRound {

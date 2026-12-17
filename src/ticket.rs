@@ -1493,6 +1493,9 @@ mod tests {
         takeover.work_on_pull(100);
         assert_eq!(takeover.pr(), pr("me/app", 100));
         assert_eq!(takeover.forge_item(), item("me/app", 12, true));
+        takeover.impl_data_mut_or_err().unwrap().supersedes = Some(12);
+        assert_eq!(takeover.superseded_pr(), pr("me/app", 12));
+        assert_eq!(babysat.superseded_pr(), None);
         let mut adopting = ticket(Kind::GitHub, None);
         adopting.work_on_pull(50);
         assert_eq!(adopting.pr(), pr("me/app", 50));

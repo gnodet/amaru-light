@@ -17,7 +17,7 @@ use crate::{
     settings::ProjectSettings,
     ticket::{Decided, ReviewDecision, Ticket},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -243,7 +243,8 @@ async fn last_notes(
     ticket: &Ticket,
     pr: &PullRequest,
 ) -> Result<()> {
-    let pending = super::review::pending(svc, project, ticket, pr).await?;
+    let own = ticket.pr().context("ticket has no pull request")?;
+    let pending = super::review::pending(svc, project, ticket, (&own, pr)).await?;
     keep_notes(svc, ticket, pr.number, &pending.notes)
 }
 
