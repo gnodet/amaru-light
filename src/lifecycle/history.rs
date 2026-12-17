@@ -308,18 +308,16 @@ impl Job<'_> {
     pub(super) async fn retarget_pr(&mut self, base: &str) -> Result<()> {
         let Some(pr) = self
             .ticket
-            .pr_number
+            .pr()
             .filter(|_| self.ticket.retarget_pending.is_some())
         else {
             return Ok(());
         };
-        if let Err(e) = self
-            .svc
-            .forge
-            .retarget_pr(&self.ticket.repo, pr, base)
-            .await
-        {
-            self.log(&format!("cannot retarget PR #{pr} to {base}: {e:#}"));
+        if let Err(e) = self.svc.forge.retarget_pr(&pr.repo, pr.number, base).await {
+            self.log(&format!(
+                "cannot retarget PR #{} to {base}: {e:#}",
+                pr.number
+            ));
             return Ok(());
         }
         self.ticket.retarget_pending = None;

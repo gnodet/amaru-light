@@ -537,7 +537,7 @@ impl Store {
     pub fn claim_pr(&self, pr: &AdoptPr) -> Result<Option<Ticket>> {
         let mut ticket = Ticket::new(0, pr.repo.clone(), pr.number, pr.title.clone(), pr.origin);
         ticket.kind = Kind::PullRequest;
-        ticket.pr_number = Some(pr.number);
+        ticket.set_pr(pr.number);
         ticket.branch = Some(pr.branch.clone());
         ticket.base = Some(pr.base.clone());
         let d = ticket.impl_data_mut_or_err()?;
@@ -1403,7 +1403,7 @@ mod tests {
         child.branch = Some("amaru/2-more".into());
         child.base = Some(branch.into());
         child.stacked_on = vec![1];
-        child.pr_number = Some(101);
+        child.set_pr(101);
         store.save(&mut child).unwrap();
         assert!(in_use(&store));
         // Retargeted onto main, but the forge has not moved the pull request.
@@ -1425,7 +1425,7 @@ mod tests {
         let in_fork = store.branch_in_use("me/app", branch, parent.id, true);
         assert!(!in_fork.unwrap());
         // Without a pull request, nothing would close.
-        child.pr_number = None;
+        child.clear_pr();
         store.save(&mut child).unwrap();
         assert!(!in_use(&store));
     }
@@ -1918,7 +1918,7 @@ mod tests {
             .unwrap();
         ticket.state = State::AwaitingReview;
         ticket.session_id = Some("abc".into());
-        ticket.pr_number = Some(12);
+        ticket.set_pr(12);
         ticket.handled_feedback.push("review-1".into());
         store.save(&mut ticket).unwrap();
         assert_eq!(store.get(ticket.id).unwrap(), Some(ticket.clone()));
@@ -2103,7 +2103,7 @@ mod tests {
         };
         let ticket = store.claim_pr(&adopt("Fix bug".into())).unwrap().unwrap();
         assert_eq!(ticket.origin, Origin::Adopted);
-        assert_eq!(ticket.pr_number, Some(42));
+        assert_eq!(ticket.pr_number(), Some(42));
         assert_eq!(ticket.branch.as_deref(), Some("fix-bug"));
         assert_eq!(ticket.base.as_deref(), Some("main"));
         assert_eq!(

@@ -7,6 +7,7 @@ pub(crate) mod context;
 mod graph;
 mod guide;
 mod history;
+mod item;
 mod mcp;
 mod opinion;
 mod plan;
@@ -46,6 +47,8 @@ pub use graph::{
     ReviewEnd, Taken, answer, disagreement, end_review, go_on, resume_run, run_graph,
     start as start_run, stopped_in, take_stopped, waits_on_page,
 };
+pub use item::comment_on;
+use item::{add_label_on, remove_label_on};
 pub use mcp::McpChoice;
 pub use resolve::Resolved;
 use review::release;
@@ -886,9 +889,7 @@ async fn comment_blocked(
     let labelled = ticket.labels.iter().any(|l| l == BLOCKED_LABEL);
     let reason = ticket.reason.as_deref().unwrap_or_default();
     let body = block_comment(project, ticket, reason, labelled, answer);
-    svc.source
-        .comment(&ticket.repo, ticket.number, body.trim_end())
-        .await
+    comment_on(svc, ticket.forge_item().as_ref(), body.trim_end()).await
 }
 
 /// The comment a blocked ticket posts: the reason, how to let it continue, and
@@ -927,11 +928,7 @@ fn block_comment(
 /// failing the job then would act on a ticket that has already moved on,
 /// and the label only tells people what Amaru is doing.
 pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
-    if let Err(e) = svc
-        .source
-        .remove_label(&ticket.repo, ticket.number, label)
-        .await
-    {
+    if let Err(e) = remove_label_on(svc, ticket.forge_item().as_ref(), label).await {
         crate::scheduler::log(&format!(
             "{}: cannot remove the {label} label: {e:#}",
             ticket.reference()
@@ -946,12 +943,9 @@ pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
 /// contributes through a fork often lacks. Without it the ticket goes on and
 /// the failure is logged and recorded as an event.
 pub async fn try_label(svc: &Services, ticket: &mut Ticket, label: &str) -> bool {
-    match svc
-        .source
-        .add_label(&ticket.repo, ticket.number, label)
-        .await
-    {
-        Ok(()) => {
+    match add_label_on(svc, ticket.forge_item().as_ref(), label).await {
+        Ok(false) => false,
+        Ok(true) => {
             if !ticket.labels.iter().any(|l| l == label) {
                 ticket.labels.push(label.to_owned());
             }

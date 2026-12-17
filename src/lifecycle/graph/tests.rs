@@ -144,7 +144,7 @@ async fn the_default_workflow_runs_the_pipeline_to_the_merge() {
     map(&fake, "", DEFAULT_ID);
     let ticket = fake.drive(fake.claim(1).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    assert_eq!(ticket.pr_number, Some(100));
+    assert_eq!(ticket.pr_number(), Some(100));
     assert!(fake.upstream_has("amaru/1-add-a-feature").await);
     assert!(fake.prompts()[0].contains("You are working on issue"));
     let run = last_run(&fake, &ticket);
@@ -1241,7 +1241,7 @@ async fn the_default_workflow_addresses_review_feedback_and_publishes_again() {
     // It resolves the answered thread.
     assert_eq!(fake.forge.state().resolved_threads, ["PRRT-line-7"]);
     // And re-requests the reviewer whose feedback it addressed.
-    let pr = ticket.pr_number.unwrap();
+    let pr = ticket.pr_number().unwrap();
     assert_eq!(
         fake.forge.state().requested_reviewers,
         [(pr, vec!["me".to_owned()])]
@@ -1374,7 +1374,7 @@ async fn an_adopted_ticket_runs_the_adopt_workflow_and_its_review() {
     let ticket = Box::pin(review_round(&fake, ticket)).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert_eq!(
-        (ticket.handled_feedback.as_slice(), ticket.pr_number),
+        (ticket.handled_feedback.as_slice(), ticket.pr_number()),
         (&["line-7".to_owned()][..], Some(50))
     );
     assert!(opened_none(&fake));
@@ -2149,7 +2149,7 @@ async fn a_ticket_that_starts_over_keeps_its_pull_request() {
     assert_eq!(job.prepare().await.unwrap(), State::Preparing);
     let prepared = job.into_ticket();
     assert_eq!(prepared.branch.as_deref(), Some("feat/an-earlier-title-1"));
-    assert_eq!(prepared.pr_number, ticket.pr_number);
+    assert_eq!(prepared.pr(), ticket.pr());
 }
 
 /// The run says where it stopped, whether the ticket was blocked or not.
@@ -2461,7 +2461,7 @@ async fn guidance_reopens_a_cancelled_adopted_ticket_at_its_review() {
     assert_eq!(names(&fake, &run)[0], "address_review");
     assert_eq!(fake.prompts().len(), 1, "{:#?}", fake.prompts());
     assert!(pushed(&fake, &ticket, "guided.txt").await.is_some());
-    assert_eq!(ticket.pr_number, Some(50));
+    assert_eq!(ticket.pr_number(), Some(50));
     assert!(opened_none(&fake));
 }
 
@@ -3345,7 +3345,7 @@ async fn a_stacked_ticket_retargets_during_the_review_wait() {
     waits_for_review(&fake, &second);
     assert!(second.stacked_on.is_empty());
     assert_eq!(second.base.as_deref(), Some("main"));
-    let retargeted = (second.pr_number.unwrap(), "main".to_owned());
+    let retargeted = (second.pr_number().unwrap(), "main".to_owned());
     assert_eq!(fake.forge.state().retargets, [retargeted]);
     // The review still ends the run.
     fake.forge.merge().await;

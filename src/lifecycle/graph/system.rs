@@ -195,9 +195,8 @@ impl Job<'_> {
     /// A pull request that was merged or closed meanwhile is left as it is, for
     /// the next poll to end the ticket.
     async fn refresh_step(&mut self) -> Result<Exec> {
-        let number = self.ticket.pr_number;
-        let number = number.context("ticket has no pull request")?;
-        if !self.svc.forge.pr(&self.ticket.repo, number).await?.open {
+        let own = self.ticket.pr().context("ticket has no pull request")?;
+        if !self.svc.forge.pr(&own.repo, own.number).await?.open {
             self.ticket.refresh = Owed::NotNeeded;
         } else if let Exec::Yield = Box::pin(self.publish_step()).await? {
             return Ok(Exec::Yield);

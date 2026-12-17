@@ -20,7 +20,7 @@ async fn dependency_has_pr(
     let parent = svc
         .store
         .open_ticket(repo, &project.provider().kind(), dependency)?;
-    if parent.is_some_and(|p| p.pr_number.is_some()) {
+    if parent.is_some_and(|p| p.has_pr()) {
         return Ok(true);
     }
     let external = svc
@@ -84,7 +84,11 @@ fn left_intake(project: &ProjectSettings, issue: &Issue) -> bool {
 
 /// Let go of the issue of the cancelled `ticket` if it left the intake.
 async fn release_if_left(svc: &Services, project: &ProjectSettings, ticket: &Ticket) -> Result<()> {
-    let issue = match svc.source.issue(&project.repo, ticket.number).await {
+    // A ticket without an item has no issue to keep out of the intake.
+    let Some(item) = ticket.forge_item() else {
+        return svc.store.release_held(ticket.id);
+    };
+    let issue = match svc.source.issue(&item.repo, item.number).await {
         Ok(issue) if left_intake(project, &issue) => Some(issue),
         Ok(_) => return Ok(()),
         // Deleted, or moved to another repository.
