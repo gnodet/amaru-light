@@ -645,16 +645,30 @@ impl Lane {
         let work = self.host.execute(op, cancel, lines);
         let shipped = self.clone().ship(queue);
         let (result, shipped) = tokio::join!(Box::pin(work), Box::pin(shipped));
-        if shipped.is_ok() {
-            let done = Done {
-                session: self.session.clone(),
-                call: self.call.clone(),
-                result,
-            };
-            // A call the daemon will not take is forgotten like the others.
-            let _ = self.deliver("done", &done).await;
-        }
+        let result = if shipped.is_ok() {
+            result
+        } else {
+            Err("output delivery failed".into())
+        };
+        self.finish_call(result).await;
         locked(&self.host.calls).remove(&self.call);
+    }
+
+    async fn finish_call(&mut self, result: Result<Answer, String>) {
+        let done = Done {
+            session: self.session.clone(),
+            call: self.call.clone(),
+            result,
+        };
+        if self.deliver("done", &done).await.is_ok() {
+            return;
+        }
+        let fallback = Done {
+            session: self.session.clone(),
+            call: self.call.clone(),
+            result: Err("the result was too large to deliver".into()),
+        };
+        let _ = self.deliver("done", &fallback).await;
     }
 
     /// Send the output lines in order, in batches, each until acknowledged.
