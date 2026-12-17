@@ -134,6 +134,24 @@ impl HostRec {
             finished: HashSet::new(),
         }
     }
+
+    /// End calls the host never received that the caller already cancelled:
+    /// waiting for a process that was never started is wasted time.
+    fn end_early_cancels(&mut self, running: &HashSet<&str>) {
+        let ids: Vec<String> = (self.calls.iter())
+            .filter(|(id, c)| c.cancelling && !running.contains(id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(call) = self.calls.remove(&id) {
+                let result = Ok(Answer::Exited {
+                    exit: crate::process::Exit::Cancelled,
+                    stderr: String::new(),
+                });
+                let _ = call.tx.send(CallEvent::Done(result));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -353,6 +371,7 @@ impl Hub {
         rec.last_poll = Instant::now();
         let running: HashSet<&str> = p.running.iter().map(String::as_str).collect();
         rec.finished.retain(|id| running.contains(id.as_str()));
+        rec.end_early_cancels(&running);
         let calls = (rec.calls.iter())
             .filter(|(id, c)| !running.contains(id.as_str()) && !c.cancelling)
             .map(|(id, c)| Call {
@@ -836,5 +855,27 @@ mod tests {
             version: "0".into(),
         };
         assert!(matches!(hub.hello(h), Err(super::HelloError::Closed(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_before_the_host_received_the_call_ends_at_once() {
+        let hub = Hub::new();
+        let s = hello(&hub, "mac", "i1");
+        let mut handle = hub.start("mac", op()).unwrap();
+        // The host has not polled yet: it does not know about the call.
+        handle.request_cancel();
+        // A poll triggers the early cancel.
+        once(&hub, &s, &[]).await;
+        let event = handle.next().await;
+        assert!(
+            matches!(
+                &event,
+                CallEvent::Done(Ok(Answer::Exited {
+                    exit: Exit::Cancelled,
+                    ..
+                }))
+            ),
+            "expected Done(Cancelled), got {event:?}"
+        );
     }
 }

@@ -845,6 +845,13 @@ async fn a_host_pushes_a_branch_without_commits_of_its_own_without_a_bundle() {
     handle.abort();
 }
 
+async fn host_branch(ws: &Workspace, target: &Target, branch: &str, file: &str) -> PathBuf {
+    let wt = ws.create(target, branch, "upstream/main").await.unwrap();
+    std::fs::write(wt.join(file), format!("{file}\n")).unwrap();
+    ws.commit_leftovers(&wt, file, |_| true).await.unwrap();
+    wt
+}
+
 #[tokio::test]
 async fn two_hosts_publish_at_the_same_time_on_a_first_clone() {
     let fx = fixture().await;
@@ -853,27 +860,13 @@ async fn two_hosts_publish_at_the_same_time_on_a_first_clone() {
     let site = Arc::new(crate::host::remote_test::site(&hub));
     let ws = fx.ws.on_host(Arc::clone(&site) as Arc<dyn Site>, &root);
     ws.sync(&fx.target).await.unwrap();
-
-    let wt1 = ws
-        .create(&fx.target, "amaru/1-a", "upstream/main")
-        .await
-        .unwrap();
-    std::fs::write(wt1.join("a.txt"), "a\n").unwrap();
-    ws.commit_leftovers(&wt1, "a", |_| true).await.unwrap();
-
-    let wt2 = ws
-        .create(&fx.target, "amaru/2-b", "upstream/main")
-        .await
-        .unwrap();
-    std::fs::write(wt2.join("b.txt"), "b\n").unwrap();
-    ws.commit_leftovers(&wt2, "b", |_| true).await.unwrap();
-
+    let wt1 = host_branch(&ws, &fx.target, "amaru/1-a", "a.txt").await;
+    let wt2 = host_branch(&ws, &fx.target, "amaru/2-b", "b.txt").await;
     // Delete the server's mirror so both pushes race on the first clone.
     let mirror = fx.ws.mirror(&fx.target.upstream);
     if mirror.exists() {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
-
     let (ws1, ws2) = (ws.clone(), ws.clone());
     let target = fx.target.clone();
     let (a, b) = tokio::join!(
