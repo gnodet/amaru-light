@@ -175,17 +175,22 @@ async fn commit_and_push(
 /// What bringing a fork's branch up to its upstream did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sync {
-    /// The branch already held upstream's commit.
+    /// The branch was not behind upstream; nothing moved.
     UpToDate,
     /// The branch moved forward to upstream's commit.
     FastForwarded,
-    /// The branch has commits upstream lacks; nothing moved.
-    Diverged,
+    /// The branch has commits upstream lacks and took upstream's in with a
+    /// merge commit.
+    Merged,
+    /// The branch has commits upstream lacks and merging conflicts; nothing
+    /// moved.
+    Conflict,
 }
 
-/// Fast-forward `branch` of the bare repository `fork` to the same branch of
-/// `upstream`, as GitHub's "Sync fork" does when it can. A fork without the
-/// branch gets it.
+/// Bring `branch` of the bare repository `fork` up to the same branch of
+/// `upstream`, as GitHub's `merge-upstream` does: nothing when the fork is
+/// not behind, a fast-forward when it can, otherwise a merge commit unless
+/// the merge conflicts. A fork without the branch gets it.
 pub async fn sync_branch(fork: &Path, upstream: &Path, branch: &str) -> Result<Sync> {
     let wanted = format!("refs/heads/{branch}");
     let theirs = head_sha(upstream, branch).await?;
@@ -193,16 +198,23 @@ pub async fn sync_branch(fork: &Path, upstream: &Path, branch: &str) -> Result<S
         bail!("{} has no branch {branch}", upstream.display());
     }
     let ours = head_sha(fork, branch).await?;
-    if ours == theirs {
+    git(fork, &["fetch", "-q", &upstream.to_string_lossy(), &wanted]).await?;
+    if !ours.is_empty() && count(fork, &ours, &theirs).await? == "0" {
         return Ok(Sync::UpToDate);
     }
-    git(fork, &["fetch", "-q", &upstream.to_string_lossy(), &wanted]).await?;
-    if !ours.is_empty() {
-        let ahead = git(fork, &["rev-list", "--count", &format!("{theirs}..{ours}")]).await?;
-        if ahead != "0" {
-            return Ok(Sync::Diverged);
-        }
+    if ours.is_empty() || count(fork, &theirs, &ours).await? == "0" {
+        git(fork, &["update-ref", &wanted, &theirs]).await?;
+        return Ok(Sync::FastForwarded);
     }
-    git(fork, &["update-ref", &wanted, &theirs]).await?;
-    Ok(Sync::FastForwarded)
+    if merge_tree(fork, &wanted, &theirs).await?.is_none() {
+        return Ok(Sync::Conflict);
+    }
+    let message = format!("Merge branch '{branch}' of upstream");
+    merge(fork, branch, &theirs, &message).await?;
+    Ok(Sync::Merged)
+}
+
+/// How many commits `to` has that `from` lacks.
+async fn count(repo: &Path, from: &str, to: &str) -> Result<String> {
+    git(repo, &["rev-list", "--count", &format!("{from}..{to}")]).await
 }
