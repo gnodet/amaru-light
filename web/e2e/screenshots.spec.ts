@@ -13,6 +13,11 @@ const SCREENS: Screen[] = [
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },
   { name: 'ticket-feedback', path: '/#/tickets/7', setup: findCutFeedback },
+  {
+    name: 'ticket-plan',
+    path: '/#/tickets/1',
+    setup: (page) => page.getByRole('button', { name: 'Plan', exact: true }).click(),
+  },
   { name: 'ticket-escalated', path: '/#/tickets/8' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },

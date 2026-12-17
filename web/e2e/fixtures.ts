@@ -302,15 +302,24 @@ const escalated: Effort = {
 }
 
 const PLAN_MD = `## Scope
-Add a Theme setting to Settings › Appearance: light, dark or system.
+Add a **Theme** setting to Settings › Appearance: light, dark or follow the
+system. It is kept per browser and applied before the first paint.
 
 ## Steps
-1. Add a \`theme\` field to the settings store.
-2. Read it in the root layout and set \`data-theme\`.
-3. Add a segmented control to the settings page.
+1. Add a \`theme\` field to the settings store, defaulting to \`system\`.
+2. Read it in the root layout and set \`data-theme\` on \`<html>\`.
+3. Add a segmented control in \`web/src/features/settings/appearance-section.tsx\`.
+4. Persist the choice to \`localStorage\` under \`amaru-theme\`.
+
+## Files
+- \`web/src/features/settings/appearance-section.tsx\` — the new control.
+- \`web/src/lib/theme.ts\` — read, write and the \`prefers-color-scheme\` watcher.
 
 ## Risks
-- The system option must follow OS changes live.`
+- **System** must follow OS changes live: subscribe to
+  \`window.matchMedia('(prefers-color-scheme: dark)')\` and unsubscribe on unmount.
+- Avoid a flash of the wrong theme: set \`data-theme\` from an inline script
+  before React hydrates.`
 
 const tickets: Ticket[] = [
   ticket(1, 'IMPLEMENTING', 'Add a dark mode toggle to the settings page', 2, {
