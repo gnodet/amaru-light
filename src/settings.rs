@@ -883,7 +883,7 @@ pub struct Settings {
 }
 
 /// The most tickets the daemon will work on at once.
-pub const MAX_PARALLEL: usize = 2;
+pub const MAX_PARALLEL: usize = 4;
 
 /// The daemon file read when none is named.
 pub const DEFAULT_FILE: &str = "amaru.yaml";
@@ -1282,8 +1282,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_more_than_two_slots() {
-        assert!(load(&format!("{DAEMON}max_parallel: 3\n"), PROJECT).is_err());
+    fn rejects_more_than_four_slots() {
+        assert!(load(&format!("{DAEMON}max_parallel: 5\n"), PROJECT).is_err());
     }
 
     #[test]
