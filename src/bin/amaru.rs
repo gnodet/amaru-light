@@ -286,6 +286,9 @@ fn reload_on_hangup(live: Arc<Live>, config: Option<PathBuf>) -> Result<()> {
 /// Run the scheduler, and with `web` the web page, until the scheduler is
 /// done or Ctrl-C is pressed.
 async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
+    if !web {
+        amaru_light::scheduler::refuse_without_web(&live.current().settings, &intake)?;
+    }
     prepare_guard(&live).await;
     let svc = live.current();
     let file = svc.settings.sources.file.clone();
@@ -342,6 +345,9 @@ async fn claim(
     opts: actions::ClaimOpts<'_>,
 ) -> Result<()> {
     let svc = live.current();
+    if now {
+        amaru_light::scheduler::refuse_without_web(&svc.settings, &Intake::Manual)?;
+    }
     match actions::claim(&svc, reference, opts).await? {
         Claimed::Queued(t) => println!("queued {} as ticket {}", t.reference(), t.id),
         Claimed::Exists(t) => println!(
