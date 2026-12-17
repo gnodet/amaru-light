@@ -164,7 +164,14 @@ fn record_answer(svc: &Services, id: i64, response: &Value, by: &str) -> Result<
         ));
     }
     resolve(svc, &run, &graph, &i, response)?;
-    let mut ticket = svc.store.get(run.ticket_id)?.context("no such ticket")?;
+    unblock_answered(svc, run.ticket_id, by)
+}
+
+/// Unblock the ticket an answer was for, if it is blocked. Apart from
+/// [`record_answer`] so the two do not share one stack frame. True when the
+/// ticket was unblocked.
+fn unblock_answered(svc: &Services, ticket_id: i64, by: &str) -> Result<(Ticket, bool)> {
+    let mut ticket = svc.store.get(ticket_id)?.context("no such ticket")?;
     let blocked = ticket.state == State::Blocked;
     if blocked {
         unblock(&mut ticket);
