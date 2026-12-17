@@ -44,6 +44,7 @@ if [ -f "$dir/stall" ]; then
   echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
   sleep 30
 fi
+while [ -f "$dir/hold" ]; do sleep 0.1; done
 if [ -f "$dir/fail" ]; then
   echo '{"type":"result","is_error":true,"result":"API overloaded","session_id":"sess-1"}'; exit 2
 fi
@@ -899,6 +900,17 @@ impl Fake {
             "guard: {{enabled: false}}\nwanaku: {{enabled: true, api_url: \"{api_url}\", mcp_url: \"http://127.0.0.1:18081\"}}\n"
         );
         Self::build("", "", &daemon).await
+    }
+
+    /// `daemon` added to the daemon file, and `check` as the project's
+    /// local check.
+    pub async fn with_daemon(check: &str, extra: &str, daemon: &str) -> Self {
+        Self::build(
+            check,
+            extra,
+            &format!("guard: {{enabled: false}}\n{daemon}"),
+        )
+        .await
     }
 
     /// The daemon pushes as `login` (`bot_login`).

@@ -441,9 +441,31 @@ An issue claimed for analysis (`intake.analyze_label` or `--analyze`) takes
 the daemon posts it on the issue, and nothing is pushed
 (`src/lifecycle/analyze.rs`).
 
-A worker slot is held only for agent work: a ticket in `AWAITING_REVIEW`,
-or in `CHECKING` with no failed check for the agent to fix, does not use
-one. Review rounds,
+A worker slot (`max_parallel`, at most 4) is held for agent work and for
+local checks: a ticket in `AWAITING_REVIEW` does not use one, nor does one
+in `CHECKING` when every check of its project is `remote` and none failed
+for the agent to fix (waiting on CI costs the machine nothing). A project
+with a local check holds the slot for the whole check run, remote checks
+included, so that a heavy build cannot run once per ticket at the same
+time (`ProjectSettings::ticket_uses_worker`). A job keeps its slot from one
+state to the next while the ticket needs one, unless a waiting job outranks
+the ticket's new step: then the job stops at the state change, the slot goes
+to the waiting job, and the scheduler starts the ticket again at its new
+rank (`Job::yield_to`).
+
+The slots are served by step, not by arrival (`src/scheduler/slots.rs`).
+When one frees, it goes to the waiting job whose ticket is nearest done:
+`PUBLISHING`, then `ADDRESSING_REVIEW`, `SELF_REVIEW`, `CHECKING`,
+`IMPLEMENTING`, `ANALYZING`, `PREPARING` and `QUEUED` last. A ticket that
+others are stacked on ranks one step higher, and a waiting job gains one
+step for every 20 minutes it waits, so that new tickets are not starved;
+ties go by arrival. `dispatch` asks for the slots of the tickets it starts
+in one batch, so that tickets started together (after a restart, say) are
+served by step too, even when slots are free; a job that asks inside a
+batch only says it waits once the batch closes and it is still waiting.
+The `WAITING_FOR_SLOT` event
+names the tickets that hold a slot, in their current state, and the job's
+place in the queue. Review rounds,
 rebases and CI fixes are in `src/lifecycle/review.rs`; directions from
 `amaru guide` in `src/lifecycle/guide.rs`.
 

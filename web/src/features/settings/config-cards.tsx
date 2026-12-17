@@ -97,6 +97,7 @@ function PolicyFields({
         <Field
           id="p-parallel"
           label={<Labelled owned={owned('max_parallel')}>Tickets at once</Labelled>}
+          hint="1 to 4."
         >
           <Select
             value={String(form.max_parallel)}
@@ -109,6 +110,8 @@ function PolicyFields({
             <SelectContent>
               <SelectItem value="1">1</SelectItem>
               <SelectItem value="2">2</SelectItem>
+              <SelectItem value="3">3</SelectItem>
+              <SelectItem value="4">4</SelectItem>
             </SelectContent>
           </Select>
         </Field>

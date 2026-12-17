@@ -314,6 +314,17 @@ const page: TicketPage = { tickets, total: tickets.length, page: 1, per_page: 50
 const eventList: TicketEvent[] = [
   { id: 1, at: at(32), kind: 'CLAIMED', payload: { origin: 'autonomous' } },
   { id: 2, at: at(31), kind: 'AGENT_CHOSEN', payload: { agent: 'claude' } },
+  {
+    id: 900,
+    at: at(30),
+    kind: 'WAITING_FOR_SLOT',
+    payload: {
+      state: 'QUEUED',
+      holders: ['acme/widgets#57 (PUBLISHING)', 'acme/gadgets#12 (CHECKING)'],
+      position: 3,
+      waiting: 9,
+    },
+  },
   { id: 3, at: at(30), kind: 'STATE', payload: { from: 'QUEUED', to: 'PREPARING' } },
   { id: 4, at: at(29), kind: 'STATE', payload: { from: 'PREPARING', to: 'IMPLEMENTING' } },
   {

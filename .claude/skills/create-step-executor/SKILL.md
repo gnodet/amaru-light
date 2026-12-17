@@ -58,8 +58,9 @@ follows. The executor never decides that.
 
 - Lifecycle authority stays in the engine: no run or step status writes,
   no choosing edges, no starting other steps.
-- Do not hold a worker slot for anything but agent work; return
-  `Exec::Yield` when the slot does not match (`self.worker`).
+- Hold a worker slot only where `ProjectSettings::ticket_uses_worker` says
+  so (agent work and local checks); return `Exec::Yield` when the slot does
+  not match (`self.worker`).
 - Errors that are not the person's to fix are not blocks. Pushing,
   rebasing, conflicts and failing checks are the daemon's or the agent's
   job.
