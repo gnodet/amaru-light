@@ -429,6 +429,8 @@ pub struct Host {
     /// The calls received and not yet acknowledged, with their cancel signal.
     calls: Mutex<Calls>,
     tasks: Mutex<JoinSet<()>>,
+    /// Exclusive lock on the root directory: two hosts must not share it.
+    _lock: nix::fcntl::Flock<std::fs::File>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -470,20 +472,48 @@ async fn stop_signal() {
     }
 }
 
+fn lock_root(root: &Path) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    let path = root.join(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, e)| anyhow::anyhow!("another host is using {}: {e}", root.display()))
+}
+
+async fn load_or_create_instance(root: &Path) -> Result<String> {
+    let path = root.join(".instance");
+    if let Ok(id) = tokio::fs::read_to_string(&path).await {
+        let id = id.trim().to_owned();
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random: {e}"))?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    tokio::fs::write(&path, &id).await?;
+    Ok(id)
+}
+
 impl Host {
     /// Create the root when it is missing.
     pub async fn new(config: Config) -> Result<Self> {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
-        let instance = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let root = Root::open(&config.root).await?;
+        let lock = lock_root(&root.0)?;
+        let instance = load_or_create_instance(&root.0).await?;
         Ok(Self {
             name: config.name.clone(),
             instance,
-            root: Root::open(&config.root).await?,
+            root,
             transport: Transport::new(&config),
             tuning: config.tuning,
             calls: Mutex::new(Calls::new()),
             tasks: Mutex::new(JoinSet::new()),
+            _lock: lock,
         })
     }
 
@@ -1253,6 +1283,7 @@ mod tests {
         let (_script, daemon, handle) = start(vec![], dir.path()).await;
         handle.abort();
         let url = daemon.transport.url.clone();
+        drop(daemon);
         let mut config = Config::new(&url, "mac1", &dir.path().join("root"), "wrong").unwrap();
         config.tuning.retry_min = Duration::from_millis(5);
         let host = Arc::new(Host::new(config).await.unwrap());

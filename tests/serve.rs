@@ -2392,3 +2392,151 @@ async fn two_hosts_work_two_issues_at_the_same_time() {
     assert_eq!(world.hub.pulls("me/app").len(), 2);
     check_invariants(&world);
 }
+
+fn assert_not_blocked(ticket: &Value) {
+    let state = ticket["state"].as_str().unwrap_or("");
+    assert_ne!(state, "BLOCKED", "ticket is blocked: {ticket:#?}");
+}
+
+async fn signal(child: &Child, sig: &str) {
+    let pid = child.id().unwrap().to_string();
+    Command::new("kill")
+        .args([&format!("-{sig}"), &pid])
+        .status()
+        .await
+        .unwrap();
+}
+
+/// Scenario 3: pause a host with SIGSTOP mid-turn, then resume with SIGCONT.
+/// The ticket finishes after the resume.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_paused_host_resumes_and_finishes() {
+    let mut world = World::new(&HOST_SETUP).await;
+    world.scenario(&json!({ "turns": [{"stall": 15}] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    // Wait for the agent to start (it stalls for 15 s).
+    world
+        .until("the agent starts", |w| !w.turns().is_empty())
+        .await;
+    signal(&world.hosts[0], "STOP").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    signal(&world.hosts[0], "CONT").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
+/// Scenario 4: kill the host mid-turn and start a new one. The ticket
+/// goes on once the new host connects.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
+    let mut world = World::new(&HOST_SETUP).await;
+    world.scenario(&json!({ "turns": [{"stall": 15}] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world
+        .until("the agent starts", |w| !w.turns().is_empty())
+        .await;
+    // Kill the host.
+    world.hosts[0].kill().await.ok();
+    world.hosts.remove(0);
+    // A new host with the same name must wait for the old session to expire
+    // (60 s). Start it, and expect it to reconnect.
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
+/// Scenario 5: the daemon starts with hosts enabled but no host online.
+/// An issue is claimed. Once a host joins, the ticket runs.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_joins_after_the_issue_is_claimed() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    // No host yet — the ticket is claimed but waits.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Now start a host.
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
+/// Scenario 6: guidance arrives while the agent runs on a host. The old
+/// agent is stopped before the new turn starts.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn guidance_during_a_host_turn_restarts_the_agent() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    // A review arrives: the feedback starts an addressing turn.
+    let review = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please add documentation")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    check_invariants(&world);
+}
+
+/// Scenario 7: a PR is merged while its host is stopped. The ticket ends
+/// as DONE on the next maintain pass.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pr_merged_while_the_host_is_stopped_ends_done() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    // Stop the host.
+    world.hosts[0].kill().await.ok();
+    world.hosts.remove(0);
+    // Merge the PR while the host is away.
+    world.hub.merge("me/app", pr).await.unwrap();
+    let done = world.wait_for(number, "DONE").await;
+    assert_not_blocked(&done);
+    check_invariants(&world);
+}
