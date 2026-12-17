@@ -334,10 +334,7 @@ fn verdict(command: &str, unchecked: bool, exit: Exit, said: &str) -> (bool, Str
 
 /// Run `spec` on `site`: how it ended and what it printed, or `None` when it
 /// could not start. Only a host that went away is an error.
-async fn run_on(
-    site: &dyn Site,
-    spec: &Spec,
-) -> Result<Result<(Exit, String), anyhow::Error>> {
+async fn run_on(site: &dyn Site, spec: &Spec) -> Result<Result<(Exit, String), anyhow::Error>> {
     let mut text = String::new();
     let run = site
         .run_watched(spec, None, &mut |line| {

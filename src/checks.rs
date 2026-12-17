@@ -85,8 +85,14 @@ pub async fn run_one(
     worktree: &Path,
     cancel: Option<Cancel>,
 ) -> Result<Option<Failure>> {
-    let (exit, output) =
-        site::shell(site, &check.run, worktree.to_path_buf(), check.timeout.0, cancel).await?;
+    let (exit, output) = site::shell(
+        site,
+        &check.run,
+        worktree.to_path_buf(),
+        check.timeout.0,
+        cancel,
+    )
+    .await?;
     if exit == Exit::Cancelled {
         anyhow::bail!("cancelled");
     }
