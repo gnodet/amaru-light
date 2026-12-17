@@ -370,6 +370,67 @@ async fn takes_a_labelled_issue_to_a_merged_pull_request() {
     check_invariants(&world);
 }
 
+/// The agent's second implement turn holds its slot until the file this
+/// returns exists; every implement turn writes `feature.txt` for the check.
+fn hold_second_implement_turn(world: &World) -> PathBuf {
+    let gate = world.root().join("go");
+    let hold = format!("while [ ! -f {} ]; do sleep 0.2; done", gate.display());
+    let feature = json!({ "feature.txt": "done\n" });
+    let docs = json!({ "docs.txt": "docs\n" });
+    world.scenario(&json!({ "turns": [
+        { "when": "implement", "files": feature },
+        { "when": "implement", "files": feature, "run": [hold] },
+        { "when": "implement", "files": feature },
+        { "when": "address_review", "files": docs },
+    ] }));
+    gate
+}
+
+/// Wait until the daemon logs that issue `number`'s ticket waits for a slot.
+async fn waits_for_slot(world: &World, number: u64) {
+    let line = format!("me/app#{number}: waiting for a worker slot");
+    world.until(&line, |w| w.log().contains(&line)).await;
+}
+
+/// With one worker slot, a review round goes before a ticket that has not
+/// started, even one that waited longer: B waits for the slot while C
+/// implements, A's review round comes in after it, and A gets the slot
+/// first when C lets go of it.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_review_round_gets_the_slot_before_a_new_ticket() {
+    let setup = Setup {
+        daemon: "max_parallel: 1\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let gate = hold_second_implement_turn(&world);
+    let (a, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, a, &ticket).await;
+
+    let c = world.hub.open_issue("me/app", issue("Add C", &["amaru"]));
+    world
+        .until("C holds the slot", |w| w.turns().len() == 2)
+        .await;
+    let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
+    let b = b.unwrap();
+    waits_for_slot(&world, b).await;
+    review(&world, pr);
+    waits_for_slot(&world, a).await;
+    assert_eq!(world.wait_for(b, "QUEUED").await["number"], b);
+
+    std::fs::write(&gate, "").unwrap();
+    world.answered(pr).await;
+    world.wait_for(c.unwrap(), "AWAITING_REVIEW").await;
+    world.wait_for(b, "AWAITING_REVIEW").await;
+    // A's round ran before B's first turn, though B waited first.
+    assert_eq!(
+        kinds(&world),
+        ["implement", "implement", "address_review", "implement"]
+    );
+    check_invariants(&world);
+}
+
 /// The bot has no write access: its branch is on its fork, the pull request
 /// upstream, and it closes the issue. Gives back the pull request number.
 async fn opened_from_the_fork(world: &World, number: u64, ticket: &Value) -> u64 {

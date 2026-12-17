@@ -119,7 +119,7 @@ and extra arguments without ever seeing its variable values.
 
 - **File-managed entities** are strictly read only on the web page.
 - **Per-project YAML files** stay a supported format.
-- **`max_parallel`** stays capped at 2 (`MAX_PARALLEL`).
+- **`max_parallel`** stays capped at 4 (`MAX_PARALLEL`).
 - **The guard** is on by default. A guard that cannot start no longer stops
   the daemon: it warns, and tickets that need screening block as `on_error`
   says.

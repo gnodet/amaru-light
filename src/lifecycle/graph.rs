@@ -178,7 +178,7 @@ impl Job<'_> {
         // that the next poll's feedback or guidance can end it.
         let slot_mismatch = self
             .worker
-            .is_some_and(|held| held != self.ticket.needs_worker());
+            .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket));
         if state.needs_slot() && slot_mismatch {
             return Ok(Flow::Stop);
         }

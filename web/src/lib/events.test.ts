@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { describe, outcome } from './events'
+import { describe, ordinal, outcome } from './events'
 
 const event = (kind: string, payload: Record<string, unknown>) => ({
   id: 1,
@@ -203,4 +203,38 @@ it('names the feedback left open', () => {
     text: 'Left open: the agent did not answer it',
     detail: 'line-8',
   })
+})
+
+it('says who holds the worker slots and where the ticket stands', () => {
+  const v = describe(
+    event('WAITING_FOR_SLOT', {
+      state: 'QUEUED',
+      holders: ['me/app#1 (PUBLISHING)', 'me/app#2 (IMPLEMENTING)'],
+      position: 3,
+      waiting: 9,
+    }),
+  )
+  expect(v.text).toBe(
+    'Waiting for a worker slot: 3rd of 9, held by me/app#1 (PUBLISHING), me/app#2 (IMPLEMENTING)',
+  )
+})
+
+it('reads worker slot waits recorded before the queue', () => {
+  const v = describe(event('WAITING_FOR_SLOT', { state: 'QUEUED', busy: ['me/app#1 (CHECKING)'] }))
+  expect(v.text).toBe('Waiting for a worker slot, held by me/app#1 (CHECKING)')
+})
+
+it('writes ordinals', () => {
+  expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 103].map(ordinal)).toEqual([
+    '1st',
+    '2nd',
+    '3rd',
+    '4th',
+    '11th',
+    '12th',
+    '13th',
+    '21st',
+    '22nd',
+    '103rd',
+  ])
 })

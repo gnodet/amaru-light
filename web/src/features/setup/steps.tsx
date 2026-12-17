@@ -441,7 +441,7 @@ export function PolicyStep({ nav }: { nav: Nav }) {
         <Field
           id="policy-parallel"
           label={<Owned owned={owned('max_parallel')}>Tickets at once</Owned>}
-          hint="1 or 2."
+          hint="1 to 4."
         >
           <Select
             value={String(value.max_parallel)}
@@ -454,6 +454,8 @@ export function PolicyStep({ nav }: { nav: Nav }) {
             <SelectContent>
               <SelectItem value="1">1</SelectItem>
               <SelectItem value="2">2</SelectItem>
+              <SelectItem value="3">3</SelectItem>
+              <SelectItem value="4">4</SelectItem>
             </SelectContent>
           </Select>
         </Field>

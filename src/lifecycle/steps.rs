@@ -528,8 +528,8 @@ impl Job<'_> {
         self.ticket.checks = Some(progress);
         self.save()?;
         if self.worker == Some(false) {
-            // The checks hold no slot, and the agent needs one: the scheduler
-            // goes on with the ticket on a slot.
+            // Checks that all run elsewhere hold no slot, and the agent needs
+            // one: the scheduler goes on with the ticket on a slot.
             self.log("the agent fixes it once it has a worker slot");
             return Ok(StepEnd::NeedsFix);
         }

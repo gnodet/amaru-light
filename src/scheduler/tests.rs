@@ -471,7 +471,7 @@ async fn free_slots_while_checking(fake: &Fake, scheduler: &Arc<Scheduler>) -> u
     assert!(checking, "the ticket never reached its checks");
     // The job that brought the ticket here hands it over, if it must.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    scheduler.slots.available_permits()
+    scheduler.slots.free()
 }
 
 #[tokio::test]
@@ -493,12 +493,12 @@ async fn checks_that_run_elsewhere_free_the_worker_slot() {
 }
 
 #[tokio::test]
-async fn local_checks_free_the_worker_slot() {
+async fn local_checks_hold_a_worker_slot() {
     let fake = Fake::new("sleep 30").await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     let max = fake.svc.settings.daemon.max_parallel;
-    assert_eq!(free_slots_while_checking(&fake, &scheduler).await, max);
+    assert_eq!(free_slots_while_checking(&fake, &scheduler).await, max - 1);
     let ticket = open(&fake, 1).unwrap();
     crate::actions::skip_checks(&fake.svc, ticket.id, "web")
         .await
@@ -1229,4 +1229,150 @@ async fn a_failed_label_read_does_not_unblock_an_adopted_pull_request() {
         fake.svc.store.get(id).unwrap().unwrap().state,
         State::AwaitingReview
     );
+}
+
+/// A fake with one worker slot, and `check` as the project's checks.
+async fn one_slot(check: &str, extra: &str) -> (Fake, Arc<Scheduler>) {
+    let fake = Fake::with_daemon(check, extra, "max_parallel: 1\n").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    (fake, scheduler)
+}
+
+/// Hold the only slot by hand, in the name of a ticket that waits for its
+/// review (so that dispatch leaves it alone).
+async fn hold_slot(
+    fake: &Fake,
+    scheduler: &Arc<Scheduler>,
+    number: u64,
+) -> (i64, slots::SlotGuard) {
+    let holder = claim_in(fake, number, State::AwaitingReview).await;
+    match scheduler.slots.acquire(holder.id, State::Implementing, 4) {
+        slots::Take::Now(guard) => (holder.id, guard),
+        slots::Take::Wait(..) => unreachable!("the slot was taken"),
+    }
+}
+
+/// Claim issue `number` and put its ticket in `state`, as a ticket of
+/// earlier rounds would be.
+async fn claim_in(fake: &Fake, number: u64, state: State) -> crate::ticket::Ticket {
+    fake.forge.update_issue(number, |_| {});
+    let mut ticket = fake.claim(number).await;
+    ticket.state = state;
+    fake.svc.store.save(&mut ticket).unwrap();
+    ticket
+}
+
+/// Store a ticket in `state` and dispatch it, then wait until it waits
+/// for the slot.
+async fn queue(fake: &Fake, scheduler: &Arc<Scheduler>, number: u64, state: State) -> i64 {
+    let before = scheduler.slots.waiting();
+    let ticket = claim_in(fake, number, state).await;
+    scheduler.dispatch().unwrap();
+    for _ in 0..100 {
+        if scheduler.slots.waiting() > before {
+            return ticket.id;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    unreachable!("#{number} did not wait for the slot");
+}
+
+/// Wait up to ten seconds for `done` to hold.
+async fn eventually(done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until `count` tickets got a slot, and return them in order.
+async fn granted(scheduler: &Arc<Scheduler>, count: usize) -> Vec<i64> {
+    for _ in 0..600 {
+        let granted = scheduler.slots.granted();
+        if granted.len() >= count {
+            return granted;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    unreachable!("only {:?} got a slot", scheduler.slots.granted());
+}
+
+#[tokio::test]
+async fn a_freed_slot_goes_to_the_ticket_nearest_done() {
+    let (fake, scheduler) = one_slot("", "").await;
+    let (holder, slot) = hold_slot(&fake, &scheduler, 9).await;
+    let implementing = queue(&fake, &scheduler, 1, State::Implementing).await;
+    let queued = queue(&fake, &scheduler, 2, State::Queued).await;
+    let publishing = queue(&fake, &scheduler, 3, State::Publishing).await;
+    drop(slot);
+    let order = granted(&scheduler, 4).await;
+    assert_eq!(order[..4], [holder, publishing, implementing, queued]);
+}
+
+#[tokio::test]
+async fn a_stack_parent_gets_the_slot_before_older_work() {
+    let (fake, scheduler) = one_slot("", "").await;
+    let (holder, slot) = hold_slot(&fake, &scheduler, 9).await;
+    let unrelated = queue(&fake, &scheduler, 1, State::Implementing).await;
+    let mut dependent = claim_in(&fake, 3, State::Waiting).await;
+    dependent.stacked_on = Some(2);
+    fake.svc.store.save(&mut dependent).unwrap();
+    let parent = queue(&fake, &scheduler, 2, State::Implementing).await;
+    drop(slot);
+    let order = granted(&scheduler, 3).await;
+    assert_eq!(order[..3], [holder, parent, unrelated]);
+}
+
+#[tokio::test]
+async fn a_local_check_waits_for_a_slot_and_goes_before_new_work() {
+    let (fake, scheduler) = one_slot("true", "").await;
+    let (holder, slot) = hold_slot(&fake, &scheduler, 9).await;
+    let implementing = queue(&fake, &scheduler, 1, State::Implementing).await;
+    let checking = queue(&fake, &scheduler, 2, State::Checking).await;
+    let events = fake.svc.store.events(checking, 0).unwrap();
+    let waiting = events
+        .iter()
+        .find(|e| e.kind == "WAITING_FOR_SLOT")
+        .expect("no WAITING_FOR_SLOT");
+    // Only the holder is named, not the other job that waits.
+    assert_eq!(
+        waiting.payload,
+        serde_json::json!({
+            "state": "CHECKING",
+            "holders": ["me/app#9 (IMPLEMENTING)"],
+            "position": 1,
+            "waiting": 2,
+        })
+    );
+    drop(slot);
+    let order = granted(&scheduler, 3).await;
+    assert_eq!(order[..3], [holder, checking, implementing]);
+}
+
+#[tokio::test]
+async fn a_remote_check_runs_while_every_slot_is_held() {
+    let project = "checks:\n  - {name: ci, run: \"sleep 3; false\", remote: true}\n";
+    let (fake, scheduler) = one_slot("", project).await;
+    fake.forge.update_issue(1, |_| {});
+    let ticket = fake.claim(1).await;
+    scheduler.dispatch().unwrap();
+    // The ticket implements on the slot, then gives it back for its check.
+    eventually(|| {
+        open(&fake, 1).is_some_and(|t| t.state == State::Checking) && scheduler.slots.free() == 1
+    })
+    .await;
+    assert_eq!(scheduler.slots.free(), 1, "the check took the slot");
+    let (_, _slot) = hold_slot(&fake, &scheduler, 9).await;
+    let failed = || kinds(&fake, ticket.id).iter().any(|k| k == "CHECK_FAILED");
+    eventually(failed).await;
+    assert!(
+        failed(),
+        "the check did not run: {:?}",
+        kinds(&fake, ticket.id)
+    );
+    // The fix needs the agent: that waits for the slot.
+    eventually(|| scheduler.slots.waiting() == 1).await;
+    assert_eq!(scheduler.slots.waiting(), 1);
 }

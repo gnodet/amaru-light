@@ -4,13 +4,10 @@ use crate::{db::now, forge::Issue, lifecycle::Services, live::Live};
 use anyhow::Result;
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 /// How long a ticket rests after each error in a row before it is tried
 /// again: an API outage, a rate limit or a dropped connection usually passes
@@ -63,9 +60,9 @@ struct RunSlot {
 /// Keeps tickets moving with at most `max_parallel` running at once.
 pub struct Scheduler {
     live: Arc<Live>,
-    slots: Arc<Semaphore>,
-    /// How many slots there are: `max_parallel` as of the last round.
-    capacity: AtomicUsize,
+    /// The worker slots, `max_parallel` as of the last round, served by
+    /// step (see [`slots`]).
+    slots: Arc<slots::Slots>,
     running: Arc<Mutex<HashMap<i64, RunSlot>>>,
     errors: Arc<Mutex<HashMap<i64, Errors>>>,
     /// The pauses between retries; tests shorten them.
@@ -116,8 +113,7 @@ impl Scheduler {
         let slots = live.current().settings.daemon.max_parallel;
         Self {
             live,
-            slots: Arc::new(Semaphore::new(slots)),
-            capacity: AtomicUsize::new(slots),
+            slots: Arc::new(slots::Slots::new(slots)),
             running: Arc::default(),
             errors: Arc::default(),
             retry_pauses: RETRY_PAUSES.to_vec(),
@@ -131,18 +127,10 @@ impl Scheduler {
         self.live.current()
     }
 
-    /// Follow a changed `max_parallel`: add slots, or take free ones away.
-    /// Busy slots are taken away as they come free, at later rounds.
+    /// Follow a changed `max_parallel`: hand out new slots, or take busy
+    /// ones away as they come free.
     fn resize(&self) {
-        let want = self.svc().settings.daemon.max_parallel;
-        let have = self.capacity.load(Ordering::SeqCst);
-        if want > have {
-            self.slots.add_permits(want - have);
-            self.capacity.store(want, Ordering::SeqCst);
-        } else if want < have {
-            let taken = self.slots.forget_permits(have - want);
-            self.capacity.fetch_sub(taken, Ordering::SeqCst);
-        }
+        self.slots.resize(self.svc().settings.daemon.max_parallel);
     }
 
     /// Signal the main loop to run `maintain()` for one ticket now.
@@ -287,6 +275,7 @@ mod intake;
 mod maintain;
 mod run;
 mod sign_in;
+mod slots;
 
 #[cfg(test)]
 mod tests;

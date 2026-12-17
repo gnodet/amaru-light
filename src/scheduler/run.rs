@@ -1,6 +1,9 @@
 //! Running tickets on the worker slots.
 
-use super::{Scheduler, lock, log, log_err};
+use super::{
+    Scheduler, lock, log, log_err,
+    slots::{SlotGuard, Take, Waiting, step_rank},
+};
 use crate::{
     lifecycle::{Job, Services},
     ticket::Ticket,
@@ -11,7 +14,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::watch;
 
 impl Scheduler {
     /// Start every ticket that needs a slot and is not already running.
@@ -42,17 +45,18 @@ impl Scheduler {
 
     async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>) {
         let id = ticket.id;
-        let worker = ticket.needs_worker();
-        // The semaphore is never closed, so taking a slot does not fail.
+        let worker = self.uses_worker(&ticket);
         let slot = if worker {
-            self.take_slot(&ticket).await.ok()
+            self.take_slot(&ticket).await
         } else {
             None
         };
         // The ticket may have waited for the slot for a long time; work on
         // it as it is now, not as it was when it was dispatched.
         match self.svc().store.get(id) {
-            Ok(Some(current)) if current.state.needs_slot() && current.needs_worker() == worker => {
+            Ok(Some(current))
+                if current.state.needs_slot() && self.uses_worker(&current) == worker =>
+            {
                 Box::pin(self.run_ticket(current, cancel, worker)).await;
             }
             Ok(_) => {}
@@ -79,7 +83,7 @@ impl Scheduler {
             }
         };
         if t.state.needs_slot() {
-            if t.needs_worker() != worker
+            if self.uses_worker(&t) != worker
                 && let Err(e) = self.dispatch()
             {
                 log(&format!("{}: {e:#}", ticket.reference()));
@@ -93,19 +97,56 @@ impl Scheduler {
         lock(&self.running).remove(&id);
     }
 
+    /// Whether the ticket, in the state it is in, takes a worker slot.
+    fn uses_worker(&self, ticket: &Ticket) -> bool {
+        self.svc()
+            .settings
+            .project(&ticket.repo)
+            .is_none_or(|p| p.ticket_uses_worker(ticket))
+    }
+
+    /// How soon the ticket gets a free slot: by its step, and one rank more
+    /// when other tickets are stacked on it, since each of them waits on it.
+    fn rank(&self, ticket: &Ticket) -> u32 {
+        // `stacked_on` holds the parent's number in the same repository, and
+        // `dependents` does not tell kinds apart: a ticket of another kind
+        // with the same number may get the extra rank. That only changes the
+        // order, as does a failed read, which ranks the ticket by its step.
+        let parent = match self.svc().store.dependents(&ticket.repo, ticket.number) {
+            Ok(dependents) => !dependents.is_empty(),
+            Err(e) => {
+                log(&format!(
+                    "{}: cannot read the tickets stacked on it: {e:#}",
+                    ticket.reference()
+                ));
+                false
+            }
+        };
+        step_rank(ticket.state) + u32::from(parent)
+    }
+
     /// Wait for a worker slot, and tell the ticket's page why it waits.
-    async fn take_slot(
-        &self,
-        ticket: &Ticket,
-    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
-        if let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() {
-            return Ok(slot);
-        }
+    /// None only if the queue lets go of the job without a slot, which it
+    /// does not do.
+    async fn take_slot(&self, ticket: &Ticket) -> Option<SlotGuard> {
+        let rank = self.rank(ticket);
+        let (waiting, pending) = match self.slots.acquire(ticket.id, ticket.state, rank) {
+            Take::Now(slot) => return Some(slot),
+            Take::Wait(waiting, pending) => (waiting, pending),
+        };
+        self.note_wait(ticket, &waiting);
+        pending.granted().await
+    }
+
+    /// Log that the ticket waits for a slot, and record it on its page with
+    /// who holds the slots and where it stands.
+    fn note_wait(&self, ticket: &Ticket, waiting: &Waiting) {
         let reference = ticket.reference();
-        let holders = self.slot_holders(ticket.id);
+        let holders = self.slot_holders(&waiting.holders);
         log(&format!(
-            "{reference}: waiting for a worker slot (all {} are busy: {})",
-            self.svc().settings.daemon.max_parallel,
+            "{reference}: waiting for a worker slot ({} of {}; held by {})",
+            waiting.position,
+            waiting.waiting,
             holders.join(", ")
         ));
         // The event log is best effort.
@@ -113,32 +154,32 @@ impl Scheduler {
             self.svc().store.event(
                 ticket.id,
                 "WAITING_FOR_SLOT",
-                &json!({ "state": ticket.state, "busy": holders }),
+                &json!({
+                    "state": ticket.state,
+                    "holders": holders,
+                    "position": waiting.position,
+                    "waiting": waiting.waiting,
+                }),
             ),
             &format!("{reference}: cannot record WAITING_FOR_SLOT"),
         );
-        Arc::clone(&self.slots).acquire_owned().await
     }
 
-    /// The other running tickets that hold a slot, as `owner/name#N (state)`.
-    fn slot_holders(&self, id: i64) -> Vec<String> {
-        let ids: Vec<i64> = lock(&self.running)
-            .keys()
-            .copied()
-            .filter(|i| *i != id)
-            .collect();
-        // Only a log line names the holders: one that cannot be read is
-        // left out of it.
-        ids.into_iter()
-            .filter_map(|i| match self.svc().store.get(i) {
-                Ok(t) => t,
+    /// The tickets that hold a slot, as `owner/name#N (state)`, the state
+    /// being the one they took the slot in.
+    fn slot_holders(&self, holders: &[(i64, crate::ticket::State)]) -> Vec<String> {
+        // Only the log and the event name the holders: one that cannot be
+        // read is named by its id.
+        holders
+            .iter()
+            .map(|(id, state)| match self.svc().store.get(*id) {
+                Ok(Some(t)) => format!("{} ({state})", t.reference()),
+                Ok(None) => format!("ticket {id} ({state})"),
                 Err(e) => {
-                    log(&format!("ticket {i}: cannot read it: {e:#}"));
-                    None
+                    log(&format!("ticket {id}: cannot read it: {e:#}"));
+                    format!("ticket {id} ({state})")
                 }
             })
-            .filter(Ticket::needs_worker)
-            .map(|t| format!("{} ({})", t.reference(), t.state))
             .collect()
     }
 

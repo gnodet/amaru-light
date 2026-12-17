@@ -2,7 +2,7 @@
 # The bot account's token is read by `gh` from the GH_TOKEN environment variable.
 state_dir: data          # relative to this file
 poll_interval: 60s
-max_parallel: 2          # tickets in progress at once (1 or 2)
+max_parallel: 2          # tickets in progress at once (1 to 4)
 gh: gh
 bot_login: amaru-bot     # optional; its own comments never count as review feedback
 web:

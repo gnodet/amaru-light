@@ -835,6 +835,17 @@ impl Fake {
         Self::build("", "", &daemon).await
     }
 
+    /// `daemon` added to the daemon file, and `check` as the project's
+    /// local check.
+    pub async fn with_daemon(check: &str, extra: &str, daemon: &str) -> Self {
+        Self::build(
+            check,
+            extra,
+            &format!("guard: {{enabled: false}}\n{daemon}"),
+        )
+        .await
+    }
+
     /// The daemon pushes as `login` (`bot_login`).
     pub async fn with_bot_login(login: &str) -> Self {
         let daemon = format!("guard: {{enabled: false}}\nbot_login: {login}\n");

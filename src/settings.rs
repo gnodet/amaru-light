@@ -8,7 +8,10 @@ mod stored;
 
 pub use stored::{Policy, Sources, Stored};
 
-use crate::forge::Reaction;
+use crate::{
+    forge::Reaction,
+    ticket::{State, Ticket},
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -698,8 +701,9 @@ pub struct CheckSettings {
     #[serde(default = "default_check_timeout")]
     pub timeout: Span,
     /// The command waits on work done elsewhere, such as a GitHub Actions
-    /// run: a failure is not run again to tell a flaky check, since the run
-    /// costs a whole CI run.
+    /// run: it runs without a worker slot when every check of the project
+    /// is remote, and a failure is not run again to tell a flaky check,
+    /// since the run costs a whole CI run.
     #[serde(default)]
     pub remote: bool,
 }
@@ -908,6 +912,24 @@ pub struct ProjectSettings {
 }
 
 impl ProjectSettings {
+    /// Whether `ticket` takes a worker slot now. The states that need an
+    /// agent do ([`State::needs_worker`]). The checks do too, so that a
+    /// heavy build cannot run once per ticket at the same time, unless
+    /// every check of the project waits on work done elsewhere (`remote`),
+    /// which costs this machine nothing. A failed check takes a slot for
+    /// the agent's fix either way.
+    pub fn ticket_uses_worker(&self, ticket: &Ticket) -> bool {
+        ticket.state.needs_worker()
+            || (ticket.state == State::Checking
+                && (ticket.fixing_checks() || !self.checks_run_elsewhere()))
+    }
+
+    /// Whether the project has checks and every one waits on work done
+    /// elsewhere.
+    fn checks_run_elsewhere(&self) -> bool {
+        !self.checks.is_empty() && self.checks.iter().all(|c| c.remote)
+    }
+
     /// The agents this project runs: its own, and the reviewer of an
     /// `other_agent` self-review.
     pub fn agents(&self) -> Vec<&str> {
@@ -983,7 +1005,7 @@ pub struct Settings {
 }
 
 /// The most tickets the daemon will work on at once.
-pub const MAX_PARALLEL: usize = 2;
+pub const MAX_PARALLEL: usize = 4;
 
 /// The daemon file read when none is named.
 pub const DEFAULT_FILE: &str = "amaru.yaml";
@@ -1399,8 +1421,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_more_than_two_slots() {
-        assert!(load(&format!("{DAEMON}max_parallel: 3\n"), PROJECT).is_err());
+    fn rejects_more_than_four_slots() {
+        assert!(load(&format!("{DAEMON}max_parallel: 5\n"), PROJECT).is_err());
+        let four = load(&format!("{DAEMON}max_parallel: 4\n"), PROJECT).unwrap();
+        assert_eq!(four.daemon.max_parallel, 4);
+    }
+
+    #[test]
+    fn checks_take_a_worker_slot_unless_all_run_elsewhere() {
+        let checking = |checks: &str, failed: bool| {
+            let settings = load(DAEMON, &format!("{PROJECT}{checks}")).unwrap();
+            let mut ticket = Ticket {
+                state: State::Checking,
+                ..Ticket::default()
+            };
+            if failed {
+                let mut progress = crate::checks::Progress::new("abc");
+                progress.failure = Some(crate::checks::Failure::default());
+                ticket.checks = Some(Box::new(progress));
+            }
+            settings.projects[0].ticket_uses_worker(&ticket)
+        };
+        let local = "checks:\n  - {name: t, run: make}\n";
+        let remote = "checks:\n  - {name: ci, run: wait, remote: true}\n";
+        let mixed = "checks:\n  - {name: t, run: make}\n  - {name: ci, run: wait, remote: true}\n";
+        assert!(checking(local, false));
+        assert!(!checking(remote, false));
+        assert!(checking(remote, true));
+        assert!(checking(mixed, false));
+        assert!(checking("", false));
+    }
+
+    #[test]
+    fn other_states_take_a_worker_slot_as_they_say() {
+        let settings = load(DAEMON, PROJECT).unwrap();
+        let in_state = |state| Ticket {
+            state,
+            ..Ticket::default()
+        };
+        let project = &settings.projects[0];
+        assert!(!project.ticket_uses_worker(&in_state(State::AwaitingReview)));
+        assert!(project.ticket_uses_worker(&in_state(State::Publishing)));
     }
 
     #[test]

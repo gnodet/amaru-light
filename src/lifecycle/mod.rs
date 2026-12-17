@@ -457,7 +457,7 @@ impl<'a> Job<'a> {
         while self.ticket.state.needs_slot() {
             if self
                 .worker
-                .is_some_and(|held| held != self.ticket.needs_worker())
+                .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket))
             {
                 return Ok(());
             }

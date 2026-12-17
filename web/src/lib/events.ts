@@ -113,10 +113,16 @@ export function describe(e: TicketEvent): EventView {
     case 'SKIP_CHECKS':
       return v('operator', `Asked to skip the checks${by(p)}`)
     case 'WAITING_FOR_SLOT': {
-      const busy = Array.isArray(p.busy) ? p.busy.map(str) : []
+      // Events recorded before the queue named every busy ticket in `busy`.
+      const list = Array.isArray(p.holders) ? p.holders : Array.isArray(p.busy) ? p.busy : []
+      const holders = list.map(str)
+      const place =
+        typeof p.position === 'number' && typeof p.waiting === 'number'
+          ? `: ${ordinal(p.position)} of ${p.waiting}`
+          : ''
       return v(
         'quiet',
-        `Waiting for a worker slot${busy.length ? `, held by ${busy.join(', ')}` : ''}`,
+        `Waiting for a worker slot${place}${holders.length ? `, held by ${holders.join(', ')}` : ''}`,
       )
     }
     case 'WAITING_FOR_SIGN_IN':
@@ -255,4 +261,12 @@ export function describe(e: TicketEvent): EventView {
     default:
       return v('quiet', '', { detail: JSON.stringify(p), code: true })
   }
+}
+
+/** `1st`, `2nd`, `3rd`, `4th`, … `11th`, `21st`. */
+export function ordinal(n: number): string {
+  const tens = n % 100
+  if (tens >= 11 && tens <= 13) return `${n}th`
+  const suffix = ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'
+  return `${n}${suffix}`
 }
