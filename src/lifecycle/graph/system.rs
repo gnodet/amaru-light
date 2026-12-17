@@ -7,12 +7,11 @@
 
 use super::Exec;
 use crate::{
-    lifecycle::{Job, StepEnd, analyze::read_analysis, blocked},
-    settings::SelfReview,
+    lifecycle::{Job, StepEnd, analyze::read_analysis, blocked, plan::PlanEnd},
     ticket::State,
     workflow::{
         model::SystemAction,
-        plan::{Outcome, OutcomeKind},
+        plan::{Outcome, OutcomeKind, Question},
     },
 };
 use anyhow::Result;
@@ -36,12 +35,44 @@ impl Job<'_> {
             Box::pin(self.guide()).await?;
         }
         match action {
+            SystemAction::Plan => Box::pin(self.plan_step()).await,
             SystemAction::RunChecks => Box::pin(self.checks_until_green()).await,
             SystemAction::SelfReview => Box::pin(self.review_step()).await,
             SystemAction::Publish => Box::pin(self.publish_step()).await,
             SystemAction::AwaitReview => Ok(Exec::Wait),
             SystemAction::AddressReview => Box::pin(self.address_step()).await,
             SystemAction::PostAnalysis => Box::pin(self.post_analysis()).await,
+        }
+    }
+
+    /// Triage the effort and write a plan, as the plan phase does on both
+    /// paths. Its outputs feed the workflow's later conditions and contracts.
+    async fn plan_step(&mut self) -> Result<Exec> {
+        match Box::pin(self.plan_phase()).await? {
+            PlanEnd::NeedsInput(questions) => {
+                let mut outcome = Outcome::of(OutcomeKind::NeedsInput);
+                outcome.summary = "The plan needs answers before the work can start.".into();
+                outcome.questions = questions
+                    .into_iter()
+                    .map(|text| Question {
+                        text,
+                        essential: true,
+                    })
+                    .collect();
+                Ok(Exec::Ended(Box::new(outcome)))
+            }
+            PlanEnd::Skipped => Ok(ended(&[])),
+            PlanEnd::Planned => {
+                let (level, plan_needed) = self.ticket.effort.as_deref().map_or_else(
+                    || (self.project.effort.default, false),
+                    |e| (e.level, e.plan_needed.unwrap_or(false)),
+                );
+                Ok(ended(&[
+                    ("level", json!(level)),
+                    ("plan_needed", json!(plan_needed)),
+                    ("plan", json!(self.read_plan())),
+                ]))
+            }
         }
     }
 
@@ -64,7 +95,7 @@ impl Job<'_> {
 
     /// A second look at the change, as the project's `review.self` says.
     async fn review_step(&mut self) -> Result<Exec> {
-        if self.project.review.self_review == SelfReview::Off || self.ticket.self_reviewed {
+        if !self.project.review.self_review.is_on() || self.ticket.self_reviewed {
             return Ok(ended(&[("changed", json!(false))]));
         }
         if Box::pin(self.self_review()).await? == StepEnd::Changed {

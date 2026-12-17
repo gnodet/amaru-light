@@ -50,7 +50,7 @@ impl Scheduler {
                 self.take_guidance(ticket.clone())
             }
             State::AwaitingReview => {
-                let t = poll_review(&self.svc(), ticket.clone()).await?;
+                let t = Box::pin(poll_review(&self.svc(), ticket.clone())).await?;
                 sync_run(&self.svc(), &t)
             }
             _ => Ok(()),
@@ -80,7 +80,7 @@ impl Scheduler {
             State::Blocked => self.clean_up(ticket).await,
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
             State::AwaitingReview => {
-                let ticket = poll_review(&self.svc(), ticket).await?;
+                let ticket = Box::pin(poll_review(&self.svc(), ticket)).await?;
                 sync_run(&self.svc(), &ticket)
             }
             _ => Ok(()),

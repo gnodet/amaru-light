@@ -4,9 +4,9 @@ use crate::{
     app::{ParsedRef, RefHint, parse_reference},
     db::AgentScope,
     forge::Issue,
-    lifecycle::{BLOCKED_LABEL, Services, unblock},
-    settings::ProjectSettings,
-    ticket::{AdoptMode, Goal, Kind, Origin, State, Ticket},
+    lifecycle::{BLOCKED_LABEL, Services, effort_assessed, unblock},
+    settings::{Level, ProjectSettings},
+    ticket::{AdoptMode, Effort, EffortSource, Goal, Kind, Origin, State, Ticket},
 };
 use anyhow::{Context, Result, bail};
 
@@ -106,10 +106,15 @@ fn check_adopt_supported(project: &ProjectSettings) -> Result<()> {
 }
 
 /// Options for `claim` beyond the reference itself.
+#[derive(Default)]
 pub struct ClaimOpts<'a> {
     pub analyze: bool,
     pub agent: Option<&'a str>,
     pub adopt_mode: Option<AdoptMode>,
+    /// The effort level a person set on the ticket.
+    pub effort: Option<Level>,
+    /// Whether the ticket plans before implementing (used from #29).
+    pub plan: Option<bool>,
 }
 
 /// Queue an issue or adopt a PR. Accepts `owner/name#42`, a GitHub issue
@@ -441,7 +446,10 @@ fn enqueue(
                 ticket.adopt_mode = Some(mode);
                 svc.store.save(&mut ticket)?;
             }
-            Ok(Claimed::Queued(setup(svc, ticket, opts.analyze, agent)?))
+            let mut ticket = setup(svc, ticket, opts.analyze, agent)?;
+            // claim's `--plan`/`--no-plan` only ever sets; it never clears.
+            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
+            Ok(Claimed::Queued(ticket))
         }
         None => {
             let existing = svc.store.open_ticket(repo, &kind, issue.number)?;
@@ -472,6 +480,73 @@ fn setup(
         svc.store.event(ticket.id, "AGENT_CHOSEN", &details)?;
     }
     Ok(Box::new(ticket))
+}
+
+/// Store the effort a person chose on the ticket, as `source: User`, and
+/// announce it. Nothing happens when neither effort nor plan is given.
+/// `phase` names where the choice came from (claim or endpoint).
+fn set_user_effort(
+    svc: &Services,
+    ticket: &mut Ticket,
+    phase: &str,
+    effort: Option<Level>,
+    plan: Option<Option<bool>>,
+) -> Result<()> {
+    if effort.is_none() && plan.is_none() {
+        return Ok(());
+    }
+    let project = svc
+        .settings
+        .project(&ticket.repo)
+        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
+    // Given: set or clear it. Absent: keep what the ticket had.
+    let plan_needed = plan.unwrap_or_else(|| ticket.effort.as_ref().and_then(|e| e.plan_needed));
+    let level = effort.unwrap_or_else(|| ticket.effort_level(project));
+    let effort = Effort {
+        level,
+        plan_needed,
+        source: EffortSource::User,
+        reasons: vec![format!("set from the {phase}")],
+        escalations: Vec::new(),
+        replanned: false,
+        review: None,
+    };
+    svc.store.event(
+        ticket.id,
+        "EFFORT_ASSESSED",
+        &effort_assessed(phase, &effort, false),
+    )?;
+    ticket.effort = Some(Box::new(effort));
+    svc.store.save(ticket)?;
+    Ok(())
+}
+
+/// Whether a ticket has not started implementing yet, so its effort can
+/// still change: up to and including the plan phase (#29).
+pub(crate) const fn before_implementation(state: State) -> bool {
+    matches!(
+        state,
+        State::Queued | State::Waiting | State::Preparing | State::Planning
+    )
+}
+
+/// Set a ticket's effort from a person, before it starts implementing.
+/// Refused once implementation began, so a running session is left alone.
+pub fn set_effort(
+    svc: &Services,
+    id: i64,
+    level: Option<Level>,
+    plan: Option<Option<bool>>,
+) -> Result<Ticket> {
+    let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    if !before_implementation(ticket.state) {
+        bail!(
+            "ticket {id} is {}: its effort can no longer change",
+            ticket.state
+        );
+    }
+    set_user_effort(svc, &mut ticket, "endpoint", level, plan)?;
+    Ok(ticket)
 }
 
 /// Let a blocked ticket continue from the step where it stopped.
@@ -763,6 +838,8 @@ mod tests {
             analyze: false,
             agent,
             adopt_mode,
+            effort: None,
+            plan: None,
         }
     }
 
@@ -808,6 +885,8 @@ mod tests {
                 analyze: true,
                 agent: None,
                 adopt_mode: None,
+                effort: None,
+                plan: None,
             },
         )
         .await

@@ -9,7 +9,7 @@ use crate::{
     agents::InUse,
     db::{CheckSkip, Event, Guidance, Listed},
     lifecycle::Services,
-    settings::{AgentSettings, DaemonSettings, ProjectSettings, span_text},
+    settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, span_text},
     ticket::State as TicketState,
 };
 use axum::{
@@ -35,6 +35,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}", get(ticket))
         .route("/api/tickets/{id}/events", get(events))
         .route("/api/tickets/{id}/pending", get(pending))
+        .route("/api/tickets/{id}/plan", get(plan))
         .route("/api/tickets/{id}/unblock", post(unblock))
         .route("/api/tickets/{id}/guide", post(guide))
         .route("/api/tickets/{id}/skip-checks", post(skip_checks))
@@ -42,6 +43,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/retry", post(retry))
         .route("/api/tickets/{id}/cancel", post(cancel))
         .route("/api/tickets/{id}/agent", post(choose_agent))
+        .route("/api/tickets/{id}/effort", post(set_effort))
         .route("/api/projects/agent", post(default_agent))
         .route("/api/resolve", get(resolve))
         .route("/api/prs/{owner}/{name}/{number}/adopt", delete(drop_pr))
@@ -179,6 +181,8 @@ fn project(svc: &Services, p: &ProjectSettings) -> Value {
         "checks": p.checks.iter().map(|c| &c.name).collect::<Vec<_>>(),
         "self_review": p.review.self_review,
         "reviewers": p.review.reviewers,
+        "plan": p.plan,
+        "effort": p.effort,
         "waiting_for_sign_in": waiting,
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
         "source": if svc.settings.sources.file_project(&p.repo) { "file" } else { "web" },
@@ -328,6 +332,25 @@ async fn pending(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Pendi
     }))
 }
 
+/// The plan the plan phase wrote for the ticket, read from its worktree. It
+/// lives outside the branch, so it is here only while the worktree still is.
+async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
+    let ticket = web
+        .svc
+        .store
+        .get(id)?
+        .ok_or_else(|| ApiError::not_found(id))?;
+    let text = match ticket.worktree.as_ref() {
+        // tokio::fs so the read never blocks a worker thread.
+        Some(w) => tokio::fs::read_to_string(w.join(crate::lifecycle::PLAN_FILE))
+            .await
+            .ok()
+            .filter(|p| !p.trim().is_empty()),
+        None => None,
+    };
+    Ok(Json(json!({ "plan": text })))
+}
+
 #[derive(Debug, Deserialize)]
 struct ClaimBody {
     issue: String,
@@ -340,6 +363,12 @@ struct ClaimBody {
     /// How to handle an adopted PR: babysit or takeover.
     #[serde(default)]
     adopt_mode: Option<crate::ticket::AdoptMode>,
+    /// The effort level to set on the ticket.
+    #[serde(default)]
+    effort: Option<Level>,
+    /// Whether the ticket plans before implementing (used from #29).
+    #[serde(default)]
+    plan: Option<bool>,
 }
 
 async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response {
@@ -347,6 +376,8 @@ async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response 
         analyze: body.analyze,
         agent: body.agent.as_deref().filter(|a| !a.is_empty()),
         adopt_mode: body.adopt_mode,
+        effort: body.effort,
+        plan: body.plan,
     };
     let (status, outcome, ticket) = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => (StatusCode::CREATED, "queued", t),
@@ -428,6 +459,39 @@ async fn choose_agent(
 ) -> ApiResult<TicketView> {
     load(&web, id)?;
     actions::choose_agent(&web.svc, id, &body.agent, "web").map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+/// An optional field that can also be set to `null`: an absent field
+/// deserializes to `None`, an explicit `null` to `Some(None)`.
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Deserialize::deserialize(de).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct EffortBody {
+    #[serde(default)]
+    level: Option<Level>,
+    /// Absent: keep the plan choice. `null`: clear it back to automatic.
+    /// `true`/`false`: plan, or skip the plan.
+    #[serde(default, deserialize_with = "double_option")]
+    plan: Option<Option<bool>>,
+}
+
+/// Set a ticket's effort while it is still queued, waiting, preparing or
+/// planning; refused with 409 once it has started implementing.
+async fn set_effort(
+    State(web): State<Web>,
+    Path(id): Path<i64>,
+    Json(body): Json<EffortBody>,
+) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::set_effort(&web.svc, id, body.level, body.plan)
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(load(&web, id)?))
 }
 

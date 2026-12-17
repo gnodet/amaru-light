@@ -42,6 +42,14 @@ impl Driver for Codex {
         }
         args.extend(super::mcp_args(self, turn));
         args.extend(settings.args.iter().cloned());
+        // After the runtime's own args, so a later `-c` overrides one it set.
+        // Codex has no effort above `high`, so `xhigh`/`max` map to `high`.
+        if let Some(effort) = settings.reasoning_effort {
+            args.extend([
+                "-c".into(),
+                format!("model_reasoning_effort={}", effort.codex()),
+            ]);
+        }
         if let Some(session) = turn.session {
             args.extend(["resume".into(), session.to_owned()]);
         }
@@ -114,6 +122,40 @@ mod tests {
         assert_eq!(result.session_id.as_deref(), Some("t1"));
         assert_eq!(result.text, "done");
         assert!(!result.is_error);
+    }
+
+    #[test]
+    fn passes_the_reasoning_effort_as_a_config_override() {
+        use crate::settings::ReasoningEffort;
+        let turn = Turn {
+            prompt: "x",
+            session: None,
+            mcp: None,
+        };
+        let base: AgentSettings = serde_yaml::from_str("driver: codex\ncommand: codex\n").unwrap();
+        // None: no model_reasoning_effort override.
+        assert!(
+            !Codex
+                .args(&turn, &base)
+                .iter()
+                .any(|a| a.contains("model_reasoning_effort"))
+        );
+        // Medium passes through; xhigh/max cap to high (Codex has no higher).
+        let mut s = base.clone();
+        s.reasoning_effort = Some(ReasoningEffort::Medium);
+        assert!(
+            Codex
+                .args(&turn, &s)
+                .windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=medium"])
+        );
+        s.reasoning_effort = Some(ReasoningEffort::Max);
+        assert!(
+            Codex
+                .args(&turn, &s)
+                .windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=high"])
+        );
     }
 
     #[test]

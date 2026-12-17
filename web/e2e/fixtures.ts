@@ -7,6 +7,8 @@ import type {
   Account,
   CronJob,
   CronLog,
+  Effort,
+  EffortSettings,
   Runtime,
   Runtimes,
   Info,
@@ -42,6 +44,15 @@ const agent: AgentOption = {
   runtime: 'claude',
 }
 
+const effort: EffortSettings = {
+  default: 'balanced',
+  max: 'max',
+  triage: 'claude',
+  escalate: true,
+  risk_paths: ['src/auth/**'],
+  agents: { plan: { max: 'claude' }, implement: { max: 'claude' }, review: { max: 'claude' } },
+}
+
 const project: Project = {
   repo: REPO,
   fork: null,
@@ -56,8 +67,10 @@ const project: Project = {
   analyze_label: null,
   assignee: null,
   checks: ['check'],
-  self_review: 'same_agent',
+  self_review: 'adaptive',
   reviewers: ['octocat'],
+  plan: 'adaptive',
+  effort,
   waiting_for_sign_in: [],
   jira_token_set: false,
   settings: {
@@ -81,7 +94,7 @@ const project: Project = {
     checks: [{ name: 'check', run: 'make check', timeout: '30m', remote: false }],
     max_fix_rounds: 3,
     review: {
-      self: 'same_agent',
+      self: 'adaptive',
       reviewer_agent: null,
       respond: true,
       reviewers: ['octocat'],
@@ -91,6 +104,8 @@ const project: Project = {
       reaction: 'eyes',
       rerequest: true,
     },
+    plan: 'adaptive',
+    effort,
     workspace: { keep_blocked: '7d' },
   },
   source: 'web',
@@ -218,9 +233,44 @@ function ticket(
   }
 }
 
+const assessed: Effort = {
+  level: 'balanced',
+  source: 'triage',
+  reasons: ['Touches several modules', 'The settings page has existing tests to follow'],
+  plan_needed: true,
+}
+
+const escalated: Effort = {
+  level: 'max',
+  source: 'escalated',
+  reasons: ['Lite could not get the checks to pass'],
+  escalations: ['balanced'],
+}
+
+const PLAN_MD = `## Scope
+Add a **Theme** setting to Settings › Appearance: light, dark or follow the
+system. It is kept per browser and applied before the first paint.
+
+## Steps
+1. Add a \`theme\` field to the settings store, defaulting to \`system\`.
+2. Read it in the root layout and set \`data-theme\` on \`<html>\`.
+3. Add a segmented control in \`web/src/features/settings/appearance-section.tsx\`.
+4. Persist the choice to \`localStorage\` under \`amaru-theme\`.
+
+## Files
+- \`web/src/features/settings/appearance-section.tsx\` — the new control.
+- \`web/src/lib/theme.ts\` — read, write and the \`prefers-color-scheme\` watcher.
+
+## Risks
+- **System** must follow OS changes live: subscribe to
+  \`window.matchMedia('(prefers-color-scheme: dark)')\` and unsubscribe on unmount.
+- Avoid a flash of the wrong theme: set \`data-theme\` from an inline script
+  before React hydrates.`
+
 const tickets: Ticket[] = [
   ticket(1, 'IMPLEMENTING', 'Add a dark mode toggle to the settings page', 2, {
     body: 'The settings page should let people choose light, dark or the system theme.',
+    effort: assessed,
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
     pr_number: 210,
@@ -239,12 +289,16 @@ const tickets: Ticket[] = [
     pr_url: `https://github.com/${REPO}/pull/198`,
     complete: true,
   }),
+  ticket(6, 'IMPLEMENTING', 'Harden the webhook signature check', 8, {
+    body: 'The HMAC check should be constant-time and cover the timestamp.',
+    effort: escalated,
+  }),
 ]
 
 const counts: TicketCounts = {
-  by_state: { IMPLEMENTING: 1, AWAITING_REVIEW: 1, BLOCKED: 1, QUEUED: 1, DONE: 1 },
+  by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 1, BLOCKED: 1, QUEUED: 1, DONE: 1 },
   total: tickets.length,
-  by_agent: { claude: 4 },
+  by_agent: { claude: 5 },
   waiting: 1,
 }
 
@@ -937,6 +991,7 @@ export const ANSWERS: Record<string, Answer> = {
     tickets.flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
+      [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? PLAN_MD : null }],
       [
         `/api/tickets/${t.id}/events`,
         (url: URL) => {

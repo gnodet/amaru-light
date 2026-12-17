@@ -628,6 +628,8 @@ async fn claim_with(
         analyze: false,
         agent: None,
         adopt_mode,
+        effort: None,
+        plan: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -737,6 +739,8 @@ async fn claim_takeover(fake: &Fake) -> Ticket {
             analyze: false,
             agent: None,
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+            effort: None,
+            plan: None,
         },
     )
     .await
@@ -813,6 +817,8 @@ async fn reclaim_pr_100(fake: &Fake, mode: crate::ticket::AdoptMode) -> crate::a
             analyze: false,
             agent: None,
             adopt_mode: Some(mode),
+            effort: None,
+            plan: None,
         },
     )
     .await
@@ -2157,6 +2163,7 @@ fn work_profile(fake: &Fake) -> (crate::agents::ProfileSpec, crate::agents::Prof
         role: "senior-software-engineer".into(),
         runtime: "claude".into(),
         model: Some("opus".into()),
+        reasoning_effort: None,
         account: Some("work".into()),
         resources: vec![],
         mcp_servers: vec![],
@@ -2994,6 +3001,8 @@ async fn adopt_pr_on(fake: &Fake) -> Ticket {
             analyze: false,
             agent: None,
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+            effort: None,
+            plan: None,
         },
     )
     .await
@@ -3609,6 +3618,7 @@ async fn merging_a_parent_queues_its_dependents_for_maintenance() {
         "dependent not queued: {queued:?}"
     );
 }
+
 async fn run_git(cwd: &Path, args: &[&str]) -> String {
     crate::process::capture("git", args, cwd, std::time::Duration::from_secs(60))
         .await
@@ -3705,6 +3715,8 @@ async fn claim_adopted(fake: &Fake, url: &str, mode: crate::ticket::AdoptMode) -
         analyze: false,
         agent: None,
         adopt_mode: Some(mode),
+        effort: None,
+        plan: None,
     };
     let crate::actions::Claimed::Queued(t) =
         crate::actions::claim(&fake.svc, url, opts).await.unwrap()
@@ -4154,6 +4166,41 @@ async fn remember_lease_reads_the_head_branch_not_the_adopt_branch() {
 }
 
 #[tokio::test]
+async fn phase_agent_follows_precedence() {
+    let extra = "effort:\n  agents:\n    implement: {balanced: other}\n    plan: {balanced: other}\n    review: {max: other}\n";
+    let fake = Fake::with_project("", extra).await;
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let ticket = fake.claim(1).await;
+    // Implement and plan take the balanced entry of their maps.
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &ticket, Phase::Implement)
+            .unwrap(),
+        "other"
+    );
+    assert_eq!(
+        fake.svc.phase_agent(project, &ticket, Phase::Plan).unwrap(),
+        "other"
+    );
+    // Review has no balanced entry: it falls back to the ticket's own agent.
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &ticket, Phase::Review)
+            .unwrap(),
+        "claude"
+    );
+    // A person's choice for the ticket wins for implement.
+    crate::actions::choose_agent(&fake.svc, ticket.id, "claude", "test").unwrap();
+    let chosen = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &chosen, Phase::Implement)
+            .unwrap(),
+        "claude"
+    );
+}
+
+#[tokio::test]
 async fn a_rewritten_stacked_branch_does_not_loop_on_the_push() {
     // A stacked ticket's branch is the daemon's: `freshen` rewrites it with
     // `--onto` when the parent advances. A ticket from before `remote_seen`
@@ -4270,4 +4317,579 @@ async fn catch_up_after_a_base_rebase_does_not_replay_the_base() {
         !subjects.contains("upstream change"),
         "the base's commit was replayed into the diff:\n{subjects}"
     );
+}
+
+#[tokio::test]
+async fn phase_agent_keeps_the_session_agent() {
+    let extra = "effort:\n  agents:\n    implement: {balanced: other}\n";
+    let fake = Fake::with_project("", extra).await;
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let mut ticket = fake.claim(1).await;
+    ticket.session_id = Some("sess-1".into());
+    ticket.session_agent = Some("claude".into());
+    // A running session keeps its agent, so a profile change cannot break
+    // `--resume`: the effort map does not move it to `other`.
+    assert_eq!(
+        fake.svc
+            .phase_agent(project, &ticket, Phase::Implement)
+            .unwrap(),
+        "claude"
+    );
+}
+
+// The end-to-end drive scenarios (effort agents per phase, and a claimed
+// effort) live in tests/serve.rs, run by `make itest` against simhub.
+
+#[tokio::test]
+async fn the_effort_matrix_runs_a_profile_with_its_reasoning_effort() {
+    use crate::actions::{self, ClaimOpts, Claimed};
+    use crate::agents::ProfileSpec;
+    use crate::settings::{Level, ReasoningEffort};
+    // The matrix maps the max level to a profile that thinks at xhigh.
+    let extra = "effort:\n  agents:\n    implement: {max: \"profile:thinker\"}\n";
+    let fake = Fake::with_project("", extra).await;
+    fake.svc
+        .store
+        .create_profile(&ProfileSpec {
+            name: "Thinker".into(),
+            role: "triage".into(),
+            runtime: "claude".into(),
+            reasoning_effort: Some(ReasoningEffort::Xhigh),
+            ..ProfileSpec::default()
+        })
+        .unwrap();
+    // Claimed at max (a person's level), the implement turn runs the profile.
+    let opts = ClaimOpts {
+        effort: Some(Level::Max),
+        ..ClaimOpts::default()
+    };
+    let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
+        unreachable!("a new issue is queued");
+    };
+    let done = drive(&fake, *ticket).await;
+    assert_eq!(done.state, State::AwaitingReview);
+    // The recorded implement turn carries the profile's reasoning effort.
+    let turns = fake.turns();
+    assert!(
+        turns[0].contains("--effort xhigh"),
+        "implement ran with the profile's effort: {turns:?}"
+    );
+}
+
+/// Whether an `EFFORT_ASSESSED` event with the given source was recorded.
+fn has_effort_event(fake: &Fake, ticket: &Ticket, source: &str) -> bool {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "EFFORT_ASSESSED" && e.payload["source"] == source)
+}
+
+/// How many times the ticket entered `PLANNING`.
+fn planning_transitions(fake: &Fake, ticket: &Ticket) -> usize {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "STATE" && e.payload["to"] == "PLANNING")
+        .count()
+}
+
+/// Whether any agent turn's prompt contained `needle`.
+fn any_prompt(fake: &Fake, needle: &str) -> bool {
+    fake.prompts().iter().any(|p| p.contains(needle))
+}
+
+const ADAPTIVE: &str = "plan: adaptive\neffort:\n  triage: claude\n";
+
+#[tokio::test]
+async fn plans_a_vague_issue_at_adaptive_effort() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // The ticket went through PLANNING, with a triage and a planner turn.
+    assert_eq!(planning_transitions(&fake, &ticket), 1);
+    assert!(any_prompt(&fake, "You are triaging"));
+    assert!(any_prompt(&fake, "Write an implementation plan"));
+    // The implement prompt carries the plan.
+    assert!(any_prompt(&fake, "## The plan"));
+    // Triage set the effort, recorded for the plan phase.
+    assert!(has_effort_event(&fake, &ticket, "triage"));
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.source, crate::ticket::EffortSource::Triage);
+    assert_eq!(effort.plan_needed, Some(true));
+    // The plan is kept out of the branch.
+    let worktree = ticket.worktree.clone().unwrap();
+    assert!(!file(&worktree, ".amaru/plan.md").trim().is_empty());
+    // The pull request body names the effort and that it was planned.
+    let body = fake.forge.state().prs[0].body.clone();
+    assert!(body.contains("Effort: balanced (triage)"), "{body}");
+    assert!(body.contains("Planned: yes"), "{body}");
+}
+
+#[tokio::test]
+async fn skips_the_plan_for_an_issue_that_does_not_need_one() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    // Triage judges the issue already carries a plan: no planner turn.
+    fake.triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Has a plan","level":"lite","#,
+        r#""plan_needed":false,"reasons":["the issue already lists the steps"],"files":[]}"#
+    )]);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(any_prompt(&fake, "You are triaging"));
+    assert!(!any_prompt(&fake, "Write an implementation plan"));
+    assert!(!any_prompt(&fake, "## The plan"));
+    assert_eq!(ticket.effort.as_ref().unwrap().plan_needed, Some(false));
+    assert!(fake.forge.state().prs[0].body.contains("Planned: no"));
+}
+
+#[tokio::test]
+async fn a_plain_project_has_no_plan_phase() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(planning_transitions(&fake, &ticket), 0);
+    assert!(!any_prompt(&fake, "You are triaging"));
+    assert!(!any_prompt(&fake, "Write an implementation plan"));
+    // A project that did not opt in keeps today's pull request body.
+    assert!(!fake.forge.state().prs[0].body.contains("## Effort"));
+}
+
+#[tokio::test]
+async fn a_failed_triage_falls_back_to_the_default() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    std::fs::write(fake.dir.path().join("agent/triage-fail"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // The work went on despite triage failing.
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.source, crate::ticket::EffortSource::Default);
+    assert!(effort.reasons.iter().any(|r| r.contains("triage failed")));
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "EFFORT_ASSESSED" && e.payload["triage_failed"] == true)
+    );
+    assert!(
+        fake.forge
+            .state()
+            .comments
+            .iter()
+            .any(|(_, c)| c.contains("could not triage"))
+    );
+}
+
+#[tokio::test]
+async fn a_persons_effort_and_plan_skip_triage() {
+    use crate::actions::{self, ClaimOpts, Claimed};
+    use crate::settings::Level;
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let opts = ClaimOpts {
+        analyze: false,
+        agent: None,
+        adopt_mode: None,
+        effort: Some(Level::Max),
+        plan: Some(true),
+    };
+    let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
+        unreachable!("a new issue is queued");
+    };
+    let ticket = drive(&fake, *ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // A person set the level: no triage turn, but the plan they asked for runs.
+    assert!(!any_prompt(&fake, "You are triaging"));
+    assert!(any_prompt(&fake, "Write an implementation plan"));
+    assert_eq!(
+        ticket.effort.as_ref().unwrap().source,
+        crate::ticket::EffortSource::User
+    );
+}
+
+#[tokio::test]
+async fn the_planner_can_ask_the_person_a_question() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    fake.plan_results(&[concat!(
+        r#"{"contract":2,"outcome":"needs_input","summary":"Too vague","#,
+        r#""questions":[{"text":"Which database?","essential":true}],"files":[]}"#
+    )]);
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // The ticket stops for the person, with the question on the issue.
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.blocked_from, Some(State::Planning));
+    assert!(
+        fake.forge
+            .state()
+            .comments
+            .iter()
+            .any(|(_, c)| c.contains("Which database?"))
+    );
+}
+
+#[tokio::test]
+async fn a_handover_to_plan_replans_once() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    // The first implement turn hands the work back to plan.
+    std::fs::write(fake.dir.path().join("agent/handover-plan"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // It re-planned exactly once, and recorded the handover.
+    assert!(ticket.effort.as_ref().unwrap().replanned);
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "HANDOVER").count(),
+        1,
+        "exactly one handover"
+    );
+    // Two planner turns: the first plan, then the re-plan after the handover.
+    let plans = fake
+        .prompts()
+        .iter()
+        .filter(|p| p.contains("Write an implementation plan"))
+        .count();
+    assert_eq!(plans, 2);
+}
+
+// --- The adaptive self review (#30) on the classic path. ---
+
+/// A project whose self review weighs the actual change (`review.self:
+/// adaptive`), with a triage agent for the middle band.
+const ADAPTIVE_REVIEW: &str =
+    "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n";
+
+/// How many agent turns had a prompt containing `needle`.
+fn prompt_count(fake: &Fake, needle: &str) -> usize {
+    fake.prompts().iter().filter(|p| p.contains(needle)).count()
+}
+
+/// Queue a plan-phase triage that sets `lite` and asks for no plan, so each
+/// review test starts from a known, low level with no planner turn.
+fn lite_plan_triage(fake: &Fake) {
+    fake.triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Small","level":"lite","#,
+        r#""plan_needed":false,"reasons":["a small change"],"files":[]}"#
+    )]);
+}
+
+/// Whether a `SELF_REVIEW` event with the given status was recorded.
+fn self_review_status(fake: &Fake, ticket: &Ticket, status: &str) -> bool {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "SELF_REVIEW" && e.payload["status"] == status)
+}
+
+#[tokio::test]
+async fn an_adaptive_review_skips_a_trivial_change() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-docs"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(ticket.self_reviewed);
+    // No review turn and no review triage turn ran.
+    assert_eq!(prompt_count(&fake, "Review the changes on branch"), 0);
+    assert_eq!(prompt_count(&fake, "assessing a change for review"), 0);
+    assert!(self_review_status(&fake, &ticket, "Skipped"));
+    let review = ticket.effort.as_ref().unwrap().review.as_ref().unwrap();
+    assert!(review.skipped);
+    // The pull request says the review was skipped.
+    assert!(fake.forge.state().prs[0].body.contains("Reviewed: skipped"));
+}
+
+#[tokio::test]
+async fn an_adaptive_review_triages_a_middle_band_change() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    lite_plan_triage(&fake);
+    // The review triage judges the middle-band change worth a balanced review.
+    fake.review_triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"A normal change","#,
+        r#""level":"balanced","reasons":["a normal change"],"files":[]}"#
+    )]);
+    std::fs::write(fake.dir.path().join("agent/diff-spread"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // Exactly one review triage turn, then the review itself.
+    assert_eq!(prompt_count(&fake, "assessing a change for review"), 1);
+    assert_eq!(prompt_count(&fake, "Review the changes on branch"), 1);
+    assert!(has_effort_event_for_phase(&fake, &ticket, "review"));
+    let review = ticket.effort.as_ref().unwrap().review.as_ref().unwrap();
+    assert!(!review.skipped);
+    assert_eq!(review.level, crate::settings::Level::Balanced);
+    assert!(
+        fake.forge.state().prs[0]
+            .body
+            .contains("Reviewed at balanced")
+    );
+}
+
+#[tokio::test]
+async fn an_adaptive_review_forces_max_on_a_risky_path() {
+    let extra = "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n  risk_paths: [src/db/migrate.rs]\n";
+    let fake = Fake::with_project("", extra).await;
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-migrate"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // A risky path forces `max` with no review triage turn.
+    assert_eq!(prompt_count(&fake, "assessing a change for review"), 0);
+    assert_eq!(prompt_count(&fake, "Review the changes on branch"), 1);
+    assert!(has_effort_event_for_phase(&fake, &ticket, "review"));
+    let review = ticket.effort.as_ref().unwrap().review.as_ref().unwrap();
+    assert_eq!(review.level, crate::settings::Level::Max);
+    assert!(review.reasons.iter().any(|r| r.contains("risky path")));
+    assert!(fake.forge.state().prs[0].body.contains("Reviewed at max"));
+}
+
+/// Whether an `EFFORT_ASSESSED` event was recorded for the given phase.
+fn has_effort_event_for_phase(fake: &Fake, ticket: &Ticket, phase: &str) -> bool {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "EFFORT_ASSESSED" && e.payload["phase"] == phase)
+}
+
+// --- Escalation when the implementation struggles (#31). ---
+
+use crate::settings::Level;
+use crate::ticket::{Effort, EffortSource};
+
+/// A project that lets a ticket climb from `lite` to `balanced`, where the
+/// stronger agent is the second runtime, with a low fix-round budget so the
+/// climb happens after one failed round.
+const ESCALATE: &str = "review:\n  self: on\n  reviewers: [me]\nmax_fix_rounds: 1\neffort:\n  escalate: true\n  default: lite\n  max: balanced\n  agents:\n    implement: {balanced: other}\n    review: {balanced: other}\n";
+
+/// How many `EFFORT_ESCALATED` events a ticket recorded.
+fn escalations(fake: &Fake, ticket: &Ticket) -> usize {
+    fake.svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "EFFORT_ESCALATED")
+        .count()
+}
+
+#[tokio::test]
+async fn escalates_a_lite_ticket_out_of_fix_rounds() {
+    let fake = Fake::with_project("test -f fixed.txt", ESCALATE).await;
+    // The lite agent (the default runtime) keeps failing the check; only the
+    // balanced agent (the second runtime) writes the file the check wants.
+    std::fs::write(fake.dir.path().join("agent/weak-cannot-fix"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(escalations(&fake, &ticket), 1, "escalated exactly once");
+
+    // The effort climbed from lite to balanced, recorded as an escalation.
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.level, Level::Balanced);
+    assert_eq!(effort.source, EffortSource::Escalated);
+    assert_eq!(effort.escalations, vec![Level::Lite]);
+
+    // The lite turns ran the default runtime; the escalated balanced fix ran
+    // the second runtime in a fresh session, on the same branch with its commits.
+    let turns = fake.turns();
+    assert!(turns.iter().any(|t| t.starts_with("claude")), "{turns:?}");
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.starts_with("other") && !t.contains("--resume")),
+        "a fresh balanced session: {turns:?}"
+    );
+    let worktree = ticket.worktree.clone().unwrap();
+    assert_eq!(file(&worktree, "feature.txt"), "done\n");
+    assert!(worktree.join("fixed.txt").exists());
+
+    // The self review ran at the escalated level; the second opinion did not.
+    assert!(ticket.self_reviewed);
+    assert_eq!(prompt_count(&fake, "You are a second engineer"), 0);
+    // A handover note was written for the stronger agent, outside the branch.
+    assert!(worktree.join(".amaru/handover.md").exists());
+    assert!(!fake.upstream_has("amaru/1-add-a-feature").await || ticket.pr_number.is_some());
+}
+
+#[tokio::test]
+async fn at_the_ceiling_it_takes_a_second_opinion_then_blocks() {
+    // The ticket starts at the ceiling (default == max), so it cannot escalate:
+    // the second opinion runs, as before, and then the ticket blocks.
+    let extra =
+        "max_fix_rounds: 1\neffort:\n  escalate: true\n  default: balanced\n  max: balanced\n";
+    let fake = Fake::with_project("test -f fixed.txt", extra).await;
+    std::fs::write(fake.dir.path().join("agent/weak-cannot-fix"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(
+        escalations(&fake, &ticket),
+        0,
+        "no escalation at the ceiling"
+    );
+    assert!(prompt_count(&fake, "You are a second engineer") >= 1);
+}
+
+#[tokio::test]
+async fn a_chosen_agent_never_escalates() {
+    let fake = Fake::with_project("test -f fixed.txt", ESCALATE).await;
+    std::fs::write(fake.dir.path().join("agent/weak-cannot-fix"), "").unwrap();
+    let ticket = fake.claim(1).await;
+    // A person pinned the ticket's agent to the default runtime: the choice wins
+    // over the level, so the ticket never escalates onto another agent.
+    fake.svc
+        .store
+        .choose_agent(&crate::db::AgentScope::Ticket(ticket.id), Some("claude"))
+        .unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(escalations(&fake, &ticket), 0);
+    assert_eq!(ticket.state, State::Blocked);
+}
+
+#[tokio::test]
+async fn a_restart_after_escalation_escalates_only_once() {
+    let fake = Fake::with_project("test -f fixed.txt", ESCALATE).await;
+    std::fs::write(fake.dir.path().join("agent/weak-cannot-fix"), "").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    // Reload the ticket from the store, as a restarted daemon would, and drive
+    // it again: it is saved past the escalation and does not escalate anew.
+    let reloaded = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    let ticket = drive(&fake, reloaded).await;
+    assert_eq!(
+        escalations(&fake, &ticket),
+        1,
+        "one escalation across the restart"
+    );
+    assert_eq!(ticket.state, State::AwaitingReview);
+}
+
+/// A job for `base` put in `state` with `effort`, to test escalate directly.
+fn escalation_job<'a>(fake: &'a Fake, base: &Ticket, state: State, effort: Effort) -> Job<'a> {
+    let mut t = base.clone();
+    t.state = state;
+    t.effort = Some(Box::new(effort));
+    Job::new(&fake.svc, t, None).unwrap()
+}
+
+#[tokio::test]
+async fn escalate_climbs_once_per_level() {
+    let fake = Fake::with_project("", ESCALATE).await;
+    // Drive a plain ticket to get a real worktree; then test escalate directly.
+    let base = drive(&fake, fake.claim(1).await).await;
+
+    // A lite ticket fixing checks escalates to balanced, resuming the fix loop.
+    let lite = Effort {
+        level: Level::Lite,
+        source: EffortSource::Triage,
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&fake, &base, State::Checking, lite);
+    assert_eq!(
+        Box::pin(job.escalate("test")).await.unwrap(),
+        Some(State::Checking)
+    );
+    let effort = job.ticket().effort.as_ref().unwrap();
+    assert_eq!(effort.level, Level::Balanced);
+    assert_eq!(effort.escalations, vec![Level::Lite]);
+
+    // A level the ticket already left is not tried again.
+    let left = Effort {
+        level: Level::Lite,
+        escalations: vec![Level::Lite],
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&fake, &base, State::Checking, left);
+    assert!(Box::pin(job.escalate("test")).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn escalate_stops_at_the_ceiling_a_person_and_off() {
+    let fake = Fake::with_project("", ESCALATE).await;
+    let base = drive(&fake, fake.claim(1).await).await;
+
+    // At the ceiling there is nowhere to climb.
+    let ceiling = Effort {
+        level: Level::Balanced,
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&fake, &base, State::Checking, ceiling);
+    assert!(Box::pin(job.escalate("test")).await.unwrap().is_none());
+
+    // A person's level is final.
+    let user = Effort {
+        level: Level::Lite,
+        source: EffortSource::User,
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&fake, &base, State::Implementing, user);
+    assert!(Box::pin(job.escalate("test")).await.unwrap().is_none());
+
+    // With escalation off, nothing escalates.
+    let off = Fake::with_project("", "effort:\n  default: lite\n  max: balanced\n").await;
+    let obase = drive(&off, off.claim(1).await).await;
+    let lite = Effort {
+        level: Level::Lite,
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&off, &obase, State::Checking, lite);
+    assert!(Box::pin(job.escalate("test")).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_timeout_escalates_while_building_but_blocks_elsewhere() {
+    use super::turn::Session;
+    use crate::{agent::TurnResult, process::Exit};
+    let fake = Fake::with_project("", ESCALATE).await;
+    let base = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(base.goal, crate::ticket::Goal::Implement);
+    let timed_out = TurnResult {
+        exit: Some(Exit::TimedOut),
+        ..Default::default()
+    };
+    let lite = || Effort {
+        level: Level::Lite,
+        source: EffortSource::Triage,
+        ..Effort::default()
+    };
+    // While implementing or fixing checks, a stronger agent might get past the
+    // wall, so a timeout struggles and the ticket can escalate (#31).
+    for state in [State::Implementing, State::Checking] {
+        let job = escalation_job(&fake, &base, state, lite());
+        assert!(
+            job.timed_out(&timed_out, Session::Ticket).is::<Struggle>(),
+            "{state:?} should struggle"
+        );
+    }
+    // The address-review turn runs the implement agent in the ticket session
+    // but from State::SelfReview: a timeout there must block, not escalate, so
+    // the reviewer's findings are not discarded.
+    let job = escalation_job(&fake, &base, State::SelfReview, lite());
+    assert!(
+        job.timed_out(&timed_out, Session::Ticket).is::<Blocked>(),
+        "a review timeout should block, not escalate"
+    );
+}
+
+#[tokio::test]
+async fn escalation_lets_the_stronger_agent_replan_again() {
+    let fake = Fake::with_project("", ESCALATE).await;
+    let base = drive(&fake, fake.claim(1).await).await;
+    // The weaker level had already used its one hand-back to plan.
+    let replanned = Effort {
+        level: Level::Lite,
+        source: EffortSource::Triage,
+        replanned: true,
+        ..Effort::default()
+    };
+    let mut job = escalation_job(&fake, &base, State::Implementing, replanned);
+    assert!(Box::pin(job.escalate("test")).await.unwrap().is_some());
+    let effort = job.ticket().effort.as_ref().unwrap();
+    assert_eq!(effort.level, Level::Balanced);
+    // The re-plan flag is cleared, so the stronger agent gets its own chance to
+    // hand back to plan instead of being refused at once.
+    assert!(!effort.replanned, "escalation resets the re-plan flag");
 }

@@ -50,6 +50,9 @@ struct Setup {
     resolve_threads: bool,
     /// More of the daemon file; `{wanaku}` stands for simhub's Wanaku URL.
     daemon: &'static str,
+    /// Extra runtime entries in the daemon file, after the main one; `{bin}`
+    /// stands for the simhub-agent path.
+    extra_agents: &'static str,
 }
 
 const DEFAULT: Setup = Setup {
@@ -60,6 +63,7 @@ const DEFAULT: Setup = Setup {
     runtime: "",
     resolve_threads: false,
     daemon: "",
+    extra_agents: "",
 };
 
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
@@ -299,10 +303,11 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
     std::fs::create_dir_all(root.join("home")).unwrap();
     std::fs::create_dir_all(root.join("agent")).unwrap();
     let driver = setup.driver;
+    let bin = agent_binary().display().to_string();
+    let extra_agents = setup.extra_agents.replace("{bin}", &bin);
     let daemon = format!(
         "state_dir: state\npoll_interval: 1s\ngh: gh\nbot_login: bot\nweb: {{listen: \"127.0.0.1:{port}\"}}\n\
-         agents:\n  {driver}: {{driver: {driver}, command: \"{}\"{}}}\nprojects: [project.yaml]\nguard: {}\n{}",
-        agent_binary().display(),
+         agents:\n  {driver}: {{driver: {driver}, command: \"{bin}\"{}}}\n{extra_agents}projects: [project.yaml]\nguard: {}\n{}",
         setup.runtime,
         setup.guard,
         setup.daemon.replace("{wanaku}", &hub.wanaku_url())
@@ -516,6 +521,27 @@ async fn only_the_child_is_left(world: &World, second: u64) {
     let open = world.hub.item("me/app", pr).unwrap().open;
     assert!(open, "the child's pull request stays open");
     check_invariants(world);
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn the_effort_map_runs_the_phase_with_its_runtime() {
+    // The project keeps `claude` as its agent but names a second runtime for
+    // the implement phase at the balanced (default) effort level.
+    let setup = Setup {
+        project: "effort:\n  agents:\n    implement: {balanced: other}\n",
+        extra_agents: "  other: {driver: codex, command: \"{bin}\"}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let (number, ticket) = world.issue_to_pull_request().await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    // The implement turn ran the effort map's runtime (codex), not the
+    // project's own agent (claude, which stays the default driver).
+    let turns = world.turns();
+    assert_eq!(kinds(&world), ["implement"]);
+    assert_eq!(turns[0]["driver"], "codex", "{turns:#?}");
+    check_invariants(&world);
 }
 
 /// The bot has no write access: its branch is on its fork, the pull request
@@ -807,6 +833,35 @@ async fn engineer_with_mcp_servers(world: &World, driver: &str) {
         api(world, "POST", "/api/projects/agent", &default).await,
         200
     );
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_profile_reasoning_effort_reaches_the_agent() {
+    let mut world = World::new(&DEFAULT).await;
+    world.start();
+    // A profile that thinks at xhigh, made the project's agent.
+    let profile = json!({
+        "name": "Thinker",
+        "role": "senior-software-engineer",
+        "runtime": "claude",
+        "reasoning_effort": "xhigh",
+    });
+    assert_eq!(api(&world, "POST", "/api/profiles", &profile).await, 200);
+    let default = json!({ "repo": "me/app", "agent": "profile:thinker" });
+    assert_eq!(
+        api(&world, "POST", "/api/projects/agent", &default).await,
+        200
+    );
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    // The implement turn was launched with the profile's Claude effort flag.
+    let args = world.turns()[0]["args"].to_string();
+    assert!(args.contains(r#""--effort","xhigh""#), "{args}");
+    check_invariants(&world);
 }
 
 #[tokio::test]

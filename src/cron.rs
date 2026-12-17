@@ -378,6 +378,7 @@ mod tests {
                 role: "senior-software-engineer".into(),
                 runtime: "claude".into(),
                 model: None,
+                reasoning_effort: None,
                 account: Some("work".into()),
                 resources: vec![],
                 mcp_servers: vec![],
@@ -418,10 +419,7 @@ mod tests {
                 name: "Engineer".into(),
                 role,
                 runtime: "claude".into(),
-                model: None,
-                account: None,
-                resources: vec![],
-                mcp_servers: vec![],
+                ..ProfileSpec::default()
             })
             .unwrap();
         crate::actions::choose_default_agent(svc, "me/app", Some(&profile.key)).unwrap();

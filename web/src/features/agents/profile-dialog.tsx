@@ -49,14 +49,26 @@ const MODEL = /^[A-Za-z0-9._:/[\]-]*$/
 
 function initial(role: Role, profile?: Profile): ProfileSpec {
   if (profile) {
-    const { name, role: r, runtime, model, account, resources, mcp_servers } = profile
-    return { name, role: r, runtime, model, account, resources, mcp_servers }
+    // reasoning_effort has no editor control yet (Part E); carry it through
+    // so editing a profile does not drop a value set through the API.
+    const {
+      name,
+      role: r,
+      runtime,
+      model,
+      reasoning_effort,
+      account,
+      resources,
+      mcp_servers,
+    } = profile
+    return { name, role: r, runtime, model, reasoning_effort, account, resources, mcp_servers }
   }
   return {
     name: '',
     role: role.id,
     runtime: '',
     model: null,
+    reasoning_effort: null,
     account: null,
     resources: [],
     mcp_servers: [],

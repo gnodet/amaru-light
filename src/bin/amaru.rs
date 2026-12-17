@@ -10,7 +10,7 @@ use amaru_light::{
     lifecycle::Services,
     live::Live,
     scheduler::{Intake, Scheduler},
-    settings::Settings,
+    settings::{Level, Settings},
     setup,
     ticket::{AdoptMode, State},
 };
@@ -62,6 +62,15 @@ enum Command {
         /// Adopt a PR by opening a new PR on a bot-owned branch.
         #[arg(long, conflicts_with = "babysit")]
         takeover: bool,
+        /// The effort level: lite, balanced or max.
+        #[arg(long)]
+        effort: Option<Level>,
+        /// Plan before implementing (used from #29).
+        #[arg(long)]
+        plan: bool,
+        /// Do not plan before implementing (used from #29).
+        #[arg(long, conflicts_with = "plan")]
+        no_plan: bool,
     },
     /// Work through the open issues of a milestone, then stop.
     Drain {
@@ -156,28 +165,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     let svc = live.current();
     match cli.command {
         Command::Serve => run(live, Intake::Autonomous, true).await,
-        Command::Claim {
-            issue,
-            now,
-            analyze,
-            agent,
-            babysit,
-            takeover,
-        } => {
-            let mode = if babysit {
-                Some(AdoptMode::Babysit)
-            } else if takeover {
-                Some(AdoptMode::Takeover)
-            } else {
-                None
-            };
-            let opts = actions::ClaimOpts {
-                analyze,
-                agent: agent.as_deref(),
-                adopt_mode: mode,
-            };
-            Box::pin(claim(live, &issue, now, opts)).await
-        }
+        cmd @ Command::Claim { .. } => Box::pin(run_claim(live, cmd)).await,
         Command::Drain { repo, milestone } => {
             run(live, Intake::Milestone { repo, milestone }, false).await
         }
@@ -322,6 +310,43 @@ fn start_cron(live: Arc<amaru_light::live::Live>, stop: watch::Receiver<bool>) {
     tokio::spawn(async move {
         amaru_light::cron::run(live, stop).await;
     });
+}
+
+/// Babysit or takeover from the `--babysit`/`--takeover` flags.
+const fn adopt_mode(babysit: bool, takeover: bool) -> Option<AdoptMode> {
+    if babysit {
+        Some(AdoptMode::Babysit)
+    } else if takeover {
+        Some(AdoptMode::Takeover)
+    } else {
+        None
+    }
+}
+
+/// Unpack a `claim` command and run it.
+async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
+    let Command::Claim {
+        issue,
+        now,
+        analyze,
+        agent,
+        babysit,
+        takeover,
+        effort,
+        plan,
+        no_plan,
+    } = cmd
+    else {
+        unreachable!("run_claim gets a claim command");
+    };
+    let opts = actions::ClaimOpts {
+        analyze,
+        agent: agent.as_deref(),
+        adopt_mode: adopt_mode(babysit, takeover),
+        effort,
+        plan: plan.then_some(true).or(no_plan.then_some(false)),
+    };
+    claim(live, &issue, now, opts).await
 }
 
 async fn claim(

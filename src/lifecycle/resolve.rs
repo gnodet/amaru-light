@@ -69,7 +69,11 @@ impl Services {
             model: profile.model.clone(),
             ..SessionPin::default()
         };
-        let settings = self.pinned_settings(&pin)?;
+        let mut settings = self.pinned_settings(&pin)?;
+        // The reasoning effort follows the profile, not the session pin: a
+        // different effort on resume does not break a Claude session, so a
+        // later edit to the profile takes effect on the next turn.
+        settings.reasoning_effort = profile.reasoning_effort;
         Ok(Resolved {
             settings,
             runtime: profile.runtime.clone(),
@@ -94,6 +98,10 @@ impl Services {
                 .account
                 .clone()
                 .unwrap_or_else(|| default_account(&pin.runtime));
+            // The pin does not carry the reasoning effort; it follows the
+            // profile as it is now (see `resolve_profile`).
+            resolved.settings.reasoning_effort =
+                resolved.profile.as_ref().and_then(|p| p.reasoning_effort);
         }
         Ok(resolved)
     }

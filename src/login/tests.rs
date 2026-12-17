@@ -7,6 +7,7 @@ fn shell(login: &str, status: &str) -> AgentSettings {
         command: "sh".to_owned(),
         args: Vec::new(),
         model: None,
+        reasoning_effort: None,
         env: std::iter::once(("GREETING".to_owned(), "hello".to_owned())).collect(),
         login: Some(vec!["-c".to_owned(), login.to_owned()]),
         login_with_key: None,

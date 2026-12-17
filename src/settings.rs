@@ -198,6 +198,11 @@ pub struct AgentSettings {
     /// it. The daemon file may not set it: `validate_agent` refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How hard the model thinks, set from the agent profile that runs it.
+    /// Each driver turns it into its own flag, or ignores it when the CLI
+    /// has none. Not a daemon-file setting; it comes from the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Extra environment variables for the agent process.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -253,6 +258,7 @@ impl AgentSettings {
             command: command.to_owned(),
             args: Vec::new(),
             model: None,
+            reasoning_effort: None,
             env: BTreeMap::new(),
             login: None,
             login_with_key: None,
@@ -363,6 +369,18 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// The name of a setting that belongs to an agent profile, not a runtime, if
+/// the daemon file set one on a runtime: `model` or `reasoning_effort`.
+const fn profile_only_setting(agent: &AgentSettings) -> Option<&'static str> {
+    if agent.model.is_some() {
+        Some("model")
+    } else if agent.reasoning_effort.is_some() {
+        Some("reasoning_effort")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverKind {
@@ -374,6 +392,15 @@ pub enum DriverKind {
     /// oh-my-pi, the `omp` CLI.
     #[serde(rename = "omp")]
     Omp,
+}
+
+impl DriverKind {
+    /// Whether this driver turns a profile's `reasoning_effort` into a flag.
+    /// Claude and Codex do; Bob and OpenCode have no such option, so an
+    /// effort set for them has no effect.
+    pub const fn uses_reasoning_effort(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
+    }
 }
 
 /// Machine-wide settings.
@@ -730,6 +757,19 @@ pub enum SelfReview {
     Off,
     SameAgent,
     OtherAgent,
+    /// Review with the phase's agent (the effort map, else the ticket's).
+    On,
+    /// Let the ticket's effort decide whether to review. Refused until the
+    /// adaptive self review arrives (#30).
+    Adaptive,
+}
+
+impl SelfReview {
+    /// Whether the change is reviewed before it is published, whatever the
+    /// agent and strategy.
+    pub const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
 }
 
 // Each bool is an independent on/off YAML field (`respond`, `fix_ci`,
@@ -876,6 +916,182 @@ fn default_jira_token_env() -> String {
     "JIRA_TOKEN".into()
 }
 
+/// How much effort a ticket, or a phase of it, is worth: ordered so that
+/// `Lite < Balanced < Max`.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Lite,
+    #[default]
+    Balanced,
+    Max,
+}
+
+impl Level {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lite => "lite",
+            Self::Balanced => "balanced",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::str::FromStr for Level {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "lite" => Ok(Self::Lite),
+            "balanced" => Ok(Self::Balanced),
+            "max" => Ok(Self::Max),
+            other => Err(format!(
+                "unknown effort level '{other}': use lite, balanced or max"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How hard a model thinks on a turn: an agent profile's reasoning effort,
+/// passed to the driver's own flag. This is not the ticket's effort `Level`
+/// (lite/balanced/max); the two scale different things and are independent.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// The value as the profile, the database and the Claude `--effort` flag
+    /// write it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// The value Codex accepts for `model_reasoning_effort`, which has no
+    /// level above `high`: `xhigh` and `max` are capped to `high`.
+    pub const fn codex(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High | Self::Xhigh | Self::Max => "high",
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            other => Err(format!(
+                "unknown reasoning effort '{other}': use low, medium, high, xhigh or max"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Whether a phase is done, skipped, or decided by the ticket's effort. Used
+/// by `plan`; the plan phase and its adaptive mode arrive in #29.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
+pub enum Adaptive {
+    #[default]
+    Off,
+    On,
+    Adaptive,
+}
+
+/// The agent of each phase, for each effort level; empty by default, so the
+/// phase keeps using the ticket's agent.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseAgents {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan: BTreeMap<Level, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub implement: BTreeMap<Level, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review: BTreeMap<Level, String>,
+}
+
+/// How a project scales the effort it spends on a ticket. Nothing changes
+/// for a project that leaves this at its default.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EffortSettings {
+    /// The level a ticket gets when nothing else sets one.
+    #[serde(default)]
+    pub default: Level,
+    /// The ceiling the daemon never raises a ticket past; a person may still
+    /// go above it on purpose.
+    #[serde(default = "default_max_level")]
+    pub max: Level,
+    /// The agent that judges a ticket's effort: a runtime or `profile:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<String>,
+    /// Let a ticket escalate its own effort when it struggles (#31).
+    #[serde(default)]
+    pub escalate: bool,
+    /// Globs that force the maximum effort when the change touches them (#30).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_paths: Vec<String>,
+    /// The agent to run for each phase and level.
+    #[serde(default, skip_serializing_if = "phase_agents_empty")]
+    pub agents: PhaseAgents,
+}
+
+const fn default_max_level() -> Level {
+    Level::Max
+}
+
+fn phase_agents_empty(agents: &PhaseAgents) -> bool {
+    agents.plan.is_empty() && agents.implement.is_empty() && agents.review.is_empty()
+}
+
+impl Default for EffortSettings {
+    fn default() -> Self {
+        Self {
+            default: Level::default(),
+            max: default_max_level(),
+            triage: None,
+            escalate: false,
+            risk_paths: Vec::new(),
+            agents: PhaseAgents::default(),
+        }
+    }
+}
+
 /// Settings for one repository.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -924,6 +1140,18 @@ pub struct ProjectSettings {
     pub review: ReviewSettings,
     #[serde(default)]
     pub workspace: WorkspaceSettings,
+    /// Whether the ticket plans before it implements. Parsed now; the plan
+    /// phase gives it behaviour (#29), so a non-`off` value is refused until
+    /// then.
+    #[serde(default)]
+    pub plan: Adaptive,
+    /// How the project scales its effort per ticket and phase.
+    #[serde(default, skip_serializing_if = "effort_is_default")]
+    pub effort: EffortSettings,
+}
+
+fn effort_is_default(effort: &EffortSettings) -> bool {
+    *effort == EffortSettings::default()
 }
 
 impl ProjectSettings {
@@ -936,6 +1164,32 @@ impl ProjectSettings {
             && reviewer != self.agent
         {
             names.push(reviewer);
+        }
+        for extra in self.effort_agents() {
+            if !names.contains(&extra) {
+                names.push(extra);
+            }
+        }
+        names
+    }
+
+    /// The agents named in `effort`: the triage agent and every phase agent,
+    /// deduped. Each is a runtime name or `profile:<id>`.
+    pub fn effort_agents(&self) -> Vec<&str> {
+        let maps = [
+            &self.effort.agents.plan,
+            &self.effort.agents.implement,
+            &self.effort.agents.review,
+        ];
+        let named = self.effort.triage.as_deref().into_iter().chain(
+            maps.into_iter()
+                .flat_map(|m| m.values().map(String::as_str)),
+        );
+        let mut names: Vec<&str> = Vec::new();
+        for name in named {
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
         names
     }
@@ -1209,9 +1463,9 @@ impl Settings {
 
     /// Check a runtime as these settings would run it.
     pub fn validate_agent(&self, name: &str, agent: &AgentSettings) -> Result<()> {
-        if agent.model.is_some() {
+        if let Some(field) = profile_only_setting(agent) {
             bail!(
-                "agent '{name}': model is no longer a runtime setting; set it on an agent profile (a role's Profiles tab)"
+                "agent '{name}': {field} is not a runtime setting; set it on an agent profile (a role's Profiles tab)"
             );
         }
         if let Some(endpoint) = &agent.endpoint {
@@ -1248,6 +1502,7 @@ impl Settings {
             let reviewer = project.review.reviewer_agent.as_deref();
             self.agent(reviewer.context("review.reviewer_agent is required for other_agent")?)?;
         }
+        self.validate_effort(project)?;
         if let Some(jira) = &project.jira {
             let key = &jira.project;
             if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -1261,6 +1516,34 @@ impl Settings {
         }
         if project.intake.labels.is_empty() && project.intake.assignee.is_none() {
             bail!("{repo}: intake needs labels, an assignee, or both");
+        }
+        Ok(())
+    }
+
+    /// Check a project's effort settings: the levels it names must exist, the
+    /// ceiling must not sit below the default, and the modes that have no
+    /// behaviour yet are refused so nobody configures a no-op.
+    fn validate_effort(&self, project: &ProjectSettings) -> Result<()> {
+        let repo = &project.repo;
+        if project.effort.max < project.effort.default {
+            bail!(
+                "{repo}: effort.max ({}) must not be below effort.default ({})",
+                project.effort.max,
+                project.effort.default
+            );
+        }
+        // Profiles live in the database, which the settings cannot read; the
+        // sign-in and account checks cover them through `effort_agents`.
+        for name in project.effort_agents() {
+            if !name.starts_with(crate::agents::PROFILE_PREFIX) && self.agent(name).is_err() {
+                bail!("{repo}: effort names agent '{name}', which the daemon file does not define");
+            }
+        }
+        if (project.plan == Adaptive::Adaptive
+            || project.review.self_review == SelfReview::Adaptive)
+            && project.effort.triage.is_none()
+        {
+            bail!("{repo}: effort.triage is required when plan or review.self is adaptive");
         }
         Ok(())
     }
@@ -1296,6 +1579,99 @@ mod tests {
             project.workspace.keep_blocked,
             Retention::For(Duration::from_secs(604_800))
         );
+    }
+
+    #[test]
+    fn effort_defaults_keep_todays_behaviour() {
+        let project = load(DAEMON, PROJECT).unwrap().projects.remove(0);
+        assert_eq!(project.plan, Adaptive::Off);
+        assert_eq!(project.effort, EffortSettings::default());
+        assert_eq!(project.effort.default, Level::Balanced);
+        assert_eq!(project.effort.max, Level::Max);
+        assert!(project.effort_agents().is_empty());
+        // The default effort is left out of the project's serialized form.
+        let json = serde_json::to_value(&project).unwrap();
+        assert!(json.get("effort").is_none());
+    }
+
+    #[test]
+    fn same_and_other_agent_still_pick_the_reviewer() {
+        let daemon = DAEMON.replace(
+            "  claude:\n    driver: claude\n    command: claude\n",
+            "  claude:\n    driver: claude\n    command: claude\n  other:\n    driver: claude\n    command: other\n",
+        );
+        let same = format!("{PROJECT}review:\n  self: same_agent\n");
+        let project = load(&daemon, &same).unwrap().projects.remove(0);
+        assert_eq!(project.review.self_review, SelfReview::SameAgent);
+        assert!(project.review.self_review.is_on());
+        assert_eq!(project.agents(), vec!["claude"]);
+
+        let other = format!("{PROJECT}review:\n  self: other_agent\n  reviewer_agent: other\n");
+        let project = load(&daemon, &other).unwrap().projects.remove(0);
+        assert_eq!(project.agents(), vec!["claude", "other"]);
+    }
+
+    #[test]
+    fn reads_an_effort_block() {
+        let daemon = DAEMON.replace(
+            "  claude:\n    driver: claude\n    command: claude\n",
+            "  claude:\n    driver: claude\n    command: claude\n  other:\n    driver: claude\n    command: other\n",
+        );
+        let effort = format!(
+            "{PROJECT}effort:\n  default: lite\n  max: max\n  triage: claude\n  agents:\n    implement: {{balanced: other, max: claude}}\n    review: {{balanced: other}}\n"
+        );
+        let project = load(&daemon, &effort).unwrap().projects.remove(0);
+        assert_eq!(project.effort.default, Level::Lite);
+        assert_eq!(project.effort.triage.as_deref(), Some("claude"));
+        assert_eq!(
+            project
+                .effort
+                .agents
+                .implement
+                .get(&Level::Balanced)
+                .map(String::as_str),
+            Some("other")
+        );
+        // The triage and phase agents are offered to the sign-in checks.
+        let mut agents = project.effort_agents();
+        agents.sort_unstable();
+        assert_eq!(agents, vec!["claude", "other"]);
+        // The map round-trips with the level names as keys.
+        let json = serde_json::to_value(&project.effort).unwrap();
+        assert_eq!(json["agents"]["implement"]["balanced"], "other");
+    }
+
+    #[test]
+    fn refuses_bad_effort() {
+        // An unknown agent anywhere in effort is refused.
+        let bad = format!("{PROJECT}effort:\n  agents:\n    implement: {{balanced: nope}}\n");
+        assert!(load(DAEMON, &bad).unwrap_err().to_string().contains("nope"));
+        // The ceiling may not sit below the default.
+        let low = format!("{PROJECT}effort:\n  default: max\n  max: lite\n");
+        let err = load(DAEMON, &low).unwrap_err().to_string();
+        assert!(err.contains("effort.max"), "{err}");
+    }
+
+    #[test]
+    fn refuses_modes_without_behaviour_yet() {
+        // `plan: on` is available now (#29); `adaptive` needs a triage agent.
+        let on = format!("{PROJECT}plan: on\n");
+        assert!(load(DAEMON, &on).is_ok());
+        let adaptive = format!("{PROJECT}plan: adaptive\n");
+        let err = load(DAEMON, &adaptive).unwrap_err().to_string();
+        assert!(err.contains("triage is required"), "{err}");
+        let with_triage = format!("{PROJECT}plan: adaptive\neffort:\n  triage: claude\n");
+        assert!(load(DAEMON, &with_triage).is_ok());
+        // `on` and `adaptive` self-review are available now (#30); `adaptive`
+        // needs a triage agent, like adaptive planning.
+        let review_on = format!("{PROJECT}review:\n  self: on\n");
+        assert!(load(DAEMON, &review_on).is_ok());
+        let adaptive = format!("{PROJECT}review:\n  self: adaptive\n");
+        let err = load(DAEMON, &adaptive).unwrap_err().to_string();
+        assert!(err.contains("triage is required"), "{err}");
+        let with_triage =
+            format!("{PROJECT}review:\n  self: adaptive\neffort:\n  triage: claude\n");
+        assert!(load(DAEMON, &with_triage).is_ok());
     }
 
     #[test]
