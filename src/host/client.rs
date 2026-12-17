@@ -295,7 +295,15 @@ impl Transport {
                 "the daemon answered {status}: {}",
                 text.trim()
             ))),
-            _ => Err(Failure::Retry(format!("status {status}"))),
+            _ => {
+                let body = text.trim();
+                let detail = if body.is_empty() {
+                    format!("status {status}")
+                } else {
+                    format!("status {status}: {body}")
+                };
+                Err(Failure::Retry(detail))
+            }
         }
     }
 }

@@ -80,7 +80,7 @@ async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
     };
     if h.protocol != PROTOCOL {
         let message = format!("protocol {} is not supported, use {PROTOCOL}", h.protocol);
-        return error(StatusCode::BAD_REQUEST, &message);
+        return error(StatusCode::UPGRADE_REQUIRED, &message);
     }
     match hub.hello(h) {
         Ok(welcome) => {
@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_session_gets_410_and_a_bad_protocol_400() {
+    async fn an_unknown_session_gets_410_and_a_bad_protocol_426() {
         let (app, _) = app().await;
         let stale = json!({"session": "nope", "running": []});
         let (status, _) = send(&app, post("/host/v1/poll", Some(HOST), &stale)).await;
@@ -272,7 +272,7 @@ mod tests {
         let mut hello = hello_body("mac");
         hello["protocol"] = json!(PROTOCOL + 1);
         let (status, _) = send(&app, post("/host/v1/hello", Some(HOST), &hello)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
     }
 
     #[tokio::test]
