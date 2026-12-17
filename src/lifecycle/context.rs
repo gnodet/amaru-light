@@ -7,6 +7,7 @@ use super::Job;
 use crate::{
     forge::{Feedback, FeedbackKind, Issue, IssueComment, NotAnIssue, PullRequest},
     settings::GuardInput,
+    site::Site,
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -40,7 +41,7 @@ impl Job<'_> {
     /// [`Self::prepare_agent_input`] with the ticket's pull request, which
     /// the caller already fetched, or `None` when it has none.
     pub(super) async fn prepare_input(&mut self, pr: Option<&PullRequest>) -> Result<()> {
-        let worktree = self.worktree()?;
+        let worktree = self.context_root()?;
         if self.ticket.number_is_pr() {
             // There is no issue: the agent works from the pull request and
             // its feedback, which the review round or guidance writes.
@@ -202,6 +203,43 @@ fn fresh_dir(worktree: &Path) -> Result<PathBuf> {
         removed.with_context(|| format!("cannot remove {}", path.display()))?;
     }
     Ok(dir)
+}
+
+/// On a remote host, copy the context staged under `root` on the server to
+/// the host's worktree, replacing what an earlier turn left there. On the
+/// daemon's machine the context is already in the worktree.
+pub(super) async fn send(site: &dyn Site, worktree: &Path, root: &Path) -> Result<()> {
+    if site.host().is_none() {
+        return Ok(());
+    }
+    let files = collect(&root.join(CONTEXT_DIR))?;
+    site.replace_dir(&worktree.join(CONTEXT_DIR), files).await
+}
+
+/// Every file under `dir`, by path relative to it, with its content; empty
+/// when `dir` does not exist. What a remote host's worktree gets.
+pub(super) fn collect(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    if dir.is_dir() {
+        collect_into(dir, dir, &mut files)?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn collect_into(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_into(root, &path, files)?;
+            continue;
+        }
+        let name = path.strip_prefix(root)?.to_string_lossy().into_owned();
+        let data =
+            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        files.push((name, data));
+    }
+    Ok(())
 }
 
 /// Prepare the context directory and return its path.

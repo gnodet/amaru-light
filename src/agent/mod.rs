@@ -12,8 +12,9 @@ mod opencode;
 
 use crate::{
     mcp::{McpArgs, McpLaunch},
-    process::{self, Cancel, Exit, Spec},
+    process::{Cancel, Exit, Spec},
     settings::{AgentSettings, DriverKind},
+    site::Site,
 };
 use anyhow::Result;
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -131,6 +132,9 @@ impl std::fmt::Debug for Agent {
 /// Where a turn runs and how long it may take.
 #[derive(Clone, Debug)]
 pub struct Workplace<'a> {
+    /// Where the process and the MCP files are: the daemon's machine or a
+    /// remote host.
+    pub site: &'a dyn Site,
     pub cwd: &'a Path,
     pub timeout: Duration,
     /// Stop the turn once the agent prints nothing for this long.
@@ -182,21 +186,23 @@ impl Agent {
         on_event: &mut (dyn FnMut(&AgentEvent) + Send),
     ) -> Result<TurnResult> {
         let (spec, files) = self.spec(turn, &place);
-        write_files(place.cwd, &files).await?;
+        write_files(place.site, place.cwd, &files).await?;
         let mut result = TurnResult {
             session_id: turn.session.map(str::to_owned),
             ..TurnResult::default()
         };
-        let output = process::run_watched(&spec, place.cancel, &mut |line| {
-            let events = self.driver.parse(line, &mut result);
-            let is_progress = !events.iter().any(|e| matches!(e, AgentEvent::Retry(_)));
-            for event in &events {
-                on_event(event);
-            }
-            is_progress
-        })
-        .await;
-        remove_files(place.cwd, &files).await;
+        let output = place
+            .site
+            .run_watched(&spec, place.cancel, &mut |line| {
+                let events = self.driver.parse(line, &mut result);
+                let is_progress = !events.iter().any(|e| matches!(e, AgentEvent::Retry(_)));
+                for event in &events {
+                    on_event(event);
+                }
+                is_progress
+            })
+            .await;
+        remove_files(place.site, place.cwd, &files).await;
         let output = output?;
         result.exit = Some(output.exit);
         result.stderr = output.stderr;
@@ -246,15 +252,10 @@ fn merge(base: &mut serde_json::Value, over: serde_json::Value) {
 }
 
 /// Write the files a turn's CLI reads, readable by the owner only.
-async fn write_files(cwd: &Path, files: &[(String, String)]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+async fn write_files(site: &dyn Site, cwd: &Path, files: &[(String, String)]) -> Result<()> {
     for (path, content) in files {
-        let path = cwd.join(path);
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        tokio::fs::write(&path, content).await?;
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+        site.write(&cwd.join(path), content.as_bytes(), 0o600)
+            .await?;
     }
     Ok(())
 }
@@ -262,10 +263,10 @@ async fn write_files(cwd: &Path, files: &[(String, String)]) -> Result<()> {
 /// Remove them after the turn. A file left behind holds no secret value
 /// (only references), sits in the Git-ignored `.amaru/`, and the next
 /// turn writes it again, so a failure only goes to the log.
-async fn remove_files(cwd: &Path, files: &[(String, String)]) {
+async fn remove_files(site: &dyn Site, cwd: &Path, files: &[(String, String)]) {
     for (path, _) in files {
         let path = cwd.join(path);
-        if let Err(e) = tokio::fs::remove_file(&path).await {
+        if let Err(e) = site.remove(&path).await {
             crate::scheduler::log(&format!("cannot remove {}: {e}", path.display()));
         }
     }
@@ -274,6 +275,7 @@ async fn remove_files(cwd: &Path, files: &[(String, String)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{process, site::LocalSite};
     use std::collections::BTreeMap;
 
     /// A fake CLI that echoes its arguments and prompt as Claude stream-json.
@@ -308,6 +310,7 @@ mod tests {
         let agent = fake_claude(dir.path());
         let mut events = Vec::new();
         let place = Workplace {
+            site: &LocalSite,
             cwd: dir.path(),
             timeout: Duration::from_secs(10),
             idle: None,
@@ -331,10 +334,87 @@ mod tests {
         assert_eq!(events[2], AgentEvent::Finished);
     }
 
-    /// The environment of a turn of `settings` with one HTTP MCP server.
-    fn env_with_a_server(settings: AgentSettings) -> BTreeMap<String, String> {
+    /// A site that counts what a turn asks of it and does it locally.
+    #[derive(Debug, Default)]
+    struct Recording {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Site for Recording {
+        fn run_watched<'a>(
+            &'a self,
+            spec: &'a Spec,
+            cancel: Option<Cancel>,
+            on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<process::Output>> + Send + 'a>>
+        {
+            self.calls.lock().unwrap().push("run".into());
+            LocalSite.run_watched(spec, cancel, on_line)
+        }
+        async fn exists(&self, path: &Path) -> Result<bool> {
+            LocalSite.exists(path).await
+        }
+        async fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+            LocalSite.read(path).await
+        }
+        async fn write(&self, path: &Path, data: &[u8], mode: u32) -> Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("write {name} {mode:o}"));
+            LocalSite.write(path, data, mode).await
+        }
+        async fn remove(&self, path: &Path) -> Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy();
+            self.calls.lock().unwrap().push(format!("remove {name}"));
+            LocalSite.remove(path).await
+        }
+        async fn make_dir(&self, path: &Path) -> Result<()> {
+            LocalSite.make_dir(path).await
+        }
+        async fn replace_dir(&self, dir: &Path, files: Vec<(String, Vec<u8>)>) -> Result<()> {
+            LocalSite.replace_dir(dir, files).await
+        }
+        async fn subdirs(&self, dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+            LocalSite.subdirs(dir).await
+        }
+    }
+
+    /// The process and the MCP files of a turn go through the site, in order:
+    /// the file is written first, the process runs, the file is removed.
+    #[tokio::test]
+    async fn the_process_and_the_mcp_files_go_through_the_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake_claude(dir.path());
+        let servers = docs_server();
+        let site = Recording::default();
+        let place = Workplace {
+            site: &site,
+            cwd: dir.path(),
+            timeout: Duration::from_secs(10),
+            idle: None,
+            cancel: None,
+        };
+        let turn = Turn {
+            prompt: "do it",
+            session: None,
+            mcp: Some(&servers),
+        };
+        let result = agent.run(&turn, place, &mut |_| {}).await.unwrap();
+        assert!(result.succeeded());
+        assert_eq!(
+            *site.calls.lock().unwrap(),
+            ["write mcp.json 600", "run", "remove mcp.json"]
+        );
+        assert!(!dir.path().join(".amaru/mcp.json").exists());
+    }
+
+    /// One HTTP MCP server.
+    fn docs_server() -> [crate::mcp::McpLaunch; 1] {
         use crate::mcp::{McpLaunch, McpServerSpec, McpTransport};
-        let servers = [McpLaunch {
+        [McpLaunch {
             key: "docs".into(),
             spec: McpServerSpec {
                 name: "docs".into(),
@@ -342,7 +422,12 @@ mod tests {
                 url: "https://mcp.example.test/mcp".into(),
                 ..McpServerSpec::default()
             },
-        }];
+        }]
+    }
+
+    /// The environment of a turn of `settings` with one HTTP MCP server.
+    fn env_with_a_server(settings: AgentSettings) -> BTreeMap<String, String> {
+        let servers = docs_server();
         let dir = tempfile::tempdir().unwrap();
         let turn = Turn {
             prompt: "x",
@@ -350,6 +435,7 @@ mod tests {
             mcp: Some(&servers),
         };
         let place = Workplace {
+            site: &LocalSite,
             cwd: dir.path(),
             timeout: Duration::from_secs(1),
             idle: None,

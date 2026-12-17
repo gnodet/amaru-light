@@ -25,6 +25,7 @@ use crate::{
     process::Cancel,
     prompts::Prompts,
     settings::{ProjectSettings, SelfReview, Settings},
+    site::{HostGone, Site},
     ticket::{State, Ticket},
     worktree::Workspace,
 };
@@ -86,6 +87,12 @@ impl Services {
     pub fn queue_wake(&self, id: i64) {
         crate::scheduler::lock(&self.wake_ids).push(id);
         self.wake.notify_one();
+    }
+
+    /// The site where `ticket` runs processes and reads files. Today the
+    /// workspace's; the workspace of a remote host answers for its tickets.
+    pub fn site_of(&self, _ticket: &Ticket) -> &dyn Site {
+        self.workspace.site()
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web
@@ -226,6 +233,39 @@ pub fn blocked(reason: impl Into<String>) -> anyhow::Error {
     Blocked(reason.into()).into()
 }
 
+/// The error of setting the git remotes. A host that went away says nothing
+/// about the ticket, so it passes through for the scheduler to wait on; any
+/// other failure blocks the ticket.
+fn remotes_error(e: anyhow::Error, upstream: &str) -> anyhow::Error {
+    if e.is::<HostGone>() {
+        return e;
+    }
+    blocked(format!("cannot set the git remotes of {upstream}: {e:#}"))
+}
+
+/// Where the context is written: the worktree on the daemon's machine, a
+/// directory of the server for a remote host.
+fn context_root_at(
+    site: &dyn Site,
+    state_dir: &std::path::Path,
+    ticket_id: i64,
+    worktree: PathBuf,
+) -> PathBuf {
+    if site.host().is_none() {
+        return worktree;
+    }
+    state_dir.join("host-context").join(ticket_id.to_string())
+}
+
+/// Whether the ticket's worktree exists on `site`; a ticket with none has
+/// none to find.
+async fn worktree_present(site: &dyn Site, worktree: Option<&std::path::Path>) -> Result<bool> {
+    match worktree {
+        Some(path) => site.exists(path).await,
+        None => Ok(false),
+    }
+}
+
 /// One ticket being moved through its states.
 pub struct Job<'a> {
     svc: &'a Services,
@@ -330,12 +370,25 @@ impl<'a> Job<'a> {
             .workspace
             .ensure_remotes(&target, worktree)
             .await
-            .map_err(|e| {
-                blocked(format!(
-                    "cannot set the git remotes of {}: {e:#}",
-                    target.upstream
-                ))
-            })
+            .map_err(|e| remotes_error(e, &target.upstream))
+    }
+
+    /// Where this ticket's processes and files are.
+    fn site(&self) -> &dyn Site {
+        self.svc.site_of(&self.ticket)
+    }
+
+    /// Where the issue and review context is written: the worktree itself
+    /// on the daemon's machine; for a remote host a directory on the
+    /// server, which `turn_reading` then copies to the worktree.
+    fn context_root(&self) -> Result<PathBuf> {
+        let state = self.svc.settings.state_dir();
+        Ok(context_root_at(
+            self.site(),
+            &state,
+            self.ticket.id,
+            self.worktree()?,
+        ))
     }
 
     fn worktree(&self) -> Result<PathBuf> {
@@ -528,7 +581,7 @@ impl<'a> Job<'a> {
     /// Recreate a missing worktree (after cleanup or on a new machine).
     async fn ensure_worktree(&mut self) -> Result<()> {
         let needs = !matches!(self.ticket.state, State::Queued | State::Preparing);
-        let present = self.ticket.worktree.as_ref().is_some_and(|p| p.exists());
+        let present = worktree_present(self.site(), self.ticket.worktree.as_deref()).await?;
         if needs && !present {
             self.create_worktree().await?;
             self.save()?;
@@ -724,5 +777,7 @@ pub fn unblock(ticket: &mut Ticket) {
     }
 }
 
+#[cfg(test)]
+mod remote;
 #[cfg(test)]
 mod tests;
