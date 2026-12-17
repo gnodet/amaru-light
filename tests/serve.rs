@@ -386,10 +386,18 @@ fn hold_second_implement_turn(world: &World) -> PathBuf {
     gate
 }
 
-/// Wait until the daemon logs that issue `number`'s ticket waits for a slot.
-async fn waits_for_slot(world: &World, number: u64) {
+/// How many times the daemon logged that issue `number`'s ticket waits for
+/// a worker slot.
+fn slot_waits(world: &World, number: u64) -> usize {
     let line = format!("me/app#{number}: waiting for a worker slot");
-    world.until(&line, |w| w.log().contains(&line)).await;
+    world.log().matches(&line).count()
+}
+
+/// Wait until issue `number`'s ticket waits for a slot once more than the
+/// `before` times it already had.
+async fn waits_for_slot(world: &World, number: u64, before: usize) {
+    let what = format!("me/app#{number} waits for a worker slot");
+    world.until(&what, |w| slot_waits(w, number) > before).await;
 }
 
 /// With one worker slot, a review round goes before a ticket that has not
@@ -414,9 +422,12 @@ async fn a_review_round_gets_the_slot_before_a_new_ticket() {
         .await;
     let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
     let b = b.unwrap();
-    waits_for_slot(&world, b).await;
+    waits_for_slot(&world, b, 0).await;
+    // Count A's waits before its review round, so that only the round's
+    // wait counts.
+    let before = slot_waits(&world, a);
     review(&world, pr);
-    waits_for_slot(&world, a).await;
+    waits_for_slot(&world, a, before).await;
     assert_eq!(world.wait_for(b, "QUEUED").await["number"], b);
 
     std::fs::write(&gate, "").unwrap();
@@ -426,7 +437,9 @@ async fn a_review_round_gets_the_slot_before_a_new_ticket() {
     // A's round ran before B's first turn, though B waited first.
     assert_eq!(
         kinds(&world),
-        ["implement", "implement", "address_review", "implement"]
+        ["implement", "implement", "address_review", "implement"],
+        "--- daemon log ---\n{}",
+        world.log()
     );
     check_invariants(&world);
 }

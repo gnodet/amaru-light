@@ -1400,3 +1400,24 @@ async fn tickets_dispatched_together_get_free_slots_by_step() {
     let kinds = kinds(&fake, publishing.id);
     assert!(!kinds.iter().any(|k| k == "WAITING_FOR_SLOT"), "{kinds:?}");
 }
+
+/// A job gives its slot back at a state change when a waiting ticket nearer
+/// done outranks its new step: P's review round goes before X's checks,
+/// and X goes on after it.
+#[tokio::test]
+async fn a_job_gives_its_slot_to_a_review_round_at_its_next_step() {
+    let (fake, scheduler) = one_slot("true", "").await;
+    let hold = fake.dir.path().join("agent/hold");
+    std::fs::write(&hold, "").unwrap();
+    let implementing = claim_in(&fake, 1, State::Queued).await;
+    scheduler.dispatch().unwrap();
+    // X's agent turn holds the slot until the test lets it go.
+    eventually(|| fake.dir.path().join("agent/prompt-0").exists()).await;
+    let review = queue(&fake, &scheduler, 2, State::AddressingReview).await;
+    std::fs::remove_file(&hold).unwrap();
+    let order = granted(&scheduler, 3).await;
+    assert_eq!(order[..3], [implementing.id, review, implementing.id]);
+    let events = kinds(&fake, implementing.id);
+    // X asked again at its new step, behind the review round.
+    assert!(events.iter().any(|k| k == "WAITING_FOR_SLOT"), "{events:?}");
+}

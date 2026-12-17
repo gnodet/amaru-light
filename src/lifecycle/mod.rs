@@ -223,6 +223,11 @@ pub fn blocked(reason: impl Into<String>) -> anyhow::Error {
     Blocked(reason.into()).into()
 }
 
+/// Whether a ticket in a given state should give its worker slot to a
+/// waiting job that outranks it: asked at each state change of a job that
+/// holds a slot.
+pub type Outranked = Arc<dyn Fn(State) -> bool + Send + Sync>;
+
 /// One ticket being moved through its states.
 pub struct Job<'a> {
     svc: &'a Services,
@@ -232,6 +237,10 @@ pub struct Job<'a> {
     /// Whether the job holds a worker slot, when the scheduler runs it. It
     /// stops where the ticket starts or stops needing one.
     worker: Option<bool>,
+    /// Asked at each state change while the job holds a slot: when it says
+    /// yes, the job stops so that the scheduler serves a waiting ticket
+    /// nearer done first, and starts this one again at its new step.
+    outranked: Option<Outranked>,
     /// The role text and resource versions the last turn of a new profile
     /// session used, for the session's pin.
     profile_used: Option<Box<ProfileUsed>>,
@@ -261,6 +270,7 @@ impl<'a> Job<'a> {
             ticket,
             cancel,
             worker: None,
+            outranked: None,
             profile_used: None,
             step: None,
             timeout: None,
@@ -273,6 +283,23 @@ impl<'a> Job<'a> {
     pub const fn on_worker(mut self, held: bool) -> Self {
         self.worker = Some(held);
         self
+    }
+
+    /// Give the slot back at a state change when `outranked` says so.
+    #[must_use]
+    pub fn yield_to(mut self, outranked: Outranked) -> Self {
+        self.outranked = Some(outranked);
+        self
+    }
+
+    /// Whether the job holds a slot that a waiting job nearer done should
+    /// have instead, now that the ticket is in its current state.
+    fn outranked(&self) -> bool {
+        self.worker == Some(true)
+            && self
+                .outranked
+                .as_ref()
+                .is_some_and(|outranked| outranked(self.ticket.state))
     }
 
     pub fn into_ticket(self) -> Ticket {
@@ -453,12 +480,30 @@ impl<'a> Job<'a> {
         release(self.svc, &mut self.ticket).await
     }
 
+    /// Whether the job stops here and leaves the ticket to the scheduler:
+    /// its need for a slot changed, or it entered a new step (`at` is the
+    /// last one seen) that a waiting ticket nearer done outranks.
+    fn hands_back(&self, at: &mut State) -> bool {
+        if self
+            .worker
+            .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket))
+        {
+            return true;
+        }
+        if self.ticket.state != *at {
+            if self.outranked() {
+                self.log("gives its worker slot to a ticket nearer done");
+                return true;
+            }
+            *at = self.ticket.state;
+        }
+        false
+    }
+
     async fn run_steps(&mut self) -> Result<()> {
+        let mut at = self.ticket.state;
         while self.ticket.state.needs_slot() {
-            if self
-                .worker
-                .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket))
-            {
+            if self.hands_back(&mut at) {
                 return Ok(());
             }
             if self.is_cancelled() {

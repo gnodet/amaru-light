@@ -57451,7 +57451,7 @@
                                               "fill": "$muted-foreground",
                                               "textGrowth": "fixed-width",
                                               "width": "fill_container",
-                                              "content": "Waiting for a worker slot, held by 55",
+                                              "content": "Waiting for a worker slot: 3rd of 9",
                                               "fontFamily": "$font-sans",
                                               "fontSize": 13,
                                               "fontWeight": "normal"
@@ -84024,7 +84024,7 @@
                                                       "content": "#55"
                                                     },
                                                     "c75bl": {
-                                                      "content": "Waiting for a worker slot, held by 57"
+                                                      "content": "Waiting for a worker slot: 3rd of 9"
                                                     }
                                                   }
                                                 },
@@ -112162,7 +112162,7 @@
                                                           "content": "2"
                                                         },
                                                         "q5SnxY": {
-                                                          "content": "1 or 2."
+                                                          "content": "1 to 4."
                                                         }
                                                       }
                                                     },
@@ -142071,7 +142071,7 @@
                                       "content": "2"
                                     },
                                     "q5SnxY": {
-                                      "content": "1 or 2."
+                                      "content": "1 to 4."
                                     }
                                   }
                                 },
@@ -143107,7 +143107,7 @@
                                       "content": "2"
                                     },
                                     "q5SnxY": {
-                                      "content": "1 or 2."
+                                      "content": "1 to 4."
                                     }
                                   }
                                 },

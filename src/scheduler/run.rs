@@ -5,25 +5,39 @@ use super::{
     slots::{SlotGuard, Take, Waiting, step_rank},
 };
 use crate::{
-    lifecycle::{Job, Services},
+    lifecycle::{Job, Outranked, Services},
     ticket::Ticket,
 };
 use anyhow::Result;
 use serde_json::json;
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+
+/// What a dispatched job needs about its worker slot.
+struct Seat {
+    /// Whether the ticket takes a slot.
+    worker: bool,
+    /// The request for it, made in `dispatch`.
+    take: Option<Take>,
+    /// The ticket's extra rank as a stack parent.
+    bonus: u32,
+}
 
 impl Scheduler {
     /// Start every ticket that needs a slot and is not already running.
     /// Their requests for a worker slot are made here, in one batch, so
     /// that tickets started together are served by step, not in the order
-    /// their jobs happen to run.
+    /// their jobs happen to run. The jobs start once the batch is closed.
     pub(super) fn dispatch(self: &Arc<Self>) -> Result<()> {
         self.drain_retries();
-        let _batch = self.slots.batch();
+        let batch = self.slots.batch();
+        let mut start = Vec::new();
         for ticket in self.svc().store.unfinished()? {
             if !ticket.state.needs_slot() || self.is_running(ticket.id) || self.resting(ticket.id) {
                 continue;
@@ -41,48 +55,81 @@ impl Scheduler {
                     dispatched_at: crate::db::now(),
                 },
             );
-            let worker = self.uses_worker(&ticket);
-            let take = worker.then(|| {
-                let rank = self.rank(&ticket);
-                self.slots.acquire(ticket.id, ticket.state, rank)
-            });
+            let seat = self.seat(&ticket);
+            start.push((ticket, cancel, seat));
+        }
+        // Closing the batch hands out the free slots by rank.
+        drop(batch);
+        for (ticket, cancel, seat) in start {
             let me = Arc::clone(self);
-            tokio::spawn(async move { Box::pin(me.work(ticket, cancel, worker, take)).await });
+            tokio::spawn(async move { Box::pin(me.work(ticket, cancel, seat)).await });
         }
         Ok(())
     }
 
-    async fn work(
-        self: Arc<Self>,
-        ticket: Ticket,
-        cancel: watch::Receiver<bool>,
-        worker: bool,
-        take: Option<Take>,
-    ) {
+    /// Whether the ticket takes a slot, and its request for one (inside
+    /// the open batch) when it does.
+    fn seat(&self, ticket: &Ticket) -> Seat {
+        let worker = self.uses_worker(ticket);
+        let bonus = if worker { self.stack_bonus(ticket) } else { 0 };
+        let take = worker.then(|| {
+            let rank = step_rank(ticket.state) + bonus;
+            self.slots.acquire(ticket.id, ticket.state, rank)
+        });
+        Seat {
+            worker,
+            take,
+            bonus,
+        }
+    }
+
+    /// Asked by a job at each state change: whether its ticket (with its
+    /// stack `bonus`) should give its slot to a waiting job that outranks
+    /// the new step. A yes is noted in `yielded`, so that the job is
+    /// started again at once.
+    fn outranked(&self, bonus: u32, yielded: &Arc<AtomicBool>) -> Outranked {
+        let slots = Arc::clone(&self.slots);
+        let yielded = Arc::clone(yielded);
+        Arc::new(move |state| {
+            let outranked = slots.outranked(step_rank(state) + bonus);
+            if outranked {
+                yielded.store(true, Ordering::SeqCst);
+            }
+            outranked
+        })
+    }
+
+    async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>, seat: Seat) {
         let id = ticket.id;
-        let slot = match take {
+        let worker = seat.worker;
+        let slot = match seat.take {
             Some(take) => self.take_slot(&ticket, take).await,
             None => None,
         };
+        let yielded = Arc::new(AtomicBool::new(false));
+        let outranked = worker.then(|| self.outranked(seat.bonus, &yielded));
         // The ticket may have waited for the slot for a long time; work on
         // it as it is now, not as it was when it was dispatched.
         match self.svc().store.get(id) {
             Ok(Some(current))
                 if current.state.needs_slot() && self.uses_worker(&current) == worker =>
             {
-                Box::pin(self.run_ticket(current, cancel, worker)).await;
+                Box::pin(self.run_ticket(current, cancel, worker, outranked)).await;
             }
             Ok(_) => {}
             Err(e) => log(&format!("{}: {e:#}", ticket.reference())),
         }
+        // The slot goes to the next waiting job before this ticket asks for
+        // one again.
         drop(slot);
         self.done_with(id);
-        self.hand_over(&ticket, worker);
+        self.hand_over(&ticket, worker, yielded.load(Ordering::SeqCst));
     }
 
     /// A job stops where the ticket starts or stops needing a slot (into or
-    /// out of checks that run elsewhere): go on now, not at the next poll.
-    fn hand_over(self: &Arc<Self>, ticket: &Ticket, worker: bool) {
+    /// out of checks that run elsewhere), or where it gave its slot to a
+    /// ticket nearer done: go on now, not at the next poll.
+    fn hand_over(self: &Arc<Self>, ticket: &Ticket, worker: bool, yielded: bool) {
         // On a failed read the next poll hands the ticket over instead.
         let t = match self.svc().store.get(ticket.id) {
             Ok(Some(t)) => t,
@@ -96,7 +143,7 @@ impl Scheduler {
             }
         };
         if t.state.needs_slot() {
-            if self.uses_worker(&t) != worker
+            if (yielded || self.uses_worker(&t) != worker)
                 && let Err(e) = self.dispatch()
             {
                 log(&format!("{}: {e:#}", ticket.reference()));
@@ -118,9 +165,9 @@ impl Scheduler {
             .is_none_or(|p| p.ticket_uses_worker(ticket))
     }
 
-    /// How soon the ticket gets a free slot: by its step, and one rank more
-    /// when other tickets are stacked on it, since each of them waits on it.
-    fn rank(&self, ticket: &Ticket) -> u32 {
+    /// One rank more than its step when other tickets are stacked on the
+    /// ticket, since each of them waits on it; none otherwise.
+    fn stack_bonus(&self, ticket: &Ticket) -> u32 {
         // `stacked_on` holds the parent's number in the same repository, and
         // `dependents` does not tell kinds apart: a ticket of another kind
         // with the same number may get the extra rank. That only changes the
@@ -135,7 +182,7 @@ impl Scheduler {
                 false
             }
         };
-        step_rank(ticket.state) + u32::from(parent)
+        u32::from(parent)
     }
 
     /// Wait for the worker slot asked for in `dispatch`, and tell the
@@ -147,7 +194,7 @@ impl Scheduler {
             Take::Wait(pending) => pending,
         };
         // A job of a batch that got a free slot did not wait: say nothing.
-        if let Some(waiting) = pending.waiting() {
+        if let Some(waiting) = pending.waiting().await {
             self.note_wait(ticket, &waiting);
         }
         pending.granted().await
@@ -199,11 +246,17 @@ impl Scheduler {
             .collect()
     }
 
-    async fn run_ticket(&self, ticket: Ticket, cancel: watch::Receiver<bool>, worker: bool) {
+    async fn run_ticket(
+        &self,
+        ticket: Ticket,
+        cancel: watch::Receiver<bool>,
+        worker: bool,
+        outranked: Option<Outranked>,
+    ) {
         let id = ticket.id;
         let reference = ticket.reference();
         log(&format!("{reference}: working ({})", ticket.state));
-        match Box::pin(self.drive(ticket, cancel, worker)).await {
+        match Box::pin(self.drive(ticket, cancel, worker, outranked)).await {
             Ok(state) => {
                 log(&format!("{reference}: {state}"));
                 lock(&self.errors).remove(&id);
@@ -218,13 +271,14 @@ impl Scheduler {
         ticket: Ticket,
         cancel: watch::Receiver<bool>,
         worker: bool,
+        outranked: Option<Outranked>,
     ) -> Result<crate::ticket::State> {
         let id = ticket.id;
         // The job keeps the services it starts with, settings and all.
         let svc = self.svc();
         // Boxed, and built outside this future: a job is large, and this
         // future holds two.
-        let mut job = new_job(&svc, ticket, Some(cancel), Some(worker))?;
+        let mut job = new_job(&svc, ticket, Some(cancel), Some(worker), outranked)?;
         let Err(error) = Box::pin(job.drive()).await else {
             return Ok(job.into_ticket().state);
         };
@@ -246,7 +300,7 @@ impl Scheduler {
                 .store
                 .get(id)?
                 .unwrap_or_else(|| job.into_ticket());
-            let mut fresh = new_job(&svc, stored, None, None)?;
+            let mut fresh = new_job(&svc, stored, None, None, None)?;
             Box::pin(fresh.fail(&error)).await?;
             lock(&self.errors).remove(&id);
         }
@@ -297,10 +351,14 @@ fn new_job(
     ticket: Ticket,
     cancel: Option<watch::Receiver<bool>>,
     worker: Option<bool>,
+    outranked: Option<Outranked>,
 ) -> Result<Box<Job<'_>>> {
-    let job = Job::new(svc, ticket, cancel)?;
-    Ok(Box::new(match worker {
-        Some(held) => job.on_worker(held),
-        None => job,
-    }))
+    let mut job = Job::new(svc, ticket, cancel)?;
+    if let Some(held) = worker {
+        job = job.on_worker(held);
+    }
+    if let Some(outranked) = outranked {
+        job = job.yield_to(outranked);
+    }
+    Ok(Box::new(job))
 }

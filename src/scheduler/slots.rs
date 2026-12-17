@@ -15,7 +15,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{Notify, oneshot},
+    time::Instant,
+};
 
 /// A waiting job gains one rank for each of these it waits.
 pub(super) const AGEING: Duration = Duration::from_secs(20 * 60);
@@ -41,6 +44,9 @@ pub(super) const fn step_rank(state: State) -> u32 {
 #[derive(Debug)]
 pub(super) struct Slots {
     inner: Mutex<Inner>,
+    /// Told when a batch closes, for jobs that wait to know where they
+    /// stand.
+    closed: Notify,
 }
 
 #[derive(Debug)]
@@ -107,9 +113,12 @@ pub(super) struct Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
-        let mut inner = lock(&self.slots.inner);
-        inner.batches = inner.batches.saturating_sub(1);
-        inner.grant_next();
+        {
+            let mut inner = lock(&self.slots.inner);
+            inner.batches = inner.batches.saturating_sub(1);
+            inner.grant_next();
+        }
+        self.slots.closed.notify_waiters();
     }
 }
 
@@ -138,8 +147,30 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    /// Where the job stands now, or None once it has its slot.
-    pub fn waiting(&self) -> Option<Waiting> {
+    /// Where the job stands once no batch is open, or None if it has its
+    /// slot by then. Inside a batch every request queues, even one that
+    /// gets a free slot when the batch closes: asking before would report
+    /// a wait that never happens.
+    pub async fn waiting(&self) -> Option<Waiting> {
+        loop {
+            let closed = self.slots.closed.notified();
+            tokio::pin!(closed);
+            // Registered before the check, so a batch closing in between
+            // still wakes this job.
+            closed.as_mut().enable();
+            {
+                let inner = lock(&self.slots.inner);
+                if inner.batches == 0 {
+                    return inner.standing(self.seq);
+                }
+            }
+            closed.await;
+        }
+    }
+
+    /// Where the job stands right now, batch or not.
+    #[cfg(test)]
+    pub fn position(&self) -> Option<Waiting> {
         lock(&self.slots.inner).standing(self.seq)
     }
 
@@ -245,6 +276,7 @@ impl Slots {
                 #[cfg(test)]
                 granted: Vec::new(),
             }),
+            closed: Notify::new(),
         }
     }
 
@@ -280,6 +312,17 @@ impl Slots {
         Batch {
             slots: Arc::clone(self),
         }
+    }
+
+    /// Whether a waiting job ranks above `rank` now, ageing included: a
+    /// holder entering a step of that rank should give its slot to it.
+    pub fn outranked(&self, rank: u32) -> bool {
+        let inner = lock(&self.inner);
+        let now = Instant::now();
+        inner
+            .waiting
+            .iter()
+            .any(|w| w.rank_at(now).0 > u64::from(rank))
     }
 
     /// Follow a changed `max_parallel`. Holders above a smaller capacity
@@ -331,7 +374,7 @@ mod tests {
 
     fn wait(slots: &Arc<Slots>, id: i64, state: State, rank: u32) -> (Waiting, Pending) {
         match slots.acquire(id, state, rank) {
-            Take::Wait(pending) => (pending.waiting().unwrap(), pending),
+            Take::Wait(pending) => (pending.position().unwrap(), pending),
             Take::Now(_) => unreachable!("{id} got a slot at once"),
         }
     }
@@ -470,10 +513,39 @@ mod tests {
         let (_, queued) = wait(&slots, 1, State::Queued, 1);
         let (_, publishing) = wait(&slots, 2, State::Publishing, 8);
         drop(batch);
-        assert!(publishing.waiting().is_none(), "the slot went to #2");
-        assert_eq!(queued.waiting().map(|w| w.position), Some(1));
+        assert!(publishing.position().is_none(), "the slot went to #2");
+        assert_eq!(queued.waiting().await.map(|w| w.position), Some(1));
         drop(publishing.granted().await.unwrap());
         drop(queued.granted().await.unwrap());
         assert_eq!(slots.granted(), [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_job_in_a_batch_learns_where_it_stands_once_the_batch_closes() {
+        let slots = Arc::new(Slots::new(1));
+        let batch = slots.batch();
+        let (_, first) = wait(&slots, 1, State::Publishing, 8);
+        let asked = tokio::spawn(async move {
+            let standing = first.waiting().await;
+            (standing, first)
+        });
+        settle().await;
+        assert!(!asked.is_finished(), "it answered inside the batch");
+        drop(batch);
+        let (standing, first) = asked.await.unwrap();
+        // It got the free slot: it never waited.
+        assert_eq!(standing, None);
+        drop(first.granted().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_holder_is_outranked_only_by_a_waiter_above_its_step() {
+        let slots = Arc::new(Slots::new(1));
+        let _held = now(&slots, 99);
+        assert!(!slots.outranked(1));
+        let (_, _review) = wait(&slots, 1, State::AddressingReview, 7);
+        assert!(slots.outranked(step_rank(State::Checking)));
+        assert!(!slots.outranked(step_rank(State::AddressingReview)));
+        assert!(!slots.outranked(step_rank(State::Publishing)));
     }
 }

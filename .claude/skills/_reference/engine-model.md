@@ -59,8 +59,11 @@ conditions is `SystemAction::outputs`.
    side effect; side effects are idempotent. A restart re-runs an
    interrupted step (`Store::requeue_running`).
 3. **One step at a time per ticket.** Parallel branches run one after the
-   other in the ticket's job. A worker slot is held only for agent work
-   (`Exec::Yield` hands the step back to the scheduler).
+   other in the ticket's job. A worker slot is held for agent work and for
+   local checks (`ProjectSettings::ticket_uses_worker`); `Exec::Yield` hands
+   the step back to the scheduler when the slot the job holds does not
+   match. At a step change the job also stops when a waiting ticket nearer
+   done outranks the new step, and the scheduler starts it again there.
 4. **Versions are immutable once published.** Change a workflow by saving a
    new draft and publishing it.
 5. **Agent results are validated, then challenged.** A report that does not

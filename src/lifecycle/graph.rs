@@ -171,7 +171,8 @@ impl Job<'_> {
             .node(&step.node)
             .with_context(|| format!("no step {} in the workflow", step.node))?;
         let state = mirror(node);
-        if state != self.ticket.state {
+        let moved = state != self.ticket.state;
+        if moved {
             self.transition(state)?;
         }
         // A review wait does no work: any job marks it waiting at once, so
@@ -180,6 +181,12 @@ impl Job<'_> {
             .worker
             .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket));
         if state.needs_slot() && slot_mismatch {
+            return Ok(Flow::Stop);
+        }
+        // A waiting ticket nearer done gets the slot first; this one starts
+        // again at its new step.
+        if moved && state.needs_slot() && self.outranked() {
+            self.log("gives its worker slot to a ticket nearer done");
             return Ok(Flow::Stop);
         }
         if let Err(e) = self.ensure_worktree().await {
