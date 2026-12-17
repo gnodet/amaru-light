@@ -246,6 +246,11 @@ async fn repos(hub: &Hub, req: &Req, repo: &str, rest: &[&str]) -> Result<Option
         (["commits", sha, "check-runs"], _) if get => check_runs(hub, repo, sha),
         (["issues", ..], _) => return Ok(issues(hub, req, repo, &rest[1..], number)),
         (["pulls", ..], _) => return pulls(hub, req, repo, &rest[1..], number).await,
+        (["git", "refs", "heads", branch @ ..], _)
+            if req.method == Method::DELETE && !branch.is_empty() =>
+        {
+            delete_branch(hub, req, repo, &branch.join("/")).await?
+        }
         _ => return Ok(None),
     };
     Ok(Some(answer))
@@ -287,6 +292,7 @@ async fn pulls(
     Ok(Some(match (rest, number) {
         ([], _) if get => list_pulls(hub, req, repo).await?,
         ([], _) if post => open_pull(hub, req, repo).await?,
+        ([_], Some(n)) if req.method == Method::PATCH => retarget(hub, req, repo, n).await?,
         ([_], Some(n)) if get => match pull(hub, repo, n).await? {
             Some(value) => (StatusCode::OK, value),
             None => not_found(),
@@ -539,7 +545,12 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         return Ok(None);
     };
     let head = hub.path(&pr.head_repo);
-    let sha = git::head_sha(&head, &pr.head_ref).await?;
+    let mut sha = git::head_sha(&head, &pr.head_ref).await?;
+    if sha.is_empty() {
+        // The branch is gone, as after a merge: GitHub still names the head
+        // the pull request had, which `refs/pull/<number>/head` keeps.
+        sha = git::pull_head(&hub.path(&repo.full_name), number).await?;
+    }
     let mut mergeable = None;
     if item.open && !sha.is_empty() {
         let base = hub.path(&repo.full_name);
@@ -548,6 +559,73 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         mergeable = Some(git::merge_tree(&base, &base_ref, &fetched).await?.is_some());
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
+}
+
+/// Delete a branch, as `DELETE /repos/{repo}/git/refs/heads/{branch}`:
+/// like GitHub, only for someone who may push, and 422 "Reference does not
+/// exist" when there is no such branch.
+async fn delete_branch(hub: &Hub, req: &Req, repo: &str, branch: &str) -> Result<Answer> {
+    let allowed = hub
+        .lock()
+        .repo(repo)
+        .is_some_and(|r| r.can_push(&req.login));
+    if !allowed {
+        return Ok(fail(
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration",
+        ));
+    }
+    let path = hub.path(repo);
+    if git::head_sha(&path, branch).await?.is_empty() {
+        return Ok(invalid("Reference does not exist"));
+    }
+    let name = format!("refs/heads/{branch}");
+    git::git(&path, &["update-ref", "-d", &name]).await?;
+    // Like GitHub, the open pull requests based on a deleted branch close.
+    let mut state = hub.lock();
+    if let Some(r) = state.repo_mut(repo) {
+        let based = r.items.iter_mut().filter(|i| i.open);
+        for item in based.filter(|i| i.pr.as_ref().is_some_and(|p| p.base == branch)) {
+            item.open = false;
+            item.touch();
+        }
+    }
+    drop(state);
+    Ok((StatusCode::NO_CONTENT, Value::Null))
+}
+
+/// Change the base of an open pull request, as `PATCH /repos/{repo}/pulls/{n}`
+/// with `base`: like GitHub, only for someone who may push, and 422 for a
+/// base branch that does not exist.
+async fn retarget(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer> {
+    let base = req.field("base");
+    if git::head_sha(&hub.path(repo), &base).await?.is_empty() {
+        return Ok(invalid("Validation Failed: base"));
+    }
+    {
+        let mut state = hub.lock();
+        let Some(r) = state.repo_mut(repo) else {
+            return Ok(not_found());
+        };
+        if !r.can_push(&req.login) {
+            return Ok(fail(
+                StatusCode::FORBIDDEN,
+                "Resource not accessible by integration",
+            ));
+        }
+        let Some(item) = r.item_mut(number).filter(|i| i.open) else {
+            return Ok(not_found());
+        };
+        let Some(pr) = item.pr.as_mut() else {
+            return Ok(not_found());
+        };
+        pr.base = base;
+        item.touch();
+    }
+    Ok(match pull(hub, repo, number).await? {
+        Some(value) => (StatusCode::OK, value),
+        None => not_found(),
+    })
 }
 
 /// `head` is `owner:branch`, or a bare branch of the repository itself.

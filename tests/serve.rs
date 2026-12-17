@@ -360,7 +360,155 @@ async fn takes_a_labelled_issue_to_a_merged_pull_request() {
     assert!(!world.hub.item("me/app", number).unwrap().open);
     let tickets = world.tickets().await;
     assert_eq!(tickets.len(), 1, "only the labelled issue: {tickets:#?}");
+    // GitHub leaves a fork's head branch behind; the bot deletes its own.
+    let branch = ticket["branch"].as_str().unwrap().to_owned();
+    branch_deleted(&world, &branch).await;
+    assert_eq!(bot_branches(&world, "bot/app").await, "");
     check_invariants(&world);
+}
+
+/// Wait until the bot deleted `branch` from its fork.
+async fn branch_deleted(world: &World, branch: &str) {
+    branch_deleted_from(world, "bot/app", branch).await;
+}
+
+/// Wait until the bot deleted `branch` from `repo`.
+async fn branch_deleted_from(world: &World, repo: &str, branch: &str) {
+    let path = world.hub.repo_path(repo);
+    for _ in 0..60 {
+        if git(&path, &["branch", "--list", branch]).await.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "{branch} is still on {repo}\n--- daemon log ---\n{}",
+        world.log()
+    );
+}
+
+/// The index of the first daemon log line holding `text`.
+fn logged_at(world: &World, text: &str) -> usize {
+    let log = world.log();
+    let found = log.lines().position(|l| l.contains(text));
+    found.unwrap_or_else(|| panic!("never logged {text:?}\n--- daemon log ---\n{log}"))
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn keeps_a_merged_branch_until_its_stacked_ticket_retargets() {
+    let mut world = World::new(&DEFAULT).await;
+    let second_turn = json!({ "when": "implement", "files": { "second.txt": "two\n" } });
+    world.scenario(&json!({ "turns": [{ "when": "implement" }, second_turn] }));
+    let (first, parent) = world.issue_to_pull_request().await;
+    let parent_branch = parent["branch"].as_str().unwrap().to_owned();
+    let stacked = Item {
+        body: format!("Depends on #{first}"),
+        ..issue("Add more", &["amaru"])
+    };
+    let second = world.hub.open_issue("me/app", stacked).unwrap();
+    let child = world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(child["base"], parent_branch.as_str(), "{child:#}");
+
+    // The parent merges while the child still sits on its branch.
+    let pr = parent["pr_number"].as_u64().unwrap();
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(first, "DONE").await;
+    branch_deleted(&world, &parent_branch).await;
+    // Kept at the merge, deleted only after the child retargeted onto main.
+    let kept = logged_at(&world, &format!("keeping the branch {parent_branch}"));
+    let retargeted = logged_at(&world, "retargeted from");
+    let deleted = logged_at(
+        &world,
+        &format!("deleted the merged branch {parent_branch}"),
+    );
+    assert!(kept < retargeted && retargeted < deleted, "{}", world.log());
+    only_the_child_is_left(&world, second).await;
+}
+
+/// The bot pushes to `me/app` itself: no fork, and write access there.
+fn same_repository(world: &World) {
+    let path = world.root().join("project.yaml");
+    let project = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, project.replace("fork: bot/app\n", "")).unwrap();
+    world.hub.grant("me/app", "bot").unwrap();
+}
+
+/// Without a fork, a stacked pull request targets its parent's branch on
+/// `me/app`, where deleting that branch would close it. GitHub refuses the
+/// retarget twice: the branch stays until the third try moves the pull
+/// request onto main, and only then goes.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn keeps_a_merged_base_until_github_accepts_the_retarget() {
+    let mut world = World::new(&DEFAULT).await;
+    same_repository(&world);
+    let second_turn = json!({ "when": "implement", "files": { "second.txt": "two\n" } });
+    world.scenario(&json!({ "turns": [{ "when": "implement" }, second_turn] }));
+    let (first, parent) = world.issue_to_pull_request().await;
+    let parent_branch = parent["branch"].as_str().unwrap().to_owned();
+    let (second, child_pr) = stacked_child(&world, first, &parent_branch).await;
+    refuse_retargets(&world, child_pr, 2);
+    let pr = parent["pr_number"].as_u64().unwrap();
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(first, "DONE").await;
+    branch_deleted_from(&world, "me/app", &parent_branch).await;
+    let refused = logged_at(
+        &world,
+        &format!("cannot retarget PR #{child_pr} to main yet"),
+    );
+    let deleted = logged_at(
+        &world,
+        &format!("deleted the merged branch {parent_branch}"),
+    );
+    assert!(refused < deleted, "{}", world.log());
+    let child = world.hub.item("me/app", child_pr).unwrap();
+    assert!(child.open, "the child's pull request stays open");
+    assert_eq!(child.pr.unwrap().base, "main");
+    world.wait_for(second, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// GitHub refuses the next `times` changes of pull request `pr`'s base.
+fn refuse_retargets(world: &World, pr: u64, times: u32) {
+    world.hub.fail(Fault {
+        method: "PATCH".into(),
+        path: format!("/repos/me/app/pulls/{pr}"),
+        status: 502,
+        after: false,
+        times,
+    });
+}
+
+/// Open an issue that depends on #`first` and wait for its stacked pull
+/// request, based on `parent_branch`. Gives back the issue and the pull
+/// request numbers.
+async fn stacked_child(world: &World, first: u64, parent_branch: &str) -> (u64, u64) {
+    let stacked = Item {
+        body: format!("Depends on #{first}"),
+        ..issue("Add more", &["amaru"])
+    };
+    let second = world.hub.open_issue("me/app", stacked).unwrap();
+    let child = world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(child["base"], parent_branch, "{child:#}");
+    let pr = child["pr_number"].as_u64().unwrap();
+    let base = world.hub.item("me/app", pr).unwrap().pr.unwrap().base;
+    assert_eq!(base, parent_branch);
+    (second, pr)
+}
+
+/// The stacked child retargeted onto main: its branch is the only one left
+/// on the fork, and its pull request is still open.
+async fn only_the_child_is_left(world: &World, second: u64) {
+    let child = world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(child["base"], "main");
+    let child_branch = child["branch"].as_str().unwrap();
+    let branches = bot_branches(world, "bot/app").await;
+    assert_eq!(branches.trim_start_matches(['*', ' ']), child_branch);
+    let pr = child["pr_number"].as_u64().unwrap();
+    let open = world.hub.item("me/app", pr).unwrap().open;
+    assert!(open, "the child's pull request stays open");
+    check_invariants(world);
 }
 
 /// The bot has no write access: its branch is on its fork, the pull request
@@ -1859,6 +2007,15 @@ async fn babysits_the_pull_request_of_a_claimed_issue() {
     world.hub.merge("me/app", pr).await.unwrap();
     world.wait_for(number, "DONE").await;
     assert!(!world.hub.item("me/app", number).unwrap().open);
+    // Alice's branch is hers: the bot never deletes it, merged or not.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!head(&world, "alice/app", ALICE_BRANCH).await.is_empty());
+    let deletes = world.hub.requests();
+    let deletes: Vec<&String> = deletes
+        .iter()
+        .filter(|r| r.contains("/git/refs/"))
+        .collect();
+    assert!(deletes.is_empty(), "{deletes:?}");
     check_invariants(&world);
 }
 

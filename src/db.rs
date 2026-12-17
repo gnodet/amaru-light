@@ -567,6 +567,44 @@ impl Store {
         })
     }
 
+    /// Whether a ticket other than the merged ticket `merged` still needs
+    /// `branch` of `repo` on the remote, so that it must not be deleted:
+    /// - an unfinished ticket with it as its own branch (the issue claimed
+    ///   again), as its base (stacked on it), or as the base its pull
+    ///   request still has on the forge (`retarget_pending`);
+    /// - a cancelled ticket stacked on it with a pull request of its own:
+    ///   cancelling leaves that pull request open, and deleting its base
+    ///   would close it;
+    /// - a cancelled ticket on the same branch claimed after `merged`: the
+    ///   branch holds its unmerged work.
+    pub fn branch_in_use(&self, repo: &str, branch: &str, merged: i64) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE AND id != ?3 AND (
+               (state NOT IN ({terminal}) AND (json_extract(data, '$.branch') = ?2
+                  OR json_extract(data, '$.base') = ?2
+                  OR json_extract(data, '$.retarget_pending') = ?2))
+               OR (state = ?4 AND json_extract(data, '$.pr_number') IS NOT NULL
+                  AND (json_extract(data, '$.base') = ?2
+                       OR json_extract(data, '$.retarget_pending') = ?2))
+               OR (state = ?4 AND id > ?3 AND json_extract(data, '$.branch') = ?2)))",
+            terminal = terminal_states()
+        );
+        let cancelled = State::Cancelled.as_str();
+        self.with(
+            |c| Ok(c.query_row(&sql, params![repo, branch, merged, cancelled], |r| r.get(0))?),
+        )
+    }
+
+    /// The merged tickets whose branch is still to be deleted from the remote.
+    pub fn branches_to_delete(&self) -> Result<Vec<Ticket>> {
+        let sql = format!(
+            "SELECT data, version FROM tickets WHERE state = '{}'
+             AND json_extract(data, '$.branch_to_delete') IS NOT NULL ORDER BY id LIMIT ?1",
+            State::Done
+        );
+        self.query(&sql, i64::MAX)
+    }
+
     fn query(&self, sql: &str, limit: i64) -> Result<Vec<Ticket>> {
         let rows: Vec<(String, i64)> = self.with(|c| {
             let mut stmt = c.prepare(sql)?;
@@ -946,6 +984,108 @@ mod tests {
         again.branch = Some(branch.into());
         store.save(&mut again).unwrap();
         assert!(!store.branch_done("me/app", branch).unwrap());
+    }
+
+    /// A merged parent on `amaru/1-fix` and a ticket for issue `number`.
+    fn merged_and(store: &Store, number: u64) -> (Ticket, Ticket) {
+        let mut parent = store
+            .claim("me/app", 1, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        parent.branch = Some("amaru/1-fix".into());
+        parent.state = State::Done;
+        store.save(&mut parent).unwrap();
+        let other = store
+            .claim("me/app", number, "More", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        (parent, other)
+    }
+
+    #[test]
+    fn a_branch_is_in_use_until_its_stacked_ticket_retargeted_on_the_forge() {
+        let (_dir, store) = store();
+        let branch = "amaru/1-fix";
+        let (parent, mut child) = merged_and(&store, 2);
+        let in_use = |s: &Store| s.branch_in_use("ME/APP", branch, parent.id).unwrap();
+        // Only the merged ticket names it: free to delete.
+        assert!(!in_use(&store));
+        child.branch = Some("amaru/2-more".into());
+        child.base = Some(branch.into());
+        child.stacked_on = Some(1);
+        child.pr_number = Some(101);
+        store.save(&mut child).unwrap();
+        assert!(in_use(&store));
+        // Retargeted onto main, but the forge has not moved the pull request.
+        child.base = Some("main".into());
+        child.stacked_on = None;
+        child.retarget_pending = Some(crate::ticket::BranchName::boxed(branch));
+        store.save(&mut child).unwrap();
+        assert!(in_use(&store));
+        child.retarget_pending = None;
+        store.save(&mut child).unwrap();
+        assert!(!in_use(&store));
+        // Cancelled before it retargeted: its pull request is still open.
+        child.base = Some(branch.into());
+        child.state = State::Cancelled;
+        store.save(&mut child).unwrap();
+        assert!(in_use(&store));
+        // Without a pull request, nothing would close.
+        child.pr_number = None;
+        store.save(&mut child).unwrap();
+        assert!(!in_use(&store));
+    }
+
+    #[test]
+    fn a_branch_is_in_use_by_a_later_ticket_on_it_even_cancelled() {
+        let (_dir, store) = store();
+        let branch = "amaru/1-fix";
+        // An attempt cancelled before the merged one does not hold it.
+        let mut earlier = store
+            .claim("me/app", 1, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        earlier.branch = Some(branch.into());
+        earlier.state = State::Cancelled;
+        store.save(&mut earlier).unwrap();
+        let (parent, mut again) = merged_and(&store, 1);
+        let in_use = |s: &Store| s.branch_in_use("me/app", branch, parent.id).unwrap();
+        assert!(!in_use(&store));
+        // Claimed again on the same branch: its work is there, live or not.
+        again.branch = Some(branch.into());
+        store.save(&mut again).unwrap();
+        assert!(in_use(&store));
+        again.state = State::Cancelled;
+        store.save(&mut again).unwrap();
+        assert!(in_use(&store));
+    }
+
+    #[test]
+    fn lists_the_merged_tickets_whose_branch_is_still_to_delete() {
+        let (_dir, store) = store();
+        let mut owed = store
+            .claim("me/app", 1, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        owed.branch_to_delete = Some(crate::ticket::BranchName::boxed("amaru/1-fix"));
+        store.save(&mut owed).unwrap();
+        // Not merged yet.
+        assert!(store.branches_to_delete().unwrap().is_empty());
+        owed.state = State::Done;
+        store.save(&mut owed).unwrap();
+        let mut settled = store
+            .claim("me/app", 2, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        settled.state = State::Done;
+        store.save(&mut settled).unwrap();
+        let ids: Vec<i64> = store
+            .branches_to_delete()
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [owed.id]);
     }
 
     #[test]
