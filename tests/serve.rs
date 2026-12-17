@@ -2304,6 +2304,58 @@ async fn babysits_a_pull_request_on_the_upstream_branch() {
     check_invariants(&world);
 }
 
+/// Babysitting a pull request whose branch is on the upstream repository
+/// itself (a maintainer's PR) in a fork-configured project (#367). The bot can
+/// push to `me/app`, so babysit pushes the review's work to the PR's own branch
+/// there, never to the fork, and the ticket does not block on `ensure_fork`
+/// ("is not a fork"). Without the fix the ticket stores `push_to = me/app`,
+/// `Job::target()` builds `fork: Some("me/app")`, and the ticket blocks at its
+/// first `ensure_fork` (`create_worktree`, before the worktree exists), so it
+/// never reaches its first `AWAITING_REVIEW` and the test fails at the
+/// `wait_for` below.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysits_a_pull_request_on_the_upstream_branch() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&json!({ "turns": [docs_turn()] }));
+    let pr = me_opens_a_pull_request(&world).await;
+    // The bot can push to the upstream, where the PR's branch lives.
+    world.hub.grant("me/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    let ticket = world.wait_for(pr, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["pr_number"], pr, "babysit tracks the adopted PR");
+
+    // A reviewer asks for a change; the agent adds docs, pushed to the PR's own
+    // branch upstream through another `ensure_fork` that stays a no-op.
+    review(&world, pr);
+    world.answered(pr).await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    assert_eq!(kinds(&world), ["address_review"]);
+
+    // The commit landed on the PR's own branch upstream, so the PR moved.
+    let upstream = world.hub.repo_path("me/app");
+    let on_branch = format!("{UPSTREAM_BRANCH}:docs.txt");
+    assert_eq!(git(&upstream, &["show", &on_branch]).await, "docs");
+    // Nothing went to the fork: with the branch on the upstream, babysit needs
+    // no fork, so `bot/app` is never created or pushed to.
+    assert!(
+        !world.hub.repo_path("bot/app").exists(),
+        "the fork bot/app was created or pushed to"
+    );
+    assert_eq!(
+        bot_branches(&world, "me/app").await,
+        "",
+        "a bot branch upstream"
+    );
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
+
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(pr, "DONE").await;
+    assert_eq!(git(&upstream, &["show", "main:docs.txt"]).await, "docs");
+    check_invariants(&world);
+}
+
 /// Take over Alice's pull request, then have the agent stop at the first
 /// review of the new one. Gives back both numbers.
 async fn a_blocked_takeover(world: &mut World) -> (u64, u64) {
