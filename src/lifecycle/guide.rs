@@ -132,7 +132,7 @@ impl Job<'_> {
         let Some(PrRef {
             repo,
             number: pr_number,
-        }) = self.ticket.pr()
+        }) = self.ticket.pr(self.project)
         else {
             return Box::pin(self.prepare_input(None)).await;
         };

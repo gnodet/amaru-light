@@ -39,6 +39,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/guide", post(guide))
         .route("/api/tickets/{id}/skip-checks", post(skip_checks))
         .route("/api/tickets/{id}/publish", post(publish))
+        .route("/api/tickets/{id}/promote", post(promote))
         .route("/api/tickets/{id}/retry", post(retry))
         .route("/api/tickets/{id}/cancel", post(cancel))
         .route("/api/tickets/{id}/agent", post(choose_agent))
@@ -139,8 +140,10 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
     let web = svc.settings.daemon.github_url();
     let issue_url = issue_url(svc, t, &web);
-    let pr_url = t
-        .pr()
+    let pr_url = svc
+        .settings
+        .project(&t.repo)
+        .and_then(|p| t.pr(p))
         .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number));
     let branch_url = branch_url(svc, t, &web);
     let agent = svc
@@ -205,6 +208,7 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     json!({
         "repo": p.repo,
         "fork": p.fork,
+        "promote": p.promote,
         "jira": p.jira.as_ref().map(|j| format!("{} ({})", j.project, j.url)),
         "tickets_from": p.tickets_from,
         "base_branch": p.base_branch,
@@ -377,6 +381,10 @@ struct ClaimBody {
     /// How to handle an adopted PR: babysit or takeover.
     #[serde(default)]
     adopt_mode: Option<crate::ticket::AdoptMode>,
+    /// Work on the fork first and be promoted upstream, or not; the
+    /// project's `promote` when absent.
+    #[serde(default)]
+    promote: Option<bool>,
 }
 
 async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response {
@@ -384,6 +392,7 @@ async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response 
         analyze: body.analyze,
         agent: body.agent.as_deref().filter(|a| !a.is_empty()),
         adopt_mode: body.adopt_mode,
+        promote: body.promote,
     };
     let (status, outcome, ticket) = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => (StatusCode::CREATED, "queued", t),
@@ -420,6 +429,12 @@ async fn publish(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticke
     actions::publish(&web.svc, id, "web")
         .await
         .map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+async fn promote(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::promote(&web.svc, id, "web").map_err(|e| ApiError::rejected(&e))?;
     Ok(Json(load(&web, id)?))
 }
 

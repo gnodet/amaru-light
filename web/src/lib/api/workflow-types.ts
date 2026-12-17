@@ -7,7 +7,13 @@ export type EdgeOn = 'completed' | 'failed' | 'blocked' | 'needs_input' | 'hando
 export type FieldType = 'text' | 'number' | 'boolean' | 'choice'
 export type SessionMode = 'continue' | 'fresh'
 export type SystemAction =
-  'run_checks' | 'self_review' | 'publish' | 'await_review' | 'address_review' | 'post_analysis'
+  | 'run_checks'
+  | 'self_review'
+  | 'publish'
+  | 'await_review'
+  | 'address_review'
+  | 'post_analysis'
+  | 'promote'
 export type JoinPolicy = 'all' | 'any'
 export type TerminalResult = 'success' | 'failure' | 'cancelled'
 export type Op = 'eq' | 'ne' | 'gt' | 'lt' | 'in' | 'exists'
@@ -69,6 +75,8 @@ export interface HumanNode extends NodeBase {
   request?: 'approval' | 'input'
   prompt?: string
   fields?: Field[]
+  /** Earlier outputs shown to the person, read-only, as `node.output` paths. */
+  show?: string[]
 }
 
 export interface SystemNode extends NodeBase {

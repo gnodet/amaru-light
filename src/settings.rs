@@ -926,6 +926,14 @@ fn default_jira_token_env() -> String {
     "JIRA_TOKEN".into()
 }
 
+/// When fork-first work is promoted upstream.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromoteMode {
+    /// Once a person presses Promote and approves the upstream drafts.
+    OnReady,
+}
+
 /// Settings for one repository.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -937,6 +945,11 @@ pub struct ProjectSettings {
     /// Push branches to this fork and open pull requests upstream.
     #[serde(default)]
     pub fork: Option<String>,
+    /// Work on upstream issues inside the fork first, and open the upstream
+    /// pull request only once a person promotes and approves the work. Needs
+    /// `fork`; not with `jira` or `tickets_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote: Option<PromoteMode>,
     #[serde(default = "default_prefix")]
     pub branch_prefix: String,
     /// Take this project's tickets from Jira instead of GitHub issues.
@@ -1151,6 +1164,23 @@ fn validate_repos(project: &ProjectSettings) -> Result<()> {
     }
     if project.tickets_from.is_none() && project.tickets_work != TicketsWork::default() {
         bail!("{repo}: tickets_work needs tickets_from");
+    }
+    validate_promote(project)
+}
+
+/// Promotion works on upstream GitHub issues only, through the fork.
+fn validate_promote(project: &ProjectSettings) -> Result<()> {
+    let repo = &project.repo;
+    if project.promote.is_none() {
+        return Ok(());
+    }
+    if project.fork.is_none() {
+        bail!("{repo}: promote needs a fork to work on first");
+    }
+    if project.jira.is_some() || project.tickets_from.is_some() {
+        bail!(
+            "{repo}: promote works on GitHub issues of the project only, not with jira or tickets_from"
+        );
     }
     Ok(())
 }
@@ -1650,6 +1680,23 @@ mod tests {
         assert!(load(DAEMON, own).is_err());
         assert!(load(DAEMON, &format!("{tests}tickets_work: review\n")).is_err());
         assert!(load(DAEMON, &tests.replace("org/lib\n", "org/lib-tests\n")).is_err());
+    }
+
+    #[test]
+    fn promote_needs_a_fork_and_github_issues() {
+        let base = "repo: me/app\nagent: claude\nintake: {labels: [a]}\n";
+        let fork = format!("{base}fork: bot/app\n");
+        let promoted = load(DAEMON, &format!("{fork}promote: on_ready\n")).unwrap();
+        assert_eq!(promoted.projects[0].promote, Some(PromoteMode::OnReady));
+        assert_eq!(load(DAEMON, &fork).unwrap().projects[0].promote, None);
+        assert!(load(DAEMON, &format!("{base}promote: on_ready\n")).is_err());
+        assert!(load(DAEMON, &format!("{fork}promote: draft\n")).is_err());
+        let from = format!("{fork}tickets_from: org/lib\npromote: on_ready\n");
+        assert!(load(DAEMON, &from).is_err());
+        let jira = format!(
+            "{fork}promote: on_ready\njira:\n  url: https://issues.example.org/\n  project: APP\n"
+        );
+        assert!(load(DAEMON, &jira).is_err());
     }
 
     #[test]
