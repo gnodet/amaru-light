@@ -628,6 +628,7 @@ async fn claim_with(
         analyze: false,
         agent: None,
         adopt_mode,
+        promote: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -738,6 +739,7 @@ async fn claim_takeover(fake: &Fake) -> Ticket {
             analyze: false,
             agent: None,
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+            promote: None,
         },
     )
     .await
@@ -2761,6 +2763,7 @@ async fn adopt_pr_on(fake: &Fake) -> Ticket {
             analyze: false,
             agent: None,
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+            promote: None,
         },
     )
     .await
@@ -3438,6 +3441,7 @@ async fn claim_adopted(fake: &Fake, url: &str, mode: crate::ticket::AdoptMode) -
         analyze: false,
         agent: None,
         adopt_mode: Some(mode),
+        promote: None,
     };
     let crate::actions::Claimed::Queued(t) =
         crate::actions::claim(&fake.svc, url, opts).await.unwrap()

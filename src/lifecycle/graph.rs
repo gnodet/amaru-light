@@ -24,7 +24,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde_json::json;
 
-pub use human::{answer, sync_run, waits_on_page};
+pub use human::{answer, request_promotion, sync_run, waits_on_page};
 
 /// What running a step came to.
 enum Exec {
@@ -50,7 +50,9 @@ const fn mirror(node: &Node) -> State {
         NodeKind::System(s) => match s.action {
             SystemAction::RunChecks => State::Checking,
             SystemAction::SelfReview => State::SelfReview,
-            SystemAction::Publish | SystemAction::PostAnalysis => State::Publishing,
+            SystemAction::Publish | SystemAction::PostAnalysis | SystemAction::Promote => {
+                State::Publishing
+            }
             SystemAction::AwaitReview => State::AwaitingReview,
             SystemAction::AddressReview => State::AddressingReview,
         },
@@ -228,6 +230,10 @@ impl Job<'_> {
                     step,
                 };
                 Box::pin(self.agent_step(&task)).await
+            }
+            NodeKind::System(s) if s.action == SystemAction::Promote => {
+                Box::pin(self.guide()).await?;
+                Box::pin(self.promote_step(run, graph)).await
             }
             NodeKind::System(s) => Box::pin(self.system_step(s.action)).await,
             _ => Ok(Exec::Ended(Box::default())),
@@ -421,3 +427,6 @@ impl Job<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod promote_tests;

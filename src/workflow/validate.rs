@@ -68,6 +68,7 @@ pub fn validate(graph: &Graph, agent_known: &dyn Fn(&str) -> bool) -> Vec<Issue>
     issues.extend(cycles(graph));
     issues.extend(forks(graph));
     issues.extend(conditions(graph));
+    issues.extend(shown(graph));
     issues
 }
 
@@ -424,6 +425,27 @@ fn readable(node: &Node) -> Vec<String> {
         _ => {}
     }
     out
+}
+
+/// A human step shows outputs that some step reports.
+fn shown(graph: &Graph) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    for node in &graph.nodes {
+        let NodeKind::Human(h) = &node.kind else {
+            continue;
+        };
+        for path in &h.show {
+            let known = path.split_once('.').is_some_and(|(n, f)| {
+                graph
+                    .node(n)
+                    .is_some_and(|n| readable(n).iter().any(|r| r == f))
+            });
+            if !known {
+                issues.push(Issue::node(&node.id, format!("Nothing reports {path}.")));
+            }
+        }
+    }
+    issues
 }
 
 /// A condition has one default branch and reads values that exist.

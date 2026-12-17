@@ -192,6 +192,8 @@ pub struct NewIssue<'a> {
     pub issue: &'a crate::forge::Issue,
     pub goal: Goal,
     pub origin: Origin,
+    /// Work on the fork first and be promoted upstream (implementations only).
+    pub fork_first: bool,
 }
 
 /// The fields needed to adopt a pull request as a ticket.
@@ -491,8 +493,12 @@ impl Store {
         ticket.key.clone_from(&new.issue.key);
         if new.goal == Goal::Analyze {
             ticket.set_analyze();
+        } else if new.fork_first {
+            ticket.impl_data_mut_or_err()?.fork_first = true;
         }
-        let claimed = serde_json::json!({ "origin": new.origin, "goal": new.goal.as_str() });
+        let claimed = serde_json::json!({
+            "origin": new.origin, "goal": new.goal.as_str(), "fork_first": new.fork_first,
+        });
         Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
 
@@ -1045,6 +1051,7 @@ mod tests {
             issue: &issue,
             goal: Goal::Analyze,
             origin: Origin::Manual,
+            fork_first: false,
         };
         store.claim_issue("me/app", &new).unwrap()
     }
@@ -1203,6 +1210,7 @@ mod tests {
                     issue: &issue,
                     goal: Goal::Implement,
                     origin: Origin::Manual,
+                    fork_first: false,
                 },
             )
             .unwrap()
@@ -1244,6 +1252,7 @@ mod tests {
                 issue: &issue,
                 goal: Goal::Implement,
                 origin: Origin::Manual,
+                fork_first: false,
             },
         );
         let claimed = claimed.unwrap().unwrap();
@@ -1318,6 +1327,7 @@ mod tests {
                 issue: &issue,
                 goal: Goal::Implement,
                 origin: Origin::Manual,
+                fork_first: false,
             },
         );
         assert!(again.unwrap().is_none());
@@ -1347,16 +1357,14 @@ mod tests {
             number: 4,
             ..crate::forge::Issue::default()
         };
-        let done = store.claim_issue(
-            "me/tests",
-            &NewIssue {
-                kind: &lib,
-                issue: &issue,
-                goal: Goal::Implement,
-                origin: Origin::Manual,
-            },
-        );
-        let mut done = done.unwrap().unwrap();
+        let new = NewIssue {
+            kind: &lib,
+            issue: &issue,
+            goal: Goal::Implement,
+            origin: Origin::Manual,
+            fork_first: false,
+        };
+        let mut done = store.claim_issue("me/tests", &new).unwrap().unwrap();
         done.state = State::Done;
         store.save(&mut done).unwrap();
         assert!(store.was_done("me/tests", &lib, 4).unwrap());

@@ -25,7 +25,7 @@ impl Scheduler {
         let item = ticket.forge_item().context("the ticket has no issue")?;
         let issue = self.svc().source.issue(&item.repo, item.number).await?;
         if !issue.open && !Self::tests_elsewhere(&ticket) {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         Box::pin(self.maintain_states(&mut ticket, &issue)).await
     }
@@ -63,14 +63,16 @@ impl Scheduler {
 
     async fn maintain_adopted(&self, ticket: Ticket) -> Result<()> {
         // A pull request adopted by its number is the ticket's item.
-        let (repo, number) = match (ticket.pr(), ticket.forge_item()) {
+        let project = self.svc().settings.project(&ticket.repo).cloned();
+        let own = project.as_ref().and_then(|p| ticket.pr(p));
+        let (repo, number) = match (own, ticket.forge_item()) {
             (Some(pr), _) => (pr.repo, pr.number),
             (None, Some(item)) if ticket.number_is_pr() => (item.repo, item.number),
             _ => anyhow::bail!("{}: adopted without a pull request", ticket.reference()),
         };
         let pr = self.svc().forge.pr(&repo, number).await?;
         if !pr.open {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         let label_removed = ticket.state == State::Blocked
             && ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
@@ -206,8 +208,10 @@ impl Scheduler {
     /// "Closes #N" closes the issue too, often before the ticket sees the
     /// merge: the ticket is then done, not cancelled.
     async fn closed(&self, mut ticket: Ticket) -> Result<()> {
-        if let Some(pr) = ticket.pr()
+        let project = self.svc().settings.project(&ticket.repo).cloned();
+        if let Some(pr) = project.as_ref().and_then(|p| ticket.pr(p))
             && self.svc().forge.pr(&pr.repo, pr.number).await?.merged
+            && !ticket.fork_first_unpromoted()
         {
             finish(&self.svc(), &mut ticket).await?;
             log(&format!(

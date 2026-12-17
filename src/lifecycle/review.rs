@@ -316,9 +316,12 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let own = ticket.pr().context("ticket has no pull request")?;
+    retry_fork_close(svc, project, &mut ticket).await?;
+    let own = ticket.pr(project).context("ticket has no pull request")?;
     let pr = svc.forge.pr(&own.repo, own.number).await?;
-    if pr.merged {
+    if pr.merged && ticket.fork_first_unpromoted() {
+        merged_in_fork(svc, &mut ticket, &own)?;
+    } else if pr.merged {
         finish(svc, &mut ticket).await?;
     } else if !pr.open {
         cancel_closed(svc, &mut ticket).await?;
@@ -330,6 +333,44 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         return Box::pin(handle_feedback(svc, project, ticket, (&own, &pr))).await;
     }
     Ok(ticket)
+}
+
+/// A promoted ticket whose fork pull request could not be closed tries
+/// again: two more GitHub calls per poll until it is closed.
+async fn retry_fork_close(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+) -> Result<()> {
+    let Some(p) = ticket.promotion().filter(|p| !p.fork_pr_closed) else {
+        return Ok(());
+    };
+    let Some(upstream) = p.upstream_pr else {
+        return Ok(());
+    };
+    let closing = super::promote::Closing {
+        fork_pr: p.fork_pr,
+        upstream,
+    };
+    super::promote::close_fork_pr(svc, project, ticket, closing).await
+}
+
+/// The pull request inside the fork was merged there, as by mistake: the
+/// work is not upstream, so the ticket is not done. It keeps waiting for
+/// Promote, and says so once.
+fn merged_in_fork(svc: &Services, ticket: &mut Ticket, own: &PrRef) -> Result<()> {
+    let reason = format!(
+        "the pull request {}#{} was merged inside the fork, which takes nothing upstream; press Promote to open the upstream pull request",
+        own.repo, own.number
+    );
+    if ticket.reason.as_deref() == Some(reason.as_str()) {
+        return Ok(());
+    }
+    crate::scheduler::log(&format!("{}: {reason}", ticket.reference()));
+    ticket.reason = Some(reason);
+    let payload = json!({ "pr": own.number, "repo": own.repo });
+    svc.store
+        .save_with_event(ticket, None, "FORK_PR_MERGED", &payload)
 }
 
 /// The pull request was closed without merging: cancel the ticket and let go.
@@ -488,7 +529,10 @@ impl Job<'_> {
     /// answered, so an interruption on the way (guidance, skipped checks, a
     /// restart) does not lose it.
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
-        let own = self.ticket.pr().context("ticket has no pull request")?;
+        let own = self
+            .ticket
+            .pr(self.project)
+            .context("ticket has no pull request")?;
         let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let feedback = Box::pin(self.screened_feedback(&own, &pr)).await?;
         if feedback.is_empty() {
@@ -961,7 +1005,10 @@ mod tests {
         );
         ticket.impl_data_mut_or_err().unwrap().supersedes = Some(50);
         ticket.set_pr(100);
-        let own = ticket.pr().unwrap();
+        let own = PrRef {
+            repo: "me/app".into(),
+            number: 100,
+        };
         let mut feedback = item("c1", FeedbackKind::Comment, "rev", false);
         assert_eq!(reply_target(&ticket, &own, &feedback).unwrap(), own);
         feedback.on_pr = Some(50);

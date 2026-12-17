@@ -2,6 +2,7 @@
 repo: my-user/my-project
 base_branch: main
 # fork: my-bot/my-project   # push to a fork and open pull requests upstream
+# promote: on_ready         # with a fork: work in a pull request inside the fork, open the upstream one once promoted and approved
 branch_prefix: amaru/
 
 intake:
