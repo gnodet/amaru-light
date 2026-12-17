@@ -137,7 +137,7 @@ fn assert_promoted_upstream(fake: &Fake) {
     assert!(body.starts_with(opens), "{body}");
     assert_eq!(forge.pr_states[0].ending, Ending::Closed);
     assert!(forge.created_issues.is_empty());
-    let opened = "Amaru opened https://example.com/pr/101 for this issue.".to_owned();
+    let opened = "Amaru opened me/app#101 for this issue.".to_owned();
     assert!(forge.comments.contains(&(1, opened)));
     let closed = "Promoted to me/app#101.".to_owned();
     assert!(forge.comments.contains(&(100, closed)));
@@ -186,8 +186,15 @@ async fn a_rejected_promotion_goes_back_to_the_fork_with_the_comment() {
     assert!(!ticket.promoted());
     assert_eq!(own_pr(&fake, &ticket), pr("bot/app", 100));
     assert_eq!(fake.forge.state().prs.len(), 1);
-    // A second Promote and approval take the work upstream.
-    let ticket = approve(&fake, &to_approval(&fake, &ticket).await).await;
+    // A second Promote and approval take the work upstream; the second
+    // request does not repeat the first notice word for word.
+    let ticket = to_approval(&fake, &ticket).await;
+    let reason = ticket.reason.clone().unwrap_or_default();
+    assert!(
+        reason.contains("waits for an approval (round 2)"),
+        "{reason}"
+    );
+    let ticket = approve(&fake, &ticket).await;
     assert!(ticket.promoted(), "{:?}", ticket.reason);
     assert_eq!(fake.forge.state().prs.len(), 2);
 }
@@ -218,12 +225,23 @@ async fn promotes_once_when(fault: &'static str) {
         .filter(|c| c.1.starts_with("Promoted to"))
         .count();
     assert_eq!(closes, 1, "{fault}: the fork pull request closed once");
-    assert!(ticket.promotion().unwrap().fork_pr_closed, "{fault}");
+    let opened = "Amaru opened me/app#101 for this issue.";
+    let told = forge.comments.iter().filter(|c| c.1 == opened).count();
+    assert_eq!(told, 1, "{fault}: the issue told once");
+    let promotion = ticket.promotion().unwrap();
+    assert!(promotion.fork_pr_closed && promotion.announced, "{fault}");
 }
 
 #[tokio::test]
 async fn promotes_once_after_a_failure_at_each_forge_call() {
-    for fault in ["open_pr", "open_pr:after", "close_pr", "close_pr:after"] {
+    let faults = [
+        "open_pr",
+        "open_pr:after",
+        "close_pr",
+        "close_pr:after",
+        "comment",
+    ];
+    for fault in faults {
         Box::pin(promotes_once_when(fault)).await;
     }
 }

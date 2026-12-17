@@ -99,9 +99,7 @@ impl Job<'_> {
         let Some(upstream) = promotion.upstream_pr else {
             return Ok(None);
         };
-        if !promotion.fork_pr_closed {
-            self.close_fork_pr(promotion.fork_pr, upstream).await?;
-        }
+        self.finish_promotion(&promotion, upstream).await?;
         Ok(Some(upstream))
     }
 
@@ -183,19 +181,43 @@ impl Job<'_> {
         if !Box::pin(self.push_for_promotion()).await? {
             return Ok(None);
         }
-        let (number, url) = Box::pin(self.open_upstream_pr(drafts)).await?;
-        self.close_fork_pr(fork_pr, number).await?;
+        let number = Box::pin(self.open_upstream_pr(drafts)).await?;
+        let promotion = self.ticket.promotion().cloned().unwrap_or(Promotion {
+            fork_pr,
+            ..Promotion::default()
+        });
+        self.finish_promotion(&promotion, number).await?;
+        Ok(Some(number))
+    }
+
+    /// Close the fork pull request and tell the upstream issue, each once
+    /// whatever crash came between them and the upstream pull request.
+    async fn finish_promotion(&mut self, promotion: &Promotion, upstream: u64) -> Result<()> {
+        if !promotion.fork_pr_closed {
+            self.close_fork_pr(promotion.fork_pr, upstream).await?;
+        }
+        if promotion.announced {
+            return Ok(());
+        }
         let issue = self.ticket.upstream_issue();
         let item = issue.map(|number| ForgeItem {
             repo: self.project.repo.clone(),
             number,
         });
-        let note = format!("Amaru opened {url} for this issue.");
+        let repo = &self.project.repo;
+        let note = format!("Amaru opened {repo}#{upstream} for this issue.");
         super::comment_on(self.svc, item.as_ref(), &note).await?;
-        let payload = json!({ "fork_pr": fork_pr, "upstream_issue": issue, "upstream_pr": number });
+        let d = self.ticket.impl_data_mut_or_err()?;
+        if let Some(p) = d.promotion.as_mut() {
+            p.announced = true;
+        }
+        self.save()?;
+        let fork_pr = promotion.fork_pr;
+        let payload =
+            json!({ "fork_pr": fork_pr, "upstream_issue": issue, "upstream_pr": upstream });
         self.event("PROMOTED", &payload)?;
-        self.log(&format!("promoted to {}#{number}", self.project.repo));
-        Ok(Some(number))
+        self.log(&format!("promoted to {repo}#{upstream}"));
+        Ok(())
     }
 
     /// Put the branch in order and push it, as publishing does. False when
@@ -219,7 +241,7 @@ impl Job<'_> {
 
     /// Find or open the upstream pull request from the fork branch, and
     /// make it the ticket's pull request in the same save.
-    async fn open_upstream_pr(&mut self, drafts: &Drafts) -> Result<(u64, String)> {
+    async fn open_upstream_pr(&mut self, drafts: &Drafts) -> Result<u64> {
         let target = self.target();
         let branch = self.ticket.branch.clone().context("ticket has no branch")?;
         let existing = self.svc.forge.find_pr(&target, &branch).await?;
@@ -240,7 +262,7 @@ impl Job<'_> {
         self.ticket.addressing_feedback.clear();
         self.ticket.reason = None;
         self.save()?;
-        Ok((pr.number, pr.url))
+        Ok(pr.number)
     }
 
     /// The upstream pull request: the approved description, the issue it

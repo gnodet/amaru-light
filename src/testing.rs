@@ -266,8 +266,9 @@ pub struct ForgeState {
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
     pub synced_forks: Vec<(String, String)>,
     /// Calls that fail once, as a daemon that stops at that point sees it:
-    /// `open_pr` and `close_pr` fail before they act, `open_pr:after` and
-    /// `close_pr:after` after (the answer was lost).
+    /// `open_pr`, `close_pr` and `comment` fail before they act,
+    /// `open_pr:after`, `close_pr:after` and `comment:after` after (the
+    /// answer was lost).
     pub fail_once: Vec<&'static str>,
 }
 
@@ -563,8 +564,9 @@ impl TicketSource for FakeForge {
         Ok(issue)
     }
     async fn comment(&self, _: &str, number: u64, body: &str) -> Result<()> {
+        self.fault("comment")?;
         self.state().comments.push((number, body.into()));
-        Ok(())
+        self.fault("comment:after")
     }
     async fn add_label(&self, _: &str, number: u64, label: &str) -> Result<()> {
         let mut state = self.state();
