@@ -310,6 +310,9 @@ impl Transport {
     }
 }
 
+/// The most bytes read from an answer, to match the server's body limit.
+const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// One blocking request.
 fn send(
     agent: &ureq::Agent,
@@ -330,6 +333,8 @@ fn send(
     let status = response.status().as_u16();
     let text = response
         .body_mut()
+        .with_config()
+        .limit(ANSWER_LIMIT)
         .read_to_string()
         .map_err(|e| e.to_string())?;
     Ok((status, text))
@@ -1280,6 +1285,11 @@ mod tests {
             "expected the long line in a batch by itself: {out:?}"
         );
         stop(&host, handle).await;
+    }
+
+    #[test]
+    fn the_answer_limit_is_at_least_64_mib() {
+        assert!(ANSWER_LIMIT >= 64 * 1024 * 1024);
     }
 
     #[test]
