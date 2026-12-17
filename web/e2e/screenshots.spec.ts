@@ -9,6 +9,11 @@ import { ANSWERS, READS, NOW, Refused } from './fixtures'
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
   { name: 'ticket', path: '/#/tickets/1' },
+  {
+    name: 'ticket-plan',
+    path: '/#/tickets/1',
+    setup: (page) => page.getByRole('button', { name: 'Plan', exact: true }).click(),
+  },
   { name: 'ticket-escalated', path: '/#/tickets/6' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
