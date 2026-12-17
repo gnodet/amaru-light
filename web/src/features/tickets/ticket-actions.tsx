@@ -42,9 +42,11 @@ function AgentSwitch({ ticket }: { ticket: Ticket }) {
             choose.mutate(agent, {
               onSuccess: () => {
                 const next =
-                  ticket.state === 'BLOCKED'
-                    ? ' The ticket still waits for Unblock or guidance.'
-                    : ''
+                  ticket.state !== 'BLOCKED'
+                    ? ''
+                    : ticket.answer_on_page
+                      ? ' The ticket still waits for an answer to its workflow request.'
+                      : ' The ticket still waits for Unblock or guidance.'
                 toast.success(
                   `${optionLabel(options, agent)} works on this ticket`,
                   ticket.session_id

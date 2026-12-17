@@ -126,6 +126,8 @@ export interface Ticket {
   pr_url: string | null
   branch_url: string | null
   agent: string | null
+  /** Blocked for a workflow approval or required form, answered only on the page. */
+  answer_on_page: boolean
 }
 
 export interface TicketEvent {
