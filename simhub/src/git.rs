@@ -171,3 +171,38 @@ async fn commit_and_push(
     std::fs::remove_dir_all(work)?;
     Ok(sha)
 }
+
+/// What bringing a fork's branch up to its upstream did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sync {
+    /// The branch already held upstream's commit.
+    UpToDate,
+    /// The branch moved forward to upstream's commit.
+    FastForwarded,
+    /// The branch has commits upstream lacks; nothing moved.
+    Diverged,
+}
+
+/// Fast-forward `branch` of the bare repository `fork` to the same branch of
+/// `upstream`, as GitHub's "Sync fork" does when it can. A fork without the
+/// branch gets it.
+pub async fn sync_branch(fork: &Path, upstream: &Path, branch: &str) -> Result<Sync> {
+    let wanted = format!("refs/heads/{branch}");
+    let theirs = head_sha(upstream, branch).await?;
+    if theirs.is_empty() {
+        bail!("{} has no branch {branch}", upstream.display());
+    }
+    let ours = head_sha(fork, branch).await?;
+    if ours == theirs {
+        return Ok(Sync::UpToDate);
+    }
+    git(fork, &["fetch", "-q", &upstream.to_string_lossy(), &wanted]).await?;
+    if !ours.is_empty() {
+        let ahead = git(fork, &["rev-list", "--count", &format!("{theirs}..{ours}")]).await?;
+        if ahead != "0" {
+            return Ok(Sync::Diverged);
+        }
+    }
+    git(fork, &["update-ref", &wanted, &theirs]).await?;
+    Ok(Sync::FastForwarded)
+}
