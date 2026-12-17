@@ -136,9 +136,27 @@ mod tests {
     #[tokio::test]
     async fn cancel_a_running_process() {
         let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("root/cancel-pid");
+        let script = format!(
+            "echo $$ > {f}.tmp; mv {f}.tmp {f}; sleep 60",
+            f = pid_file.display()
+        );
         let (hub, _host, handle) = start(dir.path()).await;
-        let mut call = hub.start("mac", run_op("sleep", &["60"], 60_000)).unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let op = run_op("sh", &["-c", &script], 60_000);
+        let mut call = hub.start("mac", op).unwrap();
+        for _ in 0..200 {
+            if pid_file.exists()
+                && std::fs::read_to_string(&pid_file).is_ok_and(|t| !t.trim().is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         call.cancel();
         let event = tokio::time::timeout(Duration::from_secs(10), call.next())
             .await
@@ -149,6 +167,16 @@ mod tests {
                 if matches!(exit, Exit::Cancelled | Exit::Signal)
         ) || matches!(&event, CallEvent::Gone(_));
         assert!(ok, "expected cancel or gone, got {event:?}");
+        for _ in 0..100 {
+            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err(),
+            "process {pid} still alive after cancel"
+        );
         handle.abort();
     }
 
