@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// What to delete besides the worktrees of finished tickets.
@@ -65,15 +65,14 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
     // List the directories before reading the tickets: a ticket records its
     // branch before its worktree is created, so a worktree that exists now
     // belongs to a ticket the read below sees.
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     let keep = in_use(svc, options)?;
     let mut removed = Vec::new();
     for (repo, path) in found {
         if keep.contains(&key(&path)) {
             continue;
         }
-        let measured = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || disk_usage(&measured)).await?;
+        let bytes = measure(svc, &path).await?;
         let error = if options.dry_run {
             None
         } else {
@@ -88,6 +87,16 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
         });
     }
     Ok(removed)
+}
+
+/// Bytes a worktree takes. A remote site reports 0: the daemon cannot walk
+/// the files of another machine, and does not ask it to.
+async fn measure(svc: &Services, path: &Path) -> Result<u64> {
+    if svc.workspace.site().host().is_some() {
+        return Ok(0);
+    }
+    let measured = path.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || disk_usage(&measured)).await?)
 }
 
 /// The worktree paths to keep. With `options.blocked`, blocked tickets give
@@ -170,7 +179,7 @@ fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
 /// would delete it. Sizes take a walk over every file, so this is slow on
 /// large build trees: call it when asked, not on every poll.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     let owners = owners(svc)?;
     let mut all = Vec::new();
     for (repo, path) in found {
@@ -180,8 +189,7 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
             Some(s) if !s.is_terminal() => Usage::Active,
             _ => Usage::Leftover,
         };
-        let measured = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || disk_usage(&measured)).await?;
+        let bytes = measure(svc, &path).await?;
         all.push(Worktree {
             repo,
             path,

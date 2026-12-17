@@ -2,6 +2,11 @@ use super::*;
 
 const ID: [&str; 4] = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
 
+/// Git on the daemon's own machine.
+async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    super::git(&LocalSite, cwd, args).await
+}
+
 async fn run(cwd: &Path, args: &[&str]) -> String {
     git(cwd, args).await.unwrap()
 }
@@ -185,10 +190,10 @@ async fn removes_locked_and_unknown_worktrees_and_nothing_else() {
     // A directory git does not know.
     let stray = ws.path_of("me/app", "amaru/9-stray");
     std::fs::create_dir_all(stray.join("target")).unwrap();
-    assert_eq!(ws.worktrees().unwrap().len(), 2);
+    assert_eq!(ws.worktrees().await.unwrap().len(), 2);
     ws.remove("me/app", &stray).await.unwrap();
     assert!(!stray.exists());
-    assert_eq!(ws.worktrees().unwrap(), [("me/app".into(), kept)]);
+    assert_eq!(ws.worktrees().await.unwrap(), [("me/app".into(), kept)]);
     assert!(ws.remove("me/app", &ws.mirror("me/app")).await.is_err());
     let outside = stray.join("../../mirror/x");
     assert!(ws.remove("me/app", &outside).await.is_err());
@@ -674,4 +679,75 @@ async fn cherry_pick_range_aborts_when_a_pick_fails_before_its_merge() {
         std::fs::read_to_string(wt.join("blocked.txt")).unwrap(),
         "theirs\n"
     );
+}
+
+/// A site whose host went to sleep: every process fails with `HostGone`.
+#[derive(Debug)]
+struct Gone;
+
+#[async_trait::async_trait]
+impl Site for Gone {
+    fn run_watched<'a>(
+        &'a self,
+        _spec: &'a process::Spec,
+        _cancel: Option<process::Cancel>,
+        _on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<process::Output>> + Send + 'a>>
+    {
+        Box::pin(async { Err(crate::site::HostGone("laptop".into()).into()) })
+    }
+
+    async fn exists(&self, _: &Path) -> Result<bool> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn read(&self, _: &Path) -> Result<Option<Vec<u8>>> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn write(&self, _: &Path, _: &[u8], _: u32) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn remove(&self, _: &Path) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn make_dir(&self, _: &Path) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn replace_dir(&self, _: &Path, _: Vec<(String, Vec<u8>)>) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn subdirs(&self, _: &Path) -> Result<Vec<PathBuf>> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    fn host(&self) -> Option<&str> {
+        Some("laptop")
+    }
+}
+
+#[tokio::test]
+async fn a_lost_host_is_an_error_not_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(dir.path());
+    ws.site = Arc::new(Gone);
+    let wt = dir.path().join("wt");
+    let gone = |e: anyhow::Error| e.downcast_ref::<crate::site::HostGone>().is_some();
+
+    let contains = ws.contains(&wt, "abc").await;
+    assert!(gone(contains.unwrap_err()), "contains");
+    let leftovers = ws.commit_leftovers(&wt, "msg", |_| true).await;
+    assert!(gone(leftovers.unwrap_err()), "commit_leftovers");
+    let left_out = ws.leave_out(&wt, "main", &["a".into()], "msg").await;
+    assert!(gone(left_out.unwrap_err()), "leave_out");
+    let rebase = ws.rebase(&wt, "main").await;
+    assert!(gone(rebase.unwrap_err()), "rebase");
+    let onto = ws.rebase_onto(&wt, "main", "abc").await;
+    assert!(gone(onto.unwrap_err()), "rebase_onto");
+    let url = remote_url(&Gone, &wt, "origin", false).await;
+    assert!(gone(url.unwrap_err()), "remote_url");
 }
