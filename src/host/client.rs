@@ -422,20 +422,32 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Connect to the daemon and run calls until Ctrl-C, or until the daemon
-/// refuses this host.
+/// Connect to the daemon and run calls until a stop signal (Ctrl-C, SIGTERM,
+/// SIGHUP) or the daemon refuses this host.
 pub async fn run(config: Config) -> Result<()> {
     let host = Arc::new(Host::new(config).await?);
     host.transport.log_proxy();
     let outcome = tokio::select! {
         result = Box::pin(host.serve()) => result,
-        _ = tokio::signal::ctrl_c() => {
+        _ = stop_signal() => {
             eprintln!("host: stopping");
             Ok(())
         }
     };
     host.shutdown().await;
     outcome
+}
+
+async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let ctrl_c = tokio::signal::ctrl_c();
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term.recv() => {},
+        _ = hup.recv() => {},
+    }
 }
 
 impl Host {
