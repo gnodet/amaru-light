@@ -25,7 +25,7 @@ use crate::{
     process::Cancel,
     prompts::Prompts,
     settings::{ProjectSettings, SelfReview, Settings},
-    site::{HostGone, LocalSite, Site},
+    site::{HostGone, Site},
     ticket::{State, Ticket},
     worktree::Workspace,
 };
@@ -50,7 +50,7 @@ pub use steps::waiting_for;
 /// How long a remote host may stay silent during a call.
 pub(crate) const HOST_WAIT: Duration = Duration::from_secs(600);
 /// The same, for the scheduler's main loop.
-const QUICK_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const QUICK_WAIT: Duration = Duration::from_secs(30);
 
 /// Marks an issue the daemon is working on.
 pub const WORKING_LABEL: &str = "amaru:working";
@@ -95,30 +95,28 @@ impl Services {
         self.wake.notify_one();
     }
 
-    /// A site for `ticket`: the host's `RemoteSite` when the ticket has a
-    /// host and the hub knows it, else the local site.
-    pub fn at(&self, ticket: &Ticket) -> Box<dyn Site> {
-        self.site_with(ticket, HOST_WAIT)
-    }
-
-    /// Like [`at`](Self::at), for the scheduler's main loop: a host that
-    /// stays silent for 30 seconds is gone, so it never holds up the others.
-    pub fn at_quick(&self, ticket: &Ticket) -> Box<dyn Site> {
-        self.site_with(ticket, QUICK_WAIT)
-    }
-
-    fn site_with(&self, ticket: &Ticket, wait: Duration) -> Box<dyn Site> {
-        if let (Some(hub), Some(host)) = (&self.hub, ticket.host.as_deref())
-            && hub.online(host)
-        {
-            return Box::new(RemoteSite::new(Arc::clone(hub), host, wait));
+    /// A `Services` whose workspace routes through the host, when the ticket
+    /// has one. With hosts enabled, an offline or unknown host is `HostGone`,
+    /// never the server: a job that starts on the server would recreate the
+    /// worktree there. Without a host the ticket has not been assigned yet,
+    /// and the base services are returned.
+    pub fn for_ticket(self: &Arc<Self>, ticket: &Ticket, wait: Duration) -> Result<Arc<Self>> {
+        let Some(hub) = &self.hub else {
+            return Ok(Arc::clone(self));
+        };
+        let Some(host) = ticket.host.as_deref() else {
+            return Ok(Arc::clone(self));
+        };
+        let root = hub
+            .root(host)
+            .ok_or_else(|| HostGone(format!("{host}: unknown")))?;
+        if !hub.online(host) {
+            return Err(HostGone(format!("{host}: offline")).into());
         }
-        Box::new(LocalSite)
-    }
-
-    /// The site where `ticket` runs processes and reads files.
-    pub fn site_of(&self, ticket: &Ticket) -> Box<dyn Site> {
-        self.at(ticket)
+        let site: Arc<dyn Site> = Arc::new(RemoteSite::new(Arc::clone(hub), host, wait));
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Ok(Arc::new(copy))
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web
@@ -399,9 +397,10 @@ impl<'a> Job<'a> {
             .map_err(|e| remotes_error(e, &target.upstream))
     }
 
-    /// Where this ticket's processes and files are.
-    fn site(&self) -> Box<dyn Site> {
-        self.svc.site_of(&self.ticket)
+    /// Where this ticket's processes and files are: the workspace's own site,
+    /// set up for the ticket's host by `Services::for_ticket`.
+    fn site(&self) -> &dyn Site {
+        self.svc.workspace.site()
     }
 
     /// Where the issue and review context is written: the worktree itself
@@ -410,7 +409,7 @@ impl<'a> Job<'a> {
     fn context_root(&self) -> Result<PathBuf> {
         let state = self.svc.settings.state_dir();
         Ok(context_root_at(
-            &*self.site(),
+            self.site(),
             &state,
             self.ticket.id,
             self.worktree()?,
@@ -607,7 +606,7 @@ impl<'a> Job<'a> {
     /// Recreate a missing worktree (after cleanup or on a new machine).
     async fn ensure_worktree(&mut self) -> Result<()> {
         let needs = !matches!(self.ticket.state, State::Queued | State::Preparing);
-        let present = worktree_present(&*self.site(), self.ticket.worktree.as_deref()).await?;
+        let present = worktree_present(self.site(), self.ticket.worktree.as_deref()).await?;
         if needs && !present {
             self.create_worktree().await?;
             self.save()?;

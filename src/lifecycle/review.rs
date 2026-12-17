@@ -430,7 +430,7 @@ async fn stacked_base_moved(
     if svc.store.branch_done(&ticket.repo, &parent_branch)? {
         return Ok(true);
     }
-    let Some(worktree) = present_worktree(&*svc.site_of(ticket), ticket).await? else {
+    let Some(worktree) = present_worktree(svc.workspace.site(), ticket).await? else {
         return Ok(false);
     };
     // Read the parent's branch from the project's push repository, where the

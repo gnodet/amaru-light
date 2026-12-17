@@ -1,6 +1,6 @@
 //! Remote hosts: where a ticket runs, and the calls the main loop makes to
-//! them. Everything here asks a host with a short wait ([`Services::at_quick`]
-//! or [`MAINTAIN_BOUND`]) and asks the hosts at the same time, so a host that
+//! them. Everything here asks a host with a short wait
+//! ([`MAINTAIN_BOUND`]) and asks the hosts at the same time, so a host that
 //! stops answering, such as a sleeping laptop, holds up only its own tickets.
 
 use super::{Scheduler, lock, log, log_err, sign_in_key};
@@ -8,7 +8,7 @@ use crate::{
     cleanup::{self, Sweep},
     lifecycle::Services,
     site::HostGone,
-    ticket::{Origin, Ticket},
+    ticket::Ticket,
     worktree::Workspace,
 };
 use anyhow::Result;
@@ -84,12 +84,10 @@ impl Scheduler {
         }
     }
 
-    /// A stand-in ticket on `host`, to ask [`Services::at_quick`] for the
-    /// host's site.
-    pub(super) fn on(host: &str) -> Ticket {
-        let mut ticket = Ticket::new(0, String::new(), 0, String::new(), Origin::Manual);
-        ticket.host = Some(host.to_owned());
-        ticket
+    /// Services for `ticket` on the maintain path: a host gets the short
+    /// wait (30 s), so a sleeping laptop never holds up the other tickets.
+    pub(super) fn svc_for(&self, ticket: &Ticket) -> Result<Arc<Services>> {
+        self.svc().for_ticket(ticket, crate::lifecycle::QUICK_WAIT)
     }
 
     /// The workspace where the ticket's worktree is, or none when its host is
@@ -104,9 +102,17 @@ impl Scheduler {
     /// The workspace on `host`, or none when the host is not online.
     pub(super) fn host_workspace(&self, host: &str) -> Option<Workspace> {
         let svc = self.svc();
-        let root = svc.hub.as_ref()?.root(host)?;
-        let site = svc.at_quick(&Self::on(host));
-        (site.host() == Some(host)).then(|| svc.workspace.on_host(Arc::from(site), &root))
+        let hub = svc.hub.as_ref()?;
+        let root = hub.root(host)?;
+        if !hub.online(host) {
+            return None;
+        }
+        let site: Arc<dyn crate::site::Site> = Arc::new(crate::host::RemoteSite::new(
+            Arc::clone(hub),
+            host,
+            crate::lifecycle::QUICK_WAIT,
+        ));
+        Some(svc.workspace.on_host(site, &root))
     }
 
     /// Delete the worktrees no unfinished ticket uses, build output and all,

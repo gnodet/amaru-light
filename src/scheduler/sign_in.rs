@@ -13,7 +13,7 @@ use crate::{
     site::{HostGone, Site},
     ticket::Ticket,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{collections::BTreeSet, sync::Arc};
 
 impl Scheduler {
@@ -55,12 +55,16 @@ impl Scheduler {
 
     /// Check the agents on one host, until it stops answering.
     pub(super) async fn check_host(&self, host: &str, names: &BTreeSet<String>) {
-        let site = self.svc().at_quick(&Self::on(host));
-        // A host that went offline in the meantime would give the daemon's
-        // own answer, which says nothing about the host.
-        if site.host() != Some(host) {
+        let svc = self.svc();
+        let Some(hub) = &svc.hub else { return };
+        if !hub.online(host) {
             return;
         }
+        let site: Box<dyn Site> = Box::new(crate::host::RemoteSite::new(
+            Arc::clone(hub),
+            host,
+            crate::lifecycle::QUICK_WAIT,
+        ));
         for name in names {
             let key = sign_in_key(Some(host), name);
             if let Err(e) = self.check_agent_at(&*site, &key, name).await {
@@ -163,10 +167,15 @@ impl Scheduler {
         for name in self.agents_of(project, Some(ticket)) {
             ready &= match self.place(ticket) {
                 Place::Host(host) => {
-                    let site = svc.at_quick(ticket);
-                    if site.host().is_none() {
+                    let hub = svc.hub.as_ref().context("hosts are not enabled")?;
+                    if !hub.online(&host) {
                         return Err(HostGone(format!("{host}: offline")).into());
                     }
+                    let site: Box<dyn Site> = Box::new(crate::host::RemoteSite::new(
+                        Arc::clone(hub),
+                        &host,
+                        crate::lifecycle::QUICK_WAIT,
+                    ));
                     let key = sign_in_key(Some(&host), &name);
                     self.check_agent_at(&*site, &key, &name).await?
                 }

@@ -32,7 +32,7 @@ impl Job<'_> {
         let agent = self.agent()?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.accept(report).await?;
-        let analysis = read_analysis(&*self.site(), &worktree).await?;
+        let analysis = read_analysis(self.site(), &worktree).await?;
         if analysis.trim().is_empty() {
             return Err(blocked(format!(
                 "the agent finished without writing {ANALYSIS_FILE}"

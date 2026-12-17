@@ -288,6 +288,30 @@ async fn the_context_of_a_finished_ticket_is_deleted() {
 }
 
 #[tokio::test]
+async fn an_offline_host_gives_host_gone_not_the_server() {
+    let fake = Fake::new("").await;
+    let mut ticket = claimed(&fake, 1).await.remove(0);
+    ticket.host = Some("a".into());
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (hub, scheduler) = hosted(&fake);
+    hello(&hub, "a");
+    tokio::time::pause();
+    // Let the host go offline.
+    tokio::time::advance(crate::host::hub::ONLINE).await;
+    assert!(!hub.online("a"));
+
+    let (_stop, cancel) = watch::channel(false);
+    let error = Box::pin(scheduler.drive(ticket.clone(), cancel, true))
+        .await
+        .unwrap_err();
+    assert!(error.is::<HostGone>(), "expected HostGone: {error:#}");
+    assert_eq!(events(&fake, ticket.id, "WAITING_FOR_HOST"), 1);
+    assert_eq!(events(&fake, ticket.id, "ERROR"), 0);
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_ne!(stored.state, State::Blocked);
+}
+
+#[tokio::test]
 async fn drain_and_claim_now_are_refused_when_hosts_are_enabled() {
     let fake = Fake::new("").await;
     let mut settings = (*fake.svc.settings).clone();
