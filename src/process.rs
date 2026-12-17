@@ -137,6 +137,7 @@ async fn spawn(spec: &Spec) -> Result<Child> {
         .args(&spec.args)
         .envs(shared_env())
         .envs(&spec.env)
+        .env_remove("AMARU_HOST_TOKEN")
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -491,6 +492,25 @@ mod tests {
         };
         let out = run_watched(&retrying, None, &mut |_| false).await.unwrap();
         assert_eq!(out.exit, Exit::Stalled);
+    }
+
+    #[tokio::test]
+    async fn the_host_token_is_not_inherited() {
+        let key = "AMARU_HOST_TOKEN";
+        let spec = Spec {
+            program: "sh".into(),
+            args: vec!["-c".into(), format!("printenv {key} || echo ABSENT")],
+            env: [(key.to_owned(), "secret-value".to_owned())].into(),
+            cwd: std::env::temp_dir(),
+            timeout: Duration::from_secs(5),
+            ..Spec::default()
+        };
+        let mut lines = Vec::new();
+        let out = run(&spec, None, &mut |l| lines.push(l.to_owned()))
+            .await
+            .unwrap();
+        assert!(out.success());
+        assert_eq!(lines, ["ABSENT"]);
     }
 
     #[test]

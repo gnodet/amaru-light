@@ -399,6 +399,7 @@ pub(crate) fn program(program: &str, args: &[String], env: &BTreeMap<String, Str
         .envs(crate::process::shared_env())
         .envs(env)
         .env("NO_COLOR", "1")
+        .env_remove("AMARU_HOST_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
