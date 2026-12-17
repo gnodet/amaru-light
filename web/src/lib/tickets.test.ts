@@ -2,6 +2,8 @@ import { describe as group, expect, it } from 'vitest'
 import type { StateInfo, Ticket } from './api/types'
 import {
   canPublish,
+  canUnblock,
+  guideHint,
   canSkipChecks,
   countsToGroups,
   groupOf,
@@ -52,6 +54,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     pr_url: null,
     branch_url: null,
     agent: 'claude',
+    answer_on_page: false,
     ...over,
   }
 }
@@ -81,6 +84,20 @@ group('groupOf', () => {
     expect(groupOf('WAITING')).toBe('active')
     expect(groupStates('active', waiting)).toContain('WAITING')
     expect(groupStates('review', waiting)).not.toContain('WAITING')
+  })
+})
+
+group('a ticket that waits for an answer on the page', () => {
+  const waiting = { state: 'BLOCKED' as const, answer_on_page: true }
+  it('offers neither Unblock nor Publish', () => {
+    expect(canUnblock(ticket(waiting))).toBe(false)
+    expect(canUnblock(ticket({ state: 'BLOCKED' }))).toBe(true)
+    const publishable = { ...waiting, blocked_from: 'IMPLEMENTING' as const, branch: 'b' }
+    expect(canPublish(ticket(publishable))).toBe(false)
+  })
+  it('says the guidance waits for the next agent step', () => {
+    expect(guideHint(ticket(waiting))).toContain('stays blocked')
+    expect(guideHint(ticket({ state: 'BLOCKED' }))).toContain('continues')
   })
 })
 

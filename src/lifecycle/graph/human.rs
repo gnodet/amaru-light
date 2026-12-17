@@ -157,23 +157,31 @@ fn needs_page(i: &Intervention) -> bool {
     }
 }
 
-/// Where a person answers the open requests of a run: on the web page
-/// only when none of them resumes on unblock.
-pub(super) fn answered_where(open: &[Intervention]) -> Answer {
-    if open.iter().all(needs_page) {
-        Answer::OnPage
-    } else {
-        Answer::Anywhere
+/// The request a blocked run names, and where a person answers: on the
+/// web page only when none of the open requests resumes on unblock. When
+/// one does, the reason names that one, so that the comment's "remove the
+/// label to let it continue" fits it.
+pub(super) fn blocking(open: &[Intervention]) -> Option<(&Intervention, Answer)> {
+    match open.iter().find(|i| !needs_page(i)) {
+        Some(i) => Some((i, Answer::Anywhere)),
+        None => open.first().map(|i| (i, Answer::OnPage)),
     }
 }
 
-/// The request the ticket's active run waits for, when every open request
-/// needs an answer on the web page: unblocking the ticket would only block
-/// it again.
+/// The request a ticket waits for when it is blocked only for requests
+/// that need an answer on the web page: unblocking it would only block it
+/// again. A run is suspended only while it waits for its requests
+/// (`Job::rest`); a ticket blocked for another reason (an error, a step
+/// out of retries) while a parallel branch waits for an approval has a run
+/// still running, and unblocking it is safe: `resume` leaves the approval
+/// open.
 pub fn waits_on_page(svc: &Services, ticket_id: i64) -> Result<Option<Intervention>> {
     let Some(run) = svc.store.active_run(ticket_id)? else {
         return Ok(None);
     };
+    if run.status != RunStatus::Suspended {
+        return Ok(None);
+    }
     let open = svc.store.interventions(None, Some(run.id), true)?;
     if open.iter().all(needs_page) {
         return Ok(open.into_iter().next());

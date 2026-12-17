@@ -376,14 +376,13 @@ impl Job<'_> {
             return Ok(());
         }
         let open = self.svc.store.interventions(None, Some(run.id), true)?;
-        let Some(first) = open.first() else {
+        let Some((first, answer)) = human::blocking(&open) else {
             anyhow::bail!("run {} has nothing to run and nothing to wait for", run.id);
         };
         self.svc
             .store
             .set_run_status(run.id, RunStatus::Suspended, None)?;
         let reason = human::reason(first);
-        let answer = human::answered_where(&open);
         // Unblocking resumes the workflow: it goes back to a step state.
         self.ticket.state = State::Implementing;
         self.block_for(&reason, answer).await

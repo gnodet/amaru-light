@@ -58,9 +58,12 @@ const PUBLISHABLE_FROM: readonly TicketState[] = [
 ]
 
 /** Whether the ticket stopped with committed work it has not published. */
-export function canPublish(t: Pick<Ticket, 'state' | 'goal' | 'blocked_from' | 'branch'>): boolean {
+export function canPublish(
+  t: Pick<Ticket, 'state' | 'goal' | 'blocked_from' | 'branch' | 'answer_on_page'>,
+): boolean {
   return (
     t.state === 'BLOCKED' &&
+    !t.answer_on_page &&
     t.goal !== 'analyze' &&
     t.branch !== null &&
     t.blocked_from !== null &&
@@ -86,8 +89,9 @@ export function canSkipChecks(
   return CHECKS_AHEAD.includes(t.state)
 }
 
-export function canUnblock(t: Pick<Ticket, 'state'>): boolean {
-  return t.state === 'BLOCKED'
+/** Unblocking does not answer a workflow approval or required form. */
+export function canUnblock(t: Pick<Ticket, 'state' | 'answer_on_page'>): boolean {
+  return t.state === 'BLOCKED' && !t.answer_on_page
 }
 
 /** Whether retrying makes sense: cancelled, or active but not running. */
@@ -111,9 +115,11 @@ function isRetryableActive(state: TicketState): boolean {
 }
 
 /** What happens to guidance sent now, by the ticket's state. */
-export function guideHint(t: Pick<Ticket, 'state' | 'pr_number'>): string {
+export function guideHint(t: Pick<Ticket, 'state' | 'pr_number' | 'answer_on_page'>): string {
   switch (t.state) {
     case 'BLOCKED':
+      if (t.answer_on_page)
+        return 'The ticket stays blocked until the workflow request is answered; the next agent step gets your directions.'
       return 'The ticket continues with your directions.'
     case 'AWAITING_REVIEW':
       return 'The agent follows them, the checks run, and the branch is pushed again.'

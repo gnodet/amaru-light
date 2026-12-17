@@ -488,6 +488,13 @@ fn resumable(svc: &Services, id: i64) -> Result<Ticket> {
     if ticket.state != State::Blocked {
         bail!("ticket {id} is {}, not blocked", ticket.state);
     }
+    refuse_page_wait(svc, id)?;
+    Ok(ticket)
+}
+
+/// Fail when the ticket's workflow waits for an answer only the web page
+/// gives: letting the ticket go on would only block it again.
+fn refuse_page_wait(svc: &Services, id: i64) -> Result<()> {
     if let Some(waiting) = crate::lifecycle::waits_on_page(svc, id)? {
         let what = match waiting.kind {
             crate::workflow::records::InterventionKind::Approval => "an approval",
@@ -498,7 +505,7 @@ fn resumable(svc: &Services, id: i64) -> Result<Ticket> {
             waiting.node
         );
     }
-    Ok(ticket)
+    Ok(())
 }
 
 async fn reopen(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
@@ -656,6 +663,7 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     if !publishable || ticket.branch.is_none() {
         bail!("ticket {id} stopped before its work was committed: it has nothing to publish");
     }
+    refuse_page_wait(svc, id)?;
     unblock(&mut ticket);
     ticket.state = State::Checking;
     ticket.self_reviewed = true;

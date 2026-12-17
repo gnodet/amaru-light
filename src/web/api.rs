@@ -113,6 +113,10 @@ pub(super) struct TicketView {
     branch_url: Option<String>,
     /// The agent that works on the ticket now.
     agent: Option<String>,
+    /// The ticket is blocked for a workflow request that only an answer on
+    /// the web page settles (an approval, a required form): unblocking,
+    /// publishing and guidance do not let it go on.
+    answer_on_page: bool,
 }
 
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
@@ -132,6 +136,7 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     TicketView {
         reference: listed.ticket.reference(),
         agent,
+        answer_on_page: answer_on_page(svc, t),
         listed: Box::new(listed),
         issue_url,
         pr_url,
@@ -150,6 +155,25 @@ fn branch_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> Option<St
         .unwrap_or_else(|| t.repo.clone());
     let branch = t.head_ref.as_ref().or(t.branch.as_ref())?;
     Some(format!("{web}/{push_repo}/tree/{branch}"))
+}
+
+/// Whether the blocked ticket waits for an answer on the web page. Only a
+/// hint for the page's buttons: a store error is logged and the page shows
+/// the usual ones, which the daemon refuses with a clear error if needed.
+fn answer_on_page(svc: &Services, t: &crate::ticket::Ticket) -> bool {
+    if t.state != crate::ticket::State::Blocked {
+        return false;
+    }
+    match crate::lifecycle::waits_on_page(svc, t.id) {
+        Ok(waiting) => waiting.is_some(),
+        Err(e) => {
+            crate::scheduler::log(&format!(
+                "{}: cannot read its requests: {e:#}",
+                t.reference()
+            ));
+            false
+        }
+    }
 }
 
 async fn health() -> Json<Value> {

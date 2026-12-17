@@ -554,6 +554,114 @@ async fn amaru_unblock_refuses_while_an_approval_waits() {
     assert!(!unblocked);
 }
 
+fn form(id: &str) -> Value {
+    json!({"id": id, "name": id, "kind": "human", "request": "input", "prompt": "Which name?",
+           "fields": [{"name": "name", "type": "text", "required": true}]})
+}
+
+#[tokio::test]
+async fn neither_guidance_nor_unblocking_fills_a_required_form() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), form("ask"), agent("b", &json!({})), end("done", "success")],
+        "edges": [edge("a", "ask"), edge("ask", "b"), edge("b", "done")]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    let run = last_run(&fake, &ticket);
+    assert!(
+        ticket
+            .reason
+            .unwrap()
+            .contains("Fill in the form on the web page")
+    );
+    let error = actions::resume(&fake.svc, ticket.id).await.unwrap_err();
+    assert!(format!("{error:#}").contains("waits for input at step ask"));
+    let guided = actions::guide(&fake.svc, ticket.id, "Call it foo", "me")
+        .await
+        .unwrap();
+    assert_eq!(guided.state, State::Blocked);
+    let mut ticket = fake.drive(guided).await;
+    unblock(&mut ticket);
+    fake.svc.store.save(&mut ticket).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(open_request(&fake, &run).kind, InterventionKind::Input);
+    assert!(!ran(&fake, &run, "b"));
+}
+
+/// A fork into an approval and agent `b`.
+fn approval_beside_b() -> Value {
+    json!({
+        "start": "f",
+        "nodes": [{"id": "f", "name": "f", "kind": "fork"}, approval("approve"),
+                  agent("b", &json!({})), {"id": "j", "name": "j", "kind": "join", "policy": "all"},
+                  end("done", "success")],
+        "edges": [edge("f", "approve"), edge("f", "b"), edge("approve", "j"), edge("b", "j"),
+                  edge("j", "done")]
+    })
+}
+
+/// Drive the ticket, blocking it on an error as the scheduler does.
+async fn drive_or_fail(fake: &Fake, ticket: Ticket) -> Ticket {
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    if let Err(e) = job.drive().await {
+        job.fail(&e).await.unwrap();
+    }
+    job.into_ticket()
+}
+
+#[tokio::test]
+async fn a_ticket_blocked_by_an_error_unblocks_while_an_approval_waits() {
+    let fake = Fake::new("").await;
+    let id = publish(&fake, &approval_beside_b());
+    map(&fake, "", &id);
+    let fail = fake.dir.path().join("agent/fail");
+    std::fs::write(&fail, "").unwrap();
+    let ticket = drive_or_fail(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(ticket.reason.clone().unwrap().contains("API overloaded"));
+    let run = last_run(&fake, &ticket);
+    assert_eq!(open_request(&fake, &run).kind, InterventionKind::Approval);
+    // The error blocked it, not the approval: unblocking retries `b`.
+    std::fs::remove_file(&fail).unwrap();
+    let ticket = actions::resume(&fake.svc, ticket.id).await.unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(ticket.reason.unwrap().contains("Approve or reject it"));
+    let request = open_request(&fake, &run);
+    assert!(request.response.is_none(), "unblocking did not approve");
+    let b_done = steps(&fake, &run).contains(&("b".to_owned(), StepStatus::Done));
+    assert!(b_done, "{:?}", steps(&fake, &run));
+}
+
+#[tokio::test]
+async fn unblocking_answers_a_question_and_leaves_the_approval_open() {
+    let fake = Fake::new("").await;
+    fake.step_results(&[
+        r#"{"contract":2,"outcome":"needs_input","summary":"Unsure","questions":[{"text":"Which API?","essential":true}]}"#,
+    ]);
+    let mut ticket = run_flow(&fake, &approval_beside_b()).await;
+    assert_eq!(ticket.state, State::Blocked);
+    // Unblocking answers the question: the comment says to remove the label.
+    assert!(ticket.reason.clone().unwrap().contains("Which API?"));
+    let last = fake.forge.state().comments.last().unwrap().1.clone();
+    assert!(
+        last.contains("Remove the") || last.contains("amaru unblock"),
+        "{last}"
+    );
+    assert!(!last.contains("do not answer it"), "{last}");
+    let run = last_run(&fake, &ticket);
+    unblock(&mut ticket);
+    fake.svc.store.save(&mut ticket).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(ticket.reason.unwrap().contains("Approve or reject it"));
+    let request = open_request(&fake, &run);
+    assert_eq!(request.kind, InterventionKind::Approval);
+    assert_eq!(fake.prompts().len(), 2, "b asked, then ran again");
+}
+
 #[tokio::test]
 async fn a_rejection_without_a_failed_edge_cancels_the_run() {
     let fake = Fake::new("").await;
