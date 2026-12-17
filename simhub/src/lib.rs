@@ -37,6 +37,7 @@ use std::{
 struct Hub {
     remotes: PathBuf,
     state: Mutex<State>,
+    in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl Hub {
@@ -75,6 +76,7 @@ impl Simhub {
         let hub = Arc::new(Hub {
             remotes,
             state: Mutex::default(),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -364,6 +366,13 @@ impl Simhub {
     /// warm conditional GET lands here instead of costing a full answer.
     pub fn not_modified(&self) -> Vec<String> {
         self.hub.lock().not_modified.clone()
+    }
+
+    /// How many requests are being handled right now.
+    pub fn in_flight(&self) -> usize {
+        self.hub
+            .in_flight
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Requests simhub had no route for. A test should assert there are none:

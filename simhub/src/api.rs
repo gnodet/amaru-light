@@ -65,6 +65,8 @@ async fn handle(
         "{method} {}",
         uri.path_and_query().map_or("/", |p| p.as_str())
     );
+    hub.in_flight
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     hub.lock().requests.push(line.clone());
     let jira = uri.path().starts_with("/jira/");
     let login = caller(&hub, &headers);
@@ -78,7 +80,10 @@ async fn handle(
     let req = read(method, &uri, &body, login.unwrap_or_default());
     let answer = route(&hub, &req, jira, line.clone()).await;
     let answer = fault.as_ref().map_or(answer, faulted);
-    respond(&hub, &req, &headers, &line, answer)
+    let response = respond(&hub, &req, &headers, &line, answer);
+    hub.in_flight
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    response
 }
 
 /// Turn an answer into a response, with GitHub's conditional-GET handling: a

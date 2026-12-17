@@ -615,6 +615,16 @@ async fn a_refused_account_blocks_the_ticket_before_any_turn() {
 }
 
 /// What must hold after any scenario: simhub knew every call, no head has
+/// Wait until simhub has no request being handled.
+async fn wait_quiescent(world: &World) {
+    for _ in 0..200 {
+        if world.hub.in_flight() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// two open pull requests, and the bot never posted the same comment twice
 /// on one issue or pull request.
 fn check_invariants(world: &World) {
@@ -1049,11 +1059,13 @@ async fn an_idle_tick_makes_only_conditional_calls() {
     // Let intake and every poll endpoint warm too before measuring.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // Measure the same window for both lists, so a request that got a 304 once
-    // earlier cannot excuse a full 200 of the same request in this window.
+    // Start the window when no request is in flight, so a 304 that arrives
+    // during the window is never from a request that started before it.
+    wait_quiescent(&world).await;
     let requests_before = world.hub.requests().len();
     let not_modified_before = world.hub.not_modified().len();
     tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_quiescent(&world).await;
     let new = world.hub.requests().split_off(requests_before);
     let new_304 = world.hub.not_modified().split_off(not_modified_before);
     assert_idle_window(&new, new_304);
