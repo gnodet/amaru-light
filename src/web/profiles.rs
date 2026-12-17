@@ -245,6 +245,9 @@ pub(super) fn detail(svc: &Services, key: &str) -> Value {
             "runtime": r.runtime,
             "model": r.settings.model,
             "projects": scope(svc, &r.account),
+            // A runtime has no reasoning effort of its own; the flag only
+            // says whether its driver would apply one from a profile.
+            "reasoning_effort_applies": r.settings.driver.uses_reasoning_effort(),
         });
     };
     let account = p.account.as_deref().and_then(|id| account_name(svc, id));
@@ -257,6 +260,10 @@ pub(super) fn detail(svc: &Services, key: &str) -> Value {
         "model": r.settings.model,
         "account": account,
         "projects": scope(svc, &r.account),
+        "reasoning_effort": p.reasoning_effort,
+        // Whether the profile's driver turns the effort into a flag; false
+        // means it is stored but has no effect (Bob, OpenCode).
+        "reasoning_effort_applies": r.settings.driver.uses_reasoning_effort(),
     })
 }
 

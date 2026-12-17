@@ -198,6 +198,11 @@ pub struct AgentSettings {
     /// it. The daemon file may not set it: `validate_agent` refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How hard the model thinks, set from the agent profile that runs it.
+    /// Each driver turns it into its own flag, or ignores it when the CLI
+    /// has none. Not a daemon-file setting; it comes from the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Extra environment variables for the agent process.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -253,6 +258,7 @@ impl AgentSettings {
             command: command.to_owned(),
             args: Vec::new(),
             model: None,
+            reasoning_effort: None,
             env: BTreeMap::new(),
             login: None,
             login_with_key: None,
@@ -352,6 +358,18 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// The name of a setting that belongs to an agent profile, not a runtime, if
+/// the daemon file set one on a runtime: `model` or `reasoning_effort`.
+const fn profile_only_setting(agent: &AgentSettings) -> Option<&'static str> {
+    if agent.model.is_some() {
+        Some("model")
+    } else if agent.reasoning_effort.is_some() {
+        Some("reasoning_effort")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverKind {
@@ -360,6 +378,15 @@ pub enum DriverKind {
     Bob,
     #[serde(rename = "opencode")]
     OpenCode,
+}
+
+impl DriverKind {
+    /// Whether this driver turns a profile's `reasoning_effort` into a flag.
+    /// Claude and Codex do; Bob and OpenCode have no such option, so an
+    /// effort set for them has no effect.
+    pub const fn uses_reasoning_effort(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
+    }
 }
 
 /// Machine-wide settings.
@@ -819,6 +846,66 @@ impl fmt::Display for Level {
     }
 }
 
+/// How hard a model thinks on a turn: an agent profile's reasoning effort,
+/// passed to the driver's own flag. This is not the ticket's effort `Level`
+/// (lite/balanced/max); the two scale different things and are independent.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// The value as the profile, the database and the Claude `--effort` flag
+    /// write it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// The value Codex accepts for `model_reasoning_effort`, which has no
+    /// level above `high`: `xhigh` and `max` are capped to `high`.
+    pub const fn codex(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High | Self::Xhigh | Self::Max => "high",
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            other => Err(format!(
+                "unknown reasoning effort '{other}': use low, medium, high, xhigh or max"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Whether a phase is done, skipped, or decided by the ticket's effort. Used
 /// by `plan`; the plan phase and its adaptive mode arrive in #29.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1240,9 +1327,9 @@ impl Settings {
 
     /// Check a runtime as these settings would run it.
     pub fn validate_agent(&self, name: &str, agent: &AgentSettings) -> Result<()> {
-        if agent.model.is_some() {
+        if let Some(field) = profile_only_setting(agent) {
             bail!(
-                "agent '{name}': model is no longer a runtime setting; set it on an agent profile (a role's Profiles tab)"
+                "agent '{name}': {field} is not a runtime setting; set it on an agent profile (a role's Profiles tab)"
             );
         }
         if let Some(endpoint) = &agent.endpoint {

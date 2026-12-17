@@ -116,6 +116,9 @@ impl Driver for OpenCode {
         }
         args.extend(super::mcp_args(self, turn));
         args.extend(settings.args.iter().cloned());
+        // OpenCode has no reasoning-effort flag (effort is a per-model, per-
+        // provider setting in its own config), so `settings.reasoning_effort`
+        // is left unused here; the API reports it as having no effect.
         args
     }
 
@@ -207,6 +210,20 @@ mod tests {
             &settings(),
         );
         assert!(resumed.windows(2).any(|w| w == ["--session", "ses_1"]));
+    }
+
+    #[test]
+    fn ignores_the_reasoning_effort() {
+        // OpenCode has no reasoning-effort flag; the arguments are unchanged.
+        let turn = Turn {
+            prompt: "x",
+            session: None,
+            mcp: None,
+        };
+        let plain = OpenCode.args(&turn, &settings());
+        let mut s = settings();
+        s.reasoning_effort = Some(crate::settings::ReasoningEffort::Max);
+        assert_eq!(OpenCode.args(&turn, &s), plain);
     }
 
     fn parse_lines(lines: &[&str]) -> (Vec<AgentEvent>, TurnResult) {

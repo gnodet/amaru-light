@@ -51,3 +51,7 @@ workspace:
 #
 # An example triage profile, created on the Agents page:
 #   runtime claude, model haiku, role Triage
+# A profile may also set a reasoning_effort (low | medium | high | xhigh | max)
+# — how hard the model thinks, separate from the ticket's effort level. So the
+# effort matrix can keep one model and only think harder, e.g. the implement
+# profile at high for balanced and a profile at xhigh for max.

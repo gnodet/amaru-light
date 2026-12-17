@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     TICKET_VERSION,
     ACCOUNT_PROJECTS,
     MCP_SERVERS,
+    PROFILE_REASONING,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -224,6 +225,12 @@ CREATE TABLE profile_mcp_servers (
     active INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (profile_id, server_id, project)
 );
+";
+
+/// How hard a profile's model thinks: its reasoning effort, next to the
+/// model. A profile saved before this reads as NULL (none).
+const PROFILE_REASONING: &str = "
+ALTER TABLE profiles ADD COLUMN reasoning_effort TEXT;
 ";
 
 /// Bring the schema up to date.

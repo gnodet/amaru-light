@@ -1997,6 +1997,7 @@ fn work_profile(fake: &Fake) -> (crate::agents::ProfileSpec, crate::agents::Prof
         role: "senior-software-engineer".into(),
         runtime: "claude".into(),
         model: Some("opus".into()),
+        reasoning_effort: None,
         account: Some("work".into()),
         resources: vec![],
         mcp_servers: vec![],
@@ -4040,3 +4041,39 @@ async fn phase_agent_keeps_the_session_agent() {
 
 // The end-to-end drive scenarios (effort agents per phase, and a claimed
 // effort) live in tests/serve.rs, run by `make itest` against simhub.
+
+#[tokio::test]
+async fn the_effort_matrix_runs_a_profile_with_its_reasoning_effort() {
+    use crate::actions::{self, ClaimOpts, Claimed};
+    use crate::agents::ProfileSpec;
+    use crate::settings::{Level, ReasoningEffort};
+    // The matrix maps the max level to a profile that thinks at xhigh.
+    let extra = "effort:\n  agents:\n    implement: {max: \"profile:thinker\"}\n";
+    let fake = Fake::with_project("", extra).await;
+    fake.svc
+        .store
+        .create_profile(&ProfileSpec {
+            name: "Thinker".into(),
+            role: "triage".into(),
+            runtime: "claude".into(),
+            reasoning_effort: Some(ReasoningEffort::Xhigh),
+            ..ProfileSpec::default()
+        })
+        .unwrap();
+    // Claimed at max (a person's level), the implement turn runs the profile.
+    let opts = ClaimOpts {
+        effort: Some(Level::Max),
+        ..ClaimOpts::default()
+    };
+    let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
+        unreachable!("a new issue is queued");
+    };
+    let done = drive(&fake, *ticket).await;
+    assert_eq!(done.state, State::AwaitingReview);
+    // The recorded implement turn carries the profile's reasoning effort.
+    let turns = fake.turns();
+    assert!(
+        turns[0].contains("--effort xhigh"),
+        "implement ran with the profile's effort: {turns:?}"
+    );
+}

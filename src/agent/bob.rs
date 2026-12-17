@@ -103,6 +103,8 @@ impl Driver for Bob {
             args.extend(["--resume".into(), session.to_owned()]);
         }
         args.extend(settings.args.iter().cloned());
+        // Bob has no reasoning-effort flag, so `settings.reasoning_effort` is
+        // left unused here; the API reports it as having no effect on Bob.
         args
     }
 
@@ -168,6 +170,7 @@ mod tests {
             command: "bob".into(),
             args: vec!["--accept-license".into()],
             model: model.map(str::to_owned),
+            reasoning_effort: None,
             env: BTreeMap::new(),
             login: None,
             login_with_key: None,
@@ -205,6 +208,21 @@ mod tests {
         };
         let args = Bob::default().args(&resumed, &settings(None));
         assert!(args.windows(2).any(|w| w == ["--resume", "task-1"]));
+    }
+
+    #[test]
+    fn ignores_the_reasoning_effort() {
+        // Bob has no reasoning-effort flag; a profile's effort leaves its
+        // arguments unchanged.
+        let turn = Turn {
+            prompt: "x",
+            session: None,
+            mcp: None,
+        };
+        let plain = Bob::default().args(&turn, &settings(None));
+        let mut s = settings(None);
+        s.reasoning_effort = Some(crate::settings::ReasoningEffort::Max);
+        assert_eq!(Bob::default().args(&turn, &s), plain);
     }
 
     #[test]

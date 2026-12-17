@@ -127,6 +127,20 @@ object, from the endpoint, the turn's MCP servers and the runtime's own
 `env` (`Driver::config_variable`), in that order, so a value of the
 operator's own wins without dropping the rest.
 
+A profile may also set a `reasoning_effort` (`low`, `medium`, `high`,
+`xhigh` or `max`) — how hard the model thinks, separate from the ticket's
+effort `Level` (lite/balanced/max). It rides on the profile next to the
+model (not in the session pin, so a later edit takes effect on the next
+turn, and a resume is unaffected). Each driver turns it into its own flag:
+Claude Code `--effort <level>`, Codex `-c model_reasoning_effort=<level>`
+(which has no level above `high`, so `xhigh` and `max` are capped to
+`high`). Bob and OpenCode have no such option and ignore it; the API marks
+it as having no effect there (`reasoning_effort_applies`). The flag is
+added after the runtime's own `args`, so a profile's effort wins over one a
+runtime set. With this, the effort matrix (`effort.agents`) can keep one
+model across levels and only think harder: the same model at `high` for
+`balanced` and `xhigh` for `max`.
+
 ### MCP servers
 
 MCP servers are shared items (`src/mcp.rs`, tables `mcp_servers`,

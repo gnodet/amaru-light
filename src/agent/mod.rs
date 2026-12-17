@@ -289,6 +289,7 @@ mod tests {
             command: script.to_string_lossy().into_owned(),
             args: vec![],
             model: None,
+            reasoning_effort: None,
             env: BTreeMap::new(),
             login: None,
             login_with_key: None,

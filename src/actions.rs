@@ -106,6 +106,7 @@ fn check_adopt_supported(project: &ProjectSettings) -> Result<()> {
 }
 
 /// Options for `claim` beyond the reference itself.
+#[derive(Default)]
 pub struct ClaimOpts<'a> {
     pub analyze: bool,
     pub agent: Option<&'a str>,

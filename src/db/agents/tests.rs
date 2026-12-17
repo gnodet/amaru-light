@@ -140,6 +140,7 @@ fn profile_spec(store: &Store) -> (ProfileSpec, Account, Resource) {
         role: "code-reviewer".into(),
         runtime: "claude".into(),
         model: Some("opus".into()),
+        reasoning_effort: None,
         account: Some(account.id.clone()),
         resources: vec![ProfileResource {
             resource: kb.id.clone(),
@@ -149,6 +150,40 @@ fn profile_spec(store: &Store) -> (ProfileSpec, Account, Resource) {
         mcp_servers: vec![],
     };
     (spec, account, kb)
+}
+
+#[test]
+fn a_profile_round_trips_its_reasoning_effort() {
+    use crate::settings::ReasoningEffort;
+    let (_dir, store) = store();
+    let (spec, _account, _kb) = profile_spec(&store);
+    // Saved with an effort, it reads back with it.
+    let with = store
+        .create_profile(&ProfileSpec {
+            reasoning_effort: Some(ReasoningEffort::Xhigh),
+            ..spec.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        store.profile(&with.id).unwrap().unwrap().reasoning_effort,
+        Some(ReasoningEffort::Xhigh)
+    );
+    // Saved without one — as a profile from before the migration reads, its
+    // column being NULL — it is none.
+    let without = store
+        .create_profile(&ProfileSpec {
+            name: "No Effort".into(),
+            ..spec
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .profile(&without.id)
+            .unwrap()
+            .unwrap()
+            .reasoning_effort,
+        None
+    );
 }
 
 #[test]

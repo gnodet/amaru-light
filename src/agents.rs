@@ -16,7 +16,10 @@
 //! Projects and tickets name the agent that works on them with an agent key:
 //! a runtime's name, as before, or `profile:<id>`.
 
-use crate::{mcp::ProfileMcpServer, settings::DriverKind};
+use crate::{
+    mcp::ProfileMcpServer,
+    settings::{DriverKind, ReasoningEffort},
+};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -328,6 +331,9 @@ pub struct ProfileSpec {
     pub runtime: String,
     /// Passed to the CLI as its model; `None` uses the CLI's default.
     pub model: Option<String>,
+    /// How hard the model thinks; `None` uses the CLI's default. Each driver
+    /// turns it into its own flag, or ignores it when the CLI has none.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// An account id; `None` is the runtime's own sign-in.
     pub account: Option<String>,
     pub resources: Vec<ProfileResource>,
@@ -371,6 +377,7 @@ pub struct Profile {
     pub role: String,
     pub runtime: String,
     pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub account: Option<String>,
     pub resources: Vec<ProfileResource>,
     pub mcp_servers: Vec<ProfileMcpServer>,

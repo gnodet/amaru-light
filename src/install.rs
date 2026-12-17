@@ -264,6 +264,7 @@ mod tests {
             command: "fake-bob".into(),
             args: vec![],
             model: None,
+            reasoning_effort: None,
             env: BTreeMap::from([
                 ("HOME".to_owned(), dir.display().to_string()),
                 (

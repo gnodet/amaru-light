@@ -121,6 +121,11 @@ impl Driver for Claude {
         }
         args.extend(super::mcp_args(self, turn));
         args.extend(settings.args.iter().cloned());
+        // After the runtime's own args, so the profile's effort wins over one
+        // a runtime set in `args`. Claude Code takes `--effort <level>`.
+        if let Some(effort) = settings.reasoning_effort {
+            args.extend(["--effort".into(), effort.as_str().to_owned()]);
+        }
         args
     }
 
@@ -153,7 +158,7 @@ impl Driver for Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::DriverKind;
+    use crate::settings::{DriverKind, ReasoningEffort};
 
     fn settings() -> AgentSettings {
         AgentSettings {
@@ -161,6 +166,7 @@ mod tests {
             command: "claude".into(),
             args: vec!["--permission-mode".into(), "bypassPermissions".into()],
             model: Some("sonnet".into()),
+            reasoning_effort: None,
             env: std::collections::BTreeMap::new(),
             login: None,
             login_with_key: None,
@@ -199,6 +205,29 @@ mod tests {
             &settings(),
         );
         assert!(resumed.windows(2).any(|w| w == ["--resume", "abc"]));
+    }
+
+    #[test]
+    fn passes_the_reasoning_effort_as_a_flag() {
+        let turn = Turn {
+            prompt: "x",
+            session: None,
+            mcp: None,
+        };
+        // None: no --effort flag.
+        assert!(
+            !Claude
+                .args(&turn, &settings())
+                .contains(&"--effort".to_owned())
+        );
+        // Set: the level rides as `--effort <level>`, verbatim.
+        let mut s = settings();
+        s.reasoning_effort = Some(ReasoningEffort::Xhigh);
+        let args = Claude.args(&turn, &s);
+        assert!(
+            args.windows(2).any(|w| w == ["--effort", "xhigh"]),
+            "{args:?}"
+        );
     }
 
     fn parse_lines(lines: &[&str]) -> (Vec<AgentEvent>, TurnResult) {

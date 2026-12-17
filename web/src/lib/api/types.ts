@@ -543,11 +543,15 @@ export interface ProfileResource {
   active: boolean
 }
 
+/** How hard a profile's model thinks; not the ticket's effort level. */
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
 export interface ProfileSpec {
   name: string
   role: string
   runtime: string
   model: string | null
+  reasoning_effort: ReasoningEffort | null
   account: string | null
   resources: ProfileResource[]
   mcp_servers: ProfileMcpServer[]
@@ -576,6 +580,10 @@ export interface AgentOption {
   account?: string | null
   /** Projects its account may run on; empty: any project. */
   projects?: string[]
+  /** A profile's reasoning effort, when it sets one. */
+  reasoning_effort?: ReasoningEffort | null
+  /** Whether the driver applies the effort; false means it has no effect. */
+  reasoning_effort_applies?: boolean
 }
 
 export interface Deleted {

@@ -616,6 +616,44 @@ async fn engineer_with_mcp_servers(world: &World, driver: &str) {
 
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_profile_reasoning_effort_reaches_the_agent() {
+    let mut world = World::new(&DEFAULT).await;
+    world.start();
+    // A profile that thinks at xhigh, made the project's agent.
+    let profile = json!({
+        "name": "Thinker",
+        "role": "senior-software-engineer",
+        "runtime": "claude",
+        "reasoning_effort": "xhigh",
+    });
+    assert_eq!(api(&world, "POST", "/api/profiles", &profile).await, 200);
+    let default = json!({ "repo": "me/app", "agent": "profile:thinker" });
+    assert_eq!(
+        api(&world, "POST", "/api/projects/agent", &default).await,
+        200
+    );
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    // The implement turn was launched with the profile's Claude effort flag.
+    let turns = world.turns();
+    let args: Vec<&str> = turns[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert!(
+        args.windows(2).any(|w| w == ["--effort", "xhigh"]),
+        "{args:?}"
+    );
+    check_invariants(&world);
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_refused_account_blocks_the_ticket_before_any_turn() {
     // The project takes only accounts limited to it: the runtime's default
     // sign-in is open to any project.
