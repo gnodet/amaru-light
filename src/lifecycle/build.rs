@@ -214,7 +214,8 @@ impl Job<'_> {
         if step.is_some() && said.iter().any(|e| e.step_id == step) {
             return Ok(());
         }
-        self.svc.comment(&self.ticket, &unfixed(why)).await?;
+        let item = self.ticket.forge_item();
+        super::comment_on(self.svc, item.as_ref(), &unfixed(why)).await?;
         self.event("BUILD_REPORTED", &json!({ "issue": issue }))
     }
 

@@ -106,13 +106,13 @@ async fn last(svc: &Services, ticket: Option<&Ticket>) -> Result<Last> {
     if !ticket.state.is_terminal() {
         return Ok(Last::Open);
     }
-    let Some(number) = ticket.item() else {
-        let merged = ticket.state == State::Done && ticket.pr_number.is_some();
+    let Some(item) = ticket.forge_item() else {
+        let merged = ticket.state == State::Done && ticket.has_pr();
         let passed = ticket.build().is_some_and(|b| b.passed);
         let over = merged || passed;
         return Ok(if over { Last::Settled } else { Last::GaveUp });
     };
-    match svc.source.issue(&ticket.repo, number).await {
+    match svc.source.issue(&item.repo, item.number).await {
         Ok(issue) if issue.open => Ok(Last::Open),
         Ok(_) => Ok(Last::Settled),
         // Deleted, or moved to another repository.
@@ -142,10 +142,10 @@ async fn claim_one(svc: &Services, project: &ProjectSettings, build: Build) -> R
 /// Close the issue that the finished `ticket` opened, as its build passes again.
 /// Not when somebody works on it: then the pull request, or the person, does.
 async fn close_report(svc: &Services, ticket: &Ticket, build: &Build) -> Result<()> {
-    let Some(number) = ticket.item().filter(|_| ticket.state.is_terminal()) else {
+    let Some(item) = ticket.forge_item().filter(|_| ticket.state.is_terminal()) else {
         return Ok(());
     };
-    let repo = &ticket.repo;
+    let (repo, number) = (&item.repo, item.number);
     let work = svc.store.open_ticket(repo, &Kind::GitHub, number)?;
     if work.is_some_and(|t| !matches!(t.state, State::Queued | State::Waiting)) {
         return Ok(());
@@ -153,7 +153,7 @@ async fn close_report(svc: &Services, ticket: &Ticket, build: &Build) -> Result<
     svc.forge.close_issue(repo, number).await?;
     log(&format!("{repo}: {} passes: closed #{number}", build.name));
     let why = format!("{} passes again: {}", build.name, build.url);
-    svc.source.comment(repo, number, &why).await
+    crate::lifecycle::comment_on(svc, Some(&item), &why).await
 }
 
 /// Whether an unfinished ticket for a failed build opened issue `number`, and
@@ -164,7 +164,9 @@ pub(super) fn reports(svc: &Services, repo: &str, number: u64) -> Result<bool> {
             Some(id) => svc.store.get(id)?,
             None => None,
         };
-        if ticket.is_some_and(|t| !t.state.is_terminal() && t.item() == Some(number)) {
+        if ticket.is_some_and(|t| {
+            !t.state.is_terminal() && t.forge_item().is_some_and(|i| i.number == number)
+        }) {
             return Ok(true);
         }
     }

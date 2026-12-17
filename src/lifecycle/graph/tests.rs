@@ -147,7 +147,7 @@ async fn the_default_workflow_runs_the_pipeline_to_the_merge() {
     map(&fake, "", DEFAULT_ID);
     let ticket = fake.drive(fake.claim(1).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    assert_eq!(ticket.pr_number, Some(100));
+    assert_eq!(ticket.pr_number(), Some(100));
     assert!(fake.upstream_has("amaru/1-add-a-feature").await);
     assert!(fake.prompts()[0].contains("You are working on issue"));
     let run = last_run(&fake, &ticket);
@@ -1264,7 +1264,7 @@ async fn the_default_workflow_addresses_review_feedback_and_publishes_again() {
     // It resolves the answered thread.
     assert_eq!(fake.forge.state().resolved_threads, ["PRRT-line-7"]);
     // And re-requests the reviewer whose feedback it addressed.
-    let pr = ticket.pr_number.unwrap();
+    let pr = ticket.pr_number().unwrap();
     assert_eq!(
         fake.forge.state().requested_reviewers,
         [(pr, vec!["me".to_owned()])]
@@ -1399,7 +1399,7 @@ async fn an_adopted_ticket_runs_the_adopt_workflow_and_its_review() {
     let ticket = Box::pin(review_round(&fake, ticket)).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert_eq!(
-        (ticket.handled_feedback.as_slice(), ticket.pr_number),
+        (ticket.handled_feedback.as_slice(), ticket.pr_number()),
         (&["line-7".to_owned()][..], Some(50))
     );
     assert!(opened_none(&fake));
@@ -2355,7 +2355,7 @@ async fn a_ticket_that_starts_over_keeps_its_pull_request() {
     assert_eq!(job.prepare().await.unwrap(), State::Preparing);
     let prepared = job.into_ticket();
     assert_eq!(prepared.branch.as_deref(), Some("feat/an-earlier-title-1"));
-    assert_eq!(prepared.pr_number, ticket.pr_number);
+    assert_eq!(prepared.pr(), ticket.pr());
 }
 
 /// The run says where it stopped, whether the ticket was blocked or not.
@@ -2667,7 +2667,7 @@ async fn guidance_reopens_a_cancelled_adopted_ticket_at_its_review() {
     assert_eq!(names(&fake, &run)[0], "address_review");
     assert_eq!(fake.prompts().len(), 1, "{:#?}", fake.prompts());
     assert!(pushed(&fake, &ticket, "guided.txt").await.is_some());
-    assert_eq!(ticket.pr_number, Some(50));
+    assert_eq!(ticket.pr_number(), Some(50));
     assert!(opened_none(&fake));
 }
 
@@ -3551,7 +3551,7 @@ async fn a_stacked_ticket_retargets_during_the_review_wait() {
     waits_for_review(&fake, &second);
     assert!(second.stacked_on.is_empty());
     assert_eq!(second.base.as_deref(), Some("main"));
-    let retargeted = (second.pr_number.unwrap(), "main".to_owned());
+    let retargeted = (second.pr_number().unwrap(), "main".to_owned());
     assert_eq!(fake.forge.state().retargets, [retargeted]);
     // The review still ends the run.
     fake.forge.merge().await;
@@ -3924,7 +3924,7 @@ async fn guidance_reaches_a_cancelled_ticket_without_a_run() {
     let ticket = actions::cancel(&fake.svc, job.into_ticket().id)
         .await
         .unwrap();
-    assert!(ticket.worktree.is_some() && ticket.pr_number.is_none());
+    assert!(ticket.worktree.is_some() && !ticket.has_pr());
     let planned = |p: &String| p.contains("Write an implementation plan");
     let turns = fake.prompts().len();
     assert!(fake.prompts().iter().any(planned));
@@ -4211,7 +4211,7 @@ fn verdict(ticket: &Ticket) -> Option<Decided> {
 /// review round. The next pull request has no review yet.
 async fn closed_after_an_approval(fake: &Fake) -> Ticket {
     let ticket = fake.drive(fake.claim(1).await).await;
-    let first = ticket.pr_number;
+    let first = ticket.pr_number();
     fake.forge.state().submitted.push(Submitted {
         author: "me".into(),
         body: String::new(),
@@ -4224,7 +4224,7 @@ async fn closed_after_an_approval(fake: &Fake) -> Ticket {
     fake.forge.close();
     let mut ticket = poll_review(&fake.svc, ticket).await.unwrap();
     assert_eq!(ticket.state, State::Cancelled);
-    assert_eq!(ticket.pr_number, first, "the page still links it");
+    assert_eq!(ticket.pr_number(), first, "the page still links it");
     ticket.review = Some(Box::default());
     fake.svc.store.save(&mut ticket).unwrap();
     fake.forge.state().submitted.clear();
@@ -4238,7 +4238,7 @@ async fn a_ticket_taken_up_after_a_close_opens_another_pull_request() {
         let fake = Fake::new("").await;
         map(&fake, "", DEFAULT_ID);
         let ticket = Box::pin(closed_after_an_approval(&fake)).await;
-        let first = ticket.pr_number;
+        let first = ticket.pr_number();
         let again = if guided {
             actions::guide(&fake.svc, ticket.id, "Add guided.txt", "web").await
         } else {
@@ -4249,14 +4249,14 @@ async fn a_ticket_taken_up_after_a_close_opens_another_pull_request() {
         let ticket = fake.drive(again).await;
         assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
         assert_eq!(verdict(&ticket), Some(Decided::Waiting), "no poll read it");
-        let second = ticket.pr_number;
+        let second = ticket.pr_number();
         assert!(second.is_some() && second != first);
         // Another round stays on the new one, though the branch had two.
         fake.forge.add_feedback(feedback("line-7"));
         let ticket = poll_review(&fake.svc, ticket).await.unwrap();
         let ticket = fake.drive(ticket).await;
         assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
-        assert_eq!(ticket.pr_number, second);
+        assert_eq!(ticket.pr_number(), second);
         assert_eq!(fake.forge.state().prs.len(), 2);
     }
 }
@@ -4284,7 +4284,7 @@ async fn a_takeover_ends_with_the_pull_request_it_replaces_only_when_that_merged
     fake.forge.close();
     let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
     assert!(ended.unwrap().is_some());
-    ticket.impl_data_mut_or_err().unwrap().supersedes = ticket.pr_number;
+    ticket.impl_data_mut_or_err().unwrap().supersedes = ticket.pr_number();
     let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
     assert!(ended.unwrap().is_none());
     fake.forge.merge().await;

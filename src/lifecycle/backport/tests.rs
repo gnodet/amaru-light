@@ -324,12 +324,8 @@ async fn prompts_name_what_the_ticket_works_on() {
         ),
     ];
     for (kind, name) in names {
-        let ticket = Ticket {
-            repo: "me/app".into(),
-            number: 7,
-            kind,
-            ..Ticket::default()
-        };
+        let mut ticket = Ticket::default();
+        (ticket.repo, ticket.number, ticket.kind) = ("me/app".into(), 7, kind);
         let job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
         let vars = job.issue_vars();
         let work = vars.iter().find(|(key, _)| key == "work").unwrap();

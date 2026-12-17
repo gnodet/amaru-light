@@ -253,7 +253,7 @@ async fn publishes_the_work_when_a_plugin_stopped_the_ticket() {
         .await
         .unwrap();
     let ticket = fake.drive(ticket).await;
-    assert!(ticket.pr_number.is_some(), "{:?}", ticket.reason);
+    assert!(ticket.has_pr(), "{:?}", ticket.reason);
     assert_eq!(fake.prompts().len(), turns, "no agent turn");
 }
 

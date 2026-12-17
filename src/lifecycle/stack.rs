@@ -77,8 +77,8 @@ pub fn parent_ticket(
 /// Whether `ticket` takes over a pull request, and still has that one: it opens
 /// its own later.
 pub(super) fn is_taking_over(ticket: &Ticket) -> bool {
-    let replaced = ticket.impl_data().and_then(|d| d.supersedes);
-    replaced.is_some() && replaced == ticket.pr_number
+    let replaced = ticket.superseded_pr();
+    replaced.is_some() && replaced == ticket.pr()
 }
 
 /// Whether `ticket` has the code of another branch than the project's base, such
@@ -114,8 +114,7 @@ pub(super) fn stack_branch(
     project: &ProjectSettings,
     parent: &Ticket,
 ) -> Result<Option<String>> {
-    if parent.pr_number.is_none() || is_taking_over(parent) || sits_elsewhere(svc, project, parent)?
-    {
+    if !parent.has_pr() || is_taking_over(parent) || sits_elsewhere(svc, project, parent)? {
         return Ok(None);
     }
     let Some(head) = &parent.head_ref else {
@@ -671,7 +670,7 @@ impl Job<'_> {
     /// targets the base already, as all but an adopted one do.
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
         let t = &self.ticket;
-        let own = t.pr_number.is_some() && t.pr_number != t.impl_data().and_then(|d| d.supersedes);
+        let own = t.has_pr() && t.pr() != t.superseded_pr();
         let on_parent = self.project.fork.is_none() || t.origin == Origin::Adopted;
         old.filter(|_| own && on_parent).map(BranchName::boxed)
     }
@@ -731,7 +730,7 @@ pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> boo
         .settings
         .project(&ticket.repo)
         .is_some_and(|p| p.fork.is_some());
-    if ticket.pr_number.is_some() && !in_fork && ticket.on_integration() {
+    if ticket.has_pr() && !in_fork && ticket.on_integration() {
         return false;
     }
     drop_integration(svc, ticket).await

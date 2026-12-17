@@ -76,7 +76,7 @@ async fn shows_the_review_decision_and_filters_by_it() {
     ];
     for (number, state, verdict) in others {
         let mut ticket = store.get(number).unwrap().unwrap();
-        ticket.pr_number = Some(12);
+        ticket.work_on_pull(12);
         ticket.state = state;
         ticket.decision = verdict.map(|verdict| ReviewDecision {
             verdict,

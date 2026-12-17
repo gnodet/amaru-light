@@ -517,10 +517,16 @@ fn default_agent(svc: &Services, repo: &str, agent: Option<&str>) -> Result<()> 
     Ok(())
 }
 
+/// " PR #N" for a ticket with a pull request, else nothing.
+fn pr_label(t: &amaru_light::ticket::Ticket) -> String {
+    t.pr()
+        .map_or_else(String::new, |p| format!(" PR #{}", p.number))
+}
+
 fn status(svc: &Services, ticket: Option<i64>) -> Result<()> {
     let Some(id) = ticket else {
         for t in svc.store.recent(30)? {
-            let pr = t.pr_number.map(|n| format!(" PR #{n}")).unwrap_or_default();
+            let pr = pr_label(&t);
             let reason = t
                 .reason
                 .as_deref()
@@ -541,8 +547,8 @@ fn status(svc: &Services, ticket: Option<i64>) -> Result<()> {
     };
     let t = svc.store.get(id)?.context("no such ticket")?;
     println!("{} {}: {}\n", t.reference(), t.state, t.title);
-    if let (Some(pr), Some(decision)) = (t.pr_number, t.review_decision()) {
-        println!("Pull request #{pr}: {decision}\n");
+    if let (Some(pr), Some(decision)) = (t.pr(), t.review_decision()) {
+        println!("Pull request #{}: {decision}\n", pr.number);
     }
     for event in svc.store.events(id, 0)? {
         println!("{}  {:<14} {}", event.at, event.kind, event.payload);

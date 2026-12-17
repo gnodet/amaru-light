@@ -20,7 +20,7 @@ async fn dependency_has_pr(
 ) -> Result<bool> {
     let repo = &project.repo;
     let parent = parent_ticket(svc, project, dependency)?;
-    if parent.is_some_and(|p| p.pr_number.is_some()) || is_pull(svc, project, dependency).await? {
+    if parent.is_some_and(|p| p.has_pr()) || is_pull(svc, project, dependency).await? {
         return Ok(true);
     }
     let kind = project.provider().kind();
@@ -96,16 +96,20 @@ async fn release_if_left(
     project: &ProjectSettings,
     ticket: &Ticket,
 ) -> Result<()> {
+    // A ticket without an item has no issue to keep out of the intake.
+    let Some(item) = ticket.forge_item() else {
+        return svc.store.release_held(ticket.id);
+    };
     // Asked at each poll of a milestone as long as the issue is open, so with
     // one request: the whole issue takes another for what blocks it.
     if matches!(by, Intake::Milestone { .. }) {
-        match svc.source.resolve(&project.repo, ticket.number).await {
+        match svc.source.resolve(&item.repo, item.number).await {
             Ok(found) if found.open => return Ok(()),
             Err(e) if !is_not_found(&e) => return Err(e),
             _ => {}
         }
     }
-    let issue = match svc.source.issue(&project.repo, ticket.number).await {
+    let issue = match svc.source.issue(&item.repo, item.number).await {
         Ok(issue) if left_intake(by, project, &issue) => Some(issue),
         Ok(_) => return Ok(()),
         // Deleted, or moved to another repository.

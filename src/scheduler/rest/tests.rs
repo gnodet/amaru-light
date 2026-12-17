@@ -222,7 +222,7 @@ async fn asks_for_a_reviewer_only_where_one_is_heard() {
     let heard =
         |t: &Ticket| serde_json::to_value(fake.svc.rests(t)).unwrap()["hears_reviewers"].clone();
     assert_eq!(heard(&resting), false);
-    resting.pr_number = Some(7);
+    resting.work_on_pull(7);
     assert_eq!(heard(&resting), true);
 }
 

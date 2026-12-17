@@ -287,7 +287,9 @@ impl Job<'_> {
             number: t.key.clone().unwrap_or_else(|| t.number.to_string()),
             title: t.title.clone(),
             url: link.unwrap_or_else(|| format!("{web}/{}/issues/{}", t.repo, t.number)),
-            pull_request: t.pr_number.map(|n| format!("{web}/{}/pull/{n}", t.repo)),
+            pull_request: t
+                .pr()
+                .map(|p| format!("{web}/{}/pull/{}", p.repo, p.number)),
         }
     }
 

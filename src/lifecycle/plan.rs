@@ -192,7 +192,7 @@ impl Job<'_> {
              default effort ({level}), which is safe: the work still runs through the project's \
              checks and review."
         );
-        self.svc.comment(&self.ticket, &body).await
+        super::comment_on(self.svc, self.ticket.forge_item().as_ref(), &body).await
     }
 
     /// Run the planner turn, save its plan and surface its essential

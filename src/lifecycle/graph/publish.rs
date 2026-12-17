@@ -81,7 +81,7 @@ async fn check_work(svc: &Services, ticket: &Ticket) -> Result<()> {
     let (Some(worktree), Some(base)) = (&ticket.worktree, base) else {
         return Ok(());
     };
-    if ticket.pr_number.is_some() || !worktree.exists() {
+    if ticket.has_pr() || !worktree.exists() {
         return Ok(());
     }
     if !svc.workspace.has_work(worktree, &base).await? {

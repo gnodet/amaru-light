@@ -82,17 +82,15 @@ pub async fn refresh_decision(svc: &Services, ticket: &mut Ticket) {
 
 async fn read_decision(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     let project = svc.settings.project(&ticket.repo);
-    let number = ticket
-        .pr_number
-        .filter(|_| ticket.review_decision().is_some());
-    let (Some(project), Some(number)) = (project, number) else {
+    let own = ticket.pr().filter(|_| ticket.review_decision().is_some());
+    let (Some(project), Some(own)) = (project, own) else {
         return Ok(());
     };
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    let pr = svc.forge.pr(&own.repo, own.number).await?;
     if !pr.open {
         return Ok(());
     }
-    let reviews = svc.forge.submitted_reviews(&ticket.repo, number).await?;
+    let reviews = svc.forge.submitted_reviews(&own.repo, own.number).await?;
     let decision = decided(&project.review.reviewers, &reviews, &pr.head_sha);
     note_decision(svc, ticket, decision)
 }

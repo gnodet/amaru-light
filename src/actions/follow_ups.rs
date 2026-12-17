@@ -6,7 +6,7 @@ use crate::{
     forge::{Feedback, MAX_ISSUE_TITLE, OpenedIssue},
     lifecycle::Services,
     settings::ProjectSettings,
-    ticket::Ticket,
+    ticket::{PrRef, Ticket},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -138,10 +138,14 @@ fn issue_body(svc: &Services, ticket: &Ticket, follow_up: &FollowUp) -> String {
         "in a review of a pull request that was dismissed since"
     };
     let web = svc.settings.daemon.github_url();
-    let kept_on = follow_up.pr_number.or(ticket.pr_number);
-    let number = note.on_pr.or(kept_on);
-    let pull = number.map_or_else(String::new, |n| {
-        format!("\nPull request: {web}/{}/pull/{n}", ticket.repo)
+    let on = |number| PrRef {
+        repo: ticket.repo.clone(),
+        number,
+    };
+    let kept_on = follow_up.pr_number.map(on).or_else(|| ticket.pr());
+    let pull = note.on_pr.map(on).or(kept_on);
+    let pull = pull.map_or_else(String::new, |pr| {
+        format!("\nPull request: {web}/{}/pull/{}", pr.repo, pr.number)
     });
     let review = (note.url.as_ref()).map_or_else(String::new, |url| format!("\nReview: {url}"));
     format!(

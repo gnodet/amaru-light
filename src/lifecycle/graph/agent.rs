@@ -349,7 +349,8 @@ impl Job<'_> {
             "Amaru's agent went on with its own assumptions, and left these questions for later:\n\n{}",
             open.join("\n")
         );
-        self.svc.comment(&self.ticket, &body).await
+        let item = self.ticket.forge_item();
+        crate::lifecycle::comment_on(self.svc, item.as_ref(), &body).await
     }
 
     fn step_prompt(&self, t: &Task<'_>, spec: &AgentStep) -> Result<String> {

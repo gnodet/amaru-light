@@ -5,7 +5,7 @@ use crate::{
     db::{FollowUpStatus, Note},
     forge::{Feedback, FeedbackKind, PullRequest, Received, Target},
     settings::{GuardInput, ProjectSettings},
-    ticket::{Goal, Owed, ReviewDecision, ReviewRound, State, Ticket},
+    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -497,12 +497,19 @@ pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
 pub async fn new_reviews(svc: &Services, ticket: &Ticket) -> Result<Vec<String>> {
     let project = svc.settings.project(&ticket.repo);
     let project = project.context("unknown project")?;
-    let own = ticket.number_is_pr().then_some(ticket.number);
-    let number = ticket.pr_number.or(own);
-    let Some(number) = number.filter(|_| ticket.goal() != Goal::Review) else {
+    let item = ticket.forge_item().filter(|i| i.pull);
+    let own = item.map(|i| PrRef {
+        repo: i.repo,
+        number: i.number,
+    });
+    let Some(own) = ticket
+        .pr()
+        .or(own)
+        .filter(|_| ticket.goal() != Goal::Review)
+    else {
         return Ok(Vec::new());
     };
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    let pr = svc.forge.pr(&own.repo, own.number).await?;
     if !pr.open {
         return Ok(Vec::new());
     }
@@ -539,12 +546,11 @@ fn has_new_feedback(ticket: &Ticket, feedback: &[Feedback]) -> bool {
 /// that did not open its own yet ends when the one it replaces merged: its work
 /// is in the base branch. That one closed, the takeover goes on.
 pub async fn ended_pull(svc: &Services, ticket: &Ticket) -> Result<Option<PullRequest>> {
-    let number = ticket.pr_number;
-    let Some(number) = number.filter(|_| ticket.goal() != Goal::Review) else {
+    let Some(own) = ticket.pr().filter(|_| ticket.goal() != Goal::Review) else {
         return Ok(None);
     };
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
-    let replaced = ticket.impl_data().and_then(|d| d.supersedes) == Some(number);
+    let pr = svc.forge.pr(&own.repo, own.number).await?;
+    let replaced = ticket.superseded_pr() == Some(own);
     Ok((pr.merged || (!pr.open && !replaced)).then_some(pr))
 }
 
@@ -559,6 +565,13 @@ pub async fn end_with_pull(svc: &Services, ticket: &mut Ticket, pr: &PullRequest
     cancel_closed(svc, ticket).await
 }
 
+/// The ticket's pull request as it is now. Its own function, so that the
+/// reference to it does not stay in `poll_review`'s future across its awaits.
+async fn read_own_pr(svc: &Services, ticket: &Ticket) -> Result<PullRequest> {
+    let own = ticket.pr().context("ticket has no pull request")?;
+    svc.forge.pr(&own.repo, own.number).await
+}
+
 /// Check a ticket waiting for review: merged, closed, or new feedback. One that
 /// reviews the pull request waits for new commits, or for a person to ask for
 /// another review, instead.
@@ -567,8 +580,7 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let number = ticket.pr_number.context("ticket has no pull request")?;
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    let pr = read_own_pr(svc, &ticket).await?;
     if !pr.open {
         Box::pin(end_with_pull(svc, &mut ticket, &pr)).await?;
     } else if ticket.goal() == Goal::Review {
@@ -626,14 +638,12 @@ async fn base_changed(
 /// remote. Once it does, an integration branch is deleted (a git push). One
 /// forge call per poll, only while a retarget is pending.
 async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
-    let (Some(_), Some(pr), Some(base)) = (
-        &ticket.retarget_pending,
-        ticket.pr_number,
-        ticket.base.clone(),
-    ) else {
+    let (Some(_), Some(pr), Some(base)) =
+        (&ticket.retarget_pending, ticket.pr(), ticket.base.clone())
+    else {
         return Ok(());
     };
-    match svc.forge.retarget_pr(&ticket.repo, pr, &base).await {
+    match svc.forge.retarget_pr(&pr.repo, pr.number, &base).await {
         Ok(()) => {
             ticket.retarget_pending = None;
             if !ticket.is_stacked() {
@@ -646,8 +656,9 @@ async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         }
         Err(e) => {
             crate::scheduler::log(&format!(
-                "{}: cannot retarget PR #{pr} to {base} yet: {e:#}",
-                ticket.reference()
+                "{}: cannot retarget PR #{} to {base} yet: {e:#}",
+                ticket.reference(),
+                pr.number
             ));
             Ok(())
         }
@@ -921,11 +932,8 @@ impl Job<'_> {
     /// answered, so an interruption on the way (guidance, skipped checks, a
     /// restart) does not lose it.
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
-        let number = self
-            .ticket
-            .pr_number
-            .context("ticket has no pull request")?;
-        let pr = self.svc.forge.pr(&self.ticket.repo, number).await?;
+        let own = self.ticket.pr().context("ticket has no pull request")?;
+        let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let (feedback, notes) = Box::pin(self.screened_feedback(&pr)).await?;
         if feedback.is_empty() {
             self.ticket.review = None;

@@ -1331,7 +1331,7 @@ async fn a_ticket_stacks_on_the_ticket_of_a_pull_request() {
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     let first = open(&fake, 1).unwrap();
-    let pull = first.pr_number.unwrap();
+    let pull = first.pr_number().unwrap();
     fake.forge.update_issue(2, |i| i.blocked_by = vec![pull, 1]);
     settle(&scheduler).await;
     let second = open(&fake, 2).unwrap();
@@ -3234,7 +3234,7 @@ async fn working_on_a_review(fake: &Fake, scheduler: &Arc<Scheduler>, state: Sta
 fn ended_with_its_pull(fake: &Fake, id: i64, state: State) {
     let ticket = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(ticket.state, state, "{:?}", ticket.reason);
-    assert!(ticket.pr_number.is_some());
+    assert!(ticket.has_pr());
     assert!(ticket.worktree.is_none());
     assert_eq!(fake.forge.state().prs.len(), 1);
     let events = fake.svc.store.events(id, 0).unwrap();

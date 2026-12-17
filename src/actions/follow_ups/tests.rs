@@ -29,7 +29,7 @@ fn note(body: &str) -> Feedback {
 /// A ticket whose pull request is open, with a note, and the note's id.
 async fn with_note(fake: &Fake) -> (Ticket, i64) {
     let mut ticket = fake.claim(1).await;
-    ticket.pr_number = Some(9);
+    ticket.work_on_pull(9);
     ticket.state = State::AwaitingReview;
     let store = &fake.svc.store;
     store.save(&mut ticket).unwrap();
@@ -85,7 +85,7 @@ async fn named_after_a_second_pull_request(older: bool) -> String {
         let forget = "UPDATE follow_ups SET pr_number = NULL";
         assert_eq!(db.execute(forget, []).unwrap(), 1);
     }
-    ticket.pr_number = Some(12);
+    ticket.work_on_pull(12);
     fake.svc.store.save(&mut ticket).unwrap();
     let issue = open_follow_up_issue(&fake.svc, ticket.id, id, ("Rename", "web")).await;
     assert_eq!(issue.unwrap().name, "me/app#501");
