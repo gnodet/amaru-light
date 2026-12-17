@@ -322,11 +322,15 @@ on), deletes the branch it pushed from the repository it pushed to (the fork
 for fork projects, which GitHub's "Automatically delete head branches" does
 not cover): one `Forge::delete_branch` call per merged ticket, in
 `src/lifecycle/branch.rs`. An adopted pull request's branch is never deleted:
-it belongs to a person. A branch an unfinished ticket still uses — a stacked
-ticket that has not retargeted yet, whose pull request GitHub would close, or
-the same issue claimed again — is kept and recorded in
-`Ticket::branch_to_delete` (`BRANCH_DELETE_DEFERRED`); each poll
-(`lifecycle::delete_owed`) deletes it once no ticket uses it. A branch already
+it belongs to a person. A branch another ticket still needs is kept and
+recorded in `Ticket::branch_to_delete` (`BRANCH_DELETE_DEFERRED`), and each poll
+(`lifecycle::delete_owed`) deletes it once none does (`Store::branch_in_use`):
+a stacked ticket based on it, until GitHub has moved its pull request onto the
+base branch (deleting a pull request's base closes it; a refused retarget stays
+in `Ticket::retarget_pending` and `poll_review` tries it again on each poll); a
+cancelled stacked ticket with a pull request, which cancelling leaves open;
+and a later claim of the same issue on the same branch, live or cancelled,
+whose work the branch holds. A branch already
 gone counts as deleted (`BRANCH_DELETED`), and a failure is only recorded
 (`BRANCH_DELETE_FAILED`): the ticket is done either way.
 

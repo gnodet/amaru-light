@@ -4,7 +4,7 @@ use super::{Job, Phase, Services, StepEnd, WORKING_LABEL, blocked, turn::Session
 use crate::{
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
-    ticket::{ReviewRound, State, Ticket},
+    ticket::{BranchName, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -272,7 +272,7 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         .settings
         .project(&ticket.repo)
         .and_then(|p| super::branch::owned_branch(p, ticket))
-        .map(|(_, branch)| branch);
+        .map(|(_, branch)| BranchName::boxed(branch));
     svc.store
         .save_with_event(ticket, None, "STATE", &json!({ "to": State::Done }))?;
     // Tickets stacked on this one retarget themselves, each from its own job
@@ -356,11 +356,39 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
     } else if ticket.stacked_on.is_some() && stacked_base_moved(svc, project, &ticket).await? {
         republish_stacked(svc, &mut ticket)?;
     } else {
+        retry_retarget(svc, &mut ticket).await?;
         // Boxed to keep `poll_review`'s own future small: it holds the grown
         // `PullRequest` across this await, like the other review sub-futures.
         return Box::pin(handle_feedback(svc, project, ticket, &pr)).await;
     }
     Ok(ticket)
+}
+
+/// Move the pull request's base off a merged parent's branch again, when the
+/// forge refused it at the retarget (`Ticket::retarget_pending`): until it
+/// accepts, the parent's branch stays on the remote. One forge call per poll,
+/// only while a retarget is pending.
+async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+    let (Some(_), Some(pr), Some(base)) = (
+        &ticket.retarget_pending,
+        ticket.pr_number,
+        ticket.base.clone(),
+    ) else {
+        return Ok(());
+    };
+    match svc.forge.retarget_pr(&ticket.repo, pr, &base).await {
+        Ok(()) => {
+            ticket.retarget_pending = None;
+            svc.store.save(ticket)
+        }
+        Err(e) => {
+            crate::scheduler::log(&format!(
+                "{}: cannot retarget PR #{pr} to {base} yet: {e:#}",
+                ticket.reference()
+            ));
+            Ok(())
+        }
+    }
 }
 
 /// The pull request was closed without merging: cancel the ticket and let go.

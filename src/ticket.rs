@@ -342,6 +342,24 @@ pub struct Effort {
     pub escalations: Vec<Level>,
 }
 
+/// A branch name a ticket rarely holds (`Ticket::branch_to_delete`,
+/// `Ticket::retarget_pending`), kept boxed there: every future that holds a
+/// ticket pays for its size. Stored as a plain string.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BranchName(pub String);
+
+impl BranchName {
+    /// The branch, boxed for a ticket field.
+    pub fn boxed(name: impl Into<String>) -> Box<Self> {
+        Box::new(Self(name.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Where an agent session lives: see `Ticket::session_pin`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionPin {
@@ -426,11 +444,21 @@ pub struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase_given_up_at: Option<String>,
     /// The branch still to be deleted from the repository it was pushed to,
-    /// once the pull request merged (`delete_merged_branches`). Set while an
-    /// unfinished ticket uses it, such as a stacked one that has not
-    /// retargeted yet: a later poll deletes it once none does.
+    /// once the pull request merged (`delete_merged_branches`). Set while
+    /// another ticket still needs it (`Store::branch_in_use`), such as a
+    /// stacked one whose pull request still targets it: a later poll deletes
+    /// it once none does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch_to_delete: Option<String>,
+    pub branch_to_delete: Option<Box<BranchName>>,
+    /// Boxed, like `branch_to_delete`: rarely set, and every future that
+    /// holds a ticket pays for its size.
+    /// For a ticket retargeted off a merged parent: the parent's branch,
+    /// which its pull request still targets on the forge until the forge
+    /// accepts the new base. That branch must stay on the remote meanwhile:
+    /// deleting it would close the pull request. Cleared once the retarget
+    /// is accepted; `poll_review` retries it until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retarget_pending: Option<Box<BranchName>>,
     pub worktree: Option<PathBuf>,
     /// The agent CLI session, resumed for every later step.
     pub session_id: Option<String>,

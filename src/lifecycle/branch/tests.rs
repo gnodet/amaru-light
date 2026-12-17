@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     lifecycle::{poll_review, sync_run},
     testing::Fake,
-    ticket::State,
+    ticket::{BranchName, State},
     workflow::{builtin::DEFAULT_ID, records::Mapping},
 };
 
@@ -31,7 +31,7 @@ fn event(fake: &Fake, ticket: &Ticket, kind: &str) -> Option<serde_json::Value> 
 /// The branch the ticket still owes a delete, as stored.
 fn owed(fake: &Fake, ticket: &Ticket) -> Option<String> {
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
-    stored.branch_to_delete
+    stored.branch_to_delete.map(|b| b.0)
 }
 
 /// Drive issue #`number` to its pull request, merge it, and poll it.
@@ -206,6 +206,103 @@ async fn a_workflow_driven_ticket_deletes_its_branch_too() {
 #[tokio::test]
 async fn a_jira_ticket_deletes_its_branch_too() {
     let fake = Fake::jira().await;
+    let ticket = merged(&fake, 1).await;
+    let branch = ticket.branch.clone().unwrap();
+    assert_eq!(deleted(&fake), pair("me/app", &branch));
+}
+
+/// The stacked child polls the merge and retargets onto main from its job.
+async fn retargeted(fake: &Fake, child: Ticket) -> Ticket {
+    let child = Box::pin(poll_review(&fake.svc, child)).await.unwrap();
+    let child = fake.drive(child).await;
+    assert_eq!(child.base.as_deref(), Some("main"));
+    child
+}
+
+#[tokio::test]
+async fn keeps_the_branch_while_the_forge_refuses_the_retarget() {
+    let fake = Fake::new("").await;
+    let (first, second) = stacked_parent_merged(&fake).await;
+    fake.forge.state().retarget_error = Some("Bad Gateway (HTTP 502)".into());
+    let second = retargeted(&fake, second).await;
+    // The pull request still targets the parent's branch on the forge.
+    assert_eq!(
+        second.retarget_pending.as_deref().map(BranchName::as_str),
+        Some(BRANCH)
+    );
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert!(deleted(&fake).is_empty(), "deleting it would close the PR");
+    // Still refused on the next poll: still kept.
+    let second = Box::pin(poll_review(&fake.svc, second)).await.unwrap();
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert!(deleted(&fake).is_empty());
+    // The forge accepts it on a later poll; then the branch goes.
+    fake.forge.state().retarget_error = None;
+    let second = Box::pin(poll_review(&fake.svc, second)).await.unwrap();
+    assert_eq!(second.retarget_pending, None);
+    let pr = second.pr_number.unwrap();
+    assert_eq!(fake.forge.state().retargets, [(pr, "main".to_owned())]);
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert_eq!(deleted(&fake), pair("me/app", BRANCH));
+    assert_eq!(owed(&fake, &first), None);
+}
+
+#[tokio::test]
+async fn keeps_the_branch_while_the_retarget_call_is_in_flight() {
+    let fake = Fake::new("").await;
+    let (first, second) = stacked_parent_merged(&fake).await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    fake.forge.state().retarget_gate = Some(gate.clone());
+    let id = second.id;
+    let child = async { retargeted(&fake, second).await };
+    let poller = async {
+        // The child saved its new base and now waits on the forge.
+        while fake.svc.store.get(id).unwrap().unwrap().base.as_deref() != Some("main") {
+            tokio::task::yield_now().await;
+        }
+        delete_owed(&fake.svc, &[]).await.unwrap();
+        let early = deleted(&fake);
+        gate.add_permits(1);
+        early
+    };
+    let (child, early) = tokio::join!(Box::pin(child), poller);
+    assert!(early.is_empty(), "deleted while the retarget was in flight");
+    assert_eq!(child.retarget_pending, None);
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert_eq!(deleted(&fake), pair("me/app", BRANCH));
+    assert_eq!(owed(&fake, &first), None);
+}
+
+#[tokio::test]
+async fn a_cancelled_stacked_ticket_keeps_the_branch_its_pull_request_targets() {
+    let fake = Fake::new("").await;
+    let (first, second) = stacked_parent_merged(&fake).await;
+    // Cancelling leaves the child's pull request open, still on the branch.
+    crate::actions::cancel(&fake.svc, second.id).unwrap();
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert!(deleted(&fake).is_empty());
+    assert_eq!(owed(&fake, &first).as_deref(), Some(BRANCH));
+}
+
+#[tokio::test]
+async fn a_cancelled_claim_on_the_same_branch_keeps_its_work() {
+    let fake = Fake::new("").await;
+    let (first, child) = stacked_parent_merged(&fake).await;
+    // The issue is claimed again on the merged branch, then cancelled.
+    let mut again = fake.claim(1).await;
+    again.branch = Some(BRANCH.into());
+    fake.svc.store.save(&mut again).unwrap();
+    crate::actions::cancel(&fake.svc, again.id).unwrap();
+    // The stacked child no longer holds it, the cancelled claim does.
+    retargeted(&fake, child).await;
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert!(deleted(&fake).is_empty(), "{:?}", deleted(&fake));
+    assert_eq!(owed(&fake, &first).as_deref(), Some(BRANCH));
+}
+
+#[tokio::test]
+async fn a_tickets_from_ticket_deletes_its_branch_too() {
+    let fake = Fake::with_project("", "tickets_from: org/lib\n").await;
     let ticket = merged(&fake, 1).await;
     let branch = ticket.branch.clone().unwrap();
     assert_eq!(deleted(&fake), pair("me/app", &branch));

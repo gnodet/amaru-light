@@ -255,6 +255,11 @@ pub struct ForgeState {
     pub pr_labels_error: Option<String>,
     /// PRs retargeted to a new base, as `(pr_number, new_base)`.
     pub retargets: Vec<(u64, String)>,
+    /// The error `retarget_pr` fails with, as when GitHub answers 502.
+    pub retarget_error: Option<String>,
+    /// When set, `retarget_pr` waits for a permit before the forge answers,
+    /// so a test can act while the call is in flight.
+    pub retarget_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     /// Branches deleted, as `(repo, branch)`, in order. Deleting one again
     /// answers that it was gone already, as GitHub's 404 does.
     pub deleted_branches: Vec<(String, String)>,
@@ -676,9 +681,15 @@ impl Forge for FakeForge {
         Ok(())
     }
     async fn retarget_pr(&self, _: &str, pr_number: u64, new_base: &str) -> Result<()> {
-        self.state()
-            .retargets
-            .push((pr_number, new_base.to_owned()));
+        let gate = self.state().retarget_gate.clone();
+        if let Some(gate) = gate {
+            gate.acquire().await?.forget();
+        }
+        let mut state = self.state();
+        if let Some(error) = &state.retarget_error {
+            bail!("{error}");
+        }
+        state.retargets.push((pr_number, new_base.to_owned()));
         Ok(())
     }
     async fn delete_branch(&self, repo: &str, branch: &str) -> Result<bool> {
