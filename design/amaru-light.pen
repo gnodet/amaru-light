@@ -108455,10 +108455,10 @@
                               "content": "Behind the token gate when AMARU_WEB_TOKEN is set (401 → Sign in). Single user: no roles or per-user data. Mutations send X-Amaru-Action (403 without it)."
                             },
                             "yWU7J": {
-                              "content": "Loading: skeletons + “Measuring the worktrees…” · Deleting: button reads “Deleting…” · Toast “Deleted N worktrees” / “Freed X.” · Empty: folder-open “No worktrees on disk” · ErrorState."
+                              "content": "Loading: skeletons + “Listing the worktrees…”; each size cell a skeleton until measured, “—” when it could not be measured · Deleting: button reads “Deleting…” · Toast “Deleted N worktrees” / “Freed X.” · Empty: folder-open “No worktrees on disk” · ErrorState."
                             },
                             "MUNjC": {
-                              "content": "GET /api/worktrees lists at once (no sizes) · GET /api/worktrees/size?path= per worktree, 4 at a time on the daemon, cached (staleTime ∞); sizes fill in with a skeleton, a “Measuring the worktrees: N of M” progress line and “≥” totals; Refresh re-lists and re-measures · POST /api/worktrees/clean {include_blocked}."
+                              "content": "GET /api/worktrees lists at once (no sizes) · GET /api/worktrees/size?path= per worktree, 4 in flight from the page and 4 walks at a time on the daemon, cancelled on leaving, cached (staleTime ∞); sizes fill in with a skeleton, a “Measuring the worktrees: N of M” progress line and “≥” totals; Refresh re-lists and re-measures · POST /api/worktrees/clean {include_blocked}."
                             },
                             "B2qVuR": {
                               "content": "Stat tiles 2 columns below lg; Worktree path column hides below md."
@@ -115576,7 +115576,7 @@
                               "fill": "$muted-foreground",
                               "textGrowth": "fixed-width",
                               "width": "fill_container",
-                              "content": "Skeletons keep the layout while data loads (aria-hidden); lists add an aria-label. Counters show a skeleton instead of the number. Disk adds “Measuring the worktrees…”.",
+                              "content": "Skeletons keep the layout while data loads (aria-hidden); lists add an aria-label. Counters show a skeleton instead of the number. Disk adds “Listing the worktrees…”.",
                               "fontFamily": "$font-sans",
                               "fontSize": 13,
                               "fontWeight": "normal"
@@ -116015,7 +116015,7 @@
                                   "id": "x3Zw4Z",
                                   "name": "DiskLoadingText",
                                   "fill": "$muted-foreground",
-                                  "content": "Measuring the worktrees…",
+                                  "content": "Listing the worktrees…",
                                   "fontFamily": "$font-sans",
                                   "fontSize": 14,
                                   "fontWeight": "normal"
