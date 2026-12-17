@@ -6,7 +6,9 @@ import {
   effortSourceLabel,
   levelLabel,
   levelRank,
+  manyLevels,
   planLabel,
+  triageRuns,
 } from './effort'
 
 const effort = (over: Partial<EffortSettings> = {}): EffortSettings => ({
@@ -63,4 +65,23 @@ it('refuses adaptive self-review without a triage agent', () => {
   expect(effortProblem('off', 'adaptive', effort())).toContain('triage')
   expect(effortProblem('off', 'adaptive', effort({ triage: '  ' }))).toContain('triage')
   expect(effortProblem('off', 'adaptive', effort({ triage: 'profile:triage' }))).toBeNull()
+})
+
+it('sees more than one level only across the filled matrix cells', () => {
+  expect(manyLevels(undefined)).toBe(false)
+  expect(manyLevels({ plan: { lite: 'a' }, implement: { lite: 'b' } })).toBe(false)
+  expect(manyLevels({ plan: { lite: 'a' }, review: { max: 'b' } })).toBe(true)
+  expect(manyLevels({ implement: { lite: 'a', max: '  ' } })).toBe(false)
+})
+
+it('knows when triage runs, like triage_needed', () => {
+  // Adaptive plan or adaptive self-review always triage.
+  expect(triageRuns('adaptive', 'off', effort())).toBe(true)
+  expect(triageRuns('off', 'adaptive', effort())).toBe(true)
+  // Several levels only triage when a triage agent is set.
+  const many = effort({ agents: { plan: { lite: 'a' }, review: { max: 'b' } } })
+  expect(triageRuns('off', 'off', many)).toBe(false)
+  expect(triageRuns('off', 'off', { ...many, triage: 'profile:triage' })).toBe(true)
+  // One level, no adaptive mode: the default level is used, no triage.
+  expect(triageRuns('on', 'same_agent', effort({ triage: 'profile:triage' }))).toBe(false)
 })

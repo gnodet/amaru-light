@@ -89,12 +89,39 @@ describe('project settings', () => {
     expect(changedSections(p, next)).toEqual(['repository', 'review'])
   })
 
-  it('flags the effort section only when plan or effort changes', () => {
+  it('flags only the lifecycle area whose fields change', () => {
     const p = base()
-    expect(changedSections(p, { ...p, plan: 'on' as const })).toEqual(['effort'])
+    // Plan mode and the plan row are the Plan area.
+    expect(changedSections(p, { ...p, plan: 'on' as const })).toEqual(['plan'])
+    // Escalates is the Implementation area.
     expect(
       changedSections(p, { ...p, effort: { default: 'balanced', max: 'max', escalate: true } }),
-    ).toEqual(['effort'])
+    ).toEqual(['implementation'])
+    // The default level is a Triage bound.
+    expect(
+      changedSections(p, { ...p, effort: { default: 'lite', max: 'max', escalate: false } }),
+    ).toEqual(['triage'])
+    // Risky paths are a Review concern.
+    expect(
+      changedSections(p, {
+        ...p,
+        effort: { default: 'balanced', max: 'max', escalate: false, risk_paths: ['src/**'] },
+      }),
+    ).toEqual(['review'])
+  })
+
+  it('editing the plan row leaves triage and implementation clean', () => {
+    const p = base()
+    const next = {
+      ...p,
+      effort: {
+        default: 'balanced' as const,
+        max: 'max' as const,
+        escalate: false,
+        agents: { plan: { max: 'profile:architect' } },
+      },
+    }
+    expect(changedSections(p, next)).toEqual(['plan'])
   })
 
   it('does not count filling in the effort defaults as a change', () => {
@@ -104,6 +131,20 @@ describe('project settings', () => {
       effort: { default: 'balanced' as const, max: 'max' as const, escalate: false },
     }
     expect(changedSections(p, filled)).toEqual([])
+  })
+
+  it('does not count an emptied matrix cell as a change', () => {
+    const p = base()
+    const empty = {
+      ...p,
+      effort: {
+        default: 'balanced' as const,
+        max: 'max' as const,
+        escalate: false,
+        agents: { plan: { lite: '' } },
+      },
+    }
+    expect(changedSections(p, empty)).toEqual([])
   })
 
   it('cleans the effort block: empty triage, globs and agents go', () => {
