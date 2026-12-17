@@ -205,6 +205,10 @@ pub struct AdoptPr {
     pub adopt_mode: crate::ticket::AdoptMode,
     /// The branch name on the remote the PR comes from.
     pub head_ref: Option<String>,
+    /// The commit the PR's head branch is at when it is adopted for babysit;
+    /// `None` for takeover. Stored so the daemon can keep later commits the
+    /// contributor pushes.
+    pub head_sha: Option<String>,
     /// The repository to push to when it differs from the project's fork.
     pub push_to: Option<String>,
 }
@@ -437,6 +441,7 @@ impl Store {
             d.supersedes = Some(pr.number);
         }
         ticket.head_ref.clone_from(&pr.head_ref);
+        ticket.babysit_head_sha.clone_from(&pr.head_sha);
         ticket.push_to.clone_from(&pr.push_to);
         let claimed = serde_json::json!({ "origin": pr.origin, "pr": pr.number, "adopt_mode": pr.adopt_mode });
         self.save_with_event(&mut ticket, None, "CLAIMED", &claimed)?;
@@ -1231,6 +1236,7 @@ mod tests {
             origin: Origin::Adopted,
             adopt_mode: crate::ticket::AdoptMode::Takeover,
             head_ref: None,
+            head_sha: None,
             push_to: None,
         }
     }
@@ -1577,6 +1583,7 @@ mod tests {
             origin: Origin::Adopted,
             adopt_mode: crate::ticket::AdoptMode::Babysit,
             head_ref: Some("feature/fix".into()),
+            head_sha: Some("sha-at-adoption".into()),
             push_to: Some("contributor/demo".into()),
         };
         let ticket = store.claim_pr(&adopt("Fix bug".into())).unwrap().unwrap();

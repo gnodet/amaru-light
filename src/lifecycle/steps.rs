@@ -149,6 +149,7 @@ impl Job<'_> {
         match mode {
             crate::ticket::AdoptMode::Babysit => {
                 self.ticket.head_ref = Some(pr.head_ref.clone()).filter(|r| !r.is_empty());
+                self.ticket.babysit_head_sha = Some(pr.head_sha.clone()).filter(|s| !s.is_empty());
                 self.ticket.push_to = push_to;
             }
             crate::ticket::AdoptMode::Takeover => {
@@ -179,9 +180,19 @@ impl Job<'_> {
         self.require_adopt_mode()?;
         let babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
             == Some(crate::ticket::AdoptMode::Babysit);
-        if babysit && self.ticket.head_ref.is_none() && !pr.head_ref.is_empty() {
-            self.ticket.head_ref = Some(pr.head_ref.clone());
-            self.save()?;
+        if babysit {
+            let mut changed = false;
+            if self.ticket.head_ref.is_none() && !pr.head_ref.is_empty() {
+                self.ticket.head_ref = Some(pr.head_ref.clone());
+                changed = true;
+            }
+            if self.ticket.babysit_head_sha.is_none() && !pr.head_sha.is_empty() {
+                self.ticket.babysit_head_sha = Some(pr.head_sha.clone());
+                changed = true;
+            }
+            if changed {
+                self.save()?;
+            }
         }
         self.start_adopt_workflow()?;
         Ok(State::Preparing)
@@ -199,10 +210,12 @@ impl Job<'_> {
         {
             return Ok(());
         }
+        let reference = self.ticket.reference();
         Err(blocked(format!(
-            "{} was adopted before Amaru asked how to adopt a pull request. Cancel this \
-             ticket and claim it again with `--babysit` or `--takeover`",
-            self.ticket.reference()
+            "{reference} was adopted before Amaru asked how to adopt a pull request, so it has \
+             no mode. Cancel this ticket and claim the pull request again to choose one: in the \
+             web Claim dialog with the Babysit/Takeover selector, or with \
+             `amaru claim {reference} --babysit` or `amaru claim {reference} --takeover`."
         )))
     }
 
@@ -616,6 +629,15 @@ impl Job<'_> {
     /// a push, when the agent changed the branch on the way.
     #[allow(clippy::too_many_lines)]
     pub(super) async fn publish(&mut self) -> Result<StepEnd> {
+        let is_babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
+            == Some(crate::ticket::AdoptMode::Babysit);
+        // Babysit builds on the contributor's branch: bring in any commits
+        // they pushed since Amaru last looked *before* the branch is repaired
+        // or rebased onto its base, so the base rebase lands on top of their
+        // work instead of replaying the base under it.
+        if is_babysit {
+            Box::pin(self.catch_up_babysit()).await?;
+        }
         if Box::pin(self.ready_to_push()).await? {
             return Ok(StepEnd::Changed);
         }
@@ -624,7 +646,14 @@ impl Job<'_> {
         let branch = self.ticket.branch.clone().context("ticket has no branch")?;
         self.ensure_remotes().await?;
         let remote_ref = self.remote_branch()?;
-        if let Err(e) = self.push_branch(&target, &remote_ref).await {
+        let push = if is_babysit {
+            // Babysit pushes to the contributor's own branch, over the tip it
+            // caught up to, so a commit they pushed since never gets lost.
+            Box::pin(self.babysit_push(&target, &remote_ref)).await
+        } else {
+            self.push_branch(&target, &remote_ref).await
+        };
+        if let Err(e) = push {
             if e.is::<super::ContributorMoved>() {
                 // Someone pushed after the catch-up: the next round takes their
                 // commits in rather than force over them.
@@ -635,8 +664,6 @@ impl Job<'_> {
         }
         self.ticket.rebase_turns = 0;
         self.ticket.scope.turns = 0;
-        let is_babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
-            == Some(crate::ticket::AdoptMode::Babysit);
         let (pr, known) = if is_babysit && let Some(pr_number) = self.ticket.pr_number {
             let pr = self.svc.forge.pr(&self.ticket.repo, pr_number).await?;
             (pr, true)
@@ -716,6 +743,284 @@ impl Job<'_> {
             Ok(_) => {}
             Err(e) => self.log(&format!("cannot look up dependents to wake: {e:#}")),
         }
+    }
+
+    /// Push Amaru's work to the babysat branch, force-pushing with a lease on
+    /// the tip the catch-up based on (`babysit_head_sha`), so a commit the
+    /// contributor pushed since is never overwritten — the lease is checked
+    /// against that tip, not the branch's live tip, so a race fails the push
+    /// and the next round catches up. A plain push when the branch is not on
+    /// the remote yet (nothing to protect). The commit Amaru leaves is
+    /// remembered for next time.
+    async fn babysit_push(&mut self, target: &Target, branch: &str) -> Result<()> {
+        let worktree = self.worktree()?;
+        let on_remote = self
+            .svc
+            .workspace
+            .pushed(&worktree, branch)
+            .await?
+            .is_some();
+        match self.ticket.babysit_head_sha.clone().filter(|_| on_remote) {
+            Some(lease) => {
+                self.svc
+                    .workspace
+                    .force_push(&worktree, target, branch, &lease)
+                    .await?;
+            }
+            None => self.svc.workspace.push(&worktree, target, branch).await?,
+        }
+        self.after_babysit_push().await
+    }
+
+    /// Remember the commit Amaru's push left on the babysat branch, so the
+    /// next round's lease is checked against it.
+    async fn after_babysit_push(&mut self) -> Result<()> {
+        self.ticket.babysit_head_sha = Some(self.svc.workspace.head(&self.worktree()?).await?);
+        self.ticket.babysit_commits = None;
+        self.ticket.lease = None;
+        self.save()
+    }
+
+    /// Build on the babysat branch's commits the contributor pushed since Amaru
+    /// last looked: replay Amaru's own commits onto the branch's current tip
+    /// with `rebase --onto`, and record the contributor's files in the change's
+    /// scope, the way the adopted pull request's files are, so a later scope
+    /// turn does not take them out of the contributor's own pull request. The
+    /// fetched tip is kept as `babysit_head_sha`, the lease the push uses.
+    /// Gives back the contributor's new commits (empty when there are none);
+    /// stops the ticket when they conflict with Amaru's work.
+    ///
+    /// Whether the contributor pushed is decided by comparing the fetched tip
+    /// with `babysit_head_sha` — not by whether `HEAD` contains the tip, which
+    /// is also false after Amaru rebased the branch onto a moved base.
+    pub(super) async fn catch_up_babysit(&mut self) -> Result<Vec<String>> {
+        let branch = self.remote_branch()?;
+        let target = self.target();
+        let worktree = self.worktree()?;
+        let Some(remote) = self
+            .svc
+            .workspace
+            .fetch_branch(&worktree, &target, &branch)
+            .await?
+        else {
+            // The branch is not on the remote yet: nothing to catch up to.
+            return Ok(Vec::new());
+        };
+        let Some(base) = self.babysit_baseline(&remote).await? else {
+            return Ok(Vec::new());
+        };
+        Box::pin(self.incorporate_contributor(&branch, &base, &remote)).await
+    }
+
+    /// The commit to replay Amaru's work from, given the babysat branch's tip
+    /// `remote`, or `None` when there is nothing to replay. The tip is
+    /// remembered as `babysit_head_sha` in the nothing-to-replay cases.
+    async fn babysit_baseline(&mut self, remote: &str) -> Result<Option<String>> {
+        let seen = self.ticket.babysit_head_sha.clone();
+        if seen.as_deref() == Some(remote) {
+            // The contributor pushed nothing since Amaru last looked.
+            return Ok(None);
+        }
+        let worktree = self.worktree()?;
+        if self.svc.workspace.contains(&worktree, remote).await? {
+            // HEAD already has every commit on the branch: it started from this
+            // tip (a re-created worktree, or a push between the claim and the
+            // job), or a person rebased onto it after a conflict. Nothing to
+            // replay, so just take the tip as the new baseline.
+            self.ticket.babysit_head_sha = Some(remote.to_owned());
+            self.ticket.babysit_commits = None;
+            self.save()?;
+            return Ok(None);
+        }
+        let Some(seen) = seen else {
+            // No recorded tip (a ticket from before the sha was kept): the
+            // merge-base is the baseline, so Amaru's commits are replayed, not
+            // dropped by the lease.
+            let base = self
+                .svc
+                .workspace
+                .merge_base(&worktree, "HEAD", remote)
+                .await?;
+            return Ok(Some(base));
+        };
+        if self.svc.workspace.contains(&worktree, &seen).await? {
+            // The branch was not rewritten since the last push: Amaru's commits
+            // sit directly on the tip Amaru last saw, so replay from there.
+            return Ok(Some(seen));
+        }
+        // Amaru rewrote its branch (freshen onto a moved base, or
+        // repair_history) without pushing it, so the last-seen tip is no longer
+        // an ancestor of HEAD. Replaying from it would drag the base's and the
+        // contributor's commits onto the contributor's tip; replay only Amaru's
+        // own commits instead.
+        self.rewritten_babysit_base(&seen).await
+    }
+
+    /// The base to replay only Amaru's own commits from after the babysat branch
+    /// was rewritten since the last push: the commit `babysit_commits` back from
+    /// HEAD. Blocks rather than guess when that count is missing or no longer
+    /// matches Amaru's commits (the agent's rebase squashed or dropped one), so
+    /// the base's and the contributor's commits are never replayed onto the tip.
+    async fn rewritten_babysit_base(&mut self, seen: &str) -> Result<Option<String>> {
+        let worktree = self.worktree()?;
+        let Some(n) = self.ticket.babysit_commits else {
+            return Err(self.rewrite_conflict("Amaru has no record of its own commit count"));
+        };
+        // Cross-check: Amaru's commits are HEAD minus the base and the
+        // contributor's own commits. The base moved on and the contributor's
+        // count comes from the tip Amaru last saw; if they do not leave exactly
+        // `n` commits, the recorded count is stale and `HEAD~n` would cut into
+        // the contributor's work.
+        let base_ref = self.base_ref()?;
+        self.svc.workspace.sync(&self.target()).await?;
+        let above = self.svc.workspace.ahead(&worktree, &base_ref).await?;
+        let fork = self
+            .svc
+            .workspace
+            .merge_base(&worktree, seen, &base_ref)
+            .await?;
+        let contributor = self
+            .svc
+            .workspace
+            .count(&worktree, &format!("{fork}..{seen}"))
+            .await?;
+        if above.saturating_sub(contributor) != u64::from(n) {
+            return Err(self.rewrite_conflict("Amaru's own commit count changed in the rebase"));
+        }
+        let base = self
+            .svc
+            .workspace
+            .resolve(&worktree, &format!("HEAD~{n}"))
+            .await?;
+        Ok(Some(base))
+    }
+
+    /// Block when Amaru rebased its babysat branch onto the moved base and the
+    /// contributor pushed to it meanwhile, and Amaru cannot tell its own commits
+    /// apart to replay only them. Names the worktree and does not blame the
+    /// contributor's files, which are not the cause.
+    fn rewrite_conflict(&self, why: &str) -> anyhow::Error {
+        let worktree = self
+            .ticket
+            .worktree
+            .as_ref()
+            .map(|w| format!(" in Amaru's worktree at `{}`", w.display()))
+            .unwrap_or_default();
+        blocked(format!(
+            "Amaru rebased the babysat branch `{branch}` onto its moved base, and the \
+             contributor pushed to it meanwhile ({why}). Rebase Amaru's own commits onto the \
+             contributor's branch{worktree} and unblock this ticket, or cancel it and claim the \
+             pull request with `amaru claim {reference} --takeover`.",
+            branch = self
+                .ticket
+                .head_ref
+                .as_deref()
+                .unwrap_or("the pull request's branch"),
+            reference = self.ticket.reference(),
+        ))
+    }
+
+    /// Replay Amaru's commits since `base` onto the contributor's new tip
+    /// `remote`, record the files they changed in the change's scope, and
+    /// remember the tip as `babysit_head_sha`; a conflict stops the ticket.
+    async fn incorporate_contributor(
+        &mut self,
+        branch: &str,
+        base: &str,
+        remote: &str,
+    ) -> Result<Vec<String>> {
+        let worktree = self.worktree()?;
+        let (incorporated, files) = self.contributor_delta(&worktree, base, remote).await?;
+        if let Some(conflicts) = self
+            .svc
+            .workspace
+            .rebase_onto_conflicts(&worktree, remote, base)
+            .await?
+        {
+            return Err(self.babysit_conflict(branch, &conflicts));
+        }
+        self.add_to_scope(files);
+        self.ticket.babysit_head_sha = Some(remote.to_owned());
+        self.ticket.babysit_commits = None;
+        self.note_contributor_commits(branch, &incorporated);
+        self.save()?;
+        Ok(incorporated)
+    }
+
+    /// The contributor's new commits (as `<sha> <subject>`) and the files they
+    /// changed, counted against the tip Amaru last saw rather than the replay
+    /// base, which after a rewrite is `HEAD~n` and shares no commit ids with
+    /// the contributor's branch.
+    async fn contributor_delta(
+        &self,
+        worktree: &std::path::Path,
+        base: &str,
+        remote: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let from = self
+            .ticket
+            .babysit_head_sha
+            .clone()
+            .unwrap_or_else(|| base.to_owned());
+        let commits = self
+            .svc
+            .workspace
+            .commits_between(worktree, &from, remote)
+            .await?;
+        let files = self
+            .svc
+            .workspace
+            .changed_between(worktree, &from, remote)
+            .await?;
+        Ok((commits, files))
+    }
+
+    /// Add files to the change's scope, keeping each one once.
+    fn add_to_scope(&mut self, files: Vec<String>) {
+        for file in files {
+            if !self.ticket.scope.files.contains(&file) {
+                self.ticket.scope.files.push(file);
+            }
+        }
+    }
+
+    /// Log and record the contributor commits a babysit catch-up brought in.
+    fn note_contributor_commits(&self, branch: &str, incorporated: &[String]) {
+        if incorporated.is_empty() {
+            return;
+        }
+        self.log(&format!(
+            "the contributor pushed {} commit(s) to `{branch}`; building on them",
+            incorporated.len()
+        ));
+        self.note_event(
+            "CONTRIBUTOR_COMMITS",
+            &serde_json::json!({ "branch": branch, "commits": incorporated }),
+        );
+    }
+
+    /// The reason to stop when Amaru cannot build its work on top of the
+    /// commits the contributor pushed to the babysat branch: the files that
+    /// conflict, where Amaru's branch is, and what a person must do.
+    fn babysit_conflict(&self, branch: &str, files: &[String]) -> anyhow::Error {
+        let where_ = if files.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", files.join(", "))
+        };
+        let worktree = self
+            .ticket
+            .worktree
+            .as_ref()
+            .map(|w| format!(" in Amaru's worktree at `{}`", w.display()))
+            .unwrap_or_default();
+        blocked(format!(
+            "the contributor pushed commits to `{branch}` that conflict with Amaru's work{where_}. \
+             Rebase Amaru's branch onto the contributor's{worktree} and resolve the conflicts, \
+             then unblock this ticket, or cancel it and claim the pull request with \
+             `amaru claim {reference} --takeover`.",
+            reference = self.ticket.reference(),
+        ))
     }
 
     /// Put the branch in order for the push: history repaired, leftovers

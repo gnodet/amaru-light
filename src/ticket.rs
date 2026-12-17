@@ -425,6 +425,19 @@ pub struct Ticket {
     /// to this branch so the existing pull request receives the work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_ref: Option<String>,
+    /// For a babysat pull request, the commit its head branch was at the last
+    /// time the daemon pushed or looked. The daemon builds its work on this
+    /// commit and force-pushes with a lease against the branch's current tip,
+    /// so a commit the contributor pushed meanwhile is rebased in, not lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub babysit_head_sha: Option<String>,
+    /// For a babysat pull request, how many of Amaru's own commits sit on top
+    /// of `babysit_head_sha`, recorded before `freshen`/`repair_history` rewrite
+    /// the branch. When the branch was rewritten since the last push, the
+    /// catch-up replays only these top commits (`HEAD~<count>`) rather than the
+    /// base's or the contributor's commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub babysit_commits: Option<u32>,
     /// Another ticket's issue number when this branch is stacked on it.
     pub stacked_on: Option<u64>,
     /// For a stacked ticket whose parent merged: the fork point its own work

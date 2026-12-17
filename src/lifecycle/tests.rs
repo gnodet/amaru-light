@@ -840,6 +840,40 @@ async fn existing_pr_with_failing_push_check_still_blocks_for_mode() {
     assert!(reason.contains("choose babysit or takeover"), "{reason}");
 }
 
+/// A pull request adopted before babysit and takeover existed loads with no
+/// mode, and the daemon stops rather than guess: it could open an unwanted
+/// pull request or push to someone else's branch. The reason names both the
+/// CLI command and the web dialog that settle the choice.
+#[tokio::test]
+async fn an_adopted_ticket_without_a_mode_blocks_asking_how_to_adopt() {
+    let fake = Fake::new("").await;
+    let adopted = adopt_pr_on(&fake).await;
+    // A pre-#177 row has no `adopt_mode` field at all: it deserialises to None.
+    let mut json = serde_json::to_value(&adopted).unwrap();
+    json.as_object_mut().unwrap().remove("adopt_mode");
+    let legacy: Ticket = serde_json::from_value(json).unwrap();
+    assert_eq!(legacy.adopt_mode, None);
+    // Make the stored row look pre-#177: no mode, and nothing a takeover set.
+    let mut stored = fake.svc.store.get(adopted.id).unwrap().unwrap();
+    stored.adopt_mode = None;
+    stored.supersedes = None;
+    stored.complete = false;
+    fake.svc.store.save(&mut stored).unwrap();
+
+    let ticket = drive(&fake, stored).await;
+    assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
+    let reason = ticket.reason.unwrap();
+    assert!(
+        reason.contains("amaru claim me/app#100 --babysit")
+            && reason.contains("amaru claim me/app#100 --takeover"),
+        "names both CLI commands: {reason}"
+    );
+    assert!(
+        reason.contains("web Claim dialog"),
+        "names the web dialog: {reason}"
+    );
+}
+
 #[tokio::test]
 async fn a_merged_ticket_ends_even_when_its_label_cannot_be_removed() {
     let fake = Fake::new("").await;

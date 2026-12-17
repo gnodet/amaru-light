@@ -237,6 +237,11 @@ async fn claim_pr(
     } else {
         None
     };
+    let head_sha = if mode == AdoptMode::Babysit && !pr.head_sha.is_empty() {
+        Some(pr.head_sha.clone())
+    } else {
+        None
+    };
     let push_to = if mode == AdoptMode::Babysit {
         let Some(target) = push_target(svc, project, &pr).await? else {
             bail!(
@@ -258,6 +263,7 @@ async fn claim_pr(
         origin: Origin::Adopted,
         adopt_mode: mode,
         head_ref,
+        head_sha,
         push_to,
     };
     enqueue_adopted(svc, &adopt, agent)
@@ -1007,6 +1013,7 @@ mod tests {
             origin: Origin::Adopted,
             adopt_mode: AdoptMode::Takeover,
             head_ref: None,
+            head_sha: None,
             push_to: None,
         };
         let adopted = fake.svc.store.claim_pr(&adopt).unwrap().unwrap();
