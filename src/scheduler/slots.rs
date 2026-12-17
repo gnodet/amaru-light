@@ -52,6 +52,9 @@ struct Inner {
     /// A few dozen at most: a linear scan picks the next one.
     waiting: Vec<Waiter>,
     seq: u64,
+    /// Open batches: while one is open, requests queue up and no slot is
+    /// handed out, so that a batch is served by rank, not by arrival.
+    batches: usize,
     /// The tickets that got a slot, in order.
     #[cfg(test)]
     granted: Vec<i64>,
@@ -75,10 +78,11 @@ impl Waiter {
     }
 }
 
-/// Where a job that has to wait stands when it starts waiting.
+/// Where a waiting job stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Waiting {
-    /// The tickets that hold a slot, and the state they took it in.
+    /// The tickets that hold a slot, and the state they took it in (they
+    /// may have moved on since).
     pub holders: Vec<(i64, State)>,
     /// The job's place in the queue, from 1.
     pub position: usize,
@@ -90,8 +94,23 @@ pub(super) struct Waiting {
 pub(super) enum Take {
     /// A slot was free.
     Now(SlotGuard),
-    /// Every slot is held: where the job stands, and the wait itself.
-    Wait(Waiting, Pending),
+    /// The job waits: in a batch, or because every slot is held.
+    Wait(Pending),
+}
+
+/// An open batch of requests; closing it (dropping) hands out the free
+/// slots by rank.
+#[derive(Debug)]
+pub(super) struct Batch {
+    slots: Arc<Slots>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.slots.inner);
+        inner.batches = inner.batches.saturating_sub(1);
+        inner.grant_next();
+    }
 }
 
 /// A held slot; dropping it frees the slot for the next waiting job.
@@ -119,6 +138,11 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    /// Where the job stands now, or None once it has its slot.
+    pub fn waiting(&self) -> Option<Waiting> {
+        lock(&self.slots.inner).standing(self.seq)
+    }
+
     /// Wait until the slot is granted. None only if the queue let go of the
     /// job without a slot, which it does not do while the job waits.
     pub async fn granted(mut self) -> Option<SlotGuard> {
@@ -148,6 +172,9 @@ impl Drop for Pending {
 impl Inner {
     /// Hand free slots to the waiting jobs with the highest rank.
     fn grant_next(&mut self) {
+        if self.batches > 0 {
+            return;
+        }
         let now = Instant::now();
         while self.holders.len() < self.capacity {
             let Some(best) = self
@@ -169,37 +196,34 @@ impl Inner {
         }
     }
 
-    /// Put a job in the queue: where it stands, and its grant to wait on.
-    fn enqueue(
-        &mut self,
-        id: i64,
-        state: State,
-        rank: u32,
-        seq: u64,
-    ) -> (Waiting, oneshot::Receiver<()>) {
+    /// Put a job in the queue, and give back its grant to wait on.
+    fn enqueue(&mut self, id: i64, state: State, rank: u32, seq: u64) -> oneshot::Receiver<()> {
         let (grant, granted) = oneshot::channel();
-        let now = Instant::now();
-        let waiter = Waiter {
+        self.waiting.push(Waiter {
             id,
             state,
             rank,
-            since: now,
+            since: Instant::now(),
             seq,
             grant,
-        };
-        let mine = waiter.rank_at(now);
+        });
+        granted
+    }
+
+    /// Where the waiting job `seq` stands, or None if it does not wait.
+    fn standing(&self, seq: u64) -> Option<Waiting> {
+        let now = Instant::now();
+        let mine = self.waiting.iter().find(|w| w.seq == seq)?.rank_at(now);
         let ahead = self
             .waiting
             .iter()
             .filter(|w| w.rank_at(now) > mine)
             .count();
-        self.waiting.push(waiter);
-        let waiting = Waiting {
+        Some(Waiting {
             holders: self.holders(),
             position: ahead + 1,
             waiting: self.waiting.len(),
-        };
-        (waiting, granted)
+        })
     }
 
     fn holders(&self) -> Vec<(i64, State)> {
@@ -217,6 +241,7 @@ impl Slots {
                 holders: HashMap::new(),
                 waiting: Vec::new(),
                 seq: 0,
+                batches: 0,
                 #[cfg(test)]
                 granted: Vec::new(),
             }),
@@ -229,9 +254,9 @@ impl Slots {
         let mut inner = lock(&self.inner);
         inner.seq += 1;
         let seq = inner.seq;
-        // Free slots are always handed out at once, so a free slot means
-        // that nobody waits.
-        if inner.holders.len() < inner.capacity {
+        // Outside a batch, free slots are always handed out at once, so a
+        // free slot means that nobody waits.
+        if inner.batches == 0 && inner.holders.len() < inner.capacity {
             inner.holders.insert(seq, (id, state));
             #[cfg(test)]
             inner.granted.push(id);
@@ -240,15 +265,21 @@ impl Slots {
                 seq,
             });
         }
-        let (waiting, grant) = inner.enqueue(id, state, rank, seq);
-        Take::Wait(
-            waiting,
-            Pending {
-                slots: Arc::clone(self),
-                seq,
-                grant: Some(grant),
-            },
-        )
+        let grant = inner.enqueue(id, state, rank, seq);
+        Take::Wait(Pending {
+            slots: Arc::clone(self),
+            seq,
+            grant: Some(grant),
+        })
+    }
+
+    /// Open a batch: the requests made until it closes are served by rank,
+    /// even those that find a free slot.
+    pub fn batch(self: &Arc<Self>) -> Batch {
+        lock(&self.inner).batches += 1;
+        Batch {
+            slots: Arc::clone(self),
+        }
     }
 
     /// Follow a changed `max_parallel`. Holders above a smaller capacity
@@ -300,7 +331,7 @@ mod tests {
 
     fn wait(slots: &Arc<Slots>, id: i64, state: State, rank: u32) -> (Waiting, Pending) {
         match slots.acquire(id, state, rank) {
-            Take::Wait(waiting, pending) => (waiting, pending),
+            Take::Wait(pending) => (pending.waiting().unwrap(), pending),
             Take::Now(_) => unreachable!("{id} got a slot at once"),
         }
     }
@@ -430,5 +461,19 @@ mod tests {
         assert_eq!((second.position, second.waiting), (1, 2));
         let (third, _p3) = wait(&slots, 3, State::Implementing, 4);
         assert_eq!((third.position, third.waiting), (2, 3));
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_served_by_rank_even_with_free_slots() {
+        let slots = Arc::new(Slots::new(1));
+        let batch = slots.batch();
+        let (_, queued) = wait(&slots, 1, State::Queued, 1);
+        let (_, publishing) = wait(&slots, 2, State::Publishing, 8);
+        drop(batch);
+        assert!(publishing.waiting().is_none(), "the slot went to #2");
+        assert_eq!(queued.waiting().map(|w| w.position), Some(1));
+        drop(publishing.granted().await.unwrap());
+        drop(queued.granted().await.unwrap());
+        assert_eq!(slots.granted(), [2, 1]);
     }
 }

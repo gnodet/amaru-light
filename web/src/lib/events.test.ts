@@ -214,9 +214,8 @@ it('says who holds the worker slots and where the ticket stands', () => {
       waiting: 9,
     }),
   )
-  expect(v.text).toBe(
-    'Waiting for a worker slot: 3rd of 9, held by me/app#1 (PUBLISHING), me/app#2 (IMPLEMENTING)',
-  )
+  expect(v.text).toBe('Waiting for a worker slot: 3rd of 9')
+  expect(v.detail).toBe('Held by me/app#1 (PUBLISHING), me/app#2 (IMPLEMENTING)')
 })
 
 it('reads worker slot waits recorded before the queue', () => {

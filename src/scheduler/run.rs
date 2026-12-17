@@ -18,8 +18,12 @@ use tokio::sync::watch;
 
 impl Scheduler {
     /// Start every ticket that needs a slot and is not already running.
+    /// Their requests for a worker slot are made here, in one batch, so
+    /// that tickets started together are served by step, not in the order
+    /// their jobs happen to run.
     pub(super) fn dispatch(self: &Arc<Self>) -> Result<()> {
         self.drain_retries();
+        let _batch = self.slots.batch();
         for ticket in self.svc().store.unfinished()? {
             if !ticket.state.needs_slot() || self.is_running(ticket.id) || self.resting(ticket.id) {
                 continue;
@@ -37,19 +41,28 @@ impl Scheduler {
                     dispatched_at: crate::db::now(),
                 },
             );
+            let worker = self.uses_worker(&ticket);
+            let take = worker.then(|| {
+                let rank = self.rank(&ticket);
+                self.slots.acquire(ticket.id, ticket.state, rank)
+            });
             let me = Arc::clone(self);
-            tokio::spawn(async move { Box::pin(me.work(ticket, cancel)).await });
+            tokio::spawn(async move { Box::pin(me.work(ticket, cancel, worker, take)).await });
         }
         Ok(())
     }
 
-    async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>) {
+    async fn work(
+        self: Arc<Self>,
+        ticket: Ticket,
+        cancel: watch::Receiver<bool>,
+        worker: bool,
+        take: Option<Take>,
+    ) {
         let id = ticket.id;
-        let worker = self.uses_worker(&ticket);
-        let slot = if worker {
-            self.take_slot(&ticket).await
-        } else {
-            None
+        let slot = match take {
+            Some(take) => self.take_slot(&ticket, take).await,
+            None => None,
         };
         // The ticket may have waited for the slot for a long time; work on
         // it as it is now, not as it was when it was dispatched.
@@ -125,16 +138,18 @@ impl Scheduler {
         step_rank(ticket.state) + u32::from(parent)
     }
 
-    /// Wait for a worker slot, and tell the ticket's page why it waits.
-    /// None only if the queue lets go of the job without a slot, which it
-    /// does not do.
-    async fn take_slot(&self, ticket: &Ticket) -> Option<SlotGuard> {
-        let rank = self.rank(ticket);
-        let (waiting, pending) = match self.slots.acquire(ticket.id, ticket.state, rank) {
+    /// Wait for the worker slot asked for in `dispatch`, and tell the
+    /// ticket's page why it waits. None only if the queue lets go of the
+    /// job without a slot, which it does not do.
+    async fn take_slot(&self, ticket: &Ticket, take: Take) -> Option<SlotGuard> {
+        let pending = match take {
             Take::Now(slot) => return Some(slot),
-            Take::Wait(waiting, pending) => (waiting, pending),
+            Take::Wait(pending) => pending,
         };
-        self.note_wait(ticket, &waiting);
+        // A job of a batch that got a free slot did not wait: say nothing.
+        if let Some(waiting) = pending.waiting() {
+            self.note_wait(ticket, &waiting);
+        }
         pending.granted().await
     }
 
@@ -165,15 +180,16 @@ impl Scheduler {
         );
     }
 
-    /// The tickets that hold a slot, as `owner/name#N (state)`, the state
-    /// being the one they took the slot in.
+    /// The tickets that hold a slot, as `owner/name#N (state)`, in the
+    /// state they are in now: a job keeps its slot from one state to the
+    /// next.
     fn slot_holders(&self, holders: &[(i64, crate::ticket::State)]) -> Vec<String> {
         // Only the log and the event name the holders: one that cannot be
-        // read is named by its id.
+        // read is named by its id and the state it took the slot in.
         holders
             .iter()
             .map(|(id, state)| match self.svc().store.get(*id) {
-                Ok(Some(t)) => format!("{} ({state})", t.reference()),
+                Ok(Some(t)) => format!("{} ({})", t.reference(), t.state),
                 Ok(None) => format!("ticket {id} ({state})"),
                 Err(e) => {
                     log(&format!("ticket {id}: cannot read it: {e:#}"));

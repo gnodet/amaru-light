@@ -419,8 +419,11 @@ When one frees, it goes to the waiting job whose ticket is nearest done:
 `IMPLEMENTING`, `ANALYZING`, `PREPARING` and `QUEUED` last. A ticket that
 others are stacked on ranks one step higher, and a waiting job gains one
 step for every 20 minutes it waits, so that new tickets are not starved;
-ties go by arrival. The `WAITING_FOR_SLOT` event names the tickets that
-hold a slot and the job's place in the queue. Review rounds,
+ties go by arrival. `dispatch` asks for the slots of the tickets it starts
+in one batch, so that tickets started together (after a restart, say) are
+served by step too, even when slots are free. The `WAITING_FOR_SLOT` event
+names the tickets that hold a slot, in their current state, and the job's
+place in the queue. Review rounds,
 rebases and CI fixes are in `src/lifecycle/review.rs`; directions from
 `amaru guide` in `src/lifecycle/guide.rs`.
 

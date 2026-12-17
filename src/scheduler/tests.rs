@@ -1238,8 +1238,9 @@ async fn one_slot(check: &str, extra: &str) -> (Fake, Arc<Scheduler>) {
     (fake, scheduler)
 }
 
-/// Hold the only slot by hand, in the name of a ticket that waits for its
-/// review (so that dispatch leaves it alone).
+/// Hold the only slot by hand, in the name of a ticket that took it while
+/// implementing and has moved on to wait for its review since (so that
+/// dispatch leaves it alone).
 async fn hold_slot(
     fake: &Fake,
     scheduler: &Arc<Scheduler>,
@@ -1331,17 +1332,25 @@ async fn a_local_check_waits_for_a_slot_and_goes_before_new_work() {
     let (holder, slot) = hold_slot(&fake, &scheduler, 9).await;
     let implementing = queue(&fake, &scheduler, 1, State::Implementing).await;
     let checking = queue(&fake, &scheduler, 2, State::Checking).await;
+    // The job records the wait once it runs.
+    eventually(|| {
+        kinds(&fake, checking)
+            .iter()
+            .any(|k| k == "WAITING_FOR_SLOT")
+    })
+    .await;
     let events = fake.svc.store.events(checking, 0).unwrap();
     let waiting = events
         .iter()
         .find(|e| e.kind == "WAITING_FOR_SLOT")
         .expect("no WAITING_FOR_SLOT");
-    // Only the holder is named, not the other job that waits.
+    // Only the holder is named, not the other job that waits, and in the
+    // state it is in now, not the one it took the slot in.
     assert_eq!(
         waiting.payload,
         serde_json::json!({
             "state": "CHECKING",
-            "holders": ["me/app#9 (IMPLEMENTING)"],
+            "holders": ["me/app#9 (AWAITING_REVIEW)"],
             "position": 1,
             "waiting": 2,
         })
@@ -1375,4 +1384,19 @@ async fn a_remote_check_runs_while_every_slot_is_held() {
     // The fix needs the agent: that waits for the slot.
     eventually(|| scheduler.slots.waiting() == 1).await;
     assert_eq!(scheduler.slots.waiting(), 1);
+}
+
+/// After a restart every active ticket is dispatched in one round, with
+/// every slot free: the slot still goes by step, not by ticket id.
+#[tokio::test]
+async fn tickets_dispatched_together_get_free_slots_by_step() {
+    let (fake, scheduler) = one_slot("", "").await;
+    let queued = claim_in(&fake, 1, State::Queued).await;
+    let publishing = claim_in(&fake, 2, State::Publishing).await;
+    scheduler.dispatch().unwrap();
+    let order = granted(&scheduler, 2).await;
+    assert_eq!(order[..2], [publishing.id, queued.id]);
+    // The ticket that got the free slot did not wait for it.
+    let kinds = kinds(&fake, publishing.id);
+    assert!(!kinds.iter().any(|k| k == "WAITING_FOR_SLOT"), "{kinds:?}");
 }
