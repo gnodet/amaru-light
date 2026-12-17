@@ -88,4 +88,46 @@ describe('project settings', () => {
     const next = { ...p, base_branch: 'dev', review: { ...p.review, respond: false } }
     expect(changedSections(p, next)).toEqual(['repository', 'review'])
   })
+
+  it('flags the effort section only when plan or effort changes', () => {
+    const p = base()
+    expect(changedSections(p, { ...p, plan: 'on' as const })).toEqual(['effort'])
+    expect(
+      changedSections(p, { ...p, effort: { default: 'balanced', max: 'max', escalate: true } }),
+    ).toEqual(['effort'])
+  })
+
+  it('does not count filling in the effort defaults as a change', () => {
+    const p = base()
+    const filled = {
+      ...p,
+      effort: { default: 'balanced' as const, max: 'max' as const, escalate: false },
+    }
+    expect(changedSections(p, filled)).toEqual([])
+  })
+
+  it('cleans the effort block: empty triage, globs and agents go', () => {
+    const p = {
+      ...base(),
+      effort: {
+        default: 'balanced' as const,
+        max: 'max' as const,
+        escalate: false,
+        triage: '  ',
+        risk_paths: ['', 'src/**'],
+        agents: { plan: { lite: '' }, review: { max: 'profile:reviewer' } },
+      },
+    }
+    const c = cleaned(p)
+    expect(c.effort?.triage).toBeNull()
+    expect(c.effort?.risk_paths).toEqual(['src/**'])
+    expect(c.effort?.agents).toEqual({ review: { max: 'profile:reviewer' } })
+  })
+
+  it('refuses the effort the daemon would', () => {
+    expect(settingsProblem({ ...base(), plan: 'adaptive' })).toMatch(/triage/)
+    expect(
+      settingsProblem({ ...base(), effort: { default: 'max', max: 'balanced', escalate: false } }),
+    ).toMatch(/below/)
+  })
 })
