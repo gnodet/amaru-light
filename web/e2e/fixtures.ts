@@ -25,7 +25,14 @@ import type {
   TicketState,
   Worktrees,
 } from '@/lib/api/types'
-import type { Mapping, Run, RunDetail, Workflow, WorkflowDetail } from '@/lib/api/workflow-types'
+import type {
+  Mapping,
+  Run,
+  RunDetail,
+  Workflow,
+  WorkflowDetail,
+  WorkflowVersion,
+} from '@/lib/api/workflow-types'
 import { TICKET_STATES } from '@/lib/api/types'
 
 /** The clock of every screenshot; the dates below are shortly before it. */
@@ -675,6 +682,66 @@ const mcpCatalog: McpCatalogEntry[] = [
   },
 ]
 
+// A workflow with a condition step whose "changes" branch uses a CEL
+// expression, so the designer's edge drawer shows the CEL editor.
+const reviewVersion: WorkflowVersion = {
+  workflow_id: 'wf-review',
+  version: 1,
+  graph: {
+    start: 'review',
+    nodes: [
+      {
+        id: 'review',
+        name: 'Review',
+        kind: 'agent',
+        agent: 'claude',
+        contract: { objective: 'Review the change and report a verdict.' },
+        outputs: [{ name: 'verdict', type: 'text', description: '', required: false, options: [] }],
+        position: { x: 0, y: 0 },
+      },
+      { id: 'approved', name: 'Approved?', kind: 'condition', position: { x: 0, y: 140 } },
+      {
+        id: 'fix',
+        name: 'Fix',
+        kind: 'agent',
+        agent: 'claude',
+        contract: { objective: 'Address the review.' },
+        max_visits: 3,
+        position: { x: 260, y: 140 },
+      },
+      { id: 'done', name: 'Done', kind: 'terminal', result: 'success', position: { x: 0, y: 280 } },
+    ],
+    edges: [
+      { id: 'review-approved', from: 'review', to: 'approved' },
+      { id: 'approved-fix', from: 'approved', to: 'fix', cel: 'review.verdict == "changes"' },
+      { id: 'approved-done', from: 'approved', to: 'done' },
+      { id: 'fix-review', from: 'fix', to: 'review' },
+    ],
+  },
+  issues: [],
+  note: '',
+  created_at: at(1000),
+  updated_at: at(10),
+  published_at: null,
+}
+
+const reviewWorkflow: WorkflowDetail = {
+  workflow: {
+    id: 'wf-review',
+    repo: REPO,
+    name: 'Review loop',
+    description: 'Review, and loop back to fix when changes are requested.',
+    builtin: false,
+    archived: false,
+    published: null,
+    draft: 1,
+    created_at: at(1000),
+    updated_at: at(10),
+  },
+  versions: [reviewVersion],
+  mappings: [],
+}
+
 /** A fixed answer, or one computed from the request URL. */
 export type Answer = unknown | ((url: URL) => unknown)
 
@@ -946,6 +1013,7 @@ export const ANSWERS: Record<string, Answer> = {
     return { runs: [run, finishedRun], total: 2 }
   },
   '/api/workflows/review-then-ship': workflowDetail,
+  '/api/workflows/wf-review': reviewWorkflow,
   '/api/cron': cronJobs,
   '/api/runtimes': runtimes,
   '/api/secrets': {

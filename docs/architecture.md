@@ -396,9 +396,21 @@ human steps (an approval or a form), system steps that wrap the built-in
 pipeline's work (run checks, self review, publish, await and address the
 review, post an analysis), conditions, parallel splits and joins, and ends.
 Connections follow an outcome: `completed`, `failed`, `blocked`,
-`needs_input` or `handover`. A condition's connections carry predicates
-over earlier steps' outputs (`src/workflow/predicate.rs`), data and never
-code.
+`needs_input` or `handover`. A condition's connections carry a condition
+over earlier steps' outputs: either a declarative predicate
+(`src/workflow/predicate.rs`), data and never code, or a CEL expression
+(the edge's `cel` field), for authors who need the list, string or
+arithmetic operations predicates cannot express. A CEL expression reads a
+completed step's latest outputs as `<node>.<field>` (and the kind of its
+end as `<node>.outcome`), or through a `steps` map,
+`steps["<id>"].<field>`, when the id is not a bare identifier (it has a
+hyphen). At most one of `when` and `cel` may be set on an edge; publishing
+rejects an edge with both, a CEL expression that fails to compile, and one
+that names a step the graph does not have. An evaluation error — a missing
+field, a type mismatch — counts as "the branch does not hold" and is
+recorded as a `cel_error` output on the condition step. `Edge` rejects
+unknown fields, so a workflow saved with a `cel` edge does not load on a
+binary that predates the field.
 
 - **Versions.** Edits make a draft; publishing checks it
   (`src/workflow/validate.rs`) and freezes it. A run pins the version it

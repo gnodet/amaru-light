@@ -104,6 +104,8 @@ export interface WorkflowEdge {
   to: string
   on?: EdgeOn
   when?: Predicate | null
+  /** A CEL expression, alternative to `when`. At most one may be set. */
+  cel?: string | null
   label?: string
 }
 

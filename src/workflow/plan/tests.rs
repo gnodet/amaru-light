@@ -254,6 +254,125 @@ fn a_join_on_any_cancels_the_other_branches() {
     assert_eq!(b.status, StepStatus::Cancelled);
 }
 
+fn cel_branching() -> Graph {
+    graph(json!({
+        "start": "review",
+        "nodes": [
+            agent("review", &json!({"outputs": [{"name": "verdict"}]})),
+            {"id": "ok", "name": "ok?", "kind": "condition"},
+            agent("fix", &json!({"max_visits": 2})),
+            end("done", "success")
+        ],
+        "edges": [
+            edge("review", "ok"),
+            {"id": "bad", "from": "ok", "to": "fix",
+             "cel": "review.verdict == \"changes\""},
+            edge("ok", "done"),
+            edge("fix", "review")
+        ]
+    }))
+}
+
+#[test]
+fn a_cel_condition_branches_on_outputs() {
+    let mut run = Run::new(cel_branching());
+    run.end("review", completed(&json!({"verdict": "changes"})));
+    assert_eq!(run.active(), ["fix"]);
+    let cond = run.steps.iter().find(|s| s.node == "ok").unwrap();
+    assert_eq!(cond.outcome.as_ref().unwrap().outputs["edge"], "bad");
+}
+
+#[test]
+fn cel_default_branch_applies_when_no_condition_holds() {
+    let mut run = Run::new(cel_branching());
+    run.end("review", completed(&json!({"verdict": "approve"})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+}
+
+#[test]
+fn cel_can_use_string_functions_and_comparisons() {
+    let g = graph(json!({
+        "start": "check",
+        "nodes": [
+            agent("check", &json!({"outputs": [{"name": "score"}]})),
+            {"id": "cond", "name": "cond", "kind": "condition"},
+            end("good", "success"),
+            end("bad", "failure")
+        ],
+        "edges": [
+            edge("check", "cond"),
+            {"id": "high", "from": "cond", "to": "good", "cel": "check.score > 7"},
+            edge("cond", "bad")
+        ]
+    }));
+    let mut run = Run::new(g);
+    run.end("check", completed(&json!({"score": 9})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+}
+
+#[test]
+fn cel_uses_latest_visit_when_a_node_completes_twice() {
+    let mut run = Run::new(cel_branching());
+    // First visit: review requests changes → goes to fix.
+    run.end("review", completed(&json!({"verdict": "changes"})));
+    assert_eq!(run.active(), ["fix"]);
+    // Fix completes → loops back to review.
+    run.end("fix", completed(&json!({})));
+    assert_eq!(run.active(), ["review"]);
+    // Second visit: review approves → the CEL condition must read the
+    // latest "verdict", not the stale first-visit value.
+    run.end("review", completed(&json!({"verdict": "approve"})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+}
+
+#[test]
+fn cel_runtime_error_is_recorded_and_takes_the_default() {
+    let g = graph(json!({
+        "start": "check",
+        "nodes": [
+            agent("check", &json!({"outputs": [{"name": "score"}]})),
+            {"id": "cond", "name": "cond", "kind": "condition"},
+            end("good", "success"),
+            end("bad", "failure")
+        ],
+        "edges": [
+            edge("check", "cond"),
+            {"id": "high", "from": "cond", "to": "good", "cel": "check.score > 7"},
+            edge("cond", "bad")
+        ]
+    }));
+    let mut run = Run::new(g);
+    // `score` is a string, so `> 7` fails at run time: the branch does not
+    // hold, the default edge is taken, and the error is left on the step.
+    run.end("check", completed(&json!({"score": "9"})));
+    let cond = run.steps.iter().find(|s| s.node == "cond").unwrap();
+    let outputs = &cond.outcome.as_ref().unwrap().outputs;
+    assert_eq!(outputs["edge"], "cond-bad");
+    assert!(outputs.get("cel_error").is_some());
+}
+
+#[test]
+fn cel_steps_map_works_with_hyphenated_ids() {
+    let g = graph(json!({
+        "start": "agent-1",
+        "nodes": [
+            agent("agent-1", &json!({"outputs": [{"name": "verdict"}]})),
+            {"id": "cond", "name": "cond", "kind": "condition"},
+            end("done", "success"),
+            end("other", "failure")
+        ],
+        "edges": [
+            edge("agent-1", "cond"),
+            {"id": "yes", "from": "cond", "to": "done",
+             "cel": "steps[\"agent-1\"].verdict == \"approve\""},
+            edge("cond", "other")
+        ]
+    }));
+    let mut run = Run::new(g);
+    run.end("agent-1", completed(&json!({"verdict": "approve"})));
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+}
+
 #[test]
 fn reads_the_latest_outputs_and_the_outcome() {
     let mut run = Run::new(branching());
