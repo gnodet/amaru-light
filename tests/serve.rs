@@ -638,17 +638,8 @@ async fn a_profile_reasoning_effort_reaches_the_agent() {
         .unwrap();
     world.wait_for(number, "AWAITING_REVIEW").await;
     // The implement turn was launched with the profile's Claude effort flag.
-    let turns = world.turns();
-    let args: Vec<&str> = turns[0]["args"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a.as_str().unwrap())
-        .collect();
-    assert!(
-        args.windows(2).any(|w| w == ["--effort", "xhigh"]),
-        "{args:?}"
-    );
+    let args = world.turns()[0]["args"].to_string();
+    assert!(args.contains(r#""--effort","xhigh""#), "{args}");
     check_invariants(&world);
 }
 
