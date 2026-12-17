@@ -441,9 +441,11 @@ code.
   resumes the run (`src/lifecycle/graph/human.rs`). An approval or a form
   with required fields is answered only there: guidance, a reviewer's
   comment, `amaru unblock` or removing the label never approve it, and
-  guidance given meanwhile waits for the next agent step. A question, a
-  stopped step or a form with nothing required also resumes when the
-  ticket is unblocked in any of those ways.
+  guidance given meanwhile waits for the next agent step. This holds while
+  the run is suspended for such requests only; a ticket blocked for
+  another reason (an error) unblocks as usual and the approval stays
+  open. A question, a stopped step or a form with nothing required also
+  resumes when the ticket is unblocked in any of those ways.
   Non-essential questions are posted on the issue and the run goes on.
 
 The web page draws a workflow with React Flow: a designer under the
