@@ -70,7 +70,7 @@ pub(super) fn open_for_new_steps(svc: &Services, run: &Run, graph: &Graph) -> Re
         if step.status != StepStatus::Waiting || asked.contains(&step.id) {
             continue;
         }
-        let (kind, request) = request_of(h, &steps);
+        let (kind, request) = request_of(h, step, &steps);
         let id = svc
             .store
             .open_intervention(run.id, step.id, kind, &request)?;
@@ -85,13 +85,17 @@ pub(super) fn open_for_new_steps(svc: &Services, run: &Run, graph: &Graph) -> Re
     Ok(())
 }
 
-/// What a human step asks: its kind, and the request with what it shows.
-fn request_of(h: &HumanStep, steps: &[StepRun]) -> (InterventionKind, Value) {
+/// What a human step asks: its kind, and the request with what it shows
+/// and, when the run asks it again, which time this is.
+fn request_of(h: &HumanStep, step: &StepRun, steps: &[StepRun]) -> (InterventionKind, Value) {
     let kind = match h.ask {
         HumanKind::Approval => InterventionKind::Approval,
         HumanKind::Input => InterventionKind::Input,
     };
     let mut request = json!({ "prompt": h.prompt, "fields": h.fields });
+    if step.visit > 1 {
+        request["visit"] = json!(step.visit);
+    }
     if !h.show.is_empty() {
         request["shown"] = shown(&plan_steps(steps), &h.show);
     }
@@ -123,15 +127,16 @@ pub(super) fn reason(i: &Intervention) -> String {
             .trim()
             .to_owned()
     };
+    let round = round(&i.request);
     match i.kind {
         InterventionKind::Approval => format!(
-            "the workflow waits for an approval: {} Approve or reject it on the web page: \
-             guidance, comments and unblocking do not answer it.",
+            "the workflow waits for an approval{round}: {} Approve or reject it on the web \
+             page: guidance, comments and unblocking do not answer it.",
             sentence(&text("prompt"))
         ),
         InterventionKind::Input if has_required(&i.request) => format!(
-            "the workflow waits for input: {} Fill in the form on the web page: guidance, \
-             comments and unblocking do not answer it.",
+            "the workflow waits for input{round}: {} Fill in the form on the web page: \
+             guidance, comments and unblocking do not answer it.",
             sentence(&text("prompt"))
         ),
         InterventionKind::Input => format!("the workflow waits for input: {}", text("prompt")),
@@ -144,6 +149,14 @@ pub(super) fn reason(i: &Intervention) -> String {
         }
         InterventionKind::Unblock => text("reason"),
     }
+}
+
+/// " (round N)" for a step the run asks again, so that its notice is not
+/// the last one word for word; nothing the first time.
+fn round(request: &Value) -> String {
+    request["visit"]
+        .as_u64()
+        .map_or_else(String::new, |v| format!(" (round {v})"))
 }
 
 /// `text` ending as a sentence does, for another one to follow.
