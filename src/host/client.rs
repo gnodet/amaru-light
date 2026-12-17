@@ -500,6 +500,7 @@ impl Host {
     async fn hello(&self) -> Result<Session> {
         let hello = self.greeting();
         let mut link = Link::new(self.tuning);
+        let mut conflict_logged = false;
         loop {
             let asked = self
                 .transport
@@ -514,7 +515,16 @@ impl Host {
                     });
                 }
                 Err(Failure::Fatal(why)) => bail!("{why}"),
-                Err(Failure::Conflict) => self.tuning.conflict_wait,
+                Err(Failure::Conflict) => {
+                    if !conflict_logged {
+                        eprintln!(
+                            "host: another host named {} was connected less than a minute ago; waiting",
+                            self.name
+                        );
+                        conflict_logged = true;
+                    }
+                    self.tuning.conflict_wait
+                }
                 Err(Failure::Gone) => link.failed("the daemon does not accept the hello"),
                 Err(Failure::Retry(why)) => link.failed(&why),
             };
