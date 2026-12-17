@@ -32,9 +32,10 @@ pub(super) fn owned_branch(project: &ProjectSettings, ticket: &Ticket) -> Option
 }
 
 /// Delete the merged ticket's branch if it still owes one
-/// (`Ticket::branch_to_delete`) and no unfinished ticket uses the branch: a
-/// stacked ticket that has not retargeted yet would see GitHub close its
-/// pull request. A branch in use waits for a later poll
+/// (`Ticket::branch_to_delete`) and no other ticket needs the branch
+/// (`Store::branch_in_use`): GitHub closes the pull requests still based on
+/// a deleted branch, and a later claim on it keeps its work there. A branch
+/// in use waits for a later poll
 /// ([`delete_owed`]); `first` records that wait, once, from `finish`.
 ///
 /// Best effort: a forge failure is logged and recorded as
@@ -51,7 +52,7 @@ pub(super) async fn delete_merged(svc: &Services, ticket: &mut Ticket, first: bo
         ticket.branch_to_delete = None;
         return svc.store.save(ticket);
     };
-    if svc.store.branch_in_use(&ticket.repo, &branch)? {
+    if svc.store.branch_in_use(&ticket.repo, &branch, ticket.id)? {
         if first {
             defer(svc, ticket, &repo, &branch);
         }
@@ -102,8 +103,8 @@ async fn delete(svc: &Services, ticket: &Ticket, repo: &str, branch: &str) {
     );
 }
 
-/// Delete the branches merged tickets still owe, now that no unfinished
-/// ticket uses them. Run on every poll; it reads the store only, and calls
+/// Delete the branches merged tickets still owe, once no other ticket needs
+/// them. Run on every poll; it reads the store only, and calls
 /// the forge once per branch that became free. Tickets with a job running
 /// are left to it.
 pub async fn delete_owed(svc: &Services, running: &[i64]) -> Result<()> {
