@@ -41,8 +41,7 @@ impl Job<'_> {
             )));
         }
         let body = format!("Amaru's analysis of this issue:\n\n{}", analysis.trim());
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-        self.svc.source.comment(&repo, number, &body).await?;
+        super::comment_on(self.svc, self.ticket.forge_item().as_ref(), &body).await?;
         release(self.svc, &mut self.ticket).await?;
         Ok(State::Done)
     }

@@ -339,8 +339,8 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let number = ticket.pr_number.context("ticket has no pull request")?;
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    let own = ticket.pr().context("ticket has no pull request")?;
+    let pr = svc.forge.pr(&own.repo, own.number).await?;
     if pr.merged {
         finish(svc, &mut ticket).await?;
     } else if !pr.open {
@@ -518,11 +518,8 @@ impl Job<'_> {
     /// answered, so an interruption on the way (guidance, skipped checks, a
     /// restart) does not lose it.
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
-        let number = self
-            .ticket
-            .pr_number
-            .context("ticket has no pull request")?;
-        let pr = self.svc.forge.pr(&self.ticket.repo, number).await?;
+        let own = self.ticket.pr().context("ticket has no pull request")?;
+        let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let feedback = Box::pin(self.screened_feedback(&pr)).await?;
         if feedback.is_empty() {
             self.ticket.review = None;
