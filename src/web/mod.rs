@@ -91,7 +91,11 @@ pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
 
 /// Build the routes, with `token` required by the API and `host_token` by
 /// the host routes.
-fn live_router_with(live: Arc<Live>, token: Option<String>, host_token: Option<String>) -> Router {
+pub(crate) fn live_router_with(
+    live: Arc<Live>,
+    token: Option<String>,
+    host_token: Option<String>,
+) -> Router {
     let web = Web {
         svc: live.current(),
         live,

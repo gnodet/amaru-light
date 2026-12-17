@@ -3,6 +3,8 @@
 
 pub mod client;
 pub mod hub;
+#[cfg(test)]
+mod join_test;
 pub mod protocol;
 
 pub use hub::Hub;
