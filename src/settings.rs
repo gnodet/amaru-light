@@ -266,35 +266,41 @@ impl AgentSettings {
         }
     }
 
-    /// The npm package of the driver's official CLI.
+    /// The package of the driver's official CLI, as the package manager that
+    /// installs it names it.
     pub const fn package(&self) -> &'static str {
         match self.driver {
             DriverKind::Claude => "@anthropic-ai/claude-code",
             DriverKind::Codex => "@openai/codex",
             DriverKind::Bob => "@ibm/bob",
             DriverKind::OpenCode => "@opencode/cli",
+            DriverKind::Omp => "@oh-my-pi/pi-coding-agent",
         }
     }
 
     /// The command line that installs or updates the CLI, program first.
+    /// oh-my-pi installs with bun: its npm bin is a `src/cli.ts` with a bun
+    /// shebang, which npm running Node could not execute.
     pub fn install_command(&self) -> Vec<String> {
-        self.install.clone().unwrap_or_else(|| {
-            strings(&[
+        self.install.clone().unwrap_or_else(|| match self.driver {
+            DriverKind::Omp => strings(&["bun", "install", "--global", self.package()]),
+            _ => strings(&[
                 "npm",
                 "install",
                 "--global",
                 "--no-audit",
                 "--no-fund",
                 self.package(),
-            ])
+            ]),
         })
     }
 
     /// The command line that uninstalls the CLI, program first.
     pub fn uninstall_command(&self) -> Vec<String> {
-        self.uninstall
-            .clone()
-            .unwrap_or_else(|| strings(&["npm", "uninstall", "--global", self.package()]))
+        self.uninstall.clone().unwrap_or_else(|| match self.driver {
+            DriverKind::Omp => strings(&["bun", "remove", "--global", self.package()]),
+            _ => strings(&["npm", "uninstall", "--global", self.package()]),
+        })
     }
 
     /// The arguments that sign the CLI out.
@@ -302,8 +308,9 @@ impl AgentSettings {
         self.logout.clone().unwrap_or_else(|| match self.driver {
             DriverKind::Claude => strings(&["auth", "logout"]),
             DriverKind::Codex => strings(&["logout"]),
-            // `opencode auth logout` asks which provider in a menu.
-            DriverKind::Bob | DriverKind::OpenCode => Vec::new(),
+            // `opencode auth logout` asks which provider in a menu; omp has no
+            // logout command and signs in with an API key in `env`.
+            DriverKind::Bob | DriverKind::OpenCode | DriverKind::Omp => Vec::new(),
         })
     }
 
@@ -314,8 +321,9 @@ impl AgentSettings {
             DriverKind::Claude | DriverKind::OpenCode => strings(&["auth", "login"]),
             DriverKind::Codex => strings(&["login", "--device-auth"]),
             // Bob signs in through a browser in its own terminal UI only;
-            // its headless runs read `BOB_API_KEY` instead.
-            DriverKind::Bob => Vec::new(),
+            // its headless runs read `BOB_API_KEY` instead. omp reads an API
+            // key from `env` too, so it has no sign-in command.
+            DriverKind::Bob | DriverKind::Omp => Vec::new(),
         })
     }
 
@@ -326,8 +334,11 @@ impl AgentSettings {
         self.login_with_key
             .clone()
             .unwrap_or_else(|| match self.driver {
-                // OpenCode stores credentials from its own sign-in flow.
-                DriverKind::Claude | DriverKind::Bob | DriverKind::OpenCode => Vec::new(),
+                // OpenCode stores credentials from its own sign-in flow; omp
+                // reads its API key from `env`.
+                DriverKind::Claude | DriverKind::Bob | DriverKind::OpenCode | DriverKind::Omp => {
+                    Vec::new()
+                }
                 DriverKind::Codex => strings(&["login", "--with-api-key"]),
             })
     }
@@ -340,10 +351,10 @@ impl AgentSettings {
                 DriverKind::Claude => strings(&["auth", "status", "--text"]),
                 DriverKind::Codex => strings(&["login", "status"]),
                 // `opencode auth list` exits 0 even with no credentials, so
-                // there is no exit-code status check for Bob or OpenCode;
+                // there is no exit-code status check for Bob, OpenCode or omp;
                 // readiness trusts the install and the failure surfaces on
                 // the first turn.
-                DriverKind::Bob | DriverKind::OpenCode => Vec::new(),
+                DriverKind::Bob | DriverKind::OpenCode | DriverKind::Omp => Vec::new(),
             })
     }
 }
@@ -360,6 +371,9 @@ pub enum DriverKind {
     Bob,
     #[serde(rename = "opencode")]
     OpenCode,
+    /// oh-my-pi, the `omp` CLI.
+    #[serde(rename = "omp")]
+    Omp,
 }
 
 /// Machine-wide settings.

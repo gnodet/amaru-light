@@ -121,6 +121,9 @@ pub fn instructions_path(agent: &AgentSettings) -> Result<PathBuf> {
         // OpenCode reads user-wide rules from AGENTS.md in its config
         // directory, which OPENCODE_CONFIG_DIR can move.
         DriverKind::OpenCode => (Some("OPENCODE_CONFIG_DIR"), ".config/opencode", "AGENTS.md"),
+        // omp reads AGENTS.md from its agent directory, which
+        // PI_CODING_AGENT_DIR can move (default ~/.omp/agent).
+        DriverKind::Omp => (Some("PI_CODING_AGENT_DIR"), ".omp/agent", "AGENTS.md"),
     };
     let dir = match variable.and_then(|v| variable_of(agent, v)) {
         Some(dir) => dir,

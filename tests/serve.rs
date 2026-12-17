@@ -390,7 +390,7 @@ async fn opened_from_the_fork(world: &World, number: u64, ticket: &Value) -> u64
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn every_driver_takes_an_issue_to_a_pull_request() {
-    for driver in ["codex", "bob", "opencode"] {
+    for driver in ["codex", "bob", "opencode", "omp"] {
         let setup = Setup { driver, ..DEFAULT };
         let mut world = World::new(&setup).await;
         let (number, ticket) = world.issue_to_pull_request().await;
@@ -475,7 +475,7 @@ async fn api(world: &World, method: &str, path: &str, body: &Value) -> u16 {
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_profile_gives_its_agent_exactly_its_mcp_servers() {
-    for driver in ["claude", "opencode"] {
+    for driver in ["claude", "opencode", "omp"] {
         let mut world = World::new(&Setup { driver, ..DEFAULT }).await;
         world.start();
         engineer_with_mcp_servers(&world, driver).await;

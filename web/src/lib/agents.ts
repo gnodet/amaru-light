@@ -38,6 +38,7 @@ const DIAGNOSIS_TITLES: Record<Diagnosis['kind'], string> = {
   permission: 'No permission to install globally',
   network: 'The registry could not be reached',
   npm_missing: 'npm is not installed',
+  bun_missing: 'bun is not installed',
   not_on_path: 'Installed, but not on the PATH',
   failed: 'The install failed',
 }
