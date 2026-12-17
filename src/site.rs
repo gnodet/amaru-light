@@ -171,7 +171,8 @@ pub async fn capture(
         .await?;
     if !output.success() {
         anyhow::bail!(
-            "{program} failed ({:?}): {}",
+            "{program} {} failed ({:?}): {}",
+            args.join(" "),
             output.exit,
             output.stderr.trim(),
         );
@@ -227,6 +228,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.trim(), "hello");
+    }
+
+    #[tokio::test]
+    async fn capture_error_includes_the_arguments() {
+        let site = LocalSite;
+        let err = capture(
+            &site,
+            "false",
+            &["--flag", "value"],
+            Path::new("/tmp"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("false --flag value failed"), "got: {msg}");
     }
 
     #[tokio::test]
