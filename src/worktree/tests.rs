@@ -751,3 +751,104 @@ async fn a_lost_host_is_an_error_not_an_answer() {
     let url = remote_url(&Gone, &wt, "origin", false).await;
     assert!(gone(url.unwrap_err()), "remote_url");
 }
+
+/// The fixture's workspace on host `mac`, which works in `dir/root`; the
+/// fixture's own workspace is its publisher.
+struct OnHost {
+    fx: Fixture,
+    ws: Workspace,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+async fn on_host() -> OnHost {
+    let fx = fixture().await;
+    let (hub, handle) = crate::host::remote_test::connected(fx.dir.path()).await;
+    let site = Arc::new(crate::host::remote_test::site(&hub));
+    let root = hub.root("mac").unwrap();
+    let ws = fx.ws.on_host(site, &root);
+    OnHost { fx, ws, handle }
+}
+
+/// The commit `branch` points to in the bare repository `repo`.
+async fn tip(fx: &Fixture, repo: &str, branch: &str) -> Option<String> {
+    let bare = fx.dir.path().join("remotes").join(repo);
+    let refname = format!("refs/heads/{branch}");
+    let args = ["rev-parse", "--verify", "--quiet", &refname];
+    git(&bare, &args).await.ok().map(|s| s.trim().to_owned())
+}
+
+/// A worktree on the host with one commit, pushed through the server.
+async fn host_pushed(on: &OnHost, branch: &str) -> (PathBuf, String) {
+    let (fx, ws) = (&on.fx, &on.ws);
+    ws.sync(&fx.target).await.unwrap();
+    let wt = ws
+        .create(&fx.target, branch, "upstream/main")
+        .await
+        .unwrap();
+    let mirror = ws.mirror(&fx.target.upstream);
+    let signing = run(&mirror, &["config", "commit.gpgsign"]).await;
+    assert_eq!(signing.trim(), "false");
+    std::fs::write(wt.join("fix.txt"), "one\n").unwrap();
+    ws.commit_leftovers(&wt, "one", |_| true).await.unwrap();
+    ws.push(&wt, &fx.target, branch).await.unwrap();
+    let first = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_owned();
+    assert_eq!(tip(fx, "bot/app.git", branch).await, Some(first.clone()));
+    assert_eq!(tip(fx, "me/app.git", branch).await, None);
+    (wt, first)
+}
+
+#[tokio::test]
+async fn a_host_pushes_by_url_and_force_pushes_with_a_lease() {
+    let on = on_host().await;
+    let (fx, ws) = (&on.fx, &on.ws);
+    let branch = "amaru/1-fix";
+    let (wt, first) = host_pushed(&on, branch).await;
+    // The server's clone is shared: someone else points its `origin` away.
+    let publisher = fx.dir.path().join("state/repos/me/app/mirror");
+    let away = ["remote", "set-url", "origin", "file:///nowhere"];
+    run(&publisher, &away).await;
+
+    // A rebase rewrites the commit: only a push that expects it goes through.
+    std::fs::write(wt.join("fix.txt"), "two\n").unwrap();
+    commit_all(&wt, "two", true).await;
+    let second = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_owned();
+    let stale = "0000000000000000000000000000000000000001";
+    assert!(ws.force_push(&wt, &fx.target, branch, stale).await.is_err());
+    assert_eq!(tip(fx, "bot/app.git", branch).await, Some(first.clone()));
+    ws.force_push(&wt, &fx.target, branch, &first)
+        .await
+        .unwrap();
+    assert_eq!(tip(fx, "bot/app.git", branch).await, Some(second));
+
+    let incoming = fx.dir.path().join("state/repos/me/app/incoming");
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+    assert!(!wt.join(".amaru/amaru-1-fix.bundle").exists());
+    let refs = run(&publisher, &["for-each-ref", "refs/amaru"]).await;
+    assert_eq!(refs.trim(), "");
+    on.handle.abort();
+}
+
+#[tokio::test]
+async fn a_host_pushes_a_branch_without_commits_of_its_own_without_a_bundle() {
+    let OnHost { fx, ws, handle } = on_host().await;
+    let branch = "amaru/2-nothing";
+    ws.sync(&fx.target).await.unwrap();
+    let wt = ws
+        .create(&fx.target, branch, "upstream/main")
+        .await
+        .unwrap();
+    ws.push(&wt, &fx.target, branch).await.unwrap();
+    let base = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_owned();
+    assert_eq!(tip(&fx, "bot/app.git", branch).await, Some(base));
+    let incoming = fx.dir.path().join("state/repos/me/app/incoming");
+    assert!(!incoming.exists(), "a bundle was made");
+    handle.abort();
+}
+
+#[test]
+fn git_never_prompts_on_a_host() {
+    let on_host = git_spec(&Gone, Path::new("/"), &["status"]);
+    assert_eq!(on_host.env.get("GIT_TERMINAL_PROMPT").unwrap(), "0");
+    let local = git_spec(&LocalSite, Path::new("/"), &["status"]);
+    assert!(local.env.is_empty());
+}
