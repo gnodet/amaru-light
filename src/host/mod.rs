@@ -1,6 +1,7 @@
 //! Remote host support: the protocol, the hub that tracks hosts, and the
 //! client that runs on a Mac.
 
+pub mod client;
 pub mod protocol;
 
 use std::sync::Arc;
