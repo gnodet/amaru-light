@@ -162,7 +162,7 @@ async fn health() -> Json<Value> {
 fn project(svc: &Services, p: &ProjectSettings) -> Value {
     let agent = svc.default_agent(p).unwrap_or_else(|_| p.agent.clone());
     let agents = svc.project_agents(p).unwrap_or_default();
-    let waiting: Vec<&String> = agents.iter().filter(|a| !svc.sign_ins.ready(a)).collect();
+    let waiting: Vec<&String> = agents.iter().filter(|a| !agent_ready(svc, a)).collect();
     json!({
         "repo": p.repo,
         "fork": p.fork,
@@ -184,6 +184,20 @@ fn project(svc: &Services, p: &ProjectSettings) -> Value {
         "source": if svc.settings.sources.file_project(&p.repo) { "file" } else { "web" },
         "settings": p,
     })
+}
+
+/// Whether `agent` can take work: on the daemon's machine, or on at least
+/// one online host when hosts are enabled.
+fn agent_ready(svc: &Services, agent: &str) -> bool {
+    if let Some(hub) = &svc.hub {
+        let hosts = hub.hosts();
+        let key = |h: &str| crate::scheduler::sign_in_key(Some(h), agent);
+        return hosts
+            .iter()
+            .filter(|h| h.online)
+            .any(|h| svc.sign_ins.ready(&key(&h.name)));
+    }
+    svc.sign_ins.ready(agent)
 }
 
 /// An agent's settings, with the names of its environment variables but
