@@ -793,6 +793,8 @@ fn adoptable(fake: &Fake) {
         head_repo: "me/app".into(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     };
     fake.forge.state().external_prs.push((1, ext));
 }

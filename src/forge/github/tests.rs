@@ -1,25 +1,37 @@
 use super::*;
 use std::path::Path;
 
-/// A fake `gh` that logs its arguments and answers from canned JSON.
+/// A fake `gh` that logs its arguments and answers from canned JSON. GET
+/// calls run through `--include`, so the body is wrapped in a status line and
+/// an `ETag` header, as `gh api --include` prints it; the ETag is constant, so
+/// the fake always answers 200 (the ETag round trip itself is covered by the
+/// dedicated `get` tests).
+///
+/// Each `case` arm inside the `$(...)` opens with `(`: macOS `/bin/sh` is
+/// bash 3.2, which cannot parse a bare `pattern)` arm inside a command
+/// substitution, while every POSIX shell accepts the `(pattern)` form.
 const FAKE: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/calls.log"
+body=$(case "$*" in
+  (*"labels=amaru"*) echo '[{"number":1,"title":"One","body":"Depends on #5","state":"open","labels":[{"name":"amaru"}],"assignees":[],"created_at":"2026-01-01T00:00:00Z"},{"number":9,"title":"A PR","state":"open","pull_request":{}}]' ;;
+  (*"assignee=bot"*) echo '[{"number":1,"title":"One","body":"Depends on #5","state":"open","labels":[],"assignees":[{"login":"bot"}],"created_at":"2026-01-01T00:00:00Z"},{"number":2,"title":"Two","body":"","state":"open","labels":[],"assignees":[{"login":"bot"}],"milestone":{"title":"M1","due_on":"2026-02-01T00:00:00Z"},"created_at":"2026-01-02T00:00:00Z"}]' ;;
+  (*"dependencies/blocked_by"*) echo '[]' ;;
+  (*"issues/5") echo '{"number":5,"title":"Five","state":"open"}' ;;
+  (*"pulls -f head="*) echo '[{"number":30,"html_url":"u","state":"open","head":{"sha":"abc"}}]' ;;
+  (*"pulls/30/reviews"*) echo '[{"id":1,"state":"APPROVED","body":"","user":{"login":"me"}},{"id":2,"node_id":"PRR_2","state":"CHANGES_REQUESTED","body":"redo","user":{"login":"me"}}]' ;;
+  (*"reviewThreads"*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"PRRT_3","isResolved":false,"comments":{"nodes":[{"databaseId":3,"id":"PRRC_3","body":"rename","path":"a.rs","line":4,"state":"SUBMITTED","author":{"__typename":"Bot","login":"coderabbitai"}}]}},{"id":"PRRT_5","isResolved":false,"comments":{"nodes":[{"databaseId":5,"id":"PRRC_5","body":"draft","path":"c.rs","line":1,"state":"PENDING","author":{"__typename":"User","login":"me"}}]}},{"id":"PRRT_9","isResolved":true,"comments":{"nodes":[{"databaseId":9,"id":"PRRC_9","body":"done already","path":"b.rs","line":2,"state":"SUBMITTED","author":{"__typename":"User","login":"me"}}]}}]}}}}}' ;;
+  (*"pulls/30/comments"*) echo '[{"id":3,"body":"rename","path":"a.rs","line":4,"user":{"login":"me"}}]' ;;
+  (*"issues/30/comments"*) echo '[]' ;;
+  (*"check-runs"*) echo '{"check_runs":[{"id":7,"name":"ci","conclusion":"failure","output":{"title":"tests","summary":"2 failed"}},{"id":8,"name":"lint","conclusion":"success"}]}' ;;
+  (*"search/issues"*"5 in:body"*) echo '{"items":[{"number":30,"body":"Fixes #5","state":"open"},{"number":31,"body":"Fixes fork/app#5","state":"open"}]}' ;;
+  (*"search/issues"*"99 in:body"*) echo '{"items":[]}' ;;
+  (*"pulls/30") echo '{"number":30,"html_url":"u","state":"open","head":{"sha":"abc"}}' ;;
+  (*"pulls/31") echo '{"number":31,"html_url":"u31","state":"open","head":{"sha":"def"}}' ;;
+  (*) echo '{}' ;;
+esac)
 case "$*" in
-  *"labels=amaru"*) echo '[{"number":1,"title":"One","body":"Depends on #5","state":"open","labels":[{"name":"amaru"}],"assignees":[],"created_at":"2026-01-01T00:00:00Z"},{"number":9,"title":"A PR","state":"open","pull_request":{}}]' ;;
-  *"assignee=bot"*) echo '[{"number":1,"title":"One","body":"Depends on #5","state":"open","labels":[],"assignees":[{"login":"bot"}],"created_at":"2026-01-01T00:00:00Z"},{"number":2,"title":"Two","body":"","state":"open","labels":[],"assignees":[{"login":"bot"}],"milestone":{"title":"M1","due_on":"2026-02-01T00:00:00Z"},"created_at":"2026-01-02T00:00:00Z"}]' ;;
-  *"dependencies/blocked_by"*) echo '[]' ;;
-  *"issues/5") echo '{"number":5,"title":"Five","state":"open"}' ;;
-  *"pulls -f head="*) echo '[{"number":30,"html_url":"u","state":"open","head":{"sha":"abc"}}]' ;;
-  *"pulls/30/reviews"*) echo '[{"id":1,"state":"APPROVED","body":"","user":{"login":"me"}},{"id":2,"node_id":"PRR_2","state":"CHANGES_REQUESTED","body":"redo","user":{"login":"me"}}]' ;;
-  *"reviewThreads"*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"PRRT_3","isResolved":false,"comments":{"nodes":[{"databaseId":3,"id":"PRRC_3","body":"rename","path":"a.rs","line":4,"state":"SUBMITTED","author":{"__typename":"Bot","login":"coderabbitai"}}]}},{"id":"PRRT_5","isResolved":false,"comments":{"nodes":[{"databaseId":5,"id":"PRRC_5","body":"draft","path":"c.rs","line":1,"state":"PENDING","author":{"__typename":"User","login":"me"}}]}},{"id":"PRRT_9","isResolved":true,"comments":{"nodes":[{"databaseId":9,"id":"PRRC_9","body":"done already","path":"b.rs","line":2,"state":"SUBMITTED","author":{"__typename":"User","login":"me"}}]}}]}}}}}' ;;
-  *"pulls/30/comments"*) echo '[{"id":3,"body":"rename","path":"a.rs","line":4,"user":{"login":"me"}}]' ;;
-  *"issues/30/comments"*) echo '[]' ;;
-  *"check-runs"*) echo '{"check_runs":[{"id":7,"name":"ci","conclusion":"failure","output":{"title":"tests","summary":"2 failed"}},{"id":8,"name":"lint","conclusion":"success"}]}' ;;
-  *"search/issues"*"5 in:body"*) echo '{"items":[{"number":30,"body":"Fixes #5","state":"open"},{"number":31,"body":"Fixes fork/app#5","state":"open"}]}' ;;
-  *"search/issues"*"99 in:body"*) echo '{"items":[]}' ;;
-  *"pulls/30") echo '{"number":30,"html_url":"u","state":"open","head":{"sha":"abc"}}' ;;
-  *"pulls/31") echo '{"number":31,"html_url":"u31","state":"open","head":{"sha":"def"}}' ;;
-  *) echo '{}' ;;
+  *--include*) printf 'HTTP/2.0 200 OK\r\nETag: "etag"\r\n\r\n%s\n' "$body" ;;
+  *) printf '%s\n' "$body" ;;
 esac
 "#;
 
@@ -284,6 +296,334 @@ fn references_issue_matches_closing_keywords() {
     assert!(references_issue("fix my-org/my.repo#12\n", 12));
     assert!(!references_issue("fixes org/repo#123", 12));
     assert!(!references_issue("fixes not-a-repo#12", 12));
+}
+
+/// A fake `gh` for the ETag cache: every GET answers 200 with the body
+/// `{"n":1}` and the ETag `"v1"`, but a request that carries any
+/// `If-None-Match` gets a 304, as `gh api` reports it (exit 1, stderr
+/// `gh: HTTP 304`, the status line on stdout).
+const ETAG: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  *If-None-Match*)
+    printf 'HTTP/2.0 304 Not Modified\r\nETag: "v1"\r\n\r\n'
+    echo 'gh: HTTP 304' >&2
+    exit 1 ;;
+  *)
+    printf 'HTTP/2.0 200 OK\r\nETag: "v1"\r\n\r\n{"n":1}\n' ;;
+esac
+"#;
+
+/// A fake `gh` that always answers 304, to reach the "304 with nothing
+/// cached" error.
+const ALWAYS_304: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+echo 'gh: HTTP 304' >&2
+exit 1
+"#;
+
+/// A fake `gh` whose GET prints a 200 status line and the ETag header but no
+/// body, then exits 1, as `gh` does when the connection drops after the
+/// headers (or the timeout fires mid-body). The response must not be cached.
+const CUT_OFF: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+printf 'HTTP/2.0 200 OK\r\nETag: "v1"\r\n\r\n'
+echo 'gh: unexpected EOF' >&2
+exit 1
+"#;
+
+fn scripted(dir: &Path, script: &str) -> GitHub {
+    let path = dir.join("gh");
+    std::fs::write(&path, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&path, mode).unwrap();
+    GitHub::new(path.to_string_lossy().into_owned())
+}
+
+#[tokio::test]
+async fn get_stores_the_etag_then_revalidates_and_reuses_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), ETAG);
+    // A 200 stores the ETag and returns the body.
+    let first = gh.get(&["repos/me/app/pulls/1"]).await.unwrap();
+    assert_eq!(first["n"], 1);
+    let log = calls(dir.path());
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines[0].contains("--include"), "{log}");
+    assert!(
+        !lines[0].contains("If-None-Match"),
+        "first is unconditional: {log}"
+    );
+    // The next call sends If-None-Match and, on a 304, returns the cached body.
+    let second = gh.get(&["repos/me/app/pulls/1"]).await.unwrap();
+    assert_eq!(second["n"], 1);
+    let log = calls(dir.path());
+    assert!(
+        log.lines()
+            .nth(1)
+            .unwrap()
+            .contains("If-None-Match: \"v1\""),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn get_fails_on_a_304_with_nothing_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), ALWAYS_304);
+    let error = gh.get(&["repos/me/app/pulls/1"]).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("304 Not Modified but the cache has no body"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn get_does_not_cache_a_response_cut_off_after_its_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), CUT_OFF);
+    // A 200 status line with no body and a non-zero exit is an error, not a
+    // cached `null` that every later 304 would serve.
+    let error = gh.get(&["repos/me/app/pulls/1"]).await.unwrap_err();
+    assert!(format!("{error:#}").contains("unexpected EOF"), "{error:#}");
+    // Nothing was cached, so the next call is still unconditional.
+    assert!(gh.get(&["repos/me/app/pulls/1"]).await.is_err());
+    let log = calls(dir.path());
+    assert!(
+        !log.contains("If-None-Match"),
+        "a cut-off response must not be cached: {log}"
+    );
+}
+
+#[test]
+fn the_etag_cache_evicts_the_least_recently_used_entry() {
+    let mut cache = EtagCache::default();
+    for i in 0..CACHE_CAP {
+        cache.store(format!("k{i}"), format!("e{i}"), format!("{i}"));
+    }
+    assert_eq!(cache.entries.len(), CACHE_CAP);
+    // Use k0 so it is the most recent; k1 is now the least recently used.
+    assert!(cache.peek("k0").is_some());
+    cache.store("k-new".into(), "e".into(), "new".into());
+    assert_eq!(cache.entries.len(), CACHE_CAP, "stays under the cap");
+    assert!(
+        cache.peek("k1").is_none(),
+        "the least recently used was evicted"
+    );
+    assert!(cache.peek("k0").is_some(), "a recently used entry stays");
+    assert!(cache.peek("k-new").is_some(), "the fresh entry stays");
+}
+
+#[test]
+fn the_etag_cache_evicts_to_stay_under_the_byte_budget() {
+    let mut cache = EtagCache::default();
+    // Four bodies a quarter of the budget each: the fourth fills it exactly,
+    // the fifth tips it over and evicts the least recently used.
+    let big = "x".repeat(CACHE_BYTES / 4);
+    for i in 0..4 {
+        cache.store(format!("k{i}"), String::new(), big.clone());
+    }
+    assert_eq!(cache.entries.len(), 4, "well under the entry cap");
+    assert!(cache.bytes <= CACHE_BYTES, "filled to the budget, not over");
+    // Touch k0 so k1 becomes the least recently used before the next store.
+    assert!(cache.peek("k0").is_some());
+    cache.store("k4".into(), String::new(), big.clone());
+    assert!(cache.bytes <= CACHE_BYTES, "stays within the byte budget");
+    assert!(
+        cache.peek("k1").is_none(),
+        "the least recently used was evicted to make room"
+    );
+    assert!(cache.peek("k0").is_some(), "a recently used entry stays");
+    assert!(cache.peek("k4").is_some(), "the fresh entry stays");
+}
+
+/// `get` reads the cached `(etag, body)` while it builds the request, so a 304
+/// returns that body even when a concurrent `get` evicts the entry before the
+/// 304 comes back. `interpret` is driven directly with the snapshot and an
+/// empty cache to stand in for that eviction.
+#[test]
+fn a_304_returns_the_captured_body_even_after_its_entry_was_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), ALWAYS_304);
+    let key = "repos/me/app/pulls/1".to_owned();
+    let cached = Some(("\"v1\"".to_owned(), "7".to_owned()));
+    let output = process::Output {
+        exit: process::Exit::Code(1),
+        stderr: "gh: HTTP 304".to_owned(),
+    };
+    let stdout = "HTTP/2.0 304 Not Modified\r\nETag: \"v1\"\r\n\r\n";
+    // The cache is empty (the entry was evicted), yet the 304 returns the body.
+    let body = gh.interpret(key.clone(), cached, &output, stdout).unwrap();
+    assert_eq!(body, Value::from(7));
+    // And it was re-stored, so the warm entry survives the churn.
+    assert_eq!(
+        lock(&gh.cache).peek(&key),
+        Some(("\"v1\"".to_owned(), "7".to_owned()))
+    );
+}
+
+/// A pull request with the head and `updated_at` that drive the thread gate.
+fn gated_pr(updated_at: &str, head_sha: &str) -> PullRequest {
+    PullRequest {
+        number: 30,
+        url: String::new(),
+        open: true,
+        merged: false,
+        author: String::new(),
+        head_sha: head_sha.into(),
+        updated_at: updated_at.into(),
+        review_comments: 0,
+        head_ref: String::new(),
+        head_repo: String::new(),
+        maintainer_can_modify: false,
+        mergeable: None,
+    }
+}
+
+#[tokio::test]
+async fn review_threads_are_reused_until_the_pull_request_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = fake(dir.path());
+    let threads = || calls(dir.path()).matches("reviewThreads").count();
+    gh.feedback("org/app", &gated_pr("u1", "abc"))
+        .await
+        .unwrap();
+    // Unchanged updated_at and head: the stored threads are reused.
+    gh.feedback("org/app", &gated_pr("u1", "abc"))
+        .await
+        .unwrap();
+    assert_eq!(threads(), 1, "an unchanged pull request is not re-queried");
+    // A new updated_at re-queries.
+    gh.feedback("org/app", &gated_pr("u2", "abc"))
+        .await
+        .unwrap();
+    assert_eq!(threads(), 2, "a changed updated_at re-queries");
+    // A new head sha re-queries.
+    gh.feedback("org/app", &gated_pr("u2", "def"))
+        .await
+        .unwrap();
+    assert_eq!(threads(), 3, "a changed head re-queries");
+    // A new line-comment count re-queries even with the same updated_at and
+    // head: GitHub does not always move updated_at for a line-comment reply.
+    let more = PullRequest {
+        review_comments: 1,
+        ..gated_pr("u2", "def")
+    };
+    gh.feedback("org/app", &more).await.unwrap();
+    assert_eq!(threads(), 4, "a changed review-comment count re-queries");
+}
+
+#[tokio::test]
+async fn review_threads_are_re_queried_after_the_refresh_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gh = fake(dir.path());
+    gh.thread_refresh = Duration::from_millis(20);
+    gh.feedback("org/app", &gated_pr("u1", "abc"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    gh.feedback("org/app", &gated_pr("u1", "abc"))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls(dir.path()).matches("reviewThreads").count(),
+        2,
+        "an expired entry is re-queried even when nothing changed"
+    );
+}
+
+/// A fake `gh` whose GraphQL query fails, so the thread gate records nothing.
+const THREADS_DOWN: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  *graphql*) echo 'gh: Something went wrong (HTTP 502)' >&2; exit 1 ;;
+  *--include*) printf 'HTTP/2.0 200 OK\r\nETag: "e"\r\n\r\n[]\n' ;;
+  *) echo '{}' ;;
+esac
+"#;
+
+#[tokio::test]
+async fn a_failed_review_threads_query_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), THREADS_DOWN);
+    let pr = gated_pr("u1", "abc");
+    assert!(gh.feedback("org/app", &pr).await.is_err());
+    // Nothing was recorded, so the next poll queries again instead of reusing
+    // a result that never arrived.
+    assert!(gh.feedback("org/app", &pr).await.is_err());
+    assert_eq!(
+        calls(dir.path()).matches("graphql").count(),
+        2,
+        "a failed query leaves the gate empty"
+    );
+}
+
+/// A fake `gh` whose pull request 30 reads as closed, with empty feedback, so
+/// the thread gate can be filled and then pruned.
+const CLOSED_PR: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  *graphql*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}' ;;
+  *--include*)
+    body=$(case "$*" in
+      (*pulls/30/reviews*) echo '[]' ;;
+      (*pulls/30) echo '{"number":30,"state":"closed","head":{"sha":"abc"}}' ;;
+      (*comments*) echo '[]' ;;
+      (*check-runs*) echo '{"check_runs":[]}' ;;
+      (*) echo '{}' ;;
+    esac)
+    printf 'HTTP/2.0 200 OK\r\nETag: "e"\r\n\r\n%s\n' "$body" ;;
+  *) echo '{}' ;;
+esac
+"#;
+
+#[tokio::test]
+async fn the_thread_gate_is_pruned_when_the_pull_request_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), CLOSED_PR);
+    let key = ("org/app".to_owned(), 30u64);
+    // Polling feedback records the pull request's threads.
+    gh.feedback("org/app", &gated_pr("u1", "abc"))
+        .await
+        .unwrap();
+    assert!(lock(&gh.threads).contains_key(&key), "the gate recorded it");
+    // Once the pull request is seen closed, its entry is dropped, so a
+    // long-running daemon does not keep one per pull request it ever polled.
+    let pr = gh.pr("org/app", 30).await.unwrap();
+    assert!(!pr.open);
+    assert!(
+        !lock(&gh.threads).contains_key(&key),
+        "the gate was pruned on close"
+    );
+}
+
+/// A fake `gh` for the `blocked_by` error paths: issue 1's dependencies answer
+/// 404 (an older GitHub with no dependency API), issue 2's answer 502.
+const BLOCKED_BY: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  (*issues/2/dependencies/blocked_by*)
+    printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n'; echo 'gh: HTTP 502' >&2; exit 1 ;;
+  (*dependencies/blocked_by*)
+    printf 'HTTP/2.0 404 Not Found\r\n\r\n'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  (*issues/1) printf 'HTTP/2.0 200 OK\r\nETag: "e1"\r\n\r\n{"number":1,"title":"One","body":"","state":"open","labels":[],"assignees":[],"created_at":"2026-01-01T00:00:00Z"}\n' ;;
+  (*issues/2) printf 'HTTP/2.0 200 OK\r\nETag: "e2"\r\n\r\n{"number":2,"title":"Two","body":"","state":"open","labels":[],"assignees":[],"created_at":"2026-01-01T00:00:00Z"}\n' ;;
+  (*) printf 'HTTP/2.0 200 OK\r\nETag: "e"\r\n\r\n{}\n' ;;
+esac
+"#;
+
+#[tokio::test]
+async fn blockers_treat_a_404_as_unblocked_but_surface_other_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), BLOCKED_BY);
+    // A 404 on the dependency API reads as no blockers, as older GitHub
+    // servers answer it.
+    let issue = gh.issue("me/app", 1).await.unwrap();
+    assert!(issue.blocked_by.is_empty());
+    // Any other error fails intake instead of silently reading as unblocked.
+    let error = gh.issue("me/app", 2).await.unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP 502"), "{error:#}");
 }
 
 #[tokio::test]

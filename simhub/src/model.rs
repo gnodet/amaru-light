@@ -47,6 +47,17 @@ pub struct Item {
     pub open: bool,
     pub comments: Vec<Comment>,
     pub pr: Option<Pr>,
+    /// When the item last changed, RFC 3339; simhub bumps it on every review,
+    /// comment and label change, as GitHub moves `updated_at`. Empty until the
+    /// first change, when it reads as a fixed base time.
+    pub updated_at: String,
+}
+
+impl Item {
+    /// Mark the item as changed now, so its `updated_at` moves.
+    pub fn touch(&mut self) {
+        self.updated_at = now();
+    }
 }
 
 /// A check run on a commit.
@@ -121,6 +132,10 @@ pub struct State {
     pub last_id: u64,
     /// Every request, as `METHOD /path?query`, in order.
     pub requests: Vec<String>,
+    /// Requests answered with `304 Not Modified` (a matching `If-None-Match`),
+    /// as `METHOD /path?query`. A test counts these to see an idle poll cost
+    /// nothing.
+    pub not_modified: Vec<String>,
     /// Requests simhub has no route for: a test should fail on any.
     pub unknown: Vec<String>,
     /// Reactions by the node id they were added to.
@@ -200,6 +215,10 @@ pub fn pr_json(repo: &Repo, item: &Item, head_sha: &str, mergeable: Option<bool>
         "html_url": format!("{BASE}/{}/pull/{}", repo.full_name, item.number),
         "merged": pr.merged,
         "merged_at": if pr.merged { json!("2026-01-01T00:00:00Z") } else { Value::Null },
+        "updated_at": if item.updated_at.is_empty() { "2026-01-01T00:00:00Z" } else { &item.updated_at },
+        // Every line comment, replies included, as GitHub counts it. The gate
+        // on this count catches a reply even when `updated_at` does not move.
+        "review_comments": pr.line_comments.len(),
         "mergeable": mergeable,
         "maintainer_can_modify": false,
         "requested_reviewers": names(&pr.requested_reviewers, "login"),

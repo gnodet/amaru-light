@@ -200,10 +200,11 @@ impl Simhub {
     ) -> Result<u64> {
         let mut state = self.hub.lock();
         let id = state.next_id();
-        let item = state.repo_mut(repo).and_then(|r| r.item_mut(number));
-        let list = item
-            .and_then(list)
-            .context("no such issue or pull request")?;
+        let Some(item) = state.repo_mut(repo).and_then(|r| r.item_mut(number)) else {
+            bail!("no such issue or pull request");
+        };
+        item.touch();
+        let list = list(item).context("no such issue or pull request")?;
         let created_at = Some(comment.created_at.clone())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(model::now);
@@ -300,9 +301,26 @@ impl Simhub {
     pub fn remove_label(&self, repo: &str, number: u64, label: &str) -> Result<()> {
         let mut state = self.hub.lock();
         let item = state.repo_mut(repo).and_then(|r| r.item_mut(number));
-        item.context("no such issue or pull request")?
-            .labels
-            .retain(|l| l != label);
+        let item = item.context("no such issue or pull request")?;
+        item.labels.retain(|l| l != label);
+        item.touch();
+        Ok(())
+    }
+
+    /// Record a check run on commit `sha` of `repo`, as CI reporting a result
+    /// would. It does not touch the pull request: GitHub does not move a pull
+    /// request's `updated_at` when a check finishes, so this exercises the
+    /// ungated check-runs GET.
+    pub fn add_check(&self, repo: &str, sha: &str, name: &str, conclusion: &str) -> Result<()> {
+        let mut state = self.hub.lock();
+        let id = state.next_id();
+        let r = state.repo_mut(repo).context("no such repository")?;
+        r.checks.entry(sha.to_owned()).or_default().push(CheckRun {
+            id,
+            name: name.to_owned(),
+            conclusion: conclusion.to_owned(),
+            summary: format!("{name} {conclusion}"),
+        });
         Ok(())
     }
 
@@ -340,6 +358,12 @@ impl Simhub {
     /// Every request so far, as `METHOD /path?query`.
     pub fn requests(&self) -> Vec<String> {
         self.hub.lock().requests.clone()
+    }
+
+    /// Requests answered with `304 Not Modified`, as `METHOD /path?query`. A
+    /// warm conditional GET lands here instead of costing a full answer.
+    pub fn not_modified(&self) -> Vec<String> {
+        self.hub.lock().not_modified.clone()
     }
 
     /// Requests simhub had no route for. A test should assert there are none:

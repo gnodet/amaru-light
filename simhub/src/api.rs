@@ -76,8 +76,47 @@ async fn handle(
         return json_response(faulted(fault));
     }
     let req = read(method, &uri, &body, login.unwrap_or_default());
-    let answer = route(&hub, &req, jira, line).await;
-    json_response(fault.as_ref().map_or(answer, faulted))
+    let answer = route(&hub, &req, jira, line.clone()).await;
+    let answer = fault.as_ref().map_or(answer, faulted);
+    respond(&hub, &req, &headers, &line, answer)
+}
+
+/// Turn an answer into a response, with GitHub's conditional-GET handling: a
+/// `200` to a GET carries an `ETag` (a hash of the body), and a matching
+/// `If-None-Match` gets a `304` with an empty body instead. The 304 is
+/// recorded so a test can see an idle poll cost nothing.
+fn respond(
+    hub: &Hub,
+    req: &Req,
+    headers: &HeaderMap,
+    line: &str,
+    (status, value): Answer,
+) -> Response {
+    if req.method != Method::GET || status != StatusCode::OK {
+        return json_response((status, value));
+    }
+    let etag = etag_of(&value);
+    let matched = headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == etag);
+    if matched {
+        hub.lock().not_modified.push(line.to_owned());
+        return (StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response();
+    }
+    (status, [("etag", etag)], axum::Json(value)).into_response()
+}
+
+/// An ETag for a response body: a quoted hash of its JSON, as GitHub sends a
+/// content-derived ETag. Deterministic for the same value, so the daemon's
+/// stored ETag matches again while nothing has changed.
+fn etag_of(value: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(value)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
 }
 
 /// The answer of a request, recorded as unknown when it has no route.
@@ -382,6 +421,7 @@ fn add_comment(hub: &Hub, req: &Req, repo: &str, number: u64) -> Answer {
     };
     let value = model::comment_json(&comment, "IC");
     item.comments.push(comment);
+    item.touch();
     (StatusCode::CREATED, value)
 }
 
@@ -406,6 +446,7 @@ fn add_labels(hub: &Hub, req: &Req, repo: &str, number: u64) -> Answer {
             item.labels.push(label.to_owned());
         }
     }
+    item.touch();
     (
         StatusCode::OK,
         model::issue_json(&Repo::default(), item)["labels"].clone(),
@@ -427,6 +468,7 @@ fn remove_label(hub: &Hub, req: &Req, repo: &str, number: u64, label: &str) -> A
         return fail(StatusCode::NOT_FOUND, "Label does not exist");
     }
     item.labels.retain(|l| l != label);
+    item.touch();
     (StatusCode::OK, json!([]))
 }
 
@@ -648,11 +690,13 @@ fn reviews(
 fn reply(hub: &Hub, req: &Req, repo: &str, number: u64, to: &str) -> Answer {
     let mut state = hub.lock();
     let id = state.next_id();
-    let pr = state
-        .repo_mut(repo)
-        .and_then(|r| r.item_mut(number))
-        .and_then(|i| i.pr.as_mut());
-    let Some(pr) = pr else { return not_found() };
+    let Some(item) = state.repo_mut(repo).and_then(|r| r.item_mut(number)) else {
+        return not_found();
+    };
+    item.touch();
+    let Some(pr) = item.pr.as_mut() else {
+        return not_found();
+    };
     let Some(original) = pr
         .line_comments
         .iter()
@@ -917,6 +961,7 @@ pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
     }
     let merged = r.item_mut(number).context("no such pull request")?;
     merged.open = false;
+    merged.touch();
     if let Some(pr) = merged.pr.as_mut() {
         pr.merged = true;
     }
