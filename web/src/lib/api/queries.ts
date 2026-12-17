@@ -43,6 +43,7 @@ import type {
   TicketPage,
   TicketEvents,
   Worktrees,
+  WorktreeSize,
 } from './types'
 
 /** How often the pages ask again, as the old page did. */
@@ -77,6 +78,7 @@ export const keys = {
   mcpServer: (id: string) => ['mcp-servers', id] as const,
   mcpCatalog: ['mcp-catalog'] as const,
   worktrees: ['worktrees'] as const,
+  worktreeSize: (path: string) => ['worktrees', 'size', path] as const,
   cronJobs: ['cron-jobs'] as const,
   cronLogs: (id: number) => ['cron-logs', id] as const,
 }
@@ -278,12 +280,20 @@ export const mcpCatalogQuery = queryOptions({
   queryFn: () => api.get<McpCatalogEntry[]>('/api/mcp-catalog'),
 })
 
+/** The worktrees on disk, without their sizes: quick. */
 export const worktreesQuery = queryOptions({
-  queryKey: keys.worktrees,
+  queryKey: [...keys.worktrees, 'list'] as const,
   queryFn: () => api.get<Worktrees>('/api/worktrees'),
-  // Measuring walks every file: only on demand.
-  staleTime: Infinity,
 })
+
+/** The size of one worktree. Measuring walks every file: only on demand. */
+export const worktreeSizeQuery = (path: string) =>
+  queryOptions({
+    queryKey: keys.worktreeSize(path),
+    queryFn: () => api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(path)}`),
+    staleTime: Infinity,
+    retry: false,
+  })
 
 export function resolveRef(reference: string) {
   return api.get<ResolvedRef>(`/api/resolve?ref=${encodeURIComponent(reference)}`)

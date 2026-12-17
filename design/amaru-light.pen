@@ -84148,7 +84148,7 @@
                               "content": "Loading skeletons per card · Worktrees empty “No worktrees on disk.” · Activity empty “Nothing has happened yet.” · ErrorState per card."
                             },
                             "MUNjC": {
-                              "content": "GET /api/info, /api/tickets/counts?repo=, /api/projects/events?repo= every 5s · GET /api/worktrees on demand."
+                              "content": "GET /api/info, /api/tickets/counts?repo=, /api/projects/events?repo= every 5s · GET /api/worktrees, then /api/worktrees/size?path= per worktree (sizes fill in, cached)."
                             },
                             "B2qVuR": {
                               "content": "Two columns from lg; activity moves under the left column below. Header links wrap under the title below sm."
@@ -108458,7 +108458,7 @@
                               "content": "Loading: skeletons + “Measuring the worktrees…” · Deleting: button reads “Deleting…” · Toast “Deleted N worktrees” / “Freed X.” · Empty: folder-open “No worktrees on disk” · ErrorState."
                             },
                             "MUNjC": {
-                              "content": "GET /api/worktrees on demand only (staleTime ∞; Refresh refetches) · POST /api/worktrees/clean {include_blocked}."
+                              "content": "GET /api/worktrees lists at once (no sizes) · GET /api/worktrees/size?path= per worktree, 4 at a time on the daemon, cached (staleTime ∞); sizes fill in with a skeleton, a “Measuring the worktrees: N of M” progress line and “≥” totals; Refresh re-lists and re-measures · POST /api/worktrees/clean {include_blocked}."
                             },
                             "B2qVuR": {
                               "content": "Stat tiles 2 columns below lg; Worktree path column hides below md."

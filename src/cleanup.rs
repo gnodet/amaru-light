@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// What to delete besides the worktrees of finished tickets.
@@ -136,12 +136,12 @@ pub enum Usage {
     Leftover,
 }
 
-/// A worktree on disk, with its size and the ticket it belongs to.
+/// A worktree on disk and the ticket it belongs to. Its size is measured
+/// apart, with [`measure`].
 #[derive(Clone, Debug, Serialize)]
 pub struct Worktree {
     pub repo: String,
     pub path: PathBuf,
-    pub bytes: u64,
     /// The ticket of its branch: an unfinished one first, else the newest.
     pub ticket: Option<i64>,
     pub reference: Option<String>,
@@ -166,9 +166,9 @@ fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
     Ok(owners)
 }
 
-/// Every worktree on disk with its size, its ticket, and whether a cleanup
-/// would delete it. Sizes take a walk over every file, so this is slow on
-/// large build trees: call it when asked, not on every poll.
+/// Every worktree on disk with its ticket, and whether a cleanup would
+/// delete it. Quick: it reads directories and the store, not the files in
+/// the worktrees; [`measure`] sizes them one by one.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
     let found = svc.workspace.worktrees()?;
     let owners = owners(svc)?;
@@ -180,12 +180,9 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
             Some(s) if !s.is_terminal() => Usage::Active,
             _ => Usage::Leftover,
         };
-        let measured = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || disk_usage(&measured)).await?;
         all.push(Worktree {
             repo,
             path,
-            bytes,
             ticket: owner.map(|t| t.id),
             reference: owner.map(Ticket::reference),
             state: owner.map(|t| t.state),
@@ -193,6 +190,28 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
         });
     }
     Ok(all)
+}
+
+/// Walks over worktree files at once: more only make the disk seek.
+static MEASURING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The size in bytes of one worktree on disk; `None` when `path` is not one
+/// of the worktrees [`survey`] lists. It walks over every file, so it is
+/// slow on large build trees: call it when asked, not on every poll.
+pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
+    let known = svc
+        .workspace
+        .worktrees()?
+        .into_iter()
+        .any(|(_, p)| p == path);
+    if !known {
+        return Ok(None);
+    }
+    let _permit = MEASURING.acquire().await?;
+    let measured = path.to_path_buf();
+    Ok(Some(
+        tokio::task::spawn_blocking(move || disk_usage(&measured)).await?,
+    ))
 }
 
 /// The size and free space, in bytes, of the file system that holds the

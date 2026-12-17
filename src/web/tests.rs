@@ -617,6 +617,39 @@ async fn new_routes_need_the_token_and_the_action_header() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// The size request for a path, its bytes percent-encoded.
+fn size_of(path: &str) -> String {
+    let encoded: String = path
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("/api/worktrees/size?path={encoded}")
+}
+
+#[tokio::test]
+async fn measures_the_worktrees_listed_one_by_one() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    let worktree = ticket.worktree.clone().unwrap();
+    std::fs::write(worktree.join("big"), vec![0u8; 4096]).unwrap();
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert!(body["worktrees"][0].get("bytes").is_none());
+    let path = body["worktrees"][0]["path"].as_str().unwrap().to_owned();
+    let (status, body) = call(&app, get(&size_of(&path))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["bytes"].as_u64().unwrap() >= 4096);
+    // Only the worktrees listed are measured, not any directory.
+    let elsewhere = worktree.parent().unwrap().to_string_lossy().into_owned();
+    let (status, _) = call(&app, get(&size_of(&elsewhere))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn lists_and_cleans_worktrees() {
     let fake = Fake::new("").await;
@@ -629,7 +662,6 @@ async fn lists_and_cleans_worktrees() {
     assert_eq!(body["worktrees"][0]["usage"], "active");
     assert_eq!(body["worktrees"][0]["ticket"], ticket.id);
     assert_eq!(body["worktrees"][0]["reference"], "me/app#1");
-    assert!(body["total_bytes"].as_u64().unwrap() >= 4096);
 
     ticket.state = crate::ticket::State::Blocked;
     fake.svc.store.save(&mut ticket).unwrap();

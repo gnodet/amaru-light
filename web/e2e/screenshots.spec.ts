@@ -21,6 +21,7 @@ const SCREENS: Screen[] = [
   },
   { name: 'designer', path: '/#/projects/acme/widgets/workflows/review-then-ship' },
   { name: 'workflow-runs', path: '/#/projects/acme/widgets/workflows/review-then-ship/runs' },
+  { name: 'disk', path: '/#/disk' },
   { name: 'cron', path: '/#/cron' },
   { name: 'cron-job', path: '/#/cron/1' },
   {

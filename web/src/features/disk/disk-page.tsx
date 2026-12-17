@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Clock, FolderOpen, LoaderCircle, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -28,12 +28,14 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { toast } from '@/components/ui/toast'
-import { infoQuery, useClean, worktreesQuery } from '@/lib/api/queries'
+import { infoQuery, keys, useClean, worktreesQuery } from '@/lib/api/queries'
 import { pageCount } from '@/lib/pagination'
 import { spanLabel } from '@/lib/settings'
 import type { Worktree, WorktreeUsage } from '@/lib/api/types'
 import { plural, size } from '@/lib/format'
 import { stateLabel } from '@/lib/tickets'
+import { SizeValue } from './size-value'
+import { bySize, type Sizes, total, useWorktreeSizes } from './sizes'
 
 export const USAGE: Record<WorktreeUsage, { label: string; tone: 'info' | 'warning' | 'muted' }> = {
   active: { label: 'In use', tone: 'info' },
@@ -41,21 +43,39 @@ export const USAGE: Record<WorktreeUsage, { label: string; tone: 'info' | 'warni
   leftover: { label: 'Left over', tone: 'muted' },
 }
 
-function Tile({ value, label }: { value: string; label: string }) {
+function Tile({ value, label, busy }: { value: string; label: string; busy?: boolean }) {
   return (
-    <Card className="flex flex-col gap-1 p-4">
-      <span className="text-heading tabular-nums">{value}</span>
+    <Card className="flex flex-col gap-1 p-4" aria-busy={busy || undefined}>
+      <span className="flex items-center gap-2 text-heading tabular-nums">
+        {value}
+        {busy ? (
+          <LoaderCircle className="size-4 animate-spin text-muted-foreground" aria-hidden="true" />
+        ) : null}
+      </span>
       <span className="text-label text-muted-foreground">{label}</span>
     </Card>
   )
 }
 
-const sum = (ws: Worktree[]) => ws.reduce((n, w) => n + w.bytes, 0)
+/** The bytes of some worktrees: "at least" while some are still being measured. */
+function sizeOf(ws: readonly Worktree[], sizes: Sizes): string {
+  const t = total(ws, sizes)
+  return t.partial && ws.length ? `≥ ${size(t.bytes)}` : size(t.bytes)
+}
 
-function CleanCard({ leftover, blocked }: { leftover: Worktree[]; blocked: Worktree[] }) {
+function CleanCard({
+  leftover,
+  blocked,
+  sizes,
+}: {
+  leftover: Worktree[]
+  blocked: Worktree[]
+  sizes: Sizes
+}) {
   const [withBlocked, setWithBlocked] = useState(false)
   const clean = useClean()
   const chosen = withBlocked ? [...leftover, ...blocked] : leftover
+  const freed = total(chosen, sizes)
   const what = withBlocked
     ? 'left-over worktrees and those of blocked tickets'
     : 'left-over worktrees'
@@ -86,14 +106,15 @@ function CleanCard({ leftover, blocked }: { leftover: Worktree[]; blocked: Workt
             {clean.isPending ? <LoaderCircle className="animate-spin" /> : <Trash2 />}
             {clean.isPending
               ? 'Deleting…'
-              : `Delete ${plural(chosen.length, 'worktree', 'worktrees')} (${size(sum(chosen))})`}
+              : `Delete ${plural(chosen.length, 'worktree', 'worktrees')} (${sizeOf(chosen, sizes)})`}
           </Button>
         </AlertDialogTrigger>
         <AlertDialogContent className="max-w-lg">
           <div className="flex flex-col gap-2">
             <AlertDialogTitle>Delete the {what}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Build output included; branches stay. This frees {size(sum(chosen))}.
+              Build output included; branches stay. This frees{' '}
+              {freed.partial ? `at least ${size(freed.bytes)}` : size(freed.bytes)}.
             </AlertDialogDescription>
           </div>
           <ul className="max-h-56 overflow-auto rounded-md border border-border bg-canvas text-label">
@@ -105,7 +126,9 @@ function CleanCard({ leftover, blocked }: { leftover: Worktree[]; blocked: Workt
                 <span className="min-w-0 truncate font-mono" title={w.path}>
                   {w.reference ?? w.path.split('/').pop()}
                 </span>
-                <span className="shrink-0 text-muted-foreground tabular-nums">{size(w.bytes)}</span>
+                <span className="shrink-0 text-muted-foreground tabular-nums">
+                  <SizeValue path={w.path} sizes={sizes} />
+                </span>
               </li>
             ))}
           </ul>
@@ -140,7 +163,7 @@ function CleanCard({ leftover, blocked }: { leftover: Worktree[]; blocked: Workt
 
 const WORKTREE_PAGE_SIZES = [25, 50, 100] as const
 
-function WorktreeTable({ worktrees }: { worktrees: Worktree[] }) {
+function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Sizes }) {
   const [perPage, setPerPage] = useState<number>(WORKTREE_PAGE_SIZES[0])
   const [wanted, setPage] = useState(1)
   // The list can shrink under the page shown, as worktrees are deleted.
@@ -192,7 +215,9 @@ function WorktreeTable({ worktrees }: { worktrees: Worktree[] }) {
                 <TableCell className="w-28">
                   <Badge tone={usage.tone}>{usage.label}</Badge>
                 </TableCell>
-                <TableCell className="w-24 text-right tabular-nums">{size(w.bytes)}</TableCell>
+                <TableCell className="w-24 text-right tabular-nums">
+                  <SizeValue path={w.path} sizes={sizes} />
+                </TableCell>
               </TableRow>
             )
           })}
@@ -239,12 +264,33 @@ function Retention() {
   )
 }
 
+/** How far the measuring has gone, while worktrees are still being measured. */
+function Measuring({ done, of }: { done: number; of: number }) {
+  return (
+    <output className="flex flex-col gap-2">
+      <p className="flex items-center gap-2 text-body-sm text-muted-foreground">
+        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+        Measuring the worktrees: {done} of {of}. Sizes appear as they come in.
+      </p>
+      <div className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+        <Bar share={done / Math.max(1, of)} className="h-full bg-primary transition-[width]" />
+      </div>
+    </output>
+  )
+}
+
+const NONE: Worktree[] = []
+
 export function DiskPage() {
+  const client = useQueryClient()
   const query = useQuery(worktreesQuery)
   const data = query.data
-  const all = data ? data.worktrees.toSorted((a, b) => b.bytes - a.bytes) : []
+  const sizes = useWorktreeSizes(data?.worktrees ?? NONE)
+  const all = data ? bySize(data.worktrees, sizes) : []
   const leftover = all.filter((w) => w.usage === 'leftover')
   const blocked = all.filter((w) => w.usage === 'blocked')
+  const measuring = all.length > 0 && sizes.pending.size > 0
+  const busy = query.isFetching || measuring
 
   return (
     <>
@@ -252,8 +298,11 @@ export function DiskPage() {
         title="Disk"
         description="One worktree per ticket, with its build output. The daemon deletes the left-over ones on every poll; delete them here at once."
         actions={
-          <Button onClick={() => void query.refetch()} disabled={query.isFetching}>
-            <RefreshCw className={query.isFetching ? 'animate-spin' : undefined} />
+          <Button
+            onClick={() => void client.invalidateQueries({ queryKey: keys.worktrees })}
+            disabled={busy}
+          >
+            <RefreshCw className={busy ? 'animate-spin' : undefined} />
             Refresh
           </Button>
         }
@@ -265,7 +314,7 @@ export function DiskPage() {
               <Skeleton key={i} className="h-20" />
             ))}
           </div>
-          <p className="text-body-sm text-muted-foreground">Measuring the worktrees…</p>
+          <p className="text-body-sm text-muted-foreground">Listing the worktrees…</p>
         </>
       ) : !data ? (
         <ErrorState error={query.error} retry={() => void query.refetch()} />
@@ -277,11 +326,20 @@ export function DiskPage() {
               label={data.disk ? `free of ${size(data.disk.size_bytes)}` : 'free space unknown'}
             />
             <Tile
-              value={size(data.total_bytes)}
+              value={sizeOf(all, sizes)}
               label={`in ${plural(all.length, 'worktree', 'worktrees')}`}
+              busy={total(all, sizes).partial && all.length > 0}
             />
-            <Tile value={size(sum(leftover))} label={`left over (${leftover.length})`} />
-            <Tile value={size(sum(blocked))} label={`blocked tickets (${blocked.length})`} />
+            <Tile
+              value={sizeOf(leftover, sizes)}
+              label={`left over (${leftover.length})`}
+              busy={total(leftover, sizes).partial && leftover.length > 0}
+            />
+            <Tile
+              value={sizeOf(blocked, sizes)}
+              label={`blocked tickets (${blocked.length})`}
+              busy={total(blocked, sizes).partial && blocked.length > 0}
+            />
           </div>
           {data.disk ? (
             // The tiles above say the same in words.
@@ -289,10 +347,11 @@ export function DiskPage() {
               <DiskBar used={1 - data.disk.free_bytes / Math.max(1, data.disk.size_bytes)} />
             </div>
           ) : null}
-          <CleanCard leftover={leftover} blocked={blocked} />
+          <CleanCard leftover={leftover} blocked={blocked} sizes={sizes} />
           <Retention />
+          {measuring ? <Measuring done={all.length - sizes.pending.size} of={all.length} /> : null}
           {all.length ? (
-            <WorktreeTable worktrees={all} />
+            <WorktreeTable worktrees={all} sizes={sizes} />
           ) : (
             <Card>
               <EmptyState icon={FolderOpen} title="No worktrees on disk" />
@@ -304,14 +363,25 @@ export function DiskPage() {
   )
 }
 
-/** The used share of the disk. The width goes in through the CSSOM, which the CSP allows. */
+/** The used share of the disk. */
 function DiskBar({ used }: { used: number }) {
-  const pct = Math.min(100, Math.max(0, used * 100))
+  const pct = used * 100
   return (
-    <div
+    <Bar
+      share={used}
       className={
         pct > 90 ? 'h-full bg-destructive' : pct > 75 ? 'h-full bg-warning' : 'h-full bg-primary'
       }
+    />
+  )
+}
+
+/** A bar filled to a share of its track. The width goes in through the CSSOM, which the CSP allows. */
+function Bar({ share, className }: { share: number; className: string }) {
+  const pct = Math.min(100, Math.max(0, share * 100))
+  return (
+    <div
+      className={className}
       ref={(el) => {
         if (el) el.style.width = `${pct}%`
       }}
