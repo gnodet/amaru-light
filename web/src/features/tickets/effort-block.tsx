@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { ChevronRight } from 'lucide-react'
+import { Markdown } from '@/components/app/markdown'
 import { errorText } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
@@ -36,7 +37,7 @@ function Reasons({ reasons }: { reasons: string[] }) {
   )
 }
 
-/** The plan the plan phase wrote, folded away, while the worktree still holds it. */
+/** The plan the plan phase wrote, as Markdown, folded away while the worktree holds it. */
 function PlanText({ id }: { id: number }) {
   const { data } = useQuery(planQuery(id))
   const plan = data?.plan?.trim()
@@ -48,9 +49,11 @@ function PlanText({ id }: { id: number }) {
         Plan
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <pre className="max-h-96 overflow-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-code break-words whitespace-pre-wrap">
-          {plan}
-        </pre>
+        {/* `break-words` so headings, nested lists and long inline paths wrap in
+            the narrow column; code blocks scroll inside their own box. */}
+        <div className="max-h-96 overflow-auto rounded-md border border-border bg-secondary/40 p-3">
+          <Markdown className="break-words">{plan}</Markdown>
+        </div>
       </CollapsibleContent>
     </Collapsible>
   )
