@@ -123,14 +123,23 @@ pub(super) struct TicketView {
     answer_on_page: bool,
 }
 
+/// The page of what the ticket works on; for a Jira issue without the
+/// project's tracker, the forge page of its forge item.
+fn issue_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> String {
+    let provider = svc.settings.project(&t.repo).map(ProjectSettings::provider);
+    t.subject()
+        .link(&t.repo, provider.as_deref(), web)
+        .or_else(|| {
+            let item = t.forge_item()?;
+            Some(format!("{web}/{}/issues/{}", item.repo, item.number))
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
-    let provider = svc.settings.project(&t.repo).map(ProjectSettings::provider);
     let web = svc.settings.daemon.github_url();
-    let issue_url = t
-        .subject()
-        .link(&t.repo, provider.as_deref(), &web)
-        .unwrap_or_else(|| format!("{web}/{}/issues/{}", t.repo, t.number));
+    let issue_url = issue_url(svc, t, &web);
     let pr_url = t
         .pr()
         .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number));
