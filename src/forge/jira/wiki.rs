@@ -28,6 +28,8 @@ struct Block<'a> {
     /// Where its closing tag ends.
     end: usize,
     language: &'a str,
+    /// The `title` parameter, which often names the file.
+    title: &'a str,
     content: &'a str,
 }
 
@@ -49,23 +51,56 @@ fn next_block(text: &str) -> Option<Block<'_>> {
         start,
         end,
         language: if name == "code" { language(params) } else { "" },
+        title: param(params, "title"),
         content: &text[tag_end..content_end],
     })
 }
 
 /// Where the opening tag `tag` (`{code` and the like) first starts in
-/// `text`: followed by `}` or by `:` and parameters.
+/// `text`: followed by `}` or by `:` and parameters, and not inside
+/// `{{inline}}` code, where `{{code}}` names the tag instead of opening a
+/// block.
 fn open_at(text: &str, tag: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(at) = text[from..].find(tag) {
-        let at = from + at;
+    find_outside_code(text, tag, |at| {
         let after = &text[at + tag.len()..];
-        if after.starts_with('}') || (after.starts_with(':') && after.contains('}')) {
-            return Some(at);
+        after.starts_with('}') || (after.starts_with(':') && after.contains('}'))
+    })
+}
+
+/// The first `pattern` in `text` that is not inside `{{inline}}` code on
+/// its line and that `accept` takes.
+fn find_outside_code(text: &str, pattern: &str, accept: impl Fn(usize) -> bool) -> Option<usize> {
+    let spans = code_spans(text);
+    text.match_indices(pattern)
+        .map(|(at, _)| at)
+        .find(|&at| !spans.iter().any(|(start, end)| *start < at && at < *end) && accept(at))
+}
+
+/// Where each `{{inline}}` code span of `text` starts and ends. A span does
+/// not cross a line end.
+fn code_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("{{") {
+        let start = from + at;
+        let line_end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        match code_end(&text[start + 2..line_end]) {
+            Some(end) => {
+                spans.push((start, start + 2 + end + 2));
+                from = start + 2 + end + 2;
+            }
+            None => from = start + 2,
         }
-        from = at + tag.len();
     }
-    None
+    spans
+}
+
+/// The `name=value` parameter of a `{code:...}` tag.
+fn param<'a>(params: &'a str, name: &str) -> &'a str {
+    params
+        .split('|')
+        .find_map(|p| p.split_once('=').filter(|(key, _)| key.trim() == name))
+        .map_or("", |(_, value)| value.trim())
 }
 
 /// The language of `{code:java}` or `{code:title=A.java|language=java}`.
@@ -133,6 +168,9 @@ impl Doc {
         let content = block.content.strip_prefix('\n').unwrap_or(block.content);
         let content = content.strip_suffix('\n').unwrap_or(content);
         let fence = "`".repeat(longest_run(content, '`').max(2) + 1);
+        if !block.title.is_empty() {
+            self.push(&format!("{}:", block.title));
+        }
         self.push(&format!("{fence}{}", block.language));
         for line in content.split('\n') {
             self.push(line);
@@ -140,20 +178,20 @@ impl Doc {
         self.push(&fence);
     }
 
-    /// One line of text, with `{quote}` tags at its start or end.
+    /// One line of text. Each `{quote}` tag in it starts or ends a quote,
+    /// and the text on either side of a tag goes on a line of its own.
     fn line(&mut self, line: &str) {
-        let mut line = line;
-        if let Some(rest) = line.trim_start().strip_prefix("{quote}") {
-            self.set_quoting(!self.quoting);
-            line = rest;
-            if line.trim().is_empty() {
-                return;
+        let mut rest = line;
+        while let Some(at) = find_outside_code(rest, "{quote}", |_| true) {
+            let before = rest[..at].trim_end();
+            if !before.trim().is_empty() {
+                self.block(before);
             }
+            self.set_quoting(!self.quoting);
+            rest = rest[at + "{quote}".len()..].trim_start();
         }
-        let closes = line.trim_end().strip_suffix("{quote}");
-        self.block(closes.unwrap_or(line));
-        if closes.is_some() {
-            self.set_quoting(false);
+        if !rest.trim().is_empty() || rest.len() == line.len() {
+            self.block(rest);
         }
     }
 
@@ -195,7 +233,11 @@ impl Doc {
     /// header row gets an empty one, which Markdown needs.
     fn row(&mut self, line: &str) {
         let header = line.starts_with("||");
-        let cells: Vec<String> = cells(line).iter().map(|c| inline(c.trim())).collect();
+        // A `|` in a cell, even in inline code, would split it in Markdown.
+        let cells: Vec<String> = cells(line)
+            .iter()
+            .map(|c| inline(c.trim()).replace('|', "\\|"))
+            .collect();
         let starts = self.last != Last::Row;
         let separator = format!("|{}", " --- |".repeat(cells.len()));
         if starts && !header {
@@ -278,19 +320,53 @@ fn cells(line: &str) -> Vec<String> {
     cells
 }
 
-/// Inline markup of one line: `{{code}}`, links and text effects. Code and
-/// URLs are left alone, so that an `_` or a `-` in them is not taken for an
-/// effect.
+/// The first of the characters that stand for a token while effects are
+/// applied: the start of a private use plane, which text does not hold.
+const PLACEHOLDER: u32 = 0xF_0000;
+
+fn is_placeholder(c: char) -> bool {
+    u32::from(c) >= PLACEHOLDER
+}
+
+/// Inline markup of one line: `{{code}}`, links and text effects. Code,
+/// links and URLs stand as one placeholder character while effects are
+/// applied, so that an `_` or a `-` in them is not taken for an effect and
+/// an effect can span them (`*Use {{x}} here*`).
 fn inline(line: &str) -> String {
-    let mut out = String::new();
+    // Text that already holds such characters keeps its tokens in place.
+    let hold = !line.chars().any(is_placeholder);
+    let mut text = String::new();
+    let mut tokens = Vec::new();
     let mut rest = line;
     while let Some((start, end, markdown)) = next_token(rest) {
-        out.push_str(&effects(&rest[..start]));
-        out.push_str(&markdown);
+        text.push_str(&rest[..start]);
+        let held = u32::try_from(tokens.len())
+            .ok()
+            .and_then(|i| char::from_u32(PLACEHOLDER + i))
+            .filter(|_| hold);
+        match held {
+            Some(c) => {
+                text.push(c);
+                tokens.push(markdown);
+            }
+            None => text.push_str(&markdown),
+        }
         rest = &rest[end..];
     }
-    out.push_str(&effects(rest));
-    out
+    text.push_str(rest);
+    effects(&text)
+        .chars()
+        .map(|c| match token(c, &tokens) {
+            Some(markdown) => markdown.clone(),
+            None => c.to_string(),
+        })
+        .collect()
+}
+
+/// The token a placeholder character stands for.
+fn token(c: char, tokens: &[String]) -> Option<&String> {
+    let index = u32::from(c).checked_sub(PLACEHOLDER)?;
+    tokens.get(usize::try_from(index).ok()?)
 }
 
 /// The first inline code, link or bare URL in `text`: where it starts and
@@ -300,7 +376,7 @@ fn next_token(text: &str) -> Option<(usize, usize, String)> {
     while from < text.len() {
         let at = from + text[from..].find(['{', '[', 'h'])?;
         let found = match text[at..].chars().next() {
-            Some('{') => code_span(&text[at..]),
+            Some('{') => code_span(&text[at..]).or_else(|| braced_effect(&text[at..])),
             Some('[') => link(&text[at..]),
             _ => bare_url(text, at),
         };
@@ -312,10 +388,19 @@ fn next_token(text: &str) -> Option<(usize, usize, String)> {
     None
 }
 
+/// Where the code of a `{{` span ends in `inner`, the text after it: at
+/// the first `}}`, moved on to the last of a longer run of braces, so that
+/// `{{{quote}}}` holds `{quote}`.
+fn code_end(inner: &str) -> Option<usize> {
+    let end = inner.find("}}")?;
+    let extra = inner[end + 2..].len() - inner[end + 2..].trim_start_matches('}').len();
+    Some(end + extra)
+}
+
 /// `{{code}}` at the start of `text`: its length and its Markdown.
 fn code_span(text: &str) -> Option<(usize, String)> {
     let inner = text.strip_prefix("{{")?;
-    let end = inner.find("}}")?;
+    let end = code_end(inner)?;
     let code = &inner[..end];
     if code.is_empty() {
         return None;
@@ -327,6 +412,20 @@ fn code_span(text: &str) -> Option<(usize, String)> {
         ""
     };
     Some((end + 4, format!("{ticks}{pad}{code}{pad}{ticks}")))
+}
+
+/// `{*}bold{*}`, `{_}italic{_}` or `{-}struck{-}` at the start of `text`,
+/// the form Jira uses for an effect inside a word.
+fn braced_effect(text: &str) -> Option<(usize, String)> {
+    let (tag, markdown) = [("{*}", "**"), ("{_}", "*"), ("{-}", "~~")]
+        .into_iter()
+        .find(|(tag, _)| text.starts_with(tag))?;
+    let end = text[3..].find(tag)?;
+    let inner = &text[3..3 + end];
+    if inner.trim().is_empty() || inner.trim() != inner {
+        return None;
+    }
+    Some((end + 6, format!("{markdown}{}{markdown}", inline(inner))))
 }
 
 /// `[text|url]` or `[url]` at the start of `text`. Other links (`[~user]`,
@@ -400,19 +499,24 @@ fn effect(text: &str, mark: char, markdown: &str) -> String {
     out
 }
 
+/// An opening mark starts a word: nothing or a space or punctuation
+/// before it, and a word, a token or an opening quote or bracket after it.
+/// That keeps globs (`*.java`, `**/*.xml`) and options as they are.
 fn opens(chars: &[char], i: usize, mark: char) -> bool {
     let before = i.checked_sub(1).map(|b| chars[b]);
     let after = chars.get(i + 1);
     chars[i] == mark
         && before.is_none_or(|b| !b.is_alphanumeric() && b != mark && b != '\\')
-        && after.is_some_and(|a| !a.is_whitespace() && *a != mark)
+        && after.is_some_and(|&a| a.is_alphanumeric() || is_placeholder(a) || "([\"'".contains(a))
 }
 
-/// The mark that closes the one at `open`, on the same line.
+/// The mark that closes the one at `open`, on the same line: it ends a
+/// word, a token or a sentence, and no word follows it.
 fn closing(chars: &[char], open: usize, mark: char) -> Option<usize> {
     (open + 2..chars.len()).find(|&k| {
+        let before = chars[k - 1];
         chars[k] == mark
-            && !chars[k - 1].is_whitespace()
+            && (before.is_alphanumeric() || is_placeholder(before) || ")]\"'.!?%".contains(before))
             && chars
                 .get(k + 1)
                 .is_none_or(|a| !a.is_alphanumeric() && *a != mark)

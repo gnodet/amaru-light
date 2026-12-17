@@ -22,7 +22,7 @@ fn turns_code_blocks_into_fences_without_touching_their_content() {
     );
     assert_eq!(
         from_wiki("{code:title=A.java|language=java}x{code}"),
-        "```java\nx\n```"
+        "A.java:\n```java\nx\n```"
     );
     assert_eq!(from_wiki("{code}\nx\n{code}"), "```\nx\n```");
 }
@@ -129,7 +129,7 @@ fn turns_quotes_into_markdown() {
 fn turns_tables_into_markdown() {
     assert_eq!(
         from_wiki("||Name||Link||\n|a|[b|https://b.org]|\n|{{c|d}}|e|\nAfter."),
-        "| Name | Link |\n| --- | --- |\n| a | [b](https://b.org) |\n| `c|d` | e |\n\nAfter."
+        "| Name | Link |\n| --- | --- |\n| a | [b](https://b.org) |\n| `c\\|d` | e |\n\nAfter."
     );
 }
 
@@ -168,4 +168,68 @@ fn leaves_markdown_text_readable() {
         from_wiki("Plain text.\n\nTwo lines."),
         "Plain text.\n\nTwo lines."
     );
+}
+
+#[test]
+fn does_not_take_inline_code_naming_a_tag_for_a_block() {
+    assert_eq!(
+        from_wiki("Use {{code}} blocks here.\n\nh2. Next"),
+        "Use `code` blocks here.\n\n## Next"
+    );
+    assert_eq!(
+        from_wiki("Wrap it in {{{noformat}}} or {{{quote}}}."),
+        "Wrap it in `{noformat}` or `{quote}`."
+    );
+}
+
+#[test]
+fn handles_quote_tags_anywhere_in_a_line() {
+    assert_eq!(
+        from_wiki("{quote}quoted{quote} my reply\nnext"),
+        "> quoted\n\nmy reply\nnext"
+    );
+    assert_eq!(
+        from_wiki("He said: {quote}\nquoted\n{quote}\nMy reply"),
+        "He said:\n> quoted\n\nMy reply"
+    );
+    assert_eq!(from_wiki("a {quote}x{quote}"), "a\n> x");
+}
+
+#[test]
+fn leaves_globs_alone() {
+    for text in [
+        "match **/*.java and **/*.xml files",
+        "*.java and *.xml, or foo/*",
+        "rm -rf target/* and */build",
+    ] {
+        assert_eq!(from_wiki(text), text);
+    }
+}
+
+#[test]
+fn applies_effects_around_inline_code_and_links() {
+    assert_eq!(from_wiki("*Use {{x}} here*"), "**Use `x` here**");
+    assert_eq!(
+        from_wiki("_see [docs|https://a.org/x_y]_"),
+        "*see [docs](https://a.org/x_y)*"
+    );
+}
+
+#[test]
+fn keeps_the_title_of_a_code_block() {
+    assert_eq!(
+        from_wiki("{code:title=Route.java|borderStyle=solid}\nfrom(a);\n{code}"),
+        "Route.java:\n```\nfrom(a);\n```"
+    );
+    assert_eq!(
+        from_wiki("{code:xml|title=pom.xml}\n<a/>\n{code}"),
+        "pom.xml:\n```xml\n<a/>\n```"
+    );
+}
+
+#[test]
+fn turns_braced_effects_into_markdown() {
+    assert_eq!(from_wiki("{*}bold{*} and {_}it{_}"), "**bold** and *it*");
+    assert_eq!(from_wiki("Camel{*}Context{*}"), "Camel**Context**");
+    assert_eq!(from_wiki("a {*} alone"), "a {*} alone");
 }
