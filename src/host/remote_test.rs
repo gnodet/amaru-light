@@ -131,20 +131,33 @@ async fn a_host_that_stops_polling_is_gone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_quiet_host_is_gone_after_the_timeout() {
+async fn a_silent_file_op_is_gone_after_the_timeout() {
+    let hub = Hub::new();
+    let _session = hello(&hub);
+    let site = RemoteSite::new(Arc::clone(&hub), "mac", Duration::from_secs(30));
+    let error = site.exists(Path::new("/x")).await.unwrap_err();
+    assert!(is_gone(&error), "{error:#}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_process_is_not_gone_while_the_host_polls() {
     let hub = Hub::new();
     let session = hello(&hub);
     let site = RemoteSite::new(Arc::clone(&hub), "mac", Duration::from_secs(30));
+    let hub2 = Arc::clone(&hub);
+    let session2 = session.clone();
     let running = tokio::spawn(async move { run(&site, None).await });
     tokio::time::sleep(Duration::from_millis(10)).await;
     let id = poll(&hub, &session, &[]).await.calls[0].id.clone();
-    let error = running.await.unwrap().unwrap_err();
-    assert!(is_gone(&error), "{error:#}");
-    // The call was dropped: the host is told to stop it.
-    assert_eq!(
-        poll(&hub, &session, std::slice::from_ref(&id)).await.cancel,
-        vec![id.clone()]
-    );
+    // The host keeps polling but the process prints nothing for 11 minutes.
+    for _ in 0..22 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        poll(&hub2, &session2, std::slice::from_ref(&id)).await;
+    }
+    // The call is still alive: finish it.
+    hub.done(exited(Exit::Code(0), &session, &id)).unwrap();
+    let output = running.await.unwrap().unwrap();
+    assert!(output.success());
 }
 
 #[tokio::test(start_paused = true)]

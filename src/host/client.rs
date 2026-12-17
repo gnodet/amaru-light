@@ -748,7 +748,7 @@ impl Host {
             env: run.env,
             stdin: run.stdin,
             timeout: Duration::from_millis(run.timeout_ms),
-            idle: None,
+            idle: run.idle_ms.map(Duration::from_millis),
         };
         // Agent turns and checks are worth a line; Git commands are not.
         let logged = spec.program != "git";
@@ -1013,6 +1013,7 @@ mod tests {
             cwd: PathBuf::new(),
             stdin: None,
             timeout_ms: 20_000,
+            idle_ms: None,
         };
         Call {
             id: id.into(),

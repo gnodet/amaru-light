@@ -90,6 +90,10 @@ pub struct RunOp {
     pub cwd: PathBuf,
     pub stdin: Option<String>,
     pub timeout_ms: u64,
+    /// How long the process may print nothing before the host ends it with
+    /// `Exit::Stalled`. `None` means no idle limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
 }
 
 /// Streaming output from a running call.
@@ -157,6 +161,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp"),
                 stdin: None,
                 timeout_ms: 60_000,
+                idle_ms: None,
             }),
         };
         let json = serde_json::to_string(&call).unwrap();

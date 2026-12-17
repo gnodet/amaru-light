@@ -37,6 +37,7 @@ mod tests {
             cwd: PathBuf::new(),
             stdin: None,
             timeout_ms,
+            idle_ms: None,
         })
     }
 

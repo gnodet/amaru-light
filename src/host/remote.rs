@@ -39,13 +39,6 @@ pub struct RemoteSite {
     timeout: Duration,
 }
 
-/// What a waiting call woke up for.
-enum Woke {
-    Event(CallEvent),
-    Cancel,
-    Silent,
-}
-
 fn gone(host: &str, why: impl std::fmt::Display) -> anyhow::Error {
     HostGone(format!("{host}: {why}")).into()
 }
@@ -56,6 +49,9 @@ fn encode(data: &[u8]) -> String {
 
 fn run_op(spec: &Spec) -> Op {
     let millis = u64::try_from(spec.timeout.as_millis()).unwrap_or(u64::MAX);
+    let idle_ms = spec
+        .idle
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     Op::Run(RunOp {
         program: spec.program.clone(),
         args: spec.args.clone(),
@@ -63,6 +59,7 @@ fn run_op(spec: &Spec) -> Op {
         cwd: spec.cwd.clone(),
         stdin: spec.stdin.clone(),
         timeout_ms: millis,
+        idle_ms,
     })
 }
 
@@ -85,14 +82,6 @@ impl RemoteSite {
         }
     }
 
-    async fn wake(&self, call: &mut CallHandle, cancel: &mut Option<Cancel>) -> Woke {
-        tokio::select! {
-            event = call.next() => Woke::Event(event),
-            () = cancelled(cancel) => Woke::Cancel,
-            () = tokio::time::sleep(self.timeout) => Woke::Silent,
-        }
-    }
-
     async fn run(
         &self,
         spec: &Spec,
@@ -100,17 +89,21 @@ impl RemoteSite {
         on_line: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<Output> {
         let mut call = self.hub.start(&self.host, run_op(spec))?;
+        // A process may be quiet for a long time (the agent thinking, a
+        // build running): the hub's LOST rule decides when the host is
+        // gone, not a silence timeout. The idle limit, when set, is
+        // forwarded to the host in RunOp.idle_ms.
         loop {
-            match self.wake(&mut call, &mut cancel).await {
-                Woke::Event(CallEvent::Lines(lines)) => {
-                    lines.iter().for_each(|line| _ = on_line(line));
-                }
-                Woke::Event(CallEvent::Done(result)) => return self.finished(result),
-                Woke::Event(CallEvent::Gone(why)) => return Err(gone(&self.host, why)),
-                Woke::Cancel => return self.stop(call, on_line).await,
-                Woke::Silent => {
-                    call.cancel();
-                    return Err(gone(&self.host, "no answer"));
+            tokio::select! {
+                event = call.next() => match event {
+                    CallEvent::Lines(lines) => {
+                        lines.iter().for_each(|line| _ = on_line(line));
+                    }
+                    CallEvent::Done(result) => return self.finished(result),
+                    CallEvent::Gone(why) => return Err(gone(&self.host, why)),
+                },
+                () = cancelled(&mut cancel) => {
+                    return self.stop(call, on_line).await;
                 }
             }
         }
