@@ -18,7 +18,7 @@ use crate::{
     db::Event,
     forge::{Feedback, FeedbackKind, NewReview, Pull, PullRequest, Refused, Verdict},
     settings::GuardInput,
-    ticket::{Goal, Kind, State, Ticket},
+    ticket::{Goal, Kind, PrRef, State, Ticket},
     workflow::{model::SystemAction, plan::StepStatus, records::StepRun},
 };
 use anyhow::{Context, Result};
@@ -106,8 +106,11 @@ pub async fn asked_again(svc: &Services, ticket: &Ticket, asked: &[String]) -> R
     if !asked.iter().any(|l| l.eq_ignore_ascii_case(&me)) {
         return Ok(false);
     }
-    let (repo, number) = (&ticket.repo, ticket.number);
-    let at = svc.forge.review_requested_at(repo, number, &me).await?;
+    let pr = ticket.pr().context("the review has no pull request")?;
+    let at = svc
+        .forge
+        .review_requested_at(&pr.repo, pr.number, &me)
+        .await?;
     let Some(at) = at else { return Ok(false) };
     Ok(!answered_after(svc, ticket, &at)?)
 }
@@ -263,6 +266,12 @@ fn refuses_request(e: &anyhow::Error) -> bool {
 }
 
 impl Job<'_> {
+    /// The pull request this ticket reviews: a review ticket records it when
+    /// it is claimed.
+    fn reviewed(&self) -> Result<PrRef> {
+        self.ticket.pr().context("the review has no pull request")
+    }
+
     /// Read the pull request and start the workflow its labels pick for a
     /// review, or the built-in one. Nothing is announced: the review itself is
     /// what its author hears.
@@ -283,7 +292,7 @@ impl Job<'_> {
 
     /// The pull request as it is now; the ticket takes its text and base.
     async fn read_pull(&mut self) -> Result<Pull> {
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
+        let PrRef { repo, number } = self.reviewed()?;
         let pull = self.svc.forge.pull(&repo, number).await?;
         self.ticket.title.clone_from(&pull.title);
         self.ticket.body.clone_from(&pull.body);
@@ -305,7 +314,7 @@ impl Job<'_> {
 
     /// Put the worktree on the pull request's newest commit, and say which.
     pub(super) async fn read_pull_head(&mut self) -> Result<String> {
-        let (target, number) = (self.target(), self.ticket.number);
+        let (target, number) = (self.target(), self.reviewed()?.number);
         self.log(&format!("fetching pull request #{number}"));
         let head = self.svc.workspace.fetch_pull(&target, number).await?;
         self.read_commit(&head).await?;
@@ -501,8 +510,8 @@ impl Job<'_> {
         let text = format!("{}\n\n{}", pull.title, pull.body);
         self.screen_or_block(GuardInput::Review, "the pull request", &text)
             .await?;
-        let repo = self.ticket.repo.clone();
-        let pr = self.svc.forge.pr(&repo, pull.number).await?;
+        let PrRef { repo, number } = self.reviewed()?;
+        let pr = self.svc.forge.pr(&repo, number).await?;
         let mut feedback = self.svc.forge.feedback(&repo, &pr).await?;
         feedback.retain(|f| f.kind != FeedbackKind::FailedCheck);
         let what = |f: &Feedback| format!("{:?} `{}` by {}", f.kind, f.id, f.author);
@@ -673,7 +682,8 @@ impl Job<'_> {
     /// read.
     async fn comment_instead(&self, body: &str, marker: &str) -> Result<()> {
         self.event(POSTING, &json!({ "marker": marker, "comment": true }))?;
-        let (repo, number) = (&self.ticket.repo, self.ticket.number);
+        let PrRef { repo, number } = self.reviewed()?;
+        let repo = repo.as_str();
         self.svc.forge.comment_on_pr(repo, number, body).await
     }
 
@@ -685,7 +695,8 @@ impl Job<'_> {
         let Some(tried) = last.filter(|e| e.payload["marker"] == marker) else {
             return Ok(None);
         };
-        let (repo, number) = (&self.ticket.repo, self.ticket.number);
+        let PrRef { repo, number } = self.reviewed()?;
+        let repo = repo.as_str();
         let forge = &self.svc.forge;
         let me = self.own_login().await?;
         let mine =
@@ -723,7 +734,8 @@ impl Job<'_> {
         as_comment: NewReview,
         marker: &str,
     ) -> Result<Verdict> {
-        let (repo, number) = (&self.ticket.repo, self.ticket.number);
+        let PrRef { repo, number } = self.reviewed()?;
+        let repo = repo.as_str();
         self.event(POSTING, &json!({ "marker": marker }))?;
         let sent = self.svc.forge.submit_review(repo, number, review).await;
         match sent {

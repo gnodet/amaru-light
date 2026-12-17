@@ -142,7 +142,7 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         .subject()
         .link(&t.repo, provider.as_deref(), &web)
         .unwrap_or_else(|| format!("{web}/{}/issues/{}", t.repo, t.number));
-    let pr_url = t.pr_number.map(|n| format!("{web}/{}/pull/{n}", t.repo));
+    let pr_url = pr_url(t, &web);
     let branch_url = branch_url(svc, t, &web);
     let agent = svc
         .settings
@@ -169,6 +169,12 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
 fn waits_for_slot(svc: &Services, t: &crate::ticket::Ticket) -> Option<Place> {
     let queued = t.state.needs_slot();
     queued.then(|| svc.slots.place(t.id)).flatten()
+}
+
+/// The page of the ticket's pull request, once it has one.
+fn pr_url(t: &crate::ticket::Ticket, web: &str) -> Option<String> {
+    t.pr()
+        .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number))
 }
 
 /// Where the daemon pushes the ticket's branch: for a babysit, the adopted

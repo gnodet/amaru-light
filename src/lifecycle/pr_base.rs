@@ -210,10 +210,10 @@ impl Job<'_> {
     /// adopted ticket.
     pub(super) async fn follow_pr_base(&mut self) -> Result<()> {
         let adopted = self.ticket.origin == Origin::Adopted;
-        let Some(number) = self.ticket.pr_number.filter(|_| adopted) else {
+        let Some(own) = self.ticket.pr().filter(|_| adopted) else {
             return Ok(());
         };
-        let pr = self.svc.forge.pr(&self.ticket.repo, number).await?;
+        let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         if pr.open {
             follow_base(self.svc, self.project, &mut self.ticket, &pr).await?;
         }

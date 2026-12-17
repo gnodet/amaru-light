@@ -5,7 +5,7 @@ use crate::{
     db::Note,
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
-    ticket::{Goal, Owed, ReviewRound, State, Ticket},
+    ticket::{Goal, Owed, PrRef, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -460,12 +460,19 @@ pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
 pub async fn new_reviews(svc: &Services, ticket: &Ticket) -> Result<Vec<String>> {
     let project = svc.settings.project(&ticket.repo);
     let project = project.context("unknown project")?;
-    let own = ticket.number_is_pr().then_some(ticket.number);
-    let number = ticket.pr_number.or(own);
-    let Some(number) = number.filter(|_| ticket.goal() != Goal::Review) else {
+    let item = ticket.forge_item().filter(|i| i.pull);
+    let own = item.map(|i| PrRef {
+        repo: i.repo,
+        number: i.number,
+    });
+    let Some(own) = ticket
+        .pr()
+        .or(own)
+        .filter(|_| ticket.goal() != Goal::Review)
+    else {
         return Ok(Vec::new());
     };
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    let pr = svc.forge.pr(&own.repo, own.number).await?;
     if !pr.open {
         return Ok(Vec::new());
     }
@@ -505,8 +512,12 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let number = ticket.pr_number.context("ticket has no pull request")?;
-    let pr = svc.forge.pr(&ticket.repo, number).await?;
+    // Scoped to the fetch: held across the awaits below, it would push this
+    // future over the size limit.
+    let pr = {
+        let own = ticket.pr().context("ticket has no pull request")?;
+        svc.forge.pr(&own.repo, own.number).await?
+    };
     if pr.merged {
         super::pr_base::take_landing(&mut ticket, &pr);
         finish(svc, &mut ticket, &pr.head_sha).await?;
@@ -560,14 +571,12 @@ async fn base_changed(
 /// remote. Once it does, an integration branch is deleted (a git push). One
 /// forge call per poll, only while a retarget is pending.
 async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
-    let (Some(_), Some(pr), Some(base)) = (
-        &ticket.retarget_pending,
-        ticket.pr_number,
-        ticket.base.clone(),
-    ) else {
+    let (Some(_), Some(pr), Some(base)) =
+        (&ticket.retarget_pending, ticket.pr(), ticket.base.clone())
+    else {
         return Ok(());
     };
-    match svc.forge.retarget_pr(&ticket.repo, pr, &base).await {
+    match svc.forge.retarget_pr(&pr.repo, pr.number, &base).await {
         Ok(()) => {
             ticket.retarget_pending = None;
             if !ticket.is_stacked() {
@@ -580,8 +589,9 @@ async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         }
         Err(e) => {
             crate::scheduler::log(&format!(
-                "{}: cannot retarget PR #{pr} to {base} yet: {e:#}",
-                ticket.reference()
+                "{}: cannot retarget PR #{} to {base} yet: {e:#}",
+                ticket.reference(),
+                pr.number
             ));
             Ok(())
         }
@@ -810,11 +820,8 @@ impl Job<'_> {
     /// answered, so an interruption on the way (guidance, skipped checks, a
     /// restart) does not lose it.
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
-        let number = self
-            .ticket
-            .pr_number
-            .context("ticket has no pull request")?;
-        let pr = self.svc.forge.pr(&self.ticket.repo, number).await?;
+        let own = self.ticket.pr().context("ticket has no pull request")?;
+        let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let feedback = Box::pin(self.screened_feedback(&pr)).await?;
         if feedback.is_empty() {
             self.ticket.review = None;

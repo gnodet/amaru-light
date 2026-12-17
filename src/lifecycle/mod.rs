@@ -7,6 +7,7 @@ pub(crate) mod context;
 mod graph;
 mod guide;
 mod history;
+mod item;
 mod limit;
 mod mcp;
 mod notice;
@@ -36,7 +37,7 @@ use crate::{
     prompts::Prompts,
     scheduler::Slots,
     settings::{ProjectSettings, SelfReview, Settings},
-    ticket::{Goal, State, Ticket},
+    ticket::{ForgeItem, Goal, State, Ticket},
     workflow::{model::SystemAction, records::Intervention},
     worktree::Workspace,
 };
@@ -57,6 +58,8 @@ pub use graph::{
     ReviewEnd, Taken, answer, end_review, give_runs, go_on, refuse_other_goal, resume_run,
     run_graph, start as start_run, stopped_in, take_stopped, waits_on_page,
 };
+pub use item::comment_on;
+use item::{add_label_on, remove_label_on};
 pub use limit::{LimitStop, UsageLimited};
 pub use mcp::McpChoice;
 pub use pr_review::asked_again;
@@ -114,10 +117,10 @@ impl fmt::Debug for Services {
 }
 
 impl Services {
-    /// The tracker that holds what `ticket` works on: where its comments and
+    /// The tracker that holds a ticket's `item`: where its comments and
     /// labels go.
-    pub(crate) fn items(&self, ticket: &Ticket) -> &dyn TicketSource {
-        if ticket.number_is_pr() {
+    pub(crate) fn items(&self, item: &ForgeItem) -> &dyn TicketSource {
+        if item.pull {
             self.pulls.as_ref()
         } else {
             self.source.as_ref()
@@ -1028,9 +1031,7 @@ async fn comment_blocked(
             "The reason holds a secret of this installation, so it is on Amaru's web page only.";
         body = block_comment(project, ticket, reason, labelled, answer);
     }
-    svc.items(ticket)
-        .comment(&ticket.repo, ticket.number, body.trim_end())
-        .await
+    comment_on(svc, ticket.forge_item().as_ref(), body.trim_end()).await
 }
 
 /// The comment a blocked ticket posts: the reason, how to let it continue, and
@@ -1076,11 +1077,7 @@ pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
     if svc.cannot_label(ticket).await {
         return;
     }
-    if let Err(e) = svc
-        .items(ticket)
-        .remove_label(&ticket.repo, ticket.number, label)
-        .await
-    {
+    if let Err(e) = remove_label_on(svc, ticket.forge_item().as_ref(), label).await {
         svc.doubt_label_rights(ticket);
         crate::scheduler::log(&format!(
             "{}: cannot remove the {label} label: {e:#}",
@@ -1100,12 +1097,9 @@ pub async fn try_label(svc: &Services, ticket: &mut Ticket, label: &str) -> bool
     if svc.cannot_label(ticket).await {
         return false;
     }
-    match svc
-        .items(ticket)
-        .add_label(&ticket.repo, ticket.number, label)
-        .await
-    {
-        Ok(()) => {
+    match add_label_on(svc, ticket.forge_item().as_ref(), label).await {
+        Ok(false) => false,
+        Ok(true) => {
             if !ticket.labels.iter().any(|l| l == label) {
                 ticket.labels.push(label.to_owned());
             }

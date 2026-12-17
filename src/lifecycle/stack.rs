@@ -34,7 +34,7 @@ pub(super) fn stackable_parents(
         let parent =
             svc.store
                 .open_ticket(&project.repo, &project.provider().kind(), dependency)?;
-        if let Some(branch) = parent.and_then(|p| p.branch.filter(|_| p.pr_number.is_some())) {
+        if let Some(branch) = parent.filter(Ticket::has_pr).and_then(|p| p.branch) {
             parents.push((dependency, branch));
         }
     }
@@ -363,7 +363,7 @@ impl Job<'_> {
     /// targets the base already, as all but an adopted one do.
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
         let t = &self.ticket;
-        let own = t.pr_number.is_some() && t.pr_number != t.impl_data().and_then(|d| d.supersedes);
+        let own = t.has_pr() && t.pr() != t.superseded_pr();
         let on_parent = self.project.fork.is_none() || t.origin == Origin::Adopted;
         old.filter(|_| own && on_parent).map(BranchName::boxed)
     }
@@ -422,7 +422,7 @@ pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> boo
         .settings
         .project(&ticket.repo)
         .is_some_and(|p| p.fork.is_some());
-    if ticket.pr_number.is_some() && !in_fork && ticket.on_integration() {
+    if ticket.has_pr() && !in_fork && ticket.on_integration() {
         return false;
     }
     drop_integration(svc, ticket).await
