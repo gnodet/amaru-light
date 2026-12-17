@@ -282,18 +282,18 @@ with their own `--onto` rebase (`freshen`); a push to such a branch is not
 caught up: after one rejected push, the daemon forces over it.
 
 Takeover works on a bot-owned branch and opens its own pull request. Its
-body supersedes the original (`Ticket::supersedes`); a takeover that came
-from an issue also closes the issue, as the pull request it continues
-claimed to. While the original stays open, its unresolved review is
+body supersedes the original (`ImplementationData::supersedes`); a takeover
+that came from an issue also closes the issue, as the pull request it
+continues claimed to. While the original stays open, its unresolved review is
 carried over to the new pull request, and the answers go back to the
 original, where the review was left.
 
 The daemon never chooses a mode for external work itself. A ticket whose
 issue already has an open pull request from someone else, claimed by a
 person or picked up by label or milestone, blocks and names the pull
-request (`Ticket::awaiting_mode`). Claiming it again with a mode, from the
-claim dialog or with `amaru claim … --babysit` / `--takeover`, settles the
-choice and lets it go on. The claim dialog is the exception for the
+request (`ImplementationData::awaiting_mode`). Claiming it again with a mode,
+from the claim dialog or with `amaru claim … --babysit` / `--takeover`,
+settles the choice and lets it go on. The claim dialog is the exception for the
 daemon's own work — a pull request it authored, or an issue whose open
 pull requests are all on its own repository: it hides the choice and
 babysits implicitly, since the daemon can always push to its own branch.
@@ -339,11 +339,21 @@ adopted pull request. `Ticket::subject()` turns the two into a `Subject`,
 which names the item in logs and prompts, links it, and says how the pull
 request refers to it (`Closes`, `Fixes`, `Tests for` or `Part of`). The
 store keeps the kind in a column too: there is at most one unfinished
-ticket per repository, kind and number, so an adopted pull request and an
-issue with the same number are two tickets. An issue ticket that took over
+ticket per repository, kind and number, whatever its goal, so an adopted
+pull request and an issue with the same number are two tickets, while an
+analysis and an implementation of one issue are not (they would share a
+branch and a worktree). A unique index (`tickets_open_item`) holds this
+even when two claims race: the one that loses is told the item is already
+claimed. An issue ticket that took over
 an existing pull request keeps the issue's number and kind. Tickets from
 before kinds get theirs when the settings load (`Store::settle_kinds`);
-until then they match any kind.
+until then they match any kind, and settling them cancels all but the
+newest unfinished ticket of an item.
+
+A ticket's goal (implement or analyze) is stored once, as the tag of its
+payload (`TicketData`), which holds the fields only that goal uses:
+`ImplementationData` keeps the adoption mode, the pull request awaiting a
+mode and the one a takeover supersedes. `Ticket::goal()` reads it.
 
 An issue claimed for analysis (`intake.analyze_label` or `--analyze`) takes
 `PREPARING -> ANALYZING -> DONE`: the agent writes `.amaru/analysis.md`,

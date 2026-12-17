@@ -152,7 +152,7 @@ impl Job<'_> {
     /// daemon can handle back to the agent, up to `MAX_CHALLENGES` times.
     /// Returns the last report and how many times it was challenged.
     pub(super) async fn settle(&mut self, mut report: Report) -> Result<(Report, u32)> {
-        if self.ticket.goal != Goal::Implement {
+        if self.ticket.goal() != Goal::Implement {
             return Ok((report, 0));
         }
         let mut challenges = 0;

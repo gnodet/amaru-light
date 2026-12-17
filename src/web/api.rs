@@ -106,6 +106,9 @@ pub(super) type ApiResult<T> = Result<Json<T>, ApiError>;
 pub(super) struct TicketView {
     #[serde(flatten)]
     listed: Box<Listed>,
+    /// What the ticket does with its issue (`Ticket::goal`), which the
+    /// ticket itself stores only as the tag of its payload.
+    goal: crate::ticket::Goal,
     /// `owner/name#42` or the Jira key.
     reference: String,
     issue_url: String,
@@ -135,6 +138,7 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         .project(&t.repo)
         .and_then(|p| svc.ticket_agent(p, t).ok());
     TicketView {
+        goal: t.goal(),
         reference: listed.ticket.reference(),
         agent,
         answer_on_page: answer_on_page(svc, t),
@@ -511,7 +515,7 @@ async fn enrich(
             r.existing_ticket = Some(crate::forge::ExistingTicket {
                 id: t.id,
                 state: t.state.as_str().to_owned(),
-                awaiting_mode: t.awaiting_mode,
+                awaiting_mode: t.awaiting_mode(),
             });
         }
         Ok(None) => {}

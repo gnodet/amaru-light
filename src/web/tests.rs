@@ -801,6 +801,34 @@ async fn sorts_ticket_pages_and_keeps_the_plain_list() {
     assert_eq!(list.as_array().unwrap().len(), 5);
 }
 
+/// The goal lives in the ticket's payload; the goal filter reads it there
+/// and the API still names it at the top of each ticket.
+#[tokio::test]
+async fn filters_tickets_by_goal_and_names_it() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed(&fake, 3);
+    let mut ticket = fake.svc.store.get(2).unwrap().unwrap();
+    ticket.set_analyze();
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (_, page) = call(&app, get("/api/tickets?page=1&goal=analyze")).await;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["tickets"][0]["number"], 2);
+    assert_eq!(page["tickets"][0]["goal"], "analyze");
+    let (_, page) = call(&app, get("/api/tickets?page=1&goal=implement")).await;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["tickets"][0]["goal"], "implement");
+    let (_, list) = call(&app, get("/api/tickets")).await;
+    let goals: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["goal"].clone())
+        .collect();
+    assert_eq!(goals.len(), 3);
+    assert!(goals.contains(&serde_json::json!("analyze")), "{goals:?}");
+}
+
 #[tokio::test]
 async fn refuses_unknown_list_values() {
     let fake = Fake::new("").await;
@@ -1390,7 +1418,7 @@ async fn resolves_the_ticket_already_on_a_reference() {
 
     let mut ticket = fake.claim(1).await;
     ticket.state = crate::ticket::State::Blocked;
-    ticket.awaiting_mode = Some(50);
+    ticket.impl_data_mut().unwrap().awaiting_mode = Some(50);
     fake.svc.store.save(&mut ticket).unwrap();
     let (_, body) = resolve(&app, "me/app#1").await;
     let existing = &body["existing_ticket"];

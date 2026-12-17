@@ -646,7 +646,7 @@ fn block_comment(
     // A ticket that waits for a choice of mode, or for an answer on the web
     // page, says how to answer in its reason; unblocking it any other way
     // would only ask again.
-    let choosing = ticket.awaiting_mode.is_some() || answer == Answer::OnPage;
+    let choosing = ticket.awaiting_mode().is_some() || answer == Answer::OnPage;
     let next = if choosing {
         String::new()
     } else if labelled {
