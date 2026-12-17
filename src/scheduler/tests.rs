@@ -660,8 +660,8 @@ async fn a_reviewer_reply_on_the_issue_resumes_a_blocked_ticket() {
 }
 
 /// Make a workflow of agent `a`, an approval and agent `b` the default of
-/// `me/app`.
-fn approval_workflow(fake: &Fake) {
+/// `me/app`; its id.
+fn approval_workflow(fake: &Fake) -> String {
     let step = |id: &str| {
         serde_json::json!({"id": id, "name": id, "kind": "agent",
                            "contract": {"objective": format!("Do {id}")}})
@@ -687,9 +687,10 @@ fn approval_workflow(fake: &Fake) {
     store.publish(&flow.id, 1).unwrap();
     let mapping = crate::workflow::records::Mapping {
         label: String::new(),
-        workflow_id: flow.id,
+        workflow_id: flow.id.clone(),
     };
     store.set_mappings("me/app", &[mapping]).unwrap();
+    flow.id
 }
 
 #[tokio::test]
@@ -1283,38 +1284,37 @@ async fn a_stalled_adopted_pull_request_resumes_when_its_label_is_removed() {
     assert!(ticket.addressing_feedback.is_empty());
 }
 
-/// An adopted pull request waiting for a workflow approval: removing its
-/// blocked label puts the label back and approves nothing.
+/// An adopted pull request waiting for a workflow approval (a run started
+/// on it from the web page): removing its blocked label puts the label back
+/// and approves nothing.
 #[tokio::test]
 async fn removing_the_label_of_an_adopted_pull_request_does_not_approve() {
     let fake = Fake::new("").await;
-    approval_workflow(&fake);
     let scheduler = scheduler(&fake, Intake::Manual);
-    fake.create_pr_ref(100).await;
-    fake.forge.add_pr(crate::forge::NewPullRequest {
-        branch: "fix-bug".into(),
-        base: "main".into(),
-        title: "Fix a bug".into(),
-        body: "Details".into(),
-    });
-    let opts = crate::actions::ClaimOpts {
-        analyze: false,
-        agent: None,
-        adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
-    };
-    crate::actions::claim(&fake.svc, "me/app#100", opts)
-        .await
-        .unwrap();
+    let ticket = taken_over(&fake, &scheduler).await;
+    let id = ticket.id;
+    leave_feedback_open(&fake, ticket);
     settle(&scheduler).await;
-    let label = (100, BLOCKED_LABEL.to_owned());
-    assert!(fake.forge.state().labels.contains(&label));
+    // The takeover runs the built-in Adopt workflow; end it so that a run
+    // of the approval workflow can start, as from the web page.
+    let adopt = fake.svc.store.active_run(id).unwrap().unwrap();
+    let cancelled = crate::workflow::plan::RunStatus::Cancelled;
+    fake.svc.store.end_run(adopt.id, cancelled, None).unwrap();
+    let flow = approval_workflow(&fake);
+    let run = crate::lifecycle::start_run(&fake.svc, id, &flow, 1).unwrap();
+    crate::actions::resume(&fake.svc, id).await.unwrap();
+    settle(&scheduler).await;
+    let reason = fake.svc.store.get(id).unwrap().unwrap().reason;
+    assert!(reason.unwrap_or_default().contains("Approve or reject"));
     remove_blocked_label(&fake, 100);
     settle(&scheduler).await;
     settle(&scheduler).await;
+    let label = (100, BLOCKED_LABEL.to_owned());
     assert!(fake.forge.state().labels.contains(&label), "label put back");
-    let ticket = fake.svc.store.recent(1).unwrap().remove(0);
+    let ticket = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
-    assert_eq!(fake.prompts().len(), 1, "b never ran");
+    let steps = fake.svc.store.steps(run.id).unwrap();
+    assert!(steps.iter().all(|s| s.node != "b"), "b never ran");
 }
 
 /// A failed read of the adopted pull request's labels is an error, not a
