@@ -341,6 +341,10 @@ pub trait Forge: Send + Sync {
     async fn feedback(&self, repo: &str, pr: &PullRequest) -> Result<Vec<Feedback>>;
     /// Answer feedback: in its thread for line comments, otherwise on the PR.
     async fn reply(&self, repo: &str, pr: u64, to: &Feedback, body: &str) -> Result<()>;
+    /// Comment on a pull request. Not [`TicketSource::comment`]: a project's
+    /// tickets may come from Jira or another repository, where the pull
+    /// request's number names some other issue.
+    async fn comment_on_pr(&self, repo: &str, pr: u64, body: &str) -> Result<()>;
     /// Resolve a review thread once its feedback is addressed. The default
     /// does nothing, for forges with no review threads.
     async fn resolve_thread(&self, _thread_node_id: &str) -> Result<()> {

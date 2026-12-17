@@ -1,7 +1,9 @@
 //! Repository mirrors and one git worktree per ticket. Every clone has two
 //! remotes, set by the daemon and never by the agent: `origin`, where branches
-//! are pushed (the bot's fork, or the repository itself), and `upstream`, the
-//! repository pull requests go to and ticket branches start from.
+//! are pushed (the bot's fork, the repository itself, or for a babysit the
+//! pull request's own repository), and `upstream`, the repository pull
+//! requests go to and ticket branches start from. A clone's worktrees share
+//! its remotes, so each ticket sets them again before it uses them.
 
 use crate::{
     forge::Target,
@@ -18,7 +20,7 @@ use std::{
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The remote branches are pushed to: the bot's fork, or the repository
-/// itself when there is no fork.
+/// itself when there is no fork, or a babysat pull request's own repository.
 pub const PUSH_REMOTE: &str = "origin";
 /// The remote pull requests go to, which ticket branches start from.
 pub const UPSTREAM_REMOTE: &str = "upstream";
@@ -168,21 +170,27 @@ impl Workspace {
         Ok(mirror)
     }
 
-    /// Fetch `branch` from `origin` so that a stacked ticket sees its parent
-    /// branch's latest commits, and return the tracking ref to read it by.
+    /// Fetch `branch` from the push repository of `target` so that a stacked
+    /// ticket sees its parent branch's latest commits, and return the tracking
+    /// ref to read it by (`origin/<branch>`). It fetches by URL, not from the
+    /// clone's `origin`: the clone and its worktrees share their remotes, and
+    /// a ticket that pushes elsewhere (a babysit of a contributor's pull
+    /// request) points `origin` at its own repository whenever it sets them.
     /// Only `refs/remotes/origin/<branch>` is written: the local
     /// `refs/heads/<branch>` belongs to the parent's own job and may hold
     /// commits it has not pushed, so this never moves it.
-    pub async fn fetch_ref(&self, mirror: &Path, branch: &str) -> Result<String> {
+    pub async fn fetch_ref(&self, target: &Target, branch: &str) -> Result<String> {
+        let mirror = self.mirror(&target.upstream);
         let remote_ref = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
         let refspec = format!("{branch}:{remote_ref}");
+        let url = self.url(target.push_repo());
         git(
             &*self.site,
-            mirror,
-            &["fetch", "--quiet", "--force", PUSH_REMOTE, &refspec],
+            &mirror,
+            &["fetch", "--quiet", "--force", &url, &refspec],
         )
         .await
-        .with_context(|| format!("{branch} not found on {PUSH_REMOTE}"))?;
+        .with_context(|| format!("{branch} not found on {}", target.push_repo()))?;
         Ok(format!("{PUSH_REMOTE}/{branch}"))
     }
 

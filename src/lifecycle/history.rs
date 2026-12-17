@@ -76,8 +76,8 @@ impl Job<'_> {
     }
 
     /// Fetch the ref the branch should sit on and return it: a stacked ticket's
-    /// parent branch from `origin` (read as `origin/<branch>`), or the project
-    /// base from `upstream`.
+    /// parent branch from the push repository (read as `origin/<branch>`), or
+    /// the project base from `upstream`.
     async fn freshen_base(&self) -> Result<String> {
         if self.ticket.stacked_on.is_some() {
             let branch = self
@@ -85,8 +85,7 @@ impl Job<'_> {
                 .base
                 .clone()
                 .context("stacked ticket has no base")?;
-            let mirror = self.svc.workspace.mirror(&self.target().upstream);
-            self.svc.workspace.fetch_ref(&mirror, &branch).await
+            self.svc.workspace.fetch_ref(&self.target(), &branch).await
         } else {
             let base = self.base_ref()?;
             self.svc.workspace.sync(&self.target()).await?;
@@ -149,8 +148,8 @@ impl Job<'_> {
     /// parent tip our commits sit on. A failed fetch is fine (the branch may be
     /// gone), but log it so a stale fork point has a visible cause.
     async fn refresh_base(&self, parent_branch: &str) {
-        let mirror = self.svc.workspace.mirror(&self.target().upstream);
-        if let Err(e) = self.svc.workspace.fetch_ref(&mirror, parent_branch).await {
+        let target = self.target();
+        if let Err(e) = self.svc.workspace.fetch_ref(&target, parent_branch).await {
             self.log(&format!(
                 "could not refresh base {parent_branch} before retarget: {e:#}"
             ));

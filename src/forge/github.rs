@@ -828,6 +828,12 @@ impl Forge for GitHub {
         Ok(())
     }
 
+    async fn comment_on_pr(&self, repo: &str, pr: u64, body: &str) -> Result<()> {
+        // GitHub takes a pull request's comments as those of the issue with
+        // its number, in its own repository.
+        TicketSource::comment(self, repo, pr, body).await
+    }
+
     async fn resolve_thread(&self, thread_node_id: &str) -> Result<()> {
         let query = "query=mutation($threadId: ID!) \
             { resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }";

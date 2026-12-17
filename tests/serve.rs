@@ -1302,6 +1302,37 @@ async fn a_jira_that_refuses_comments_does_not_stop_the_work() {
     check_invariants(&world);
 }
 
+/// A review of a Jira ticket's pull request is answered on the pull request,
+/// as for a GitHub issue, and Jira hears only about `APP-1`: the note that
+/// ends the round once went to the Jira issue with the pull request's number.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_a_review_of_a_jira_ticket_on_its_pull_request() {
+    let setup = Setup {
+        project: JIRA,
+        ..DEFAULT
+    };
+    let world = World::new(&setup).await;
+    world.scenario(&json!({ "turns": [docs_turn()] }));
+    let world = jira_start(world);
+    world.wait_for(1, "AWAITING_REVIEW").await;
+    let pr = jira_pull_request(&world);
+    let (review, on_line) = review(&world, pr);
+    world.answered(pr).await;
+    check_answers(&world, pr, review, on_line, true);
+    let requests = world.hub.requests();
+    let to_jira: Vec<&String> = requests
+        .iter()
+        .filter(|r| r.starts_with("POST") && r.contains("/jira/"))
+        .collect();
+    assert!(
+        to_jira.iter().all(|r| r.contains("/issue/APP-1/")),
+        "{to_jira:#?}"
+    );
+    github_one_untouched(&world);
+    check_invariants(&world);
+}
+
 /// GET `/api/resolve?ref=...`, as the claim dialog does. Gives back the HTTP
 /// status and the parsed answer.
 async fn resolve(world: &World, reference: &str) -> (u16, Value) {
@@ -1655,6 +1686,66 @@ async fn babysits_a_contributor_pull_request_on_its_own_branch() {
     let upstream = world.hub.repo_path("me/app");
     assert_eq!(git(&upstream, &["show", "main:docs.txt"]).await, "docs");
     check_invariants(&world);
+}
+
+/// A stacked ticket follows its parent's branch on the bot's fork after a
+/// babysit of Alice's pull request. The babysit points the shared clone's
+/// `origin` at `alice/app`, and the stacked ticket once read its parent from
+/// there: it never saw the parent move, and was not rebased onto it.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_stacked_ticket_follows_its_parent_after_a_babysit() {
+    let mut world = World::new(&DEFAULT).await;
+    let (parent, child) = parent_and_stacked_child(&world);
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.grant("alice/app", "bot").unwrap();
+    world.start();
+    let first = world.wait_for(parent, "AWAITING_REVIEW").await;
+    let second = world.wait_for(child, "AWAITING_REVIEW").await;
+    assert_eq!(second["stacked_on"], parent, "{second:#?}");
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+
+    // Someone adds a commit to the parent's branch on the bot's fork.
+    let parent_branch = first["branch"].as_str().unwrap();
+    let pushed = world
+        .hub
+        .push("bot/app", parent_branch, &[("more.txt", "more\n")]);
+    let pushed = pushed.await.unwrap();
+    let child_branch = second["branch"].as_str().unwrap();
+    let rebased = until_contains(&world, "bot/app", child_branch, &pushed).await;
+    assert!(
+        rebased,
+        "the stacked branch was not rebased onto its parent"
+    );
+    world.wait_for(child, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// Two issues labelled for the bot, the second blocked by the first, so its
+/// ticket stacks on the first's branch. The agent adds `feature.txt` for the
+/// first and `child.txt` for the second. Gives back their numbers.
+fn parent_and_stacked_child(world: &World) -> (u64, u64) {
+    let child_turn = json!({ "when": "implement", "files": { "child.txt": "child\n" } });
+    world.scenario(&json!({ "turns": [{ "when": "implement" }, child_turn] }));
+    let parent = issue("Add a feature", &["amaru"]);
+    let parent = world.hub.open_issue("me/app", parent).unwrap();
+    let child = Item {
+        body: format!("Blocked by #{parent}"),
+        ..issue("Add more", &["amaru"])
+    };
+    (parent, world.hub.open_issue("me/app", child).unwrap())
+}
+
+/// Wait until `branch` on `repo` contains `commit`; false if it never does.
+async fn until_contains(world: &World, repo: &str, branch: &str, commit: &str) -> bool {
+    for _ in 0..120 {
+        if contains(world, repo, branch, commit).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
 }
 
 /// The shell the catch-up agent turn runs to rebase amaru's work onto the

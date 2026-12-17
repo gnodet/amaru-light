@@ -73,6 +73,35 @@ async fn claims_lists_and_acts_on_tickets() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The ticket page links the branch where the daemon pushes: a babysit pushes
+/// to the adopted pull request's own branch, on its own repository, not to
+/// `amaru/adopt-N` on the project's fork, which does not exist.
+#[tokio::test]
+async fn links_the_branch_where_the_ticket_pushes() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    fake.forge.add_pr(crate::forge::NewPullRequest {
+        branch: "pr-100".into(),
+        base: "main".into(),
+        title: "Fix a bug".into(),
+        body: "Details".into(),
+    });
+    let app = router(Arc::clone(&fake.svc), None);
+    let babysit = r#"{"issue":"https://github.com/me/app/pull/100","adopt_mode":"babysit"}"#;
+    let (status, body) = call(&app, post("/api/tickets", babysit)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["ticket"]["branch_url"],
+        "https://github.com/me/app/tree/pr-100"
+    );
+    // An issue ticket's branch is still on the fork, under its own name.
+    let ticket = fake.drive(fake.claim(4).await).await;
+    let branch = ticket.branch.clone().unwrap();
+    assert!(fake.repo_has("bot/app", &branch).await);
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    let link = format!("https://github.com/bot/app/tree/{branch}");
+    assert_eq!(body["branch_url"], link.as_str());
+}
+
 #[tokio::test]
 async fn keeps_guidance_for_the_agent() {
     let fake = Fake::new("").await;

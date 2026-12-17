@@ -1369,6 +1369,37 @@ async fn writes_tests_for_an_item_of_another_repository() {
     assert!(last.starts_with("Amaru opened"), "{last}");
 }
 
+/// The note that ends a review round goes on the pull request, through the
+/// forge, also when the tickets come from another repository or from Jira:
+/// there the ticket source reads the pull request's number as one of its own
+/// issues, and the note would land on an unrelated one.
+#[tokio::test]
+async fn answers_a_review_on_the_pull_request_whatever_the_tracker() {
+    let jira = "jira: {url: \"https://jira.example.com\", project: APP}\n";
+    for extra in ["tickets_from: org/lib\n", jira] {
+        let fake = Fake::with_project("", extra).await;
+        let ticket = drive(&fake, fake.claim(1).await).await;
+        assert_eq!(ticket.state, State::AwaitingReview, "{extra}");
+        fake.forge.add_feedback(feedback("line-7", "me"));
+        let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+        let ticket = drive(&fake, ticket).await;
+        assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+        assert_eq!(ticket.handled_feedback, ["line-7"], "{extra}");
+        let pr = ticket.pr_number.unwrap();
+        let forge = fake.forge.state();
+        let addressed = |(_, body): &&(u64, String)| body.starts_with("Amaru addressed");
+        let on_pr: Vec<u64> = forge
+            .pr_comments
+            .iter()
+            .filter(addressed)
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(on_pr, [pr], "{extra}{:#?}", forge.pr_comments);
+        let on_tracker = forge.comments.iter().filter(addressed).count();
+        assert_eq!(on_tracker, 0, "{extra}{:#?}", forge.comments);
+    }
+}
+
 /// A review that asks for a rebase, as a maintainer writes it.
 fn rebase_review() -> Feedback {
     Feedback {
@@ -1572,7 +1603,7 @@ async fn skipped_checks_after_a_rebase_still_push_and_answer() {
     assert!(
         ticket.review.is_none() && ticket.lease.is_none() && ticket.checks_skipped_by.is_none()
     );
-    let last = fake.forge.state().comments.last().unwrap().1.clone();
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
     assert!(
         last.starts_with("Amaru addressed the latest feedback"),
         "{last}"
@@ -3213,6 +3244,43 @@ async fn stacked_ticket_freshens_when_base_advances() {
     assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
     // The branch was rebased onto the advanced base.
     assert!(has_event(&fake, &second, "BRANCH_REBASED"));
+}
+
+/// A stacked ticket reads its parent branch from the project's push
+/// repository, whatever the shared clone's `origin` is: the clone and its
+/// worktrees share their remotes, and a babysit ticket that pushes to a
+/// contributor's repository points `origin` there before its turns and its
+/// pushes. The stacked ticket then missed its parent's new commits, and its
+/// publish could not fetch the parent at all.
+#[tokio::test]
+async fn stacked_ticket_freshens_after_a_babysit_moved_origin() {
+    let fake = Fake::new("").await;
+    let first = drive(&fake, fake.claim(1).await).await;
+    let first_branch = first.branch.clone().unwrap();
+    fake.forge.set_blocked_by(2, vec![1]);
+    let second = drive(&fake, fake.claim(2).await).await;
+    assert_eq!(second.stacked_on, Some(1));
+    assert_eq!(second.state, State::AwaitingReview);
+    // A babysit ticket of the same project sets the remotes for its push to
+    // the contributor's `alice/app`, as its job does before every turn.
+    let babysit = crate::forge::Target {
+        upstream: "me/app".into(),
+        fork: Some("alice/app".into()),
+    };
+    let ws = &fake.svc.workspace;
+    ws.ensure_remotes(&babysit, None).await.unwrap();
+    move_upstream_branch(&fake, &first_branch).await;
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    assert_eq!(second.state, State::Publishing);
+    // The publish freshens before it sets the ticket's own remotes.
+    ws.ensure_remotes(&babysit, None).await.unwrap();
+    let second = drive(&fake, second).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    assert!(has_event(&fake, &second, "BRANCH_REBASED"));
+    // The pushed branch sits on the parent's new commit.
+    let parent_tip = fake.upstream_git(&["rev-parse", &first_branch]).await;
+    let second_branch = second.branch.clone().unwrap();
+    assert!(upstream_contains(&fake, &second_branch, parent_tip.unwrap().trim()).await);
 }
 
 #[tokio::test]

@@ -308,11 +308,7 @@ impl Job<'_> {
             .clone()
             .filter(|_| self.ticket.stacked_on.is_some())
         {
-            let mirror = self.svc.workspace.mirror(&target.upstream);
-            self.svc
-                .workspace
-                .fetch_ref(&mirror, &parent_branch)
-                .await?;
+            self.svc.workspace.fetch_ref(target, &parent_branch).await?;
         }
         Ok(())
     }

@@ -405,8 +405,9 @@ async fn handle_feedback(
 /// Whether a stacked ticket's base moved since its branch last sat on it: the
 /// ticket it is stacked on merged, or that ticket's branch advanced past what
 /// this branch contains. Either way the branch needs rebasing. A branch
-/// advance is read from `origin`, with the worktree (recreated on demand) as
-/// the point of comparison; without one, only a merge is detected.
+/// advance is read from the project's push repository, with the worktree
+/// (recreated on demand) as the point of comparison; without one, only a
+/// merge is detected.
 ///
 /// Only for the built-in pipeline: a workflow-driven ticket's state belongs to
 /// its run, so forcing it to `PUBLISHING` here would fight the graph driver.
@@ -432,11 +433,17 @@ async fn stacked_base_moved(
     let Some(worktree) = present_worktree(svc.site_of(ticket), ticket).await? else {
         return Ok(false);
     };
-    let mirror = svc.workspace.mirror(&project.repo);
+    // Read the parent's branch from the project's push repository, where the
+    // daemon pushes a ticket's own branch, not from the shared clone's
+    // `origin`, which a babysit may point at a contributor's repository.
+    let target = Target {
+        upstream: project.repo.clone(),
+        fork: project.fork.clone(),
+    };
     // A failed fetch (the parent branch was deleted, or the network is down)
     // must not stop review handling: `fetched_tip` logs it and returns None,
     // so `poll_review` falls through to the feedback check.
-    let Some(tip) = fetched_tip(svc, ticket, &mirror, &parent_branch).await else {
+    let Some(tip) = fetched_tip(svc, ticket, &target, &parent_branch).await else {
         return Ok(false);
     };
     if svc.workspace.contains(&worktree, &tip).await? {
@@ -468,10 +475,10 @@ pub(super) async fn present_worktree(
 async fn fetched_tip(
     svc: &Services,
     ticket: &Ticket,
-    mirror: &std::path::Path,
+    target: &Target,
     branch: &str,
 ) -> Option<String> {
-    match svc.workspace.fetch_ref(mirror, branch).await {
+    match svc.workspace.fetch_ref(target, branch).await {
         Ok(tip) => Some(tip),
         Err(e) => {
             crate::scheduler::log(&format!(
@@ -846,7 +853,10 @@ impl Job<'_> {
         };
         let decisions = super::steps::decisions(assumptions);
         let note = format!("Amaru addressed the latest feedback:\n\n{summary}{decisions}{skipped}");
-        self.svc.source.comment(&repo, number, &note).await
+        // On the pull request, through the forge: the ticket source would read
+        // the number as one of its own issues (in Jira, or the `tickets_from`
+        // repository).
+        self.svc.forge.comment_on_pr(&repo, number, &note).await
     }
 
     /// Re-request a review from each person whose review feedback the agent

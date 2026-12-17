@@ -627,7 +627,7 @@ async fn the_default_workflow_addresses_review_feedback_and_publishes_again() {
         [(pr, vec!["me".to_owned()])]
     );
     assert_ne!(branch_head(&fake, &branch).await, first);
-    let last = fake.forge.state().comments.last().unwrap().1.clone();
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
     assert!(last.starts_with("Amaru addressed the latest feedback"));
     let run = last_run(&fake, &ticket);
     assert_eq!(names(&fake, &run)[5..], REVIEW_ROUND);
@@ -885,7 +885,11 @@ async fn a_merged_workflow_ticket_is_never_reopened() {
     sync_run(&fake.svc, &ticket).unwrap();
     assert_eq!(ticket.state, State::Done);
     let head = branch_head(&fake, &branch).await;
-    let (prompts, comments) = (fake.prompts().len(), fake.forge.state().comments.len());
+    let posted = |fake: &Fake| {
+        let forge = fake.forge.state();
+        forge.comments.len() + forge.pr_comments.len()
+    };
+    let (prompts, comments) = (fake.prompts().len(), posted(&fake));
     fake.forge.add_feedback(feedback("line-7"));
     assert!(
         actions::guide(&fake.svc, ticket.id, "One more thing", "web")
@@ -895,7 +899,7 @@ async fn a_merged_workflow_ticket_is_never_reopened() {
     let ticket = fake.drive(ticket).await;
     assert_eq!(ticket.state, State::Done);
     assert_eq!(fake.prompts().len(), prompts);
-    assert_eq!(fake.forge.state().comments.len(), comments);
+    assert_eq!(posted(&fake), comments);
     assert_eq!(branch_head(&fake, &branch).await, head);
     let run = last_run(&fake, &ticket);
     assert_eq!(run.status, RunStatus::Succeeded);

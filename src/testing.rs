@@ -171,7 +171,10 @@ pub struct PrState {
 
 #[derive(Debug, Default)]
 pub struct ForgeState {
+    /// Comments posted through the ticket source, by issue number.
     pub comments: Vec<(u64, String)>,
+    /// Comments posted through the forge on pull requests, by number.
+    pub pr_comments: Vec<(u64, String)>,
     pub labels: Vec<(u64, String)>,
     /// Pull request `100 + i` is `prs[i]`, its state `pr_states[i]`.
     pub prs: Vec<NewPullRequest>,
@@ -583,6 +586,10 @@ impl Forge for FakeForge {
     }
     async fn reply(&self, _: &str, _: u64, to: &Feedback, body: &str) -> Result<()> {
         self.state().replies.push((to.id.clone(), body.into()));
+        Ok(())
+    }
+    async fn comment_on_pr(&self, _: &str, pr: u64, body: &str) -> Result<()> {
+        self.state().pr_comments.push((pr, body.into()));
         Ok(())
     }
     async fn resolve_thread(&self, thread_node_id: &str) -> Result<()> {

@@ -125,15 +125,7 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let pr_url = t
         .pr_number
         .map(|n| format!("https://github.com/{}/pull/{n}", t.repo));
-    let push_repo = svc
-        .settings
-        .project(&t.repo)
-        .and_then(|p| p.fork.clone())
-        .unwrap_or_else(|| t.repo.clone());
-    let branch_url = t
-        .branch
-        .as_ref()
-        .map(|b| format!("https://github.com/{push_repo}/tree/{b}"));
+    let branch_url = branch_url(svc, t);
     let agent = svc
         .settings
         .project(&t.repo)
@@ -146,6 +138,19 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         pr_url,
         branch_url,
     }
+}
+
+/// Where the daemon pushes the ticket's branch: for a babysit, the adopted
+/// pull request's own head branch, on its own repository; otherwise the
+/// ticket's branch on the project's fork, or on the repository without one.
+fn branch_url(svc: &Services, t: &crate::ticket::Ticket) -> Option<String> {
+    let push_repo = t
+        .push_to
+        .clone()
+        .or_else(|| svc.settings.project(&t.repo).and_then(|p| p.fork.clone()))
+        .unwrap_or_else(|| t.repo.clone());
+    let branch = t.head_ref.as_ref().or(t.branch.as_ref())?;
+    Some(format!("https://github.com/{push_repo}/tree/{branch}"))
 }
 
 async fn health() -> Json<Value> {
