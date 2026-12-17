@@ -696,8 +696,9 @@ async fn wait_quiescent(world: &World) {
     }
 }
 
-/// two open pull requests, and the bot never posted the same comment twice
-/// on one issue or pull request.
+/// At the end of a scenario: simhub received nothing it did not expect, no
+/// two open pull requests share a head, and the bot never posted the same
+/// comment twice on one issue or pull request.
 fn check_invariants(world: &World) {
     world.hub.check_no_unknown().unwrap();
     let pulls = world.hub.pulls("me/app");
@@ -2305,8 +2306,8 @@ async fn wait_host_online(world: &World, name: &str) {
     );
 }
 
-/// The server has no worktrees and the host has repos.
-fn assert_work_on_host(world: &World, host: &str) {
+/// The server has no worktrees and the host has a worktree under its root.
+fn assert_work_on_host(world: &World, host: &str, ticket: &Value) {
     let server_worktrees = world.root().join("state/repos/me/app/worktrees");
     assert!(
         !server_worktrees.exists(),
@@ -2314,6 +2315,14 @@ fn assert_work_on_host(world: &World, host: &str) {
     );
     let host_root = world.root().join(format!("host-{host}"));
     assert!(host_root.join("repos").exists(), "the host has repos");
+    if let Some(wt) = ticket["worktree"].as_str() {
+        let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| PathBuf::from(wt));
+        let root = std::fs::canonicalize(&host_root).unwrap_or(host_root);
+        assert!(
+            wt.starts_with(&root),
+            "worktree {wt:?} is not under the host root {root:?}"
+        );
+    }
 }
 
 /// Scenario 1: an issue becomes a PR, a review is answered, and the PR is
@@ -2334,7 +2343,7 @@ async fn a_host_takes_an_issue_to_a_merged_pull_request() {
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     let pr = opened_from_the_fork(&world, number, &ticket).await;
     assert_eq!(ticket["host"], "mac1");
-    assert_work_on_host(&world, "mac1");
+    assert_work_on_host(&world, "mac1", &ticket);
     let review = Comment {
         state: Some("CHANGES_REQUESTED".to_owned()),
         ..by("me", "Please add documentation")
@@ -2343,7 +2352,16 @@ async fn a_host_takes_an_issue_to_a_merged_pull_request() {
     world.answered(pr).await;
     world.hub.merge("me/app", pr).await.unwrap();
     world.wait_for(number, "DONE").await;
+    assert_worktree_gone(&world);
     check_invariants(&world);
+}
+
+fn assert_worktree_gone(world: &World) {
+    let log = world.log();
+    assert!(
+        !log.contains("cannot remove the worktree"),
+        "removal error in log"
+    );
 }
 
 /// Scenario 2: two hosts and two issues. Each ticket is assigned to a

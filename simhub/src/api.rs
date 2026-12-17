@@ -1,6 +1,14 @@
 //! The HTTP side: one handler that reads the request and dispatches on its
 //! path, so that a call without a route is recorded instead of lost.
 
+struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 use crate::{
     Hub, git,
     model::{self, Comment, Item, Pr, Repo, State, closes},
@@ -67,6 +75,7 @@ async fn handle(
     );
     hub.in_flight
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _guard = InFlightGuard(&hub.in_flight);
     hub.lock().requests.push(line.clone());
     let jira = uri.path().starts_with("/jira/");
     let login = caller(&hub, &headers);
@@ -80,10 +89,7 @@ async fn handle(
     let req = read(method, &uri, &body, login.unwrap_or_default());
     let answer = route(&hub, &req, jira, line.clone()).await;
     let answer = fault.as_ref().map_or(answer, faulted);
-    let response = respond(&hub, &req, &headers, &line, answer);
-    hub.in_flight
-        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    response
+    respond(&hub, &req, &headers, &line, answer)
 }
 
 /// Turn an answer into a response, with GitHub's conditional-GET handling: a
