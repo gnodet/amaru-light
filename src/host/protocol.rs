@@ -86,6 +86,7 @@ pub struct RunOp {
     pub program: String,
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
+    /// The working directory. An empty path means the host's root.
     pub cwd: PathBuf,
     pub stdin: Option<String>,
     pub timeout_ms: u64,

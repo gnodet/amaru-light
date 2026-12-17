@@ -301,15 +301,18 @@ async fn remote_status(
         program: agent.command.clone(),
         args: probe,
         env: agent.env.clone(),
-        cwd: PathBuf::from("/"),
+        cwd: PathBuf::new(),
         timeout: STATUS_TIMEOUT,
         ..Spec::default()
     };
-    let Some((exit, said)) = run_on(site, &spec).await? else {
-        let detail = format!("{} is not installed on host {host}", agent.command);
-        return Ok((false, detail));
-    };
-    Ok(verdict(&agent.command, args.is_empty(), exit, &said))
+    match run_on(site, &spec).await? {
+        Ok((exit, said)) => Ok(verdict(&agent.command, args.is_empty(), exit, &said)),
+        Err(e) => {
+            let cmd = &agent.command;
+            let detail = format!("{cmd} is not installed on host {host}: {e}");
+            Ok((false, detail))
+        }
+    }
 }
 
 /// What a status command's end says: ready or not, and why.
@@ -331,7 +334,10 @@ fn verdict(command: &str, unchecked: bool, exit: Exit, said: &str) -> (bool, Str
 
 /// Run `spec` on `site`: how it ended and what it printed, or `None` when it
 /// could not start. Only a host that went away is an error.
-async fn run_on(site: &dyn Site, spec: &Spec) -> Result<Option<(Exit, String)>> {
+async fn run_on(
+    site: &dyn Site,
+    spec: &Spec,
+) -> Result<Result<(Exit, String), anyhow::Error>> {
     let mut text = String::new();
     let run = site
         .run_watched(spec, None, &mut |line| {
@@ -341,12 +347,12 @@ async fn run_on(site: &dyn Site, spec: &Spec) -> Result<Option<(Exit, String)>> 
         })
         .await;
     match run {
-        Ok(output) => Ok(Some((
+        Ok(output) => Ok(Ok((
             output.exit,
             clean(&format!("{text}{}", output.stderr)),
         ))),
         Err(e) if e.is::<HostGone>() => Err(e),
-        Err(_) => Ok(None),
+        Err(e) => Ok(Err(e)),
     }
 }
 
