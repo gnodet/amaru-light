@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg_attr(
     test,
     allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)

@@ -272,7 +272,8 @@ impl Scheduler {
     ) -> Result<crate::ticket::State> {
         let id = ticket.id;
         // The job keeps the services it starts with, settings and all.
-        let svc = self.svc();
+        // With a host, the workspace routes through the hub.
+        let svc = svc_for_ticket(&self.svc(), &ticket);
         // Boxed, and built outside this future: a job is large, and this
         // future holds two.
         let mut job = new_job(&svc, ticket, Some(cancel), Some(worker))?;
@@ -391,4 +392,25 @@ fn new_job(
         Some(held) => job.on_worker(held),
         None => job,
     }))
+}
+
+/// A `Services` whose workspace routes through the host, when the ticket
+/// has an online host. The workspace is the only thing that changes: every
+/// other field stays the same.
+fn svc_for_ticket(svc: &Arc<Services>, ticket: &Ticket) -> Arc<Services> {
+    if let (Some(hub), Some(host)) = (&svc.hub, ticket.host.as_deref())
+        && hub.online(host)
+        && let Some(root) = hub.root(host)
+    {
+        let site: std::sync::Arc<dyn crate::site::Site> =
+            std::sync::Arc::new(crate::host::RemoteSite::new(
+                std::sync::Arc::clone(hub),
+                host,
+                crate::lifecycle::HOST_WAIT,
+            ));
+        let mut copy = (**svc).clone();
+        copy.workspace = svc.workspace.on_host(site, &root);
+        return Arc::new(copy);
+    }
+    Arc::clone(svc)
 }

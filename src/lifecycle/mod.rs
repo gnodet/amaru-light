@@ -48,7 +48,7 @@ pub use review::{finish, poll_review};
 pub use steps::waiting_for;
 
 /// How long a remote host may stay silent during a call.
-const HOST_WAIT: Duration = Duration::from_secs(600);
+pub(crate) const HOST_WAIT: Duration = Duration::from_secs(600);
 /// The same, for the scheduler's main loop.
 const QUICK_WAIT: Duration = Duration::from_secs(30);
 

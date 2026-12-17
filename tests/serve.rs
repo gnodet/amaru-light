@@ -46,6 +46,8 @@ struct Setup {
     runtime: &'static str,
     /// `review.resolve_threads`: offer again a line comment left unanswered.
     resolve_threads: bool,
+    /// Enable remote hosts.
+    hosts: bool,
 }
 
 const DEFAULT: Setup = Setup {
@@ -55,7 +57,10 @@ const DEFAULT: Setup = Setup {
     guard: "{enabled: false}",
     runtime: "",
     resolve_threads: false,
+    hosts: false,
 };
+
+const HOST_TOKEN: &str = "test-host-token";
 
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
 struct World {
@@ -63,6 +68,8 @@ struct World {
     hub: Simhub,
     port: u16,
     daemon: Option<Child>,
+    hosts: Vec<Child>,
+    hosts_enabled: bool,
 }
 
 impl World {
@@ -84,6 +91,8 @@ impl World {
             hub,
             port,
             daemon: None,
+            hosts: Vec::new(),
+            hosts_enabled: setup.hosts,
         }
     }
 
@@ -119,11 +128,41 @@ impl World {
             .stderr(log)
             .kill_on_drop(true);
         isolate(&mut command, self.root(), &self.hub);
+        if self.hosts_enabled {
+            command.env("AMARU_HOST_TOKEN", HOST_TOKEN);
+        }
         self.daemon = Some(command.spawn().unwrap());
+    }
+
+    /// Start a remote host process and wait for it to connect.
+    async fn start_host(&mut self, name: &str) {
+        let host_root = self.root().join(format!("host-{name}"));
+        std::fs::create_dir_all(&host_root).unwrap();
+        let log_file = std::fs::File::create(self.root().join(format!("host-{name}.log"))).unwrap();
+        let url = format!("http://127.0.0.1:{}", self.port);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_amaru"));
+        command
+            .arg("host")
+            .arg("--url")
+            .arg(&url)
+            .arg("--name")
+            .arg(name)
+            .arg("--root")
+            .arg(&host_root)
+            .stdin(Stdio::null())
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .kill_on_drop(true);
+        isolate_host(&mut command, self.root(), &self.hub);
+        command.env("AMARU_HOST_TOKEN", HOST_TOKEN);
+        self.hosts.push(command.spawn().unwrap());
     }
 
     /// Stop the daemon at once, as a crash or a killed container would.
     async fn kill(&mut self) {
+        for mut host in self.hosts.drain(..) {
+            host.kill().await.ok();
+        }
         let mut daemon = self.daemon.take().unwrap();
         daemon.kill().await.unwrap();
     }
@@ -284,6 +323,32 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
     command.envs(set);
 }
 
+/// The environment of a host: simhub's git rewriting, no GH_TOKEN, no proxy
+/// variables from the host machine.
+fn isolate_host(command: &mut Command, root: &Path, hub: &Simhub) {
+    for name in UNSET {
+        command.env_remove(name);
+    }
+    command.env_remove("GH_TOKEN");
+    let remotes = format!("file://{}/", hub.remotes().display());
+    let path = |name: &str| root.join(name).display().to_string();
+    let (home, agent) = (path("home"), path("agent"));
+    let set = [
+        ("HOME", home.as_str()),
+        ("SIMHUB_AGENT", agent.as_str()),
+        ("GH_HOST", "github.localhost"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", &format!("url.{remotes}.insteadOf")),
+        ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+    ];
+    command.envs(set);
+}
+
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
@@ -293,8 +358,14 @@ fn write_files(root: &Path, port: u16, setup: &Setup, jira: &str) {
     std::fs::create_dir_all(root.join("home")).unwrap();
     std::fs::create_dir_all(root.join("agent")).unwrap();
     let driver = setup.driver;
+    let hosts_line = if setup.hosts {
+        "hosts: {enabled: true}\nmax_parallel: 2\n"
+    } else {
+        ""
+    };
     let daemon = format!(
         "state_dir: state\npoll_interval: 1s\ngh: gh\nbot_login: bot\nweb: {{listen: \"127.0.0.1:{port}\"}}\n\
+         {hosts_line}\
          agents:\n  {driver}: {{driver: {driver}, command: \"{}\"{}}}\nprojects: [project.yaml]\nguard: {}\n",
         agent_binary().display(),
         setup.runtime,
@@ -2200,5 +2271,106 @@ async fn the_built_in_guard_screens_issues_in_the_daemon() {
     // The model loaded in the daemon, with no fallback to the command.
     let log = world.log();
     assert!(!log.contains("prompt guard is not ready"), "{log}");
+    check_invariants(&world);
+}
+
+// --- Remote host scenarios ---
+
+const HOST_SETUP: Setup = Setup {
+    hosts: true,
+    ..DEFAULT
+};
+
+/// Wait for the daemon's /api/hosts to show `name` as online.
+async fn wait_host_online(world: &World, name: &str) {
+    for _ in 0..120 {
+        let url = format!("http://127.0.0.1:{}/api/hosts", world.port);
+        let out = Command::new("curl")
+            .args(["-sS", "--noproxy", "*", "--max-time", "2", &url])
+            .output()
+            .await
+            .unwrap();
+        let hosts: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if let Some(arr) = hosts.as_array() {
+            let found = arr.iter().any(|h| h["name"] == name && h["online"] == true);
+            if found {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "host {name} never came online\n--- daemon log ---\n{}",
+        world.log()
+    );
+}
+
+/// The server has no worktrees and the host has repos.
+fn assert_work_on_host(world: &World, host: &str) {
+    let server_worktrees = world.root().join("state/repos/me/app/worktrees");
+    assert!(
+        !server_worktrees.exists(),
+        "the server should not have worktrees"
+    );
+    let host_root = world.root().join(format!("host-{host}"));
+    assert!(host_root.join("repos").exists(), "the host has repos");
+}
+
+/// Scenario 1: an issue becomes a PR, a review is answered, and the PR is
+/// merged. The server never creates a worktree and the host does.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_takes_an_issue_to_a_merged_pull_request() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(ticket["host"], "mac1");
+    assert_work_on_host(&world, "mac1");
+    let review = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please add documentation")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    check_invariants(&world);
+}
+
+/// Scenario 2: two hosts and two issues. Each ticket is assigned to a
+/// different host and both reach a pull request.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn two_hosts_work_two_issues_at_the_same_time() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let n1 = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]))
+        .unwrap();
+    let n2 = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    world.start_host("mac2").await;
+    wait_host_online(&world, "mac1").await;
+    wait_host_online(&world, "mac2").await;
+    // Both tickets get assigned and reach a pull request.
+    let (t1, t2) = tokio::join!(
+        world.wait_for(n1, "AWAITING_REVIEW"),
+        world.wait_for(n2, "AWAITING_REVIEW"),
+    );
+    assert_ne!(t1["host"], t2["host"], "each ticket on its own host");
+    assert_eq!(world.hub.pulls("me/app").len(), 2);
     check_invariants(&world);
 }
