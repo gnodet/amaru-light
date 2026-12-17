@@ -283,7 +283,7 @@ function Effort({ project: p }: { project: Project }) {
   const e = p.effort
   const agents = effortAgents(e)
   return (
-    <Section title="Effort">
+    <Section title="Plan & effort">
       <Setting name="Plan phase" yaml="plan">
         {planLabel(p.plan)}
       </Setting>

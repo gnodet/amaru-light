@@ -2,7 +2,7 @@
 // (src/settings.rs) is the authority; these mirror its labels and the rules it
 // enforces, so the page can name a value and refuse a bad one before saving.
 
-import type { Adaptive, EffortSettings, EffortSource, Level } from './api/types'
+import type { Adaptive, EffortSettings, EffortSource, Level, SelfReview } from './api/types'
 
 /** The levels, from least to most effort; the order the daemon's `Level` has. */
 export const LEVELS: readonly Level[] = ['lite', 'balanced', 'max']
@@ -20,6 +20,11 @@ const LEVEL_LABEL: Record<Level, string> = {
 /** `balanced` reads as "Balanced". */
 export function levelLabel(level: Level): string {
   return LEVEL_LABEL[level]
+}
+
+/** Where `lite` sits in `lite < balanced < max`; for ordering and clamping. */
+export function levelRank(level: Level): number {
+  return LEVELS.indexOf(level)
 }
 
 const SOURCE_LABEL: Record<EffortSource, string> = {
@@ -71,4 +76,25 @@ export function effortAgents(effort: EffortSettings | undefined): [Phase, Level,
     }
   }
   return rows
+}
+
+/**
+ * Why the effort settings cannot be saved, or null. Mirrors the daemon's
+ * `validate_effort` in src/settings.rs: `effort.max` must not be below
+ * `effort.default`, and `effort.triage` is required when the plan or the self
+ * review is adaptive. Agent existence is left to the daemon, which alone knows
+ * the configured profiles and runtimes.
+ */
+export function effortProblem(
+  plan: Adaptive,
+  self: SelfReview,
+  effort: EffortSettings | undefined,
+): string | null {
+  if (effort && levelRank(effort.max) < levelRank(effort.default)) {
+    return 'The effort ceiling (effort.max) must not be below the default (effort.default).'
+  }
+  if ((plan === 'adaptive' || self === 'adaptive') && !effort?.triage?.trim()) {
+    return 'A triage agent (effort.triage) is required when plan or self-review is adaptive.'
+  }
+  return null
 }
