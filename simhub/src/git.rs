@@ -44,6 +44,15 @@ pub async fn head_sha(repo: &Path, branch: &str) -> Result<String> {
         .stdout)
 }
 
+/// The head a pull request had when it was last fetched into the base
+/// repository, or an empty string when it never was.
+pub async fn pull_head(base: &Path, number: u64) -> Result<String> {
+    let rev = format!("refs/pull/{number}/head");
+    Ok(run(base, &["rev-parse", "--verify", "-q", &rev])
+        .await?
+        .stdout)
+}
+
 /// Copy a pull request's head into the base repository as
 /// `refs/pull/<number>/head`, as GitHub does.
 pub async fn fetch_head(base: &Path, head: &Path, branch: &str, number: u64) -> Result<String> {

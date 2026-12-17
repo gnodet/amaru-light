@@ -11,6 +11,7 @@ export function newProject(agent: string): ProjectSettings {
     base_branch: 'main',
     fork: null,
     branch_prefix: 'amaru/',
+    delete_merged_branches: true,
     jira: null,
     tickets_from: null,
     intake: {
@@ -148,7 +149,7 @@ export const SECTIONS = [
 export type SectionKey = (typeof SECTIONS)[number]
 
 const PICK: Record<SectionKey, (p: ProjectSettings) => unknown> = {
-  repository: (p) => [p.base_branch, p.branch_prefix, p.fork],
+  repository: (p) => [p.base_branch, p.branch_prefix, p.fork, p.delete_merged_branches],
   source: (p) => [p.jira, p.tickets_from],
   intake: (p) => p.intake,
   agent: (p) => [p.agent, p.step_timeout, p.idle_timeout],

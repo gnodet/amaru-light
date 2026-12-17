@@ -239,6 +239,12 @@ pub struct ForgeState {
     pub pr_labels_error: Option<String>,
     /// PRs retargeted to a new base, as `(pr_number, new_base)`.
     pub retargets: Vec<(u64, String)>,
+    /// Branches deleted, as `(repo, branch)`, in order. Deleting one again
+    /// answers that it was gone already, as GitHub's 404 does.
+    pub deleted_branches: Vec<(String, String)>,
+    /// The error `delete_branch` fails with, as for a token that may not
+    /// push to the repository.
+    pub delete_branch_error: Option<String>,
 }
 
 /// A pull request the forge knows about, opened outside Amaru, with the title
@@ -622,6 +628,18 @@ impl Forge for FakeForge {
             .retargets
             .push((pr_number, new_base.to_owned()));
         Ok(())
+    }
+    async fn delete_branch(&self, repo: &str, branch: &str) -> Result<bool> {
+        let mut state = self.state();
+        if let Some(error) = &state.delete_branch_error {
+            bail!("{error}");
+        }
+        let entry = (repo.to_owned(), branch.to_owned());
+        if state.deleted_branches.contains(&entry) {
+            return Ok(false);
+        }
+        state.deleted_branches.push(entry);
+        Ok(true)
     }
     async fn prs_for_issue(&self, repo: &str, issue: &IssueRef) -> Result<Vec<PullRequest>> {
         let state = self.state();
