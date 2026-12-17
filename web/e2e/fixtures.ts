@@ -246,7 +246,7 @@ function ticket(
     session_id: null,
     session_agent: 'claude',
     pr_number: null,
-    adopt_mode: null,
+    data: { goal: 'implement' },
     fix_rounds: 0,
     review_rounds: 0,
     blocked_at: null,

@@ -88,10 +88,11 @@ fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
         clauses.push(format!("json_extract(data, '$.origin') = {p}"));
     }
     if let Some(goal) = &query.goal {
-        // Tickets from before goals existed implement their issue.
+        // The goal is the tag of the ticket's payload; a ticket without one
+        // implements its issue, as `TicketData::default` does.
         let p = bind(args, Sql::Text(goal.clone()));
         clauses.push(format!(
-            "coalesce(json_extract(data, '$.goal'), 'implement') = {p}"
+            "coalesce(json_extract(data, '$.data.goal'), 'implement') = {p}"
         ));
     }
 }
