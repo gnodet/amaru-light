@@ -138,6 +138,18 @@ fn has_required(request: &Value) -> bool {
 
 /// Answer an intervention from the web page, then let the ticket go on.
 pub async fn answer(svc: &Services, id: i64, response: &Value, by: &str) -> Result<Ticket> {
+    let mut ticket = answer_sync(svc, id, response, by)?;
+    if ticket.state == State::Blocked {
+        unblock(&mut ticket);
+        let unblocked = json!({ "to": ticket.state, "by": by });
+        svc.store
+            .save_with_event(&mut ticket, None, "UNBLOCKED", &unblocked)?;
+        crate::lifecycle::try_unlabel(svc, &ticket, BLOCKED_LABEL).await;
+    }
+    Ok(ticket)
+}
+
+fn answer_sync(svc: &Services, id: i64, response: &Value, by: &str) -> Result<Ticket> {
     let i = svc
         .store
         .intervention(id)?
@@ -151,17 +163,7 @@ pub async fn answer(svc: &Services, id: i64, response: &Value, by: &str) -> Resu
         ));
     }
     resolve(svc, &run, &graph, &i, response)?;
-    let mut ticket = svc.store.get(run.ticket_id)?.context("no such ticket")?;
-    if ticket.state == State::Blocked {
-        unblock(&mut ticket);
-        let unblocked = json!({ "to": ticket.state, "by": by });
-        svc.store
-            .save_with_event(&mut ticket, None, "UNBLOCKED", &unblocked)?;
-        // The answer and the ticket are saved already: a label left behind
-        // must not keep the ticket blocked.
-        crate::lifecycle::try_unlabel(svc, &ticket, BLOCKED_LABEL).await;
-    }
-    Ok(ticket)
+    svc.store.get(run.ticket_id)?.context("no such ticket")
 }
 
 /// An input form's required fields are filled in.

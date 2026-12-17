@@ -20,6 +20,7 @@ mod turn;
 use crate::{
     db::{AgentScope, Conflict, Store, now},
     forge::{Forge, ForkError, Target, TicketSource},
+    host::Hub,
     login::SignIns,
     process::Cancel,
     prompts::Prompts,
@@ -70,6 +71,8 @@ pub struct Services {
     pub wake: Arc<Notify>,
     /// Ticket ids that need `maintain()` now, pushed by actions.
     pub wake_ids: Arc<Mutex<Vec<i64>>>,
+    /// The hub that tracks connected remote hosts, when hosts are enabled.
+    pub hub: Option<Arc<Hub>>,
 }
 
 impl fmt::Debug for Services {

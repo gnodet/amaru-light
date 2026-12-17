@@ -3,10 +3,15 @@
 //! are pushed (the bot's fork, or the repository itself), and `upstream`, the
 //! repository pull requests go to and ticket branches start from.
 
-use crate::{forge::Target, process};
+use crate::{
+    forge::Target,
+    process,
+    site::{LocalSite, Site},
+};
 use anyhow::{Context, Result, bail};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,6 +31,10 @@ pub struct Workspace {
     root: PathBuf,
     /// Prefix of clone URLs; tests point it at local directories.
     url_base: String,
+    /// Where processes and file access run; default is the daemon's machine.
+    site: Arc<dyn Site>,
+    /// The server's own workspace that pushes for a remote host.
+    publisher: Option<Box<Workspace>>,
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -55,12 +64,24 @@ impl Workspace {
         Self {
             root: state_dir.join("repos"),
             url_base: "https://github.com/".into(),
+            site: Arc::new(LocalSite),
+            publisher: None,
         }
     }
 
     pub fn with_url_base(mut self, url_base: &str) -> Self {
         url_base.clone_into(&mut self.url_base);
         self
+    }
+
+    /// The site where this workspace runs processes and accesses files.
+    pub fn site(&self) -> &dyn Site {
+        &*self.site
+    }
+
+    /// The server's own workspace that pushes for a remote host, if any.
+    pub fn publisher(&self) -> Option<&Workspace> {
+        self.publisher.as_deref()
     }
 
     fn url(&self, repo: &str) -> String {

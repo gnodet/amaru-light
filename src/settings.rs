@@ -393,6 +393,9 @@ pub struct DaemonSettings {
     /// The prompt injection guard; on unless `enabled: false`.
     #[serde(default)]
     pub guard: GuardSettings,
+    /// Remote hosts that run agent turns and checks.
+    #[serde(default)]
+    pub hosts: HostsSettings,
 }
 
 impl Default for DaemonSettings {
@@ -407,8 +410,18 @@ impl Default for DaemonSettings {
             projects: Vec::new(),
             web: WebSettings::default(),
             guard: GuardSettings::default(),
+            hosts: HostsSettings::default(),
         }
     }
+}
+
+/// Remote hosts that run agent turns and checks for the daemon.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsSettings {
+    /// Off by default: the daemon runs everything locally.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// Untrusted text the guard checks before an agent reads it.
@@ -1067,6 +1080,9 @@ impl Settings {
                 "web.listen '{}' must be an address and a port, such as 127.0.0.1:8765",
                 self.daemon.web.listen
             );
+        }
+        if self.daemon.hosts.enabled && !self.daemon.web.enabled {
+            bail!("hosts.enabled needs web.enabled: the host protocol runs over the web server");
         }
         Ok(())
     }

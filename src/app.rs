@@ -50,6 +50,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
     let tracker_github = Arc::clone(&github);
     let make_source: MakeSource =
         Box::new(move |settings| trackers(settings, &tracker_github, &http));
+    let hub = file.daemon.hosts.enabled.then(crate::host::Hub::new);
     let svc = Services {
         store: Arc::new(Store::open(&state.join("amaru.db"))?),
         workspace: Workspace::new(&state),
@@ -62,6 +63,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
         retries: Arc::default(),
         wake: Arc::default(),
         wake_ids: Arc::default(),
+        hub,
     };
     let live = Live::with_sources(svc, file, make_source);
     let svc = live.reload()?;
