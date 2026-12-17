@@ -25,7 +25,7 @@ async fn takes_an_issue_to_a_pull_request_in_one_session() {
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview);
     assert_eq!(ticket.session_id.as_deref(), Some("sess-1"));
-    assert_eq!(ticket.pr_number, Some(100));
+    assert_eq!(ticket.pr_number(), Some(100));
     let worktree = ticket.worktree.clone().unwrap();
     assert_eq!(file(&worktree, "feature.txt"), "done\n");
     assert!(fake.upstream_has("amaru/1-add-a-feature").await);
@@ -129,7 +129,7 @@ async fn analyzes_a_labelled_issue_and_comments() {
     assert_eq!(ticket.goal(), crate::ticket::Goal::Analyze);
     assert_eq!(ticket.state, State::Done);
     assert!(ticket.worktree.is_none());
-    assert_eq!(ticket.pr_number, None);
+    assert_eq!(ticket.pr_number(), None);
     assert!(fake.prompts()[0].contains("Do not implement it."));
     assert!(!fake.upstream_has("amaru/1-add-a-feature").await);
     let forge = fake.forge.state();
@@ -299,7 +299,7 @@ async fn rerequests_the_reviewer_whose_feedback_was_addressed() {
     assert_eq!(ticket.state, State::AddressingReview);
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    let pr = ticket.pr_number.unwrap();
+    let pr = ticket.pr_number().unwrap();
     assert_eq!(
         fake.forge.state().requested_reviewers,
         [(pr, vec!["me".to_owned()])]
@@ -319,7 +319,7 @@ async fn does_not_rerequest_an_author_whose_item_went_unanswered() {
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    let pr = ticket.pr_number.unwrap();
+    let pr = ticket.pr_number().unwrap();
     assert_eq!(
         fake.forge.state().requested_reviewers,
         [(pr, vec!["me".to_owned()])]
@@ -664,7 +664,7 @@ async fn existing_pr_blocks_without_mode_then_adopts_with_it() {
     let adopted = ticket.impl_data().unwrap();
     assert_eq!(adopted.adopt_mode, Some(crate::ticket::AdoptMode::Takeover));
     assert_eq!(adopted.supersedes, Some(50));
-    assert_ne!(ticket.pr_number, Some(50), "takeover opens a new PR");
+    assert_ne!(ticket.pr_number(), Some(50), "takeover opens a new PR");
     let body = fake.forge.state().prs.last().unwrap().body.clone();
     assert!(body.starts_with("Closes #1"), "{body}");
     assert!(body.contains("Supersedes #50."), "{body}");
@@ -691,7 +691,7 @@ async fn autonomous_claim_asks_how_to_adopt_an_existing_pr() {
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
     assert_ne!(ticket.origin, Origin::Adopted);
     assert_eq!(ticket.impl_data().unwrap().awaiting_mode, Some(50));
-    assert_eq!(ticket.pr_number, None, "no pull request of its own");
+    assert_eq!(ticket.pr_number(), None, "no pull request of its own");
     assert!(fake.prompts().is_empty(), "nothing implemented");
 }
 
@@ -756,7 +756,7 @@ async fn takeover_opens_a_new_pr_for_the_adopted_branch() {
     assert!(ticket.head_ref.is_none(), "takeover must not set head_ref");
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    let pr_number = ticket.pr_number.unwrap();
+    let pr_number = ticket.pr_number().unwrap();
     assert_ne!(pr_number, 100, "takeover opens a new PR");
     assert!(fake.upstream_has("amaru/adopt-100").await);
     let forge = fake.forge.state();
@@ -769,13 +769,13 @@ async fn takeover_reuses_its_pr_on_the_second_round() {
     let ticket = claim_takeover(&fake).await;
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    let first_pr = ticket.pr_number.unwrap();
+    let first_pr = ticket.pr_number().unwrap();
     let prs_after_first = fake.forge.state().prs.len();
     fake.forge.add_feedback(feedback("line-7", "me"));
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    assert_eq!(ticket.pr_number.unwrap(), first_pr, "reuses the same PR");
+    assert_eq!(ticket.pr_number().unwrap(), first_pr, "reuses the same PR");
     assert_eq!(fake.forge.state().prs.len(), prs_after_first, "no new PR");
 }
 
@@ -938,7 +938,7 @@ async fn a_cancel_after_the_pull_request_opened_keeps_it_on_the_ticket() {
     driven.unwrap();
     let stored = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(stored.state, State::Cancelled);
-    assert_eq!(stored.pr_number, Some(100));
+    assert_eq!(stored.pr_number(), Some(100));
     assert_eq!(stored.session_id.as_deref(), Some("sess-1"));
     let forge = fake.forge.state();
     let opened = forge
@@ -1731,7 +1731,7 @@ async fn publishes_the_committed_work_of_a_blocked_ticket() {
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert_eq!(fake.prompts().len(), turns, "no agent turn");
-    assert_eq!(ticket.pr_number, Some(100));
+    assert_eq!(ticket.pr_number(), Some(100));
     assert!(fake.upstream_has(&branch).await);
     assert!(
         crate::actions::publish(&fake.svc, ticket.id, "web")
@@ -2334,7 +2334,7 @@ async fn guidance_refuses_a_done_ticket_with_a_merged_pr() {
     let fake = Fake::new("").await;
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    assert!(ticket.pr_number.is_some());
+    assert!(ticket.pr_number().is_some());
     fake.forge.merge().await;
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     assert_eq!(ticket.state, State::Done);
@@ -2366,7 +2366,7 @@ async fn guidance_reopens_a_cancelled_ticket_without_a_pr() {
 async fn guidance_reopens_a_cancelled_ticket_with_a_pr() {
     let fake = Fake::new("").await;
     let ticket = drive(&fake, fake.claim(1).await).await;
-    assert!(ticket.pr_number.is_some());
+    assert!(ticket.pr_number().is_some());
     crate::actions::cancel(&fake.svc, ticket.id).unwrap();
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
     assert_eq!(stored.state, State::Cancelled);
@@ -2783,7 +2783,7 @@ async fn an_adopted_pull_request_gets_its_review_rounds() {
     assert_eq!(fake.forge.state().replies[0].0, "line-7");
     let worktree = ticket.worktree.clone().unwrap();
     assert!(file(&worktree, ".amaru/context/issue.md").is_empty());
-    let pr = ticket.pr_number.unwrap();
+    let pr = ticket.pr_number().unwrap();
     assert!(file(&worktree, ".amaru/context/pr.md").contains(&format!("#{pr}")));
     assert!(file(&worktree, ".amaru/context/pr-reviews.md").contains("please rename"));
     assert!(events_on(&fake, &ticket, "CONTEXT_SKIPPED").is_empty());
@@ -2794,7 +2794,7 @@ async fn an_adopted_pull_request_gets_its_review_rounds() {
 async fn a_referenced_pull_request_is_left_out_quietly() {
     let fake = Fake::new("").await;
     let ticket = drive(&fake, fake.claim(1).await).await;
-    assert_eq!(ticket.pr_number, Some(100));
+    assert_eq!(ticket.pr_number(), Some(100));
     fake.forge
         .update_issue(1, |i| i.body = "Please add it, like #100 and #2.".into());
     let ticket = Box::pin(review_round(&fake, ticket)).await;
@@ -3152,7 +3152,10 @@ async fn retargets_stacked_ticket_when_base_merges() {
     // The forge was asked to retarget the PR to the base branch.
     let retargets = &fake.forge.state().retargets;
     assert_eq!(retargets.len(), 1);
-    assert_eq!(retargets[0], (second.pr_number.unwrap(), "main".to_owned()));
+    assert_eq!(
+        retargets[0],
+        (second.pr_number().unwrap(), "main".to_owned())
+    );
 }
 
 #[tokio::test]

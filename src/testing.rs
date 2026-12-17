@@ -1016,7 +1016,7 @@ mod tests {
     async fn refuses_pull_request_numbers_as_issues_like_github() {
         let fake = Fake::new("").await;
         let ticket = published(&fake).await;
-        let pr = ticket.pr_number.unwrap();
+        let pr = ticket.pr().unwrap().number;
         let err = fake.forge.issue("me/app", pr).await.unwrap_err();
         assert_eq!(err.to_string(), format!("me/app#{pr} is not an issue"));
         let external = PullRequest {

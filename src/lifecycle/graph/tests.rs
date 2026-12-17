@@ -108,7 +108,7 @@ async fn the_default_workflow_runs_the_pipeline_to_the_merge() {
     map(&fake, "", DEFAULT_ID);
     let ticket = fake.drive(fake.claim(1).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
-    assert_eq!(ticket.pr_number, Some(100));
+    assert_eq!(ticket.pr_number(), Some(100));
     assert!(fake.upstream_has("amaru/1-add-a-feature").await);
     assert!(fake.prompts()[0].contains("**Implement**"));
     let run = last_run(&fake, &ticket);
@@ -883,7 +883,7 @@ async fn the_default_workflow_addresses_review_feedback_and_publishes_again() {
     assert_eq!(fake.forge.state().resolved_threads, ["PRRT-line-7"]);
     // And re-requests the reviewer whose feedback it addressed, like the
     // default path: one change in `answer_review` covers both engines.
-    let pr = ticket.pr_number.unwrap();
+    let pr = ticket.pr_number().unwrap();
     assert_eq!(
         fake.forge.state().requested_reviewers,
         [(pr, vec!["me".to_owned()])]
@@ -1049,7 +1049,7 @@ async fn an_adopted_ticket_runs_the_adopt_workflow_and_its_review() {
     let ticket = Box::pin(review_round(&fake, ticket)).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert_eq!(
-        (ticket.handled_feedback.as_slice(), ticket.pr_number),
+        (ticket.handled_feedback.as_slice(), ticket.pr_number()),
         (&["line-7".to_owned()][..], Some(50))
     );
     assert!(opened_none(&fake));

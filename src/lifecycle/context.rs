@@ -7,6 +7,7 @@ use super::Job;
 use crate::{
     forge::{Feedback, FeedbackKind, Issue, IssueComment, NotAnIssue, PullRequest},
     settings::GuardInput,
+    ticket::ForgeItem,
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -51,8 +52,7 @@ impl Job<'_> {
             self.context_files.clear();
             return self.write_context_pr(&dir, pr);
         }
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-        let issue = self.svc.source.issue(&repo, number).await?;
+        let (ForgeItem { repo, number }, issue) = self.read_issue().await?;
         Box::pin(self.screen_issue(&issue)).await?;
         let comments = self.svc.source.all_comments(&repo, number).await?;
         let comments = Box::pin(self.keep_passed_comments("the issue", comments)).await?;
@@ -158,15 +158,26 @@ impl Job<'_> {
         }
     }
 
+    /// The issue the ticket is about, read through its
+    /// [`Ticket::forge_item`](crate::ticket::Ticket::forge_item), and that item.
+    pub(super) async fn read_issue(&self) -> Result<(ForgeItem, Issue)> {
+        let item = self
+            .ticket
+            .forge_item()
+            .context("the ticket has no issue")?;
+        let issue = self.svc.source.issue(&item.repo, item.number).await?;
+        Ok((item, issue))
+    }
+
     /// The ticket's pull request, when it has one that can be fetched.
     async fn context_pr(&self) -> Result<Option<PullRequest>> {
-        let Some(number) = self.ticket.pr_number else {
+        let Some(pr) = self.ticket.pr() else {
             return Ok(None);
         };
-        match self.svc.forge.pr(&self.ticket.repo, number).await {
+        match self.svc.forge.pr(&pr.repo, pr.number).await {
             Ok(pr) => Ok(Some(pr)),
             Err(e) => {
-                self.skip_context(&format!("pull request #{number}"), &e)?;
+                self.skip_context(&format!("pull request #{}", pr.number), &e)?;
                 Ok(None)
             }
         }

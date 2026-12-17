@@ -130,8 +130,8 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         .link(&t.repo, jira)
         .unwrap_or_else(|| format!("https://github.com/{}/issues/{}", t.repo, t.number));
     let pr_url = t
-        .pr_number
-        .map(|n| format!("https://github.com/{}/pull/{n}", t.repo));
+        .pr()
+        .map(|pr| format!("https://github.com/{}/pull/{}", pr.repo, pr.number));
     let branch_url = branch_url(svc, t);
     let agent = svc
         .settings

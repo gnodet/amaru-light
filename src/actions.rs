@@ -461,7 +461,7 @@ pub const MAX_GUIDANCE: usize = 20_000;
 
 /// Reopen a terminal ticket so the agent can act on new guidance.
 fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
-    if ticket.state == State::Done && ticket.pr_number.is_some() {
+    if ticket.state == State::Done && ticket.has_pr() {
         bail!("the pull request has merged; open a new issue for follow-up work");
     }
     if svc
@@ -471,7 +471,7 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
     {
         bail!("another ticket is already open for this issue");
     }
-    let next = if ticket.pr_number.is_some() {
+    let next = if ticket.has_pr() {
         State::AddressingReview
     } else if ticket.worktree.is_some() {
         State::Implementing
@@ -1019,7 +1019,7 @@ mod tests {
             unreachable!("a new PR is adopted")
         };
         assert_eq!(ticket.origin, Origin::Adopted);
-        assert_eq!(ticket.pr_number, Some(100));
+        assert_eq!(ticket.pr_number(), Some(100));
         assert_eq!(
             ticket.impl_data().unwrap().adopt_mode,
             Some(AdoptMode::Takeover)
@@ -1225,7 +1225,7 @@ mod tests {
         let ticket = fake.claim(5).await;
         let mut cancelled = ticket.clone();
         cancelled.state = State::Cancelled;
-        cancelled.pr_number = Some(100);
+        cancelled.set_pr(100);
         cancelled.addressing_feedback = vec!["line-7".into()];
         fake.svc.store.save(&mut cancelled).unwrap();
         let t = guide(&fake.svc, ticket.id, "take another look", "op")
