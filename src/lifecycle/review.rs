@@ -10,7 +10,12 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 /// Feedback the agent should act on: from an allowed reviewer or a failing
-/// check, and not handled before.
+/// check, and not handled before. With `review.resolve_threads` on, a line
+/// comment the agent skipped is offered again (it is in `unanswered_feedback`,
+/// not `handled_feedback`) only while its thread is open; once a person
+/// resolves the thread it is dropped. A comment skipped in a thread that was
+/// already resolved is not kept in `unanswered_feedback` at all: `answer_round`
+/// records and handles it at once, so it never reaches this filter.
 fn actionable(
     project: &ProjectSettings,
     bot: Option<&str>,
@@ -20,6 +25,9 @@ fn actionable(
     let review = &project.review;
     all.into_iter()
         .filter(|f| !ticket.handled_feedback.contains(&f.id))
+        // A comment the agent skipped is offered again only while its thread is
+        // open: a person resolving it means it needs nothing more.
+        .filter(|f| !(f.thread_resolved && ticket.unanswered_feedback.contains(&f.id)))
         .filter(|f| bot.is_none_or(|b| !f.author.eq_ignore_ascii_case(b)))
         .filter(|f| match f.kind {
             FeedbackKind::FailedCheck => review.fix_ci,
@@ -35,7 +43,7 @@ fn actionable(
         .collect()
 }
 
-fn describe(feedback: &[Feedback]) -> String {
+fn describe(feedback: &[Feedback], unanswered: &[String]) -> String {
     feedback
         .iter()
         .map(|f| {
@@ -44,8 +52,16 @@ fn describe(feedback: &[Feedback]) -> String {
                 (Some(path), None) => format!(" on {path}"),
                 _ => String::new(),
             };
+            let again = if unanswered.contains(&f.id) {
+                // "an earlier round", not "the last round": a comment skipped
+                // in an already-resolved thread may wait several rounds before
+                // it is offered again, so the marker stays true either way.
+                " (left unanswered in an earlier round)"
+            } else {
+                ""
+            };
             format!(
-                "- id `{}` ({:?} by {}{place}):\n  {}",
+                "- id `{}` ({:?} by {}{place}){again}:\n  {}",
                 f.id,
                 f.kind,
                 f.author,
@@ -141,6 +157,7 @@ fn conflict(ticket: &Ticket, pr: &PullRequest) -> Option<Feedback> {
         line: None,
         node_id: None,
         thread_node_id: None,
+        thread_resolved: false,
         on_pr: None,
     })
 }
@@ -513,7 +530,7 @@ impl Job<'_> {
         Box::pin(self.prepare_input(Some(pr))).await?;
         self.write_review_context(&feedback).await?;
         self.acknowledge(&feedback).await?;
-        self.next_review_round()?;
+        self.next_review_round(&feedback)?;
         let prompt = self.review_prompt(pr, &feedback)?;
         self.ticket.review = Some(Box::new(ReviewRound {
             feedback,
@@ -572,7 +589,10 @@ impl Job<'_> {
             "address_review",
             &[
                 ("pr_url", &pr.url),
-                ("feedback", &describe(feedback)),
+                (
+                    "feedback",
+                    &describe(feedback, &self.ticket.unanswered_feedback),
+                ),
                 ("base", &base),
                 ("branch", &branch),
             ],
@@ -614,7 +634,21 @@ impl Job<'_> {
         self.save()
     }
 
-    fn next_review_round(&mut self) -> Result<()> {
+    /// Count this round against `max_rounds`, unless it only offers comments
+    /// again (every item was already skipped in a previous round, so it is in
+    /// `unanswered_feedback`). Offering a nit once more must not, across many
+    /// reviewer rounds, block the ticket on what was an approval; `answer_round`
+    /// still handles each offered-again item after a second skip, so this cannot
+    /// loop. With `review.resolve_threads` off, `unanswered_feedback` is always
+    /// empty, so every round counts, as before.
+    fn next_review_round(&mut self, feedback: &[Feedback]) -> Result<()> {
+        let offered_again_only = !self.ticket.unanswered_feedback.is_empty()
+            && feedback
+                .iter()
+                .all(|f| self.ticket.unanswered_feedback.contains(&f.id));
+        if offered_again_only {
+            return Ok(());
+        }
         self.ticket.review_rounds += 1;
         let max = self.project.review.max_rounds;
         if self.ticket.review_rounds > max {
@@ -723,20 +757,89 @@ impl Job<'_> {
             .unwrap_or_else(|| tip.to_owned()))
     }
 
+    /// With `review.resolve_threads` on, sort the round's items: a line
+    /// comment the agent left unanswered is offered once more (kept in
+    /// `unanswered_feedback`) instead of being marked handled, until it is
+    /// answered or skipped a second time. On that second skip it is handled,
+    /// so a stubborn item can neither loop nor use up `max_rounds`. Everything
+    /// else — an answered item, a non-`LineComment`, or a line comment with no
+    /// thread to resolve — is handled at once.
+    ///
+    /// A line comment skipped in a thread that was already resolved (a
+    /// reviewer's follow-up in a thread Amaru resolved) is handled and recorded
+    /// at once, not offered again: `actionable` drops a comment whose thread is
+    /// resolved, so offering it once more would only make it vanish on the next
+    /// poll with nothing to tell the operator.
+    ///
+    /// Returns the ids skipped a second time (and those skipped in an
+    /// already-resolved thread), for the caller to record with the save (one
+    /// `FEEDBACK_LEFT_OPEN` event, written atomically with the ticket and
+    /// attached to the workflow step).
+    fn answer_round(&mut self, round: &ReviewRound) -> Vec<String> {
+        let answered = |item: &Feedback| round.replies.iter().any(|r| r.thread_id == item.id);
+        let mut handled = Vec::new();
+        let mut left_open = Vec::new();
+        let mut offered_again = Vec::new();
+        for item in &round.feedback {
+            let open_line_comment = item.kind == FeedbackKind::LineComment
+                && item.thread_node_id.is_some()
+                && !answered(item);
+            if !open_line_comment {
+                handled.push(item.id.clone());
+            } else if self.ticket.unanswered_feedback.contains(&item.id) || item.thread_resolved {
+                // Skipped a second time, or skipped in a thread that was already
+                // resolved (a reviewer's follow-up in a thread Amaru resolved):
+                // either way, do not offer it again — offering a comment whose
+                // thread is already resolved would be dropped by `actionable` on
+                // the next poll, silently. Handle it now and record it.
+                handled.push(item.id.clone());
+                left_open.push(item.id.clone());
+            } else {
+                // Left unanswered for the first time: offer it again.
+                offered_again.push(item.id.clone());
+            }
+        }
+        // Drop from the offered-again list anything now handled (answered, or
+        // skipped a second time), then add this round's first-time skips.
+        self.ticket
+            .unanswered_feedback
+            .retain(|id| !handled.contains(id));
+        self.ticket.unanswered_feedback.extend(offered_again);
+        self.ticket.handled_feedback.extend(handled);
+        left_open
+    }
+
     /// Answer the review round that was just pushed, and mark its feedback
     /// handled. The round is cleared first: a failure to answer must not
-    /// make the agent address the same feedback again.
+    /// make the agent address the same feedback again. With
+    /// `review.resolve_threads` on, a line comment the agent left unanswered
+    /// is offered once more instead of being handled (see `answer_round`).
     pub(super) async fn answer_review(&mut self, pr: &PullRequest) -> Result<()> {
         let Some(round) = self.ticket.review.take() else {
             return Ok(());
         };
         let number = pr.number;
-        self.ticket
-            .handled_feedback
-            .extend(round.feedback.iter().map(|f| f.id.clone()));
+        let left_open = if self.project.review.resolve_threads {
+            self.answer_round(&round)
+        } else {
+            self.ticket
+                .handled_feedback
+                .extend(round.feedback.iter().map(|f| f.id.clone()));
+            Vec::new()
+        };
         self.ticket.addressing_feedback.clear();
-        self.save()?;
+        self.record_round(&left_open)?;
         self.post_replies(number, &round).await?;
+        self.post_feedback_note(number, &round.assumptions).await?;
+        if self.project.review.rerequest {
+            self.rerequest(pr, &round).await;
+        }
+        Ok(())
+    }
+
+    /// Post the "Amaru addressed the latest feedback" note on the pull request,
+    /// with the agent's decisions and a line when the checks were skipped.
+    async fn post_feedback_note(&self, number: u64, assumptions: &[String]) -> Result<()> {
         let repo = self.ticket.repo.clone();
         let summary = self.ticket.summary.clone().unwrap_or_default();
         let skipped = if self.ticket.checks_skipped_by.is_some() {
@@ -744,13 +847,9 @@ impl Job<'_> {
         } else {
             ""
         };
-        let decisions = super::steps::decisions(&round.assumptions);
+        let decisions = super::steps::decisions(assumptions);
         let note = format!("Amaru addressed the latest feedback:\n\n{summary}{decisions}{skipped}");
-        self.svc.source.comment(&repo, number, &note).await?;
-        if self.project.review.rerequest {
-            self.rerequest(pr, &round).await;
-        }
-        Ok(())
+        self.svc.source.comment(&repo, number, &note).await
     }
 
     /// Re-request a review from each person whose review feedback the agent
@@ -784,11 +883,29 @@ impl Job<'_> {
         }
     }
 
+    /// Save the ticket after a round, recording the items skipped a second time
+    /// with it: `save_with_event` writes the `FEEDBACK_LEFT_OPEN` event and the
+    /// ticket in one transaction (a failed save writes neither), attached to the
+    /// workflow run and step the job runs under, when one does.
+    fn record_round(&mut self, left_open: &[String]) -> Result<()> {
+        if left_open.is_empty() {
+            return self.save();
+        }
+        let run = self.step.map(|(run, step)| (run, Some(step)));
+        self.svc.store.save_with_event(
+            &mut self.ticket,
+            run,
+            "FEEDBACK_LEFT_OPEN",
+            &json!({ "feedback": left_open }),
+        )
+    }
+
     /// Reply to each item the agent addressed, and resolve its review thread.
     /// Resolving happens only for a line comment the agent confirmed it
     /// handled, and is best-effort: a failure is logged but does not stop the
     /// ticket. An item with no matching reply is left untouched: the agent did
-    /// not handle it, so its thread stays open.
+    /// not handle it, so its thread stays open. With `review.resolve_threads`
+    /// on, such an item is offered again by `answer_round` rather than handled.
     async fn post_replies(&self, pr: u64, round: &ReviewRound) -> Result<()> {
         let repo = &self.ticket.repo;
         for item in &round.feedback {
@@ -824,6 +941,7 @@ mod tests {
             line: None,
             node_id: None,
             thread_node_id: None,
+            thread_resolved: false,
             on_pr: None,
         }
     }

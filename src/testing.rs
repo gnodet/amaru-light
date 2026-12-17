@@ -107,7 +107,9 @@ case "$prompt" in
     fi
     echo '{"status":"done","summary":"Rebased"}' > .amaru/result.json ;;
   *"received this feedback"*) echo renamed > feature.txt; c commit -qam rename
-    echo '{"status":"done","summary":"Renamed","replies":[{"thread_id":"line-7","body":"renamed"}]}' > .amaru/result.json ;;
+    next=$(ls "$dir"/reply-* 2>/dev/null | sort | head -n 1)
+    if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
+    else echo '{"status":"done","summary":"Renamed","replies":[{"thread_id":"line-7","body":"renamed"}]}' > .amaru/result.json; fi ;;
   *"must hold only your change"*) if [ -f "$dir/keep-stray" ]; then
       echo '{"status":"done","summary":"It belongs","files":["notes.md"]}' > .amaru/result.json
     else
@@ -560,6 +562,13 @@ impl Forge for FakeForge {
             bail!("{error}");
         }
         state.resolved_threads.push(thread_node_id.into());
+        // Mark the stored feedback resolved, as GitHub does: a later poll
+        // then sees `thread_resolved` on that comment.
+        for f in &mut state.feedback {
+            if f.thread_node_id.as_deref() == Some(thread_node_id) {
+                f.thread_resolved = true;
+            }
+        }
         Ok(())
     }
     async fn react(&self, to: &Feedback, _: Reaction) -> Result<()> {

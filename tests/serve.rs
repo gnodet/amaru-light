@@ -44,6 +44,8 @@ struct Setup {
     guard: &'static str,
     /// More of the runtime's entry in the daemon file, after its command.
     runtime: &'static str,
+    /// `review.resolve_threads`: offer again a line comment left unanswered.
+    resolve_threads: bool,
 }
 
 const DEFAULT: Setup = Setup {
@@ -52,6 +54,7 @@ const DEFAULT: Setup = Setup {
     project: "",
     guard: "{enabled: false}",
     runtime: "",
+    resolve_threads: false,
 };
 
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
@@ -349,7 +352,8 @@ fn write_files(root: &Path, port: u16, setup: &Setup, jira: &str) {
     std::fs::write(root.join("daemon.yaml"), daemon).unwrap();
     let project = format!(
         "repo: me/app\nfork: bot/app\nagent: {driver}\nintake: {{labels: [amaru]}}\n\
-         review: {{reviewers: [me]}}\nchecks:\n  - {{name: check, run: \"{}\"}}\n{}",
+         review: {{reviewers: [me], resolve_threads: {}}}\nchecks:\n  - {{name: check, run: \"{}\"}}\n{}",
+        setup.resolve_threads,
         setup.check.replace("{root}", &root.display().to_string()),
         setup.project.replace("{jira}", jira)
     );
@@ -853,6 +857,71 @@ async fn reads_a_follow_up_added_to_an_answered_thread() {
     let threads = world.hub.resolved_threads();
     assert!(threads.contains(&format!("PRRT_{on_line}")), "{threads:?}");
     check_invariants(&world);
+}
+
+/// With `resolve_threads` on, a line comment the agent leaves unanswered after
+/// an approval is offered again, and answered in the next round. Fails if a
+/// skipped comment is marked handled on the first round.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn offers_an_unanswered_comment_again() {
+    let setup = Setup {
+        resolve_threads: true,
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    // Round 1 answers nothing (leaving the nit); round 2 answers the nit.
+    let first = json!({ "when": "address_review", "summary": "Looks good",
+        "files": { "docs.txt": "docs\n" },
+        "result": { "status": "done", "summary": "Looks good", "complete": true, "replies": [] } });
+    let second = json!({ "when": "address_review", "summary": "Answered the nit",
+        "files": { "nit.txt": "fixed\n" } });
+    world.scenario(&json!({ "turns": [first, second] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    let on_line = approve_with_nit(&world, pr);
+
+    // The nit is offered again: a second round runs and answers it.
+    let twice = |w: &World| kinds(w).iter().filter(|k| *k == "address_review").count() == 2;
+    world.until("the nit is answered again", twice).await;
+    let marked = world
+        .turns()
+        .iter()
+        .filter_map(|t| t["prompt"].as_str())
+        .any(|p| p.contains("left unanswered in an earlier round"));
+    assert!(marked, "the agent is told the nit was left unanswered");
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    reply_landed_and_resolved(&world, pr, on_line);
+    check_invariants(&world);
+}
+
+/// `me` leaves a line comment, then approves with a nit in the body; gives the
+/// line id. The line comment comes first so that whichever way the daemon's
+/// polls fall, it reaches round 1 (where the scenario leaves it unanswered)
+/// rather than first appearing in round 2.
+fn approve_with_nit(world: &World, pr: u64) -> u64 {
+    let on_line = Comment {
+        path: Some("feature.txt".to_owned()),
+        line: Some(1),
+        ..by("me", "Please rename this")
+    };
+    let on_line = world.hub.add_line_comment("me/app", pr, on_line).unwrap();
+    let approval = Comment {
+        state: Some("APPROVED".to_owned()),
+        ..by("me", "LGTM, one nit")
+    };
+    world.hub.add_review("me/app", pr, approval).unwrap();
+    on_line
+}
+
+/// The bot replied in the thread rooted at `on_line`, and resolved it.
+fn reply_landed_and_resolved(world: &World, pr: u64, on_line: u64) {
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(on_line);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    let threads = world.hub.resolved_threads();
+    assert!(threads.contains(&format!("PRRT_{on_line}")), "{threads:?}");
 }
 
 /// `me` replies "Also rename the file" in the thread rooted at `on_line`.

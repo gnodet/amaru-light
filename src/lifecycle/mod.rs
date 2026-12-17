@@ -743,6 +743,9 @@ pub fn unblock(ticket: &mut Ticket) {
         ticket.guard_allowed.push(fingerprint);
     }
     ticket.addressing_feedback.clear();
+    // A person who unblocks the ticket starts from a clean slate: the
+    // comments offered again are no longer tracked as skipped.
+    ticket.unanswered_feedback.clear();
     if ticket.state == State::AddressingReview {
         ticket.review_rounds = 0;
     }

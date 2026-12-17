@@ -618,8 +618,9 @@ pub enum SelfReview {
     OtherAgent,
 }
 
-// The bools are independent on/off switches that map one-to-one to YAML keys;
-// an enum would not read naturally in the config, so the lint is allowed here.
+// Each bool is an independent on/off YAML field (`respond`, `fix_ci`,
+// `resolve_threads`, `rerequest`); folding them into enums would change the
+// config format, and would not read naturally in it.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -640,6 +641,10 @@ pub struct ReviewSettings {
     /// Treat failing check runs on the pull request as review feedback.
     #[serde(default = "yes")]
     pub fix_ci: bool,
+    /// Offer again a line comment the agent left unanswered, until it is
+    /// answered or its review thread is resolved; at most once more.
+    #[serde(default)]
+    pub resolve_threads: bool,
     /// The emoji put on each review and comment the agent picks up.
     #[serde(default)]
     pub reaction: Reaction,
@@ -659,6 +664,7 @@ impl Default for ReviewSettings {
             reviewers: Vec::new(),
             max_rounds: default_review_rounds(),
             fix_ci: true,
+            resolve_threads: false,
             reaction: Reaction::default(),
             rerequest: true,
         }

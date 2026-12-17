@@ -26,6 +26,7 @@ review:
   reviewers: [my-user]     # only these logins' feedback reaches the agent
   max_rounds: 5
   fix_ci: true
+  resolve_threads: false   # offer again the line comments the agent left unanswered, until their threads are resolved
   reaction: thumbs_up      # emoji on each comment picked up; off for none
   rerequest: true          # re-request a review from people whose feedback was addressed
 

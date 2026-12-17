@@ -81,6 +81,7 @@ fn feedback(id: String, kind: FeedbackKind, raw: &Value) -> Feedback {
         line: raw["line"].as_u64(),
         node_id: raw["node_id"].as_str().map(str::to_owned),
         thread_node_id: None,
+        thread_resolved: false,
         on_pr: None,
     }
 }
@@ -88,7 +89,7 @@ fn feedback(id: String, kind: FeedbackKind, raw: &Value) -> Feedback {
 /// A line comment from the `reviewThreads` GraphQL query, tagged with its
 /// `PRRT_` thread node id. `databaseId` is the REST id used to reply; `id` is
 /// the `PRRC_` node id used to react.
-fn line_feedback(thread_id: Option<&str>, c: &Value) -> Feedback {
+fn line_feedback(thread_id: Option<&str>, resolved: bool, c: &Value) -> Feedback {
     Feedback {
         id: format!("line-{}", c["databaseId"]),
         kind: FeedbackKind::LineComment,
@@ -99,6 +100,7 @@ fn line_feedback(thread_id: Option<&str>, c: &Value) -> Feedback {
         line: c["line"].as_u64(),
         node_id: c["id"].as_str().map(str::to_owned),
         thread_node_id: thread_id.map(str::to_owned),
+        thread_resolved: resolved,
         on_pr: None,
     }
 }
@@ -121,7 +123,7 @@ fn gql_author(author: &Value) -> String {
 /// the viewer's unsubmitted comments and restore a bot's `[bot]` suffix.
 const REVIEW_THREADS_QUERY: &str = "query=query($owner: String!, $name: String!, $number: Int!) \
     { repository(owner: $owner, name: $name) { pullRequest(number: $number) \
-    { reviewThreads(first: 100) { nodes { id comments(first: 100) \
+    { reviewThreads(first: 100) { nodes { id isResolved comments(first: 100) \
     { nodes { databaseId id body path line state author { __typename login } } } } } } } }";
 
 /// The feedback of one review thread: every comment, skipping only the
@@ -131,13 +133,16 @@ const REVIEW_THREADS_QUERY: &str = "query=query($owner: String!, $name: String!,
 /// a thread while the agent works, and that comment can land before the
 /// thread is resolved. `handled_feedback` (keyed on each comment's id) drops
 /// the ones already answered, exactly as it did when the list came from REST,
-/// so resolving a thread only signals that its feedback was addressed.
+/// so resolving a thread only signals that its feedback was addressed. Each
+/// comment carries its thread's `isResolved`, which `review.resolve_threads`
+/// uses to stop offering a skipped comment once a person resolves its thread.
 fn thread_feedback(thread: &Value) -> Vec<Feedback> {
     let thread_id = thread["id"].as_str();
+    let resolved = thread["isResolved"] == true;
     items(&thread["comments"]["nodes"])
         .iter()
         .filter(|c| c["state"] != "PENDING")
-        .map(|c| line_feedback(thread_id, c))
+        .map(|c| line_feedback(thread_id, resolved, c))
         .collect()
 }
 
@@ -757,6 +762,7 @@ fn check_feedback(sha: &str, r: &Value) -> Feedback {
         line: None,
         node_id: None,
         thread_node_id: None,
+        thread_resolved: false,
         on_pr: None,
     }
 }

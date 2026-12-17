@@ -203,6 +203,20 @@ upstream repository is only logged (`REVIEW_REREQUEST_SKIPPED`). The project
 setting `review.rerequest` (default on) turns it off for projects that prefer a
 comment to a review request.
 
+With `review.resolve_threads` on, a line comment the agent leaves unanswered is
+not marked handled: it is offered once more, in a new round, until the agent
+answers it or a person resolves its thread on GitHub. If it is skipped that
+second time it is handled and a `FEEDBACK_LEFT_OPEN` event records it, so a
+stubborn nit can neither loop nor use up `max_rounds` — a round made only of
+comments offered again does not count against `max_rounds`, so one skipped nit
+per reviewer round never blocks the ticket. A thread whose resolving was refused
+is not offered again — the comment was answered, so re-offering it would only
+loop. A reviewer's follow-up left in a thread that was already resolved is
+recorded and handled the first time it is skipped, not offered again: a comment
+whose thread is resolved is dropped on the next poll, so re-offering it would
+only make it vanish silently. The setting changes nothing for review bodies or
+PR comments, which have no thread state. It is `false` by default.
+
 An adopted PR (`Origin::Adopted`) skips implementation:
 
 ```text

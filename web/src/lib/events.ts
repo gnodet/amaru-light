@@ -147,6 +147,12 @@ export function describe(e: TicketEvent): EventView {
         `The same review feedback is still open after the last round${ids.length ? `: ${ids.join(', ')}` : ''}`,
       )
     }
+    case 'FEEDBACK_LEFT_OPEN': {
+      const ids = Array.isArray(p.feedback) ? p.feedback.map(str) : []
+      return v('quiet', 'Left open after being offered twice', {
+        detail: ids.join(', '),
+      })
+    }
     case 'WAITING':
       return v('state', str(p.reason), { markdown: true })
     case 'AGENT_TEXT':

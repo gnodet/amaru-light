@@ -125,6 +125,10 @@ pub struct Feedback {
     /// every other kind.
     #[serde(default)]
     pub thread_node_id: Option<String>,
+    /// Whether the review thread of a `LineComment` is resolved. Always
+    /// false for every other kind.
+    #[serde(default)]
+    pub thread_resolved: bool,
     /// The pull request it was left on, when that is not the one the ticket
     /// tracks: a takeover carries over the review its original pull request
     /// still waits on, and answers it there.
