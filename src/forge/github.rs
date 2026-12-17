@@ -734,6 +734,45 @@ impl TicketSource for GitHub {
             })
             .collect())
     }
+
+    async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue> {
+        let path = format!("repos/{repo}/issues");
+        let (title, body) = (format!("title={title}"), format!("body={body}"));
+        let raw = self
+            .api(&["-X", "POST", &path, "-f", &title, "-f", &body])
+            .await
+            .with_context(|| format!("cannot open an issue on {repo}"))?;
+        to_issue(&raw, true).with_context(|| format!("GitHub answered no issue number on {repo}"))
+    }
+
+    async fn close_issue(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        self.comment(repo, number, comment).await?;
+        let path = format!("repos/{repo}/issues/{number}");
+        let args = [
+            "-X",
+            "PATCH",
+            path.as_str(),
+            "-f",
+            "state=closed",
+            "-f",
+            "state_reason=completed",
+        ];
+        self.api(&args).await?;
+        Ok(())
+    }
+
+    async fn find_issue(&self, repo: &str, marker: &str) -> Result<Option<Issue>> {
+        let query = format!("q=repo:{repo} is:issue is:open in:body \"{marker}\"");
+        let result = self
+            .api(&["-X", "GET", "search/issues", "-f", &query])
+            .await?;
+        // The search matches words, not the exact text: keep only an issue
+        // whose body really holds the marker.
+        Ok(items(&result["items"])
+            .iter()
+            .filter_map(|raw| to_issue(raw, false))
+            .find(|i| i.open && i.body.contains(marker)))
+    }
 }
 
 #[async_trait]
@@ -918,6 +957,40 @@ impl Forge for GitHub {
             .iter()
             .filter_map(|l| l["name"].as_str().map(str::to_owned))
             .collect())
+    }
+
+    async fn close_pr(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        self.comment(repo, number, comment).await?;
+        let path = format!("repos/{repo}/pulls/{number}");
+        self.api(&["-X", "PATCH", &path, "-f", "state=closed"])
+            .await?;
+        Ok(())
+    }
+
+    async fn sync_fork(&self, fork: &str, branch: &str) -> Result<()> {
+        let path = format!("repos/{fork}/merge-upstream");
+        let field = format!("branch={branch}");
+        match self.api(&["-X", "POST", &path, "-f", &field]).await {
+            Ok(_) => Ok(()),
+            // GitHub answers 409 when the fork's branch has commits upstream
+            // lacks: only a person can say which side to keep.
+            Err(e) if format!("{e:#}").contains("HTTP 409") => {
+                Err(crate::lifecycle::blocked(format!(
+                    "cannot bring {branch} of the fork {fork} up to upstream: it has commits upstream does not have; reset it to upstream's {branch} or merge it by hand"
+                )))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn issues_enabled(&self, repo: &str) -> Result<bool> {
+        let found = self
+            .repository(repo)
+            .await?
+            .with_context(|| format!("{repo} does not exist or the token cannot see it"))?;
+        found["has_issues"]
+            .as_bool()
+            .with_context(|| format!("GitHub did not say whether {repo} has issues"))
     }
 }
 
