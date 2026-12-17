@@ -759,6 +759,85 @@ async fn an_adopted_ticket_runs_the_adopt_workflow_and_its_review() {
     assert_eq!(content.as_deref().map(str::trim), Some("renamed"));
 }
 
+/// Commit `file`=`content` in the worktree as an agent turn would, leaving it
+/// unpushed on top of what the branch has.
+async fn commit_in_worktree(worktree: &std::path::Path, file: &str, content: &str, message: &str) {
+    std::fs::write(worktree.join(file), content).unwrap();
+    let dur = std::time::Duration::from_secs(30);
+    let id = [
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@example.com",
+    ];
+    crate::process::capture("git", &[&id[..], &["add", file]].concat(), worktree, dur)
+        .await
+        .unwrap();
+    crate::process::capture(
+        "git",
+        &[&id[..], &["commit", "-qm", message]].concat(),
+        worktree,
+        dur,
+    )
+    .await
+    .unwrap();
+}
+
+/// Adopt the external PR #50 in babysit mode and drive it to its review wait.
+async fn adopt_babysit(fake: &Fake) -> Ticket {
+    fake.create_pr_ref(50).await;
+    adoptable(fake);
+    let mut ticket = fake.claim(1).await;
+    ticket.adopt_mode = Some(crate::ticket::AdoptMode::Babysit);
+    fake.svc.store.save(&mut ticket).unwrap();
+    fake.drive(ticket).await
+}
+
+#[tokio::test]
+async fn the_workflow_publish_step_takes_in_a_conflicting_contributor_push() {
+    // AGENTS.md: a lifecycle change must hold on the workflow-driven path too.
+    // The publish system step must run the catch-up like the classic lifecycle
+    // (`babysit_conflicting_contributor_push_gets_an_agent_turn`): a contributor
+    // push that conflicts with amaru's unpushed work gets a bounded agent turn,
+    // not a force-push over the author's commit.
+    let fake = Fake::new("").await;
+    let ticket = adopt_babysit(&fake).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let adopt = crate::workflow::builtin::ADOPT_ID;
+    assert_eq!(last_run(&fake, &ticket).workflow_id, adopt);
+
+    // amaru has an unpushed review change; the contributor pushes a conflicting
+    // commit to the branch before the publish.
+    let worktree = ticket.worktree.clone().unwrap();
+    commit_in_worktree(&worktree, "feature.txt", "amaru\n", "amaru change").await;
+    fake.push_commit("fix-branch", "feature.txt", "theirs\n")
+        .await;
+    let contrib = branch_head(&fake, "fix-branch").await;
+
+    // Run the publish system step the workflow engine runs, directly.
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    let exec = Box::pin(job.system_step(SystemAction::Publish))
+        .await
+        .unwrap();
+    assert!(matches!(exec, Exec::Ended(_)), "the publish step ends");
+
+    // A catch-up agent turn ran, and the contributor's commit survives.
+    let caught_up = fake
+        .prompts()
+        .iter()
+        .any(|p| p.contains("pushed new commits to the branch"));
+    assert!(
+        caught_up,
+        "the publish system step gave the agent a catch-up turn"
+    );
+    let tip = branch_head(&fake, "fix-branch").await;
+    let ancestor = ["merge-base", "--is-ancestor", contrib.trim(), tip.trim()];
+    assert!(
+        fake.upstream_git(&ancestor).await.is_ok(),
+        "the contributor's commit is kept, not force-pushed over"
+    );
+}
+
 #[tokio::test]
 async fn a_merged_workflow_ticket_is_never_reopened() {
     let fake = Fake::new("").await;

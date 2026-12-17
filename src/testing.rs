@@ -81,6 +81,24 @@ case "$prompt" in
     else echo '{"status":"done","summary":"Added the feature","complete":true,"assumptions":["Kept the old name"]}' > .amaru/result.json; fi ;;
   *"project check"*) touch fixed.txt; c add fixed.txt; c commit -qm fix
     echo '{"status":"done","summary":"Fixed"}' > .amaru/result.json ;;
+  *"pushed new commits to the branch"*) c rebase --abort 2>/dev/null; c cherry-pick --abort 2>/dev/null
+    if [ ! -f "$dir/drop-contributor" ]; then
+      cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)
+      if [ -n "$cmd" ]; then
+        c $cmd >/dev/null 2>&1 || true
+        # Resolve each conflict in turn until the rebase or cherry-pick is done:
+        # replaying several of the daemon's commits can conflict more than once,
+        # so --continue stops again on the next one. Bounded so a resolution
+        # that never applies gives up instead of looping forever.
+        n=0
+        while { [ -e "$(c rev-parse --git-path rebase-merge)" ] || [ -e "$(c rev-parse --git-path rebase-apply)" ] || [ -e "$(c rev-parse --git-path CHERRY_PICK_HEAD)" ]; } && [ $n -lt 20 ]; do
+          echo both > feature.txt; c add feature.txt
+          GIT_EDITOR=true c rebase --continue >/dev/null 2>&1 || GIT_EDITOR=true c cherry-pick --continue >/dev/null 2>&1 || true
+          n=$((n+1))
+        done
+      fi
+    fi
+    echo '{"status":"done","summary":"Caught up with the author"}' > .amaru/result.json ;;
   *"Rebase"*) cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)
     [ -z "$cmd" ] && cmd="rebase upstream/main"
     if [ -f "$dir/merge-instead" ]; then c merge -q --no-edit upstream/main

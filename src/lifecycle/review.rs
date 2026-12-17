@@ -548,6 +548,11 @@ impl Job<'_> {
     pub(super) async fn refresh(&mut self) -> Result<()> {
         self.ensure_remotes().await?;
         self.svc.workspace.sync(&self.target()).await?;
+        // Take in the pull request author's pushes before the agent addresses
+        // the feedback, so it works on top of their latest commits. A conflict
+        // is left to the catch-up before the push, which gives the agent a
+        // turn of its own: the review round's turn count stays predictable.
+        Box::pin(self.catch_up(false)).await?;
         if self.ticket.lease.is_none() {
             let branch = self.remote_branch()?;
             self.ticket.lease = self
@@ -587,32 +592,96 @@ impl Job<'_> {
     /// base, replaces the one on `origin` only while that is still at the
     /// lease, where it was before the agent changed it.
     ///
-    /// For babysit mode on the first push, there is no lease: the daemon
-    /// falls back to the remote tip. Work the contributor pushed between
-    /// the adopt and the first publish may be overwritten.
+    /// The daemon never force-pushes over commits it has not taken in: a push
+    /// that would do so (someone pushed to the branch after the catch-up)
+    /// stops with [`ContributorMoved`], so the next round catches up. When
+    /// there is no lease, it falls back to the commit it last saw on the
+    /// branch, not to the current remote tip. A stacked ticket is the
+    /// exception: its branch is the daemon's alone, so it forces over the
+    /// current tip rather than take a push to it in.
     pub(super) async fn push_branch(&mut self, target: &Target, branch: &str) -> Result<()> {
         let worktree = self.worktree()?;
-        let workspace = &self.svc.workspace;
-        match workspace.pushed(&worktree, branch).await? {
-            Some(tip) if !workspace.contains(&worktree, &tip).await? => {
-                // A ticket from before leases were kept: what origin has now.
-                let expected = self.ticket.lease.clone().unwrap_or(tip);
-                self.log("pushing the rebased branch");
-                if let Err(e) = workspace
-                    .force_push(&worktree, target, branch, &expected)
-                    .await
-                {
-                    // Clear the stale lease so the next retry re-reads the
-                    // remote via ls-remote instead of reusing the same value.
-                    self.ticket.lease = None;
-                    self.save()?;
-                    return Err(e);
-                }
+        // Fetch the tip, not just `ls-remote` it, so a commit pushed after the
+        // catch-up is a local object: `foreign` can then raise
+        // [`ContributorMoved`] rather than fail on `fatal: bad object`.
+        match self.svc.workspace.fetch_pushed(&worktree, branch).await? {
+            Some(tip) if !self.svc.workspace.contains(&worktree, &tip).await? => {
+                self.force_push_rewritten(target, branch, &tip).await?;
             }
-            _ => workspace.push(&worktree, target, branch).await?,
+            _ => self.svc.workspace.push(&worktree, target, branch).await?,
         }
         self.ticket.lease = None;
+        // Remember the commit now on the branch, so a later catch-up tells
+        // commits someone else pushed apart from the daemon's own work.
+        self.ticket.remote_seen = Some(self.svc.workspace.head(&worktree).await?);
         self.save()
+    }
+
+    /// Force-push a branch the agent rewrote, over the lease. Stop with
+    /// [`ContributorMoved`] rather than push over commits someone else pushed
+    /// after the catch-up, and expect the commit the daemon last saw when
+    /// there is no lease, not the current remote tip.
+    async fn force_push_rewritten(
+        &mut self,
+        target: &Target,
+        branch: &str,
+        tip: &str,
+    ) -> Result<()> {
+        let worktree = self.worktree()?;
+        let expected = self.force_lease(&worktree, tip).await?;
+        self.log("pushing the rebased branch");
+        if let Err(e) = self
+            .svc
+            .workspace
+            .force_push(&worktree, target, branch, &expected)
+            .await
+        {
+            // Clear the stale lease so the next retry does not reuse it: it
+            // then falls back to the commit the daemon last saw (`remote_seen`),
+            // or to the branch's current tip for a stacked ticket.
+            self.ticket.lease = None;
+            self.save()?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The commit `--force-with-lease` expects on the branch, or
+    /// [`ContributorMoved`] when someone pushed commits the daemon has not
+    /// taken in. It falls back to the commit the daemon last saw, then to the
+    /// lease, for a ticket from before `remote_seen` was kept.
+    async fn force_lease(&self, worktree: &std::path::Path, tip: &str) -> Result<String> {
+        // A stacked ticket's branch is the daemon's alone: `catch_up` skips it
+        // and `freshen` rewrites it with `--onto`, so it never takes someone
+        // else's commits in and never raises `ContributorMoved`. After a
+        // rejected lease the daemon forces over the branch's current tip, read
+        // fresh each retry, rather than expecting a remembered commit a push
+        // during the round made stale and never recovering from it.
+        if self.ticket.stacked_on.is_some() {
+            return Ok(self.ticket.lease.clone().unwrap_or_else(|| tip.to_owned()));
+        }
+        // What the daemon last knew was on the branch: the commit it
+        // remembered, or the lease when that is not kept yet.
+        let seen = self
+            .ticket
+            .remote_seen
+            .clone()
+            .or_else(|| self.ticket.lease.clone());
+        if self
+            .svc
+            .workspace
+            .foreign(worktree, tip, seen.as_deref())
+            .await?
+            > 0
+        {
+            return Err(super::ContributorMoved.into());
+        }
+        Ok(self
+            .ticket
+            .lease
+            .clone()
+            .or(seen)
+            .unwrap_or_else(|| tip.to_owned()))
     }
 
     /// Answer the review round that was just pushed, and mark its feedback

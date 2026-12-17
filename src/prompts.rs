@@ -6,10 +6,11 @@
 use crate::contract;
 use std::path::PathBuf;
 
-const BUILT_IN: [(&str, &str); 20] = [
+const BUILT_IN: [(&str, &str); 21] = [
     ("role", include_str!("../prompts/role.md")),
     ("challenge", include_str!("../prompts/challenge.md")),
     ("rebase", include_str!("../prompts/rebase.md")),
+    ("catch_up", include_str!("../prompts/catch_up.md")),
     ("repair", include_str!("../prompts/repair.md")),
     ("scope", include_str!("../prompts/scope.md")),
     ("timeout", include_str!("../prompts/timeout.md")),
@@ -126,6 +127,24 @@ mod tests {
         for (name, _) in BUILT_IN {
             assert!(!prompts.text(name, &[]).is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn renders_the_catch_up_prompt() {
+        let prompts = Prompts::default();
+        let text = prompts.render(
+            "catch_up",
+            &[
+                ("command", "git cherry-pick abc123..origin/alice-feature"),
+                ("tip_ref", "origin/alice-feature"),
+                ("seen", "abc123"),
+                ("branch", "alice-feature"),
+            ],
+        );
+        assert!(text.contains("run `git cherry-pick abc123..origin/alice-feature`"));
+        assert!(text.contains("Never drop or rewrite the commits that were pushed"));
+        assert!(text.contains(".amaru/result.json"));
+        assert!(!text.contains("{{"), "a placeholder was left unfilled");
     }
 
     #[test]
