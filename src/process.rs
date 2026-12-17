@@ -60,7 +60,7 @@ pub(crate) fn shared_env() -> BTreeMap<String, String> {
 }
 
 /// Bytes of stderr kept for error messages.
-const STDERR_TAIL: usize = 32_000;
+pub(crate) const STDERR_TAIL: usize = 32_000;
 
 /// How long output is still read once the process has ended. A descendant
 /// that left the process group (with `setsid`, for example) can keep the

@@ -180,8 +180,9 @@ pub async fn capture(
     Ok(text)
 }
 
-/// Run a shell command through a [`Site`], like [`process::shell`] but
-/// returning the exit and combined output.
+/// Run a shell command through a [`Site`], with the same behaviour as
+/// [`process::shell`]: stderr is merged into stdout with `exec 2>&1`,
+/// and the output is limited to the last [`process::STDERR_TAIL`] bytes.
 pub async fn shell(
     site: &dyn Site,
     command: &str,
@@ -191,7 +192,7 @@ pub async fn shell(
 ) -> Result<(Exit, String)> {
     let spec = Spec {
         program: "sh".into(),
-        args: vec!["-c".into(), command.into()],
+        args: vec!["-c".into(), format!("exec 2>&1; {command}")],
         cwd,
         timeout,
         ..Spec::default()
@@ -204,11 +205,7 @@ pub async fn shell(
             true
         })
         .await?;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&output.stderr);
-    Ok((output.exit, text))
+    Ok((output.exit, process::tail(&text, process::STDERR_TAIL)))
 }
 
 #[cfg(test)]

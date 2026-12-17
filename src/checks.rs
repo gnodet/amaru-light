@@ -1,9 +1,9 @@
 //! Project checks run in a ticket's worktree.
 
 use crate::{
-    process::{Cancel, Exit, Spec, tail},
+    process::{Cancel, Exit},
     settings::CheckSettings,
-    site::Site,
+    site::{self, Site},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -78,34 +78,6 @@ impl Progress {
     }
 }
 
-/// How much of a check's output a failure keeps, from the end.
-const OUTPUT_TAIL: usize = 32_000;
-
-/// Run `check` through `site`: its exit and the tail of its combined output.
-async fn shell(
-    site: &dyn Site,
-    check: &CheckSettings,
-    cwd: &Path,
-    cancel: Option<Cancel>,
-) -> Result<(Exit, String)> {
-    let spec = Spec {
-        program: "sh".into(),
-        args: vec!["-c".into(), format!("exec 2>&1; {}", check.run)],
-        cwd: cwd.to_path_buf(),
-        timeout: check.timeout.0,
-        ..Spec::default()
-    };
-    let mut text = String::new();
-    let output = site
-        .run_watched(&spec, cancel, &mut |line| {
-            text.push_str(line);
-            text.push('\n');
-            true
-        })
-        .await?;
-    Ok((output.exit, tail(&text, OUTPUT_TAIL)))
-}
-
 /// Run one check; its failure, if it fails.
 pub async fn run_one(
     site: &dyn Site,
@@ -113,7 +85,8 @@ pub async fn run_one(
     worktree: &Path,
     cancel: Option<Cancel>,
 ) -> Result<Option<Failure>> {
-    let (exit, output) = shell(site, check, worktree, cancel).await?;
+    let (exit, output) =
+        site::shell(site, &check.run, worktree.to_path_buf(), check.timeout.0, cancel).await?;
     if exit == Exit::Cancelled {
         anyhow::bail!("cancelled");
     }
