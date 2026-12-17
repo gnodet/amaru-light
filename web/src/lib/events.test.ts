@@ -146,6 +146,24 @@ it('describes an updated branch push', () => {
   expect(v.text).toBe('Pushed branch `amaru/1-fix-bug` (abc1234) → updated PR #42')
 })
 
+it('describes what happened to a merged branch', () => {
+  const at = { repo: 'bot/app', branch: 'amaru/1-fix-bug' }
+  expect(describe(event('BRANCH_DELETED', { ...at, gone_already: false })).text).toBe(
+    'Deleted merged branch `amaru/1-fix-bug` from bot/app',
+  )
+  expect(describe(event('BRANCH_DELETED', { ...at, gone_already: true })).text).toBe(
+    'Merged branch `amaru/1-fix-bug` was already gone from bot/app',
+  )
+  expect(describe(event('BRANCH_DELETE_DEFERRED', at)).text).toBe(
+    'Kept merged branch `amaru/1-fix-bug` on bot/app: a ticket still uses it',
+  )
+  const failed = describe(event('BRANCH_DELETE_FAILED', { ...at, error: 'HTTP 403' }))
+  expect(failed.text).toBe(
+    'Could not delete merged branch `amaru/1-fix-bug` from bot/app; left it there',
+  )
+  expect(failed.detail).toBe('HTTP 403')
+})
+
 it('shows unknown events as data', () => {
   const v = describe(event('SOMETHING_NEW', { a: 1 }))
   expect(v.detail).toBe('{"a":1}')

@@ -1155,6 +1155,11 @@ pub struct ProjectSettings {
     pub fork: Option<String>,
     #[serde(default = "default_prefix")]
     pub branch_prefix: String,
+    /// Delete the branch Amaru pushed once its pull request merges, from the
+    /// repository it was pushed to. Never for adopted pull requests, and not
+    /// while a stacked ticket still targets the branch.
+    #[serde(default = "yes")]
+    pub delete_merged_branches: bool,
     /// Take this project's tickets from Jira instead of GitHub issues.
     #[serde(default)]
     pub jira: Option<JiraSettings>,
@@ -2057,6 +2062,16 @@ mod tests {
     }
 
     #[test]
+    fn deletes_merged_branches_unless_told_not_to() {
+        let settings = load(DAEMON, PROJECT).unwrap();
+        assert!(settings.projects[0].delete_merged_branches);
+        let off = format!("{PROJECT}delete_merged_branches: false\n");
+        assert!(!load(DAEMON, &off).unwrap().projects[0].delete_merged_branches);
+        let typo = format!("{PROJECT}delete_merged_branch: false\n");
+        assert!(load(DAEMON, &typo).is_err());
+    }
+
+    #[test]
     fn parses_spans_and_retention() {
         assert_eq!(parse_span("45m").unwrap(), Duration::from_secs(2_700));
         assert_eq!(parse_span("0").unwrap(), Duration::ZERO);
@@ -2091,6 +2106,7 @@ mod example_tests {
         let settings = Settings::load(&path).unwrap();
         assert_eq!(settings.projects.len(), 1);
         assert_eq!(settings.projects[0].checks[0].run, "make check");
+        assert!(settings.projects[0].delete_merged_branches);
         let minimal = Settings::load(&path.with_file_name("amaru.yaml")).unwrap();
         assert!(minimal.projects.is_empty() && minimal.daemon.agents.is_empty());
     }

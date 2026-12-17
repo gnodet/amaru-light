@@ -182,6 +182,14 @@ export function RepositoryFields({
           />
         </Field>
       </Pair>
+      <SwitchRow
+        id="settings-delete-merged"
+        label="Delete merged branches"
+        hint="Once a pull request merges, delete the branch Amaru pushed. Adopted pull requests keep theirs."
+        checked={p.delete_merged_branches}
+        disabled={disabled}
+        onChange={(delete_merged_branches) => onChange({ ...p, delete_merged_branches })}
+      />
     </div>
   )
 }

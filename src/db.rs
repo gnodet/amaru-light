@@ -569,6 +569,29 @@ impl Store {
         })
     }
 
+    /// Whether an unfinished ticket uses `branch` of `repo`: as its own
+    /// branch (the issue was claimed again), or as its base (it is stacked
+    /// on it). Such a branch must stay on the remote.
+    pub fn branch_in_use(&self, repo: &str, branch: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE
+             AND (json_extract(data, '$.branch') = ?2 OR json_extract(data, '$.base') = ?2)
+             AND state NOT IN ({}))",
+            terminal_states()
+        );
+        self.with(|c| Ok(c.query_row(&sql, params![repo, branch], |r| r.get(0))?))
+    }
+
+    /// The merged tickets whose branch is still to be deleted from the remote.
+    pub fn branches_to_delete(&self) -> Result<Vec<Ticket>> {
+        let sql = format!(
+            "SELECT data, version FROM tickets WHERE state = '{}'
+             AND json_extract(data, '$.branch_to_delete') IS NOT NULL ORDER BY id LIMIT ?1",
+            State::Done
+        );
+        self.query(&sql, i64::MAX)
+    }
+
     fn query(&self, sql: &str, limit: i64) -> Result<Vec<Ticket>> {
         let rows: Vec<(String, i64)> = self.with(|c| {
             let mut stmt = c.prepare(sql)?;
@@ -948,6 +971,71 @@ mod tests {
         again.branch = Some(branch.into());
         store.save(&mut again).unwrap();
         assert!(!store.branch_done("me/app", branch).unwrap());
+    }
+
+    #[test]
+    fn a_branch_is_in_use_while_an_unfinished_ticket_owns_or_stacks_on_it() {
+        let (_dir, store) = store();
+        let branch = "amaru/1-fix";
+        let mut parent = store
+            .claim("me/app", 1, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        parent.branch = Some(branch.into());
+        parent.state = State::Done;
+        store.save(&mut parent).unwrap();
+        // Only the merged ticket names it: free to delete.
+        assert!(!store.branch_in_use("me/app", branch).unwrap());
+        let mut child = store
+            .claim("me/app", 2, "More", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        child.branch = Some("amaru/2-more".into());
+        child.base = Some(branch.into());
+        child.stacked_on = Some(1);
+        store.save(&mut child).unwrap();
+        assert!(store.branch_in_use("ME/APP", branch).unwrap());
+        // Retargeted onto main: the branch is free again.
+        child.base = Some("main".into());
+        child.stacked_on = None;
+        store.save(&mut child).unwrap();
+        assert!(!store.branch_in_use("me/app", branch).unwrap());
+        // Claimed again on the same branch.
+        let mut again = store
+            .claim("me/app", 1, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        again.branch = Some(branch.into());
+        store.save(&mut again).unwrap();
+        assert!(store.branch_in_use("me/app", branch).unwrap());
+    }
+
+    #[test]
+    fn lists_the_merged_tickets_whose_branch_is_still_to_delete() {
+        let (_dir, store) = store();
+        let mut owed = store
+            .claim("me/app", 1, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        owed.branch_to_delete = Some("amaru/1-fix".into());
+        store.save(&mut owed).unwrap();
+        // Not merged yet.
+        assert!(store.branches_to_delete().unwrap().is_empty());
+        owed.state = State::Done;
+        store.save(&mut owed).unwrap();
+        let mut settled = store
+            .claim("me/app", 2, "Fix", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        settled.state = State::Done;
+        store.save(&mut settled).unwrap();
+        let ids: Vec<i64> = store
+            .branches_to_delete()
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [owed.id]);
     }
 
     #[test]

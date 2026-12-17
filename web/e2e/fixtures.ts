@@ -68,6 +68,7 @@ const project: Project = {
     base_branch: 'main',
     fork: null,
     branch_prefix: 'amaru/',
+    delete_merged_branches: true,
     jira: null,
     tickets_from: null,
     intake: {

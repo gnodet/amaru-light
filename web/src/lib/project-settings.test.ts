@@ -87,5 +87,7 @@ describe('project settings', () => {
     expect(changedSections(p, p)).toEqual([])
     const next = { ...p, base_branch: 'dev', review: { ...p.review, respond: false } }
     expect(changedSections(p, next)).toEqual(['repository', 'review'])
+    const kept = { ...p, delete_merged_branches: false }
+    expect(changedSections(p, kept)).toEqual(['repository'])
   })
 })

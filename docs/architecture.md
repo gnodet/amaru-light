@@ -316,6 +316,20 @@ whose thread is resolved is dropped on the next poll, so re-offering it would
 only make it vanish silently. The setting changes nothing for review bodies or
 PR comments, which have no thread state. It is `false` by default.
 
+When the pull request merges, `finish` (`src/lifecycle/review.rs`) marks the
+ticket `DONE` and, with the project setting `delete_merged_branches` (default
+on), deletes the branch it pushed from the repository it pushed to (the fork
+for fork projects, which GitHub's "Automatically delete head branches" does
+not cover): one `Forge::delete_branch` call per merged ticket, in
+`src/lifecycle/branch.rs`. An adopted pull request's branch is never deleted:
+it belongs to a person. A branch an unfinished ticket still uses — a stacked
+ticket that has not retargeted yet, whose pull request GitHub would close, or
+the same issue claimed again — is kept and recorded in
+`Ticket::branch_to_delete` (`BRANCH_DELETE_DEFERRED`); each poll
+(`lifecycle::delete_owed`) deletes it once no ticket uses it. A branch already
+gone counts as deleted (`BRANCH_DELETED`), and a failure is only recorded
+(`BRANCH_DELETE_FAILED`): the ticket is done either way.
+
 An adopted PR (`Origin::Adopted`) skips implementation:
 
 ```text

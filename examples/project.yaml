@@ -3,6 +3,7 @@ repo: my-user/my-project
 base_branch: main
 # fork: my-bot/my-project   # push to a fork and open pull requests upstream
 branch_prefix: amaru/
+delete_merged_branches: true  # delete the pushed branch once its pull request merges
 # tickets_from: my-user/my-issues  # take tickets from the issues and pull requests of another repository
 # tickets_work: tests              # with tickets_from: write their tests here (tests) or implement them here (implement)
 

@@ -425,6 +425,12 @@ pub struct Ticket {
     /// branch sits on its base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase_given_up_at: Option<String>,
+    /// The branch still to be deleted from the repository it was pushed to,
+    /// once the pull request merged (`delete_merged_branches`). Set while an
+    /// unfinished ticket uses it, such as a stacked one that has not
+    /// retargeted yet: a later poll deletes it once none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_to_delete: Option<String>,
     pub worktree: Option<PathBuf>,
     /// The agent CLI session, resumed for every later step.
     pub session_id: Option<String>,

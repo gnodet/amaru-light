@@ -253,7 +253,8 @@ async fn acknowledge(
     }
 }
 
-/// Mark a ticket whose pull request merged as done, and let it go.
+/// Mark a ticket whose pull request merged as done, delete its branch from
+/// the remote when the project says so, and let it go.
 /// If undelivered guidance exists, log it: the PR has merged, so
 /// the guidance cannot be delivered to the merged branch.
 pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
@@ -267,13 +268,24 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         )?;
     }
     ticket.state = State::Done;
+    ticket.branch_to_delete = svc
+        .settings
+        .project(&ticket.repo)
+        .and_then(|p| super::branch::owned_branch(p, ticket))
+        .map(|(_, branch)| branch);
     svc.store
         .save_with_event(ticket, None, "STATE", &json!({ "to": State::Done }))?;
     // Tickets stacked on this one retarget themselves, each from its own job
     // (see `poll_review` and `Job::retarget_if_parent_merged`): a parent job
     // must never write to a dependent that may be running. Queueing them for
-    // maintenance only lets them notice the merge sooner.
+    // maintenance only lets them notice the merge sooner. Its branch stays
+    // until they have: a later poll deletes it (`branch::delete_owed`).
     wake_dependents(svc, ticket);
+    // Best effort: the ticket is done whatever happens to its branch.
+    crate::scheduler::log_err(
+        Box::pin(super::branch::delete_merged(svc, ticket, true)).await,
+        &format!("{}: cannot delete the merged branch", ticket.reference()),
+    );
     release(svc, ticket).await
 }
 

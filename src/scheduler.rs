@@ -190,14 +190,18 @@ impl Scheduler {
     }
 
     /// One round: check that the agents are signed in, claim new work,
-    /// update tickets, start what can run, and delete the worktrees of
-    /// tickets that are finished.
+    /// update tickets, start what can run, delete the worktrees of tickets
+    /// that are finished, and the merged branches no ticket uses any more.
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
         self.resize();
         let result = self.poll().await;
         // Even when GitHub cannot be reached, the disk is freed.
         if let Err(e) = self.sweep().await {
             log(&format!("worktree cleanup failed: {e:#}"));
+        }
+        let running: Vec<i64> = lock(&self.running).keys().copied().collect();
+        if let Err(e) = crate::lifecycle::delete_owed(&self.svc(), &running).await {
+            log(&format!("merged branch cleanup failed: {e:#}"));
         }
         result
     }

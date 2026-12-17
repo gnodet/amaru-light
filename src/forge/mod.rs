@@ -378,6 +378,10 @@ pub trait Forge: Send + Sync {
     async fn retarget_pr(&self, _repo: &str, _pr_number: u64, _new_base: &str) -> Result<()> {
         Ok(())
     }
+    /// Delete `branch` from `repo`. True when it was deleted, false when it
+    /// was gone already (GitHub answers 404 or 422 "Reference does not
+    /// exist"), which counts as done.
+    async fn delete_branch(&self, repo: &str, branch: &str) -> Result<bool>;
     /// Open pull requests of `repo` that address `issue`, each in the way its
     /// kind is referenced: a GitHub issue by a closing keyword and `#N`, a
     /// `tickets_from` issue by `Tests for owner/name#N`, a Jira issue by its

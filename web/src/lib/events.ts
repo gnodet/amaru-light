@@ -224,6 +224,24 @@ export function describe(e: TicketEvent): EventView {
         { detail: str(p.pr_url) || undefined },
       )
     }
+    case 'BRANCH_DELETED':
+      return v(
+        'quiet',
+        p.gone_already
+          ? `Merged branch \`${str(p.branch)}\` was already gone from ${str(p.repo)}`
+          : `Deleted merged branch \`${str(p.branch)}\` from ${str(p.repo)}`,
+      )
+    case 'BRANCH_DELETE_DEFERRED':
+      return v(
+        'quiet',
+        `Kept merged branch \`${str(p.branch)}\` on ${str(p.repo)}: a ticket still uses it`,
+      )
+    case 'BRANCH_DELETE_FAILED':
+      return v(
+        'quiet',
+        `Could not delete merged branch \`${str(p.branch)}\` from ${str(p.repo)}; left it there`,
+        { detail: str(p.error) || undefined },
+      )
     case 'SESSION_LOST':
       return v('quiet', 'The agent session could not be resumed; started a new one')
     case 'LABEL_SKIPPED':

@@ -306,6 +306,11 @@ async fn repos(hub: &Hub, req: &Req, repo: &str, rest: &[&str]) -> Result<Option
         (["commits", sha, "check-runs"], _) if get => check_runs(hub, repo, sha),
         (["issues", ..], _) => return Ok(issues(hub, req, repo, &rest[1..], number)),
         (["pulls", ..], _) => return pulls(hub, req, repo, &rest[1..], number).await,
+        (["git", "refs", "heads", branch @ ..], _)
+            if req.method == Method::DELETE && !branch.is_empty() =>
+        {
+            delete_branch(hub, req, repo, &branch.join("/")).await?
+        }
         _ => return Ok(None),
     };
     Ok(Some(answer))
@@ -599,7 +604,12 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         return Ok(None);
     };
     let head = hub.path(&pr.head_repo);
-    let sha = git::head_sha(&head, &pr.head_ref).await?;
+    let mut sha = git::head_sha(&head, &pr.head_ref).await?;
+    if sha.is_empty() {
+        // The branch is gone, as after a merge: GitHub still names the head
+        // the pull request had, which `refs/pull/<number>/head` keeps.
+        sha = git::pull_head(&hub.path(&repo.full_name), number).await?;
+    }
     let mut mergeable = None;
     if item.open && !sha.is_empty() {
         let base = hub.path(&repo.full_name);
@@ -608,6 +618,29 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         mergeable = Some(git::merge_tree(&base, &base_ref, &fetched).await?.is_some());
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
+}
+
+/// Delete a branch, as `DELETE /repos/{repo}/git/refs/heads/{branch}`:
+/// like GitHub, only for someone who may push, and 422 "Reference does not
+/// exist" when there is no such branch.
+async fn delete_branch(hub: &Hub, req: &Req, repo: &str, branch: &str) -> Result<Answer> {
+    let allowed = hub
+        .lock()
+        .repo(repo)
+        .is_some_and(|r| r.can_push(&req.login));
+    if !allowed {
+        return Ok(fail(
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration",
+        ));
+    }
+    let path = hub.path(repo);
+    if git::head_sha(&path, branch).await?.is_empty() {
+        return Ok(invalid("Reference does not exist"));
+    }
+    let name = format!("refs/heads/{branch}");
+    git::git(&path, &["update-ref", "-d", &name]).await?;
+    Ok((StatusCode::NO_CONTENT, Value::Null))
 }
 
 /// `head` is `owner:branch`, or a bare branch of the repository itself.

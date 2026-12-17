@@ -119,6 +119,9 @@ function General({ project: p }: { project: Project }) {
       <Setting name="Pushes to" yaml="fork">
         <Mono value={s.fork ?? s.repo} />
       </Setting>
+      <Setting name="Merged branches" yaml="delete_merged_branches">
+        {s.delete_merged_branches ? 'Deleted once merged' : 'Kept'}
+      </Setting>
       <Setting name="Tickets from" yaml="tickets_from">
         {s.jira ? (
           'Jira (below)'
