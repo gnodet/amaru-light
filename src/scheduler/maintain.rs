@@ -22,7 +22,8 @@ impl Scheduler {
         if ticket.origin == crate::ticket::Origin::Adopted {
             return Box::pin(self.maintain_adopted(ticket)).await;
         }
-        let issue = self.svc().source.issue(&ticket.repo, ticket.number).await?;
+        let item = ticket.forge_item().context("the ticket has no issue")?;
+        let issue = self.svc().source.issue(&item.repo, item.number).await?;
         if !issue.open && !self.tests_elsewhere(&ticket) {
             return self.closed(ticket).await;
         }
@@ -61,12 +62,13 @@ impl Scheduler {
     }
 
     async fn maintain_adopted(&self, ticket: Ticket) -> Result<()> {
-        let pr_number = match ticket.pr_number {
-            Some(n) => n,
-            None if ticket.number_is_pr() => ticket.number,
-            None => anyhow::bail!("{}: adopted without a pull request", ticket.reference()),
+        // A pull request adopted by its number is the ticket's item.
+        let (repo, number) = match (ticket.pr(), ticket.forge_item()) {
+            (Some(pr), _) => (pr.repo, pr.number),
+            (None, Some(item)) if ticket.number_is_pr() => (item.repo, item.number),
+            _ => anyhow::bail!("{}: adopted without a pull request", ticket.reference()),
         };
-        let pr = self.svc().forge.pr(&ticket.repo, pr_number).await?;
+        let pr = self.svc().forge.pr(&repo, number).await?;
         if !pr.open {
             return self.closed(ticket).await;
         }
@@ -106,16 +108,20 @@ impl Scheduler {
         svc.store.save(&mut ticket)
     }
 
-    /// Whether `label` is still on the item the ticket labels: its own
-    /// number, as `try_label` writes it, whichever pull request the ticket
-    /// tracks now. A pull request's labels come from the forge, since the
-    /// ticket source only reads issues.
+    /// Whether `label` is still on the item the ticket labels: its
+    /// [`Ticket::forge_item`], as `try_label` writes it, whichever pull
+    /// request the ticket tracks now. A pull request's labels come from the
+    /// forge, since the ticket source only reads issues. A ticket without an
+    /// item has no label to look for.
     async fn still_labelled(&self, ticket: &Ticket, label: &str) -> Result<bool> {
         let svc = self.svc();
+        let Some(item) = ticket.forge_item() else {
+            return Ok(false);
+        };
         let labels = if ticket.number_is_pr() {
-            svc.forge.pr_labels(&ticket.repo, ticket.number).await?
+            svc.forge.pr_labels(&item.repo, item.number).await?
         } else {
-            svc.source.issue(&ticket.repo, ticket.number).await?.labels
+            svc.source.issue(&item.repo, item.number).await?.labels
         };
         Ok(labels.iter().any(|l| l.eq_ignore_ascii_case(label)))
     }
@@ -154,7 +160,7 @@ impl Scheduler {
     /// the bot, and the daemon's own comments (which start with "Amaru"),
     /// are ignored. True when it took comments.
     async fn answered(&self, ticket: &Ticket) -> Result<bool> {
-        let Some(since) = ticket.blocked_at.as_deref() else {
+        let (Some(since), Some(item)) = (ticket.blocked_at.as_deref(), ticket.forge_item()) else {
             return Ok(false);
         };
         let svc = self.svc();
@@ -169,7 +175,7 @@ impl Scheduler {
         let bot = svc.settings.daemon.bot_login.as_deref();
         let comments = svc
             .source
-            .comments_since(&ticket.repo, ticket.number, since)
+            .comments_since(&item.repo, item.number, since)
             .await?;
         let replies = answers(comments, reviewers, bot, since.parse()?);
         let Some(first) = replies.first() else {
@@ -200,8 +206,8 @@ impl Scheduler {
     /// "Closes #N" closes the issue too, often before the ticket sees the
     /// merge: the ticket is then done, not cancelled.
     async fn closed(&self, mut ticket: Ticket) -> Result<()> {
-        if let Some(number) = ticket.pr_number
-            && self.svc().forge.pr(&ticket.repo, number).await?.merged
+        if let Some(pr) = ticket.pr()
+            && self.svc().forge.pr(&pr.repo, pr.number).await?.merged
         {
             finish(&self.svc(), &mut ticket).await?;
             log(&format!(

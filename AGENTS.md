@@ -87,8 +87,12 @@ cd web && npm run format      # fix web formatting (Prettier)
   ticket works on an existing pull request, whatever its number names),
   and look a ticket up with its kind (`Store::open_ticket(repo, kind,
   number)`).
-  Never compare `number` with `pr_number`, and never pass it to a call
-  that only accepts one kind.
+  Never compare `number` with the pull request's number, and never pass
+  it to a call that only accepts one kind. Reach the ticket's own issue or
+  pull request through `Ticket::forge_item()` (comments and labels go
+  through `lifecycle::comment_on`, `try_label` and `try_unlabel`) and its
+  pull request through `Ticket::pr()`: both carry the repository, so do
+  not pair `ticket.repo` with a number by hand.
 - A change to the lifecycle must work on every path that reaches the same
   code. Check each of these and say in the pull request which ones apply:
   - workflow-driven tickets (`src/lifecycle/graph/`), not only the classic

@@ -111,8 +111,8 @@ impl Job<'_> {
             ));
         }
         let body = format!("Amaru's analysis of this issue:\n\n{}", text.trim());
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-        self.svc.source.comment(&repo, number, &body).await?;
+        let item = self.ticket.forge_item();
+        crate::lifecycle::comment_on(self.svc, item.as_ref(), &body).await?;
         Ok(ended(&[]))
     }
 }

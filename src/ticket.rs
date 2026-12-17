@@ -308,6 +308,23 @@ impl Subject {
     }
 }
 
+/// A pull request, with the repository it is in: see [`Ticket::pr`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrRef {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// The issue or pull request a ticket is about on the forge, with the
+/// repository to call for it: see [`Ticket::forge_item`]. For a Jira or a
+/// `tickets_from` ticket the repository is the project's, and the ticket
+/// source (`Trackers`) sends the call to the tracker that holds the item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeItem {
+    pub repo: String,
+    pub number: u64,
+}
+
 /// How an adopted pull request is handled.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -384,7 +401,7 @@ pub struct ImplementationData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting_mode: Option<u64>,
     /// The pull request a takeover continues, which its own pull request
-    /// supersedes. `pr_number` names the new pull request once it is open.
+    /// supersedes. [`Ticket::pr`] names the new pull request once it is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<u64>,
 }
@@ -425,7 +442,8 @@ pub struct Ticket {
     pub repo: String,
     /// The number of what `kind` says: a GitHub issue or pull request, the
     /// number part of a Jira key, or an issue of another repository. Never
-    /// compare it with `pr_number` without the kind.
+    /// compare it with [`Ticket::pr`] without the kind, and reach its item on
+    /// the forge through [`Ticket::forge_item`].
     pub number: u64,
     #[serde(default)]
     pub kind: Kind,
@@ -481,7 +499,10 @@ pub struct Ticket {
     /// CLI could not find it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pin: Option<Box<SessionPin>>,
-    pub pr_number: Option<u64>,
+    /// The number of the ticket's pull request, once it has one. Private,
+    /// so that readers go through [`Ticket::pr`], which says which
+    /// repository it is in.
+    pr_number: Option<u64>,
     /// The goal-specific payload: the fields only this ticket's goal uses.
     #[serde(default)]
     pub data: TicketData,
@@ -692,6 +713,52 @@ impl Ticket {
         self.kind == Kind::PullRequest
     }
 
+    /// The ticket's pull request, once it has one: the one it opened, the
+    /// adopted one it babysits, or for a takeover the one it supersedes until
+    /// it opens its own. Always in the ticket's repository for now.
+    pub fn pr(&self) -> Option<PrRef> {
+        self.pr_number.map(|number| PrRef {
+            repo: self.repo.clone(),
+            number,
+        })
+    }
+
+    /// The pull request a takeover continues, which its own pull request
+    /// supersedes, with its repository: the project's, where it was adopted.
+    pub fn superseded_pr(&self) -> Option<PrRef> {
+        let number = self.impl_data()?.supersedes?;
+        let repo = self.repo.clone();
+        Some(PrRef { repo, number })
+    }
+
+    /// Whether the ticket has a pull request: see [`Ticket::pr`].
+    pub const fn has_pr(&self) -> bool {
+        self.pr_number.is_some()
+    }
+
+    /// The number of the ticket's pull request, for tests to assert on.
+    #[cfg(test)]
+    pub const fn pr_number(&self) -> Option<u64> {
+        self.pr_number
+    }
+
+    /// Record the ticket's pull request, in the ticket's repository.
+    pub const fn set_pr(&mut self, number: u64) {
+        self.pr_number = Some(number);
+    }
+
+    /// The issue or pull request the ticket is about, where comments and
+    /// labels on the ticket go and its issue is read from; `None` for a
+    /// ticket with no item on the forge. Every kind has one today: a GitHub
+    /// issue or an adopted pull request of the ticket's repository, and a
+    /// Jira or `tickets_from` issue reached through the project's repository.
+    pub fn forge_item(&self) -> Option<ForgeItem> {
+        Some(ForgeItem {
+            repo: self.repo.clone(),
+            number: self.number,
+        })
+    }
+
     /// The git ref the ticket branch starts from and is compared with. A
     /// stacked ticket reads its parent through `origin/<branch>` (the
     /// remote-tracking ref kept by `Workspace::fetch_ref`), never the local
@@ -900,6 +967,62 @@ mod tests {
         assert_eq!(github.external_repo(), None);
         assert!(Kind::Jira.stays_open() && Kind::External("org/lib".into()).stays_open());
         assert!(!Kind::GitHub.stays_open() && !Kind::PullRequest.stays_open());
+    }
+
+    fn item(repo: &str, number: u64) -> Option<ForgeItem> {
+        let repo = repo.to_owned();
+        Some(ForgeItem { repo, number })
+    }
+
+    fn pr(repo: &str, number: u64) -> Option<PrRef> {
+        let repo = repo.to_owned();
+        Some(PrRef { repo, number })
+    }
+
+    /// Every kind's item is reached through the ticket's repository, the
+    /// trackers sending Jira and `tickets_from` calls on; none has a pull
+    /// request until one is recorded.
+    #[test]
+    fn each_kind_has_its_forge_item_and_no_pull_request_yet() {
+        for kind in [
+            Kind::GitHub,
+            Kind::Jira,
+            Kind::External("org/lib".into()),
+            Kind::PullRequest,
+        ] {
+            let t = ticket(kind, Some("APP-12"));
+            assert_eq!(t.forge_item(), item("me/app", 12), "{:?}", t.kind);
+            assert_eq!(t.pr(), None, "{:?}", t.kind);
+            assert!(!t.has_pr());
+        }
+    }
+
+    /// An adopted pull request, babysat or taken over, and an issue ticket
+    /// that adopted one: the item stays the ticket's number, and the pull
+    /// request is the one recorded.
+    #[test]
+    fn adopted_and_taken_over_pull_requests() {
+        let mut babysat = ticket(Kind::PullRequest, None);
+        babysat.set_pr(12);
+        assert_eq!(
+            (babysat.pr(), babysat.forge_item()),
+            (pr("me/app", 12), item("me/app", 12))
+        );
+        // A takeover tracks the pull request it supersedes, then its own.
+        let mut takeover = ticket(Kind::PullRequest, None);
+        takeover.set_pr(12);
+        takeover.set_pr(100);
+        assert_eq!(takeover.pr(), pr("me/app", 100));
+        assert_eq!(takeover.forge_item(), item("me/app", 12));
+        let mut adopting = ticket(Kind::GitHub, None);
+        adopting.set_pr(50);
+        assert_eq!(adopting.pr(), pr("me/app", 50));
+        assert_eq!(adopting.forge_item(), item("me/app", 12));
+        assert!(adopting.has_pr());
+        let json = serde_json::to_value(&adopting).unwrap();
+        assert_eq!(json["pr_number"], 50, "stored as before");
+        let read: Ticket = serde_json::from_value(json).unwrap();
+        assert_eq!(read.pr(), pr("me/app", 50));
     }
 
     /// A Jira issue has a key: without one, the number is a GitHub issue's.
