@@ -96,27 +96,42 @@ impl Scheduler {
         };
         let kind = Kind::issues_of(project);
         for issue in issues {
-            // Skipping an issue that cannot be checked is safer than starting
-            // it (it may have a pull request already), and must not stop the
-            // other issues and projects of this poll.
-            let start = match self.can_start(project, &issue).await {
-                Ok(start) => start,
-                Err(e) => {
-                    log(&format!(
-                        "{}#{}: skipped this poll: {e:#}",
-                        project.repo, issue.number
-                    ));
-                    false
-                }
-            };
-            if start
-                && let Some(ticket) =
-                    self.svc()
-                        .store
-                        .claim_issue(&project.repo, &kind, &issue, origin)?
-            {
-                log(&format!("claimed {}", ticket.reference()));
+            self.claim_if_ready(project, &kind, origin, &issue).await?;
+        }
+        Ok(())
+    }
+
+    /// Claim one issue if it can start. Skipping an issue that cannot be
+    /// checked is safer than starting it (it may have a pull request already),
+    /// and must not stop the other issues and projects of this poll.
+    async fn claim_if_ready(
+        &self,
+        project: &ProjectSettings,
+        kind: &Kind,
+        origin: Origin,
+        issue: &Issue,
+    ) -> Result<()> {
+        let start = match self.can_start(project, issue).await {
+            Ok(start) => start,
+            Err(e) => {
+                log(&format!(
+                    "{}#{}: skipped this poll: {e:#}",
+                    project.repo, issue.number
+                ));
+                false
             }
+        };
+        if !start {
+            return Ok(());
+        }
+        let new = crate::db::NewIssue {
+            kind,
+            issue,
+            goal: crate::ticket::Goal::Implement,
+            origin,
+        };
+        if let Some(ticket) = self.svc().store.claim_issue(&project.repo, &new)? {
+            log(&format!("claimed {}", ticket.reference()));
         }
         Ok(())
     }

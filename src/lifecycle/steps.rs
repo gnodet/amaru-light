@@ -80,7 +80,7 @@ impl Job<'_> {
             return Ok(None);
         };
         let reference = self.ticket.reference();
-        let Some(mode) = self.ticket.adopt_mode else {
+        let Some(mode) = self.ticket.impl_data().and_then(|d| d.adopt_mode) else {
             return Err(self.ask_for_mode(
                 &pr,
                 format!(
@@ -118,9 +118,17 @@ impl Job<'_> {
     /// Stop until a person chooses how to adopt `pr`: claiming the ticket
     /// again with a mode settles it (`actions::claim`).
     fn ask_for_mode(&mut self, pr: &PullRequest, reason: String) -> anyhow::Error {
-        self.ticket.adopt_mode = None;
-        self.ticket.awaiting_mode = Some(pr.number);
-        blocked(reason)
+        // Record what the block waits for, or fail loudly: a block without
+        // `awaiting_mode` would strand the ticket, as nothing would treat it
+        // as waiting for a mode choice (`maintain`, `claimed_again`).
+        match self.ticket.impl_data_mut_or_err() {
+            Ok(d) => {
+                d.adopt_mode = None;
+                d.awaiting_mode = Some(pr.number);
+                blocked(reason)
+            }
+            Err(e) => e,
+        }
     }
 
     async fn adopt_existing_pr(
@@ -131,8 +139,9 @@ impl Job<'_> {
     ) -> Result<State> {
         self.log(&format!("adopting existing PR #{} ({mode:?})", pr.number));
         self.ticket.origin = crate::ticket::Origin::Adopted;
-        self.ticket.adopt_mode = Some(mode);
-        self.ticket.awaiting_mode = None;
+        let d = self.ticket.impl_data_mut_or_err()?;
+        d.adopt_mode = Some(mode);
+        d.awaiting_mode = None;
         self.ticket.pr_number = Some(pr.number);
         let branch = format!("{}adopt-{}", self.project.branch_prefix, pr.number);
         self.ticket.branch = Some(branch);
@@ -143,7 +152,7 @@ impl Job<'_> {
                 self.ticket.push_to = push_to;
             }
             crate::ticket::AdoptMode::Takeover => {
-                self.ticket.supersedes = Some(pr.number);
+                self.ticket.impl_data_mut_or_err()?.supersedes = Some(pr.number);
                 // `prs_for_issue` finds only pull requests that close the
                 // issue: the work taken over claims to complete it, until an
                 // agent turn reports otherwise.
@@ -168,7 +177,8 @@ impl Job<'_> {
             return Ok(State::Cancelled);
         }
         self.require_adopt_mode()?;
-        let babysit = self.ticket.adopt_mode == Some(crate::ticket::AdoptMode::Babysit);
+        let babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
+            == Some(crate::ticket::AdoptMode::Babysit);
         if babysit && self.ticket.head_ref.is_none() && !pr.head_ref.is_empty() {
             self.ticket.head_ref = Some(pr.head_ref.clone());
             self.save()?;
@@ -181,7 +191,11 @@ impl Job<'_> {
     /// mode, and guessing one could push to someone else's branch or open a
     /// second pull request: a person decides.
     fn require_adopt_mode(&self) -> Result<()> {
-        if self.ticket.origin != crate::ticket::Origin::Adopted || self.ticket.adopt_mode.is_some()
+        if self.ticket.origin != crate::ticket::Origin::Adopted
+            || self
+                .ticket
+                .impl_data()
+                .is_some_and(|d| d.adopt_mode.is_some())
         {
             return Ok(());
         }
@@ -214,7 +228,7 @@ impl Job<'_> {
     fn choose_goal(&mut self, labels: &[String]) {
         let label = self.project.intake.analyze_label.as_deref();
         if label.is_some_and(|a| labels.iter().any(|l| l.eq_ignore_ascii_case(a))) {
-            self.ticket.goal = Goal::Analyze;
+            self.ticket.set_analyze();
         }
     }
 
@@ -608,7 +622,8 @@ impl Job<'_> {
         }
         self.ticket.rebase_turns = 0;
         self.ticket.scope.turns = 0;
-        let is_babysit = self.ticket.adopt_mode == Some(crate::ticket::AdoptMode::Babysit);
+        let is_babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
+            == Some(crate::ticket::AdoptMode::Babysit);
         let (pr, known) = if is_babysit && let Some(pr_number) = self.ticket.pr_number {
             let pr = self.svc.forge.pr(&self.ticket.repo, pr_number).await?;
             (pr, true)
@@ -648,7 +663,8 @@ impl Job<'_> {
     /// same way, and only a person can give the access back or choose a
     /// takeover. None for any other failure.
     async fn lost_push_access(&self) -> Result<Option<anyhow::Error>> {
-        let babysit = self.ticket.adopt_mode == Some(crate::ticket::AdoptMode::Babysit);
+        let babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
+            == Some(crate::ticket::AdoptMode::Babysit);
         let Some(pr_number) = self.ticket.pr_number.filter(|_| babysit) else {
             return Ok(None);
         };
@@ -775,7 +791,8 @@ impl Job<'_> {
             subject.closing_word(t.complete)
         };
         let supersedes = t
-            .supersedes
+            .impl_data()
+            .and_then(|d| d.supersedes)
             .filter(|_| !t.number_is_pr())
             .map(|n| format!("\n\nSupersedes #{n}."))
             .unwrap_or_default();

@@ -793,11 +793,13 @@ impl Fake {
         let project = self.svc.settings.project("me/app").unwrap();
         let issue = self.forge.lookup(number);
         let kind = crate::ticket::Kind::issues_of(project);
-        self.svc
-            .store
-            .claim_issue("me/app", &kind, &issue, Origin::Manual)
-            .unwrap()
-            .unwrap()
+        let new = crate::db::NewIssue {
+            kind: &kind,
+            issue: &issue,
+            goal: crate::ticket::Goal::Implement,
+            origin: Origin::Manual,
+        };
+        self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }
 
     /// Run a ticket until it waits for review, a human, or is done.

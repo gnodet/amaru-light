@@ -34,7 +34,9 @@ impl Scheduler {
         match ticket.state {
             // Only a choice of mode lets it go on (`actions::claim`): going
             // on without one would only ask again.
-            State::Blocked if ticket.awaiting_mode.is_some() => self.clean_up(ticket.clone()).await,
+            State::Blocked if ticket.awaiting_mode().is_some() => {
+                self.clean_up(ticket.clone()).await
+            }
             State::Blocked if self.answered(ticket).await? => Ok(()),
             State::Blocked
                 if ticket.labels.iter().any(|l| l == BLOCKED_LABEL)

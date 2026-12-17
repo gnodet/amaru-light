@@ -480,7 +480,7 @@ async fn enrich(web: &Web, repo: &str, number: u64, r: &mut crate::forge::Resolv
             r.existing_ticket = Some(crate::forge::ExistingTicket {
                 id: t.id,
                 state: t.state.as_str().to_owned(),
-                awaiting_mode: t.awaiting_mode,
+                awaiting_mode: t.awaiting_mode(),
             });
         }
         Ok(None) => {}

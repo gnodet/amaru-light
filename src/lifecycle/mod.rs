@@ -608,7 +608,7 @@ fn block_comment(
 ) -> String {
     // A ticket that waits for a choice of mode says how to choose in its
     // reason; unblocking it any other way would only ask again.
-    let choosing = ticket.awaiting_mode.is_some();
+    let choosing = ticket.awaiting_mode().is_some();
     let next = if choosing {
         String::new()
     } else if labelled {

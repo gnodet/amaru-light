@@ -117,6 +117,17 @@ pub enum Goal {
     Analyze,
 }
 
+impl Goal {
+    /// How the store's `goal` column names it, matching the serde form so the
+    /// column and the ticket JSON always agree.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implement => "implement",
+            Self::Analyze => "analyze",
+        }
+    }
+}
+
 /// How a ticket entered the queue.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -304,6 +315,42 @@ pub enum AdoptMode {
     Takeover,
 }
 
+/// Goal-specific payload, stored as the `data` sub-key in the ticket JSON.
+/// It keeps the fields that only one goal uses out of the flat [`Ticket`]
+/// struct, and leaves room for a later goal to add its own variant without
+/// crowding the flat struct. (Reviews (#97) and discussions (#135) are built
+/// as workflows over #221 and #230, not as goals of their own.)
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "goal", rename_all = "snake_case")]
+pub enum TicketData {
+    Implement(ImplementationData),
+    Analyze,
+}
+
+impl Default for TicketData {
+    fn default() -> Self {
+        Self::Implement(ImplementationData::default())
+    }
+}
+
+/// Fields that only a `Goal::Implement` ticket uses.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ImplementationData {
+    /// How an adopted PR is handled: chosen by a person when they claim,
+    /// or when the ticket asks them to (`awaiting_mode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_mode: Option<AdoptMode>,
+    /// The pull request a person must choose babysit or takeover for
+    /// before the ticket can go on. The ticket is blocked meanwhile, and
+    /// claiming it again with a mode settles the choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_mode: Option<u64>,
+    /// The pull request a takeover continues, which its own pull request
+    /// supersedes. `pr_number` names the new pull request once it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
+}
+
 /// Where an agent session lives: see `Ticket::session_pin`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionPin {
@@ -397,19 +444,13 @@ pub struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pin: Option<Box<SessionPin>>,
     pub pr_number: Option<u64>,
-    /// How an adopted PR is handled: chosen by a person when they claim,
-    /// or when the ticket asks them to (`awaiting_mode`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adopt_mode: Option<AdoptMode>,
-    /// The pull request a person must choose babysit or takeover for
-    /// before the ticket can go on. The ticket is blocked meanwhile, and
-    /// claiming it again with a mode settles the choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub awaiting_mode: Option<u64>,
-    /// The pull request a takeover continues, which its own pull request
-    /// supersedes. `pr_number` names the new pull request once it is open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<u64>,
+    /// The goal-specific payload: the fields only this ticket's goal uses.
+    #[serde(default)]
+    pub data: TicketData,
+    /// The agent's check-fix rounds since the budget was last reset. A
+    /// per-ticket budget every goal shares, not implementation data: the
+    /// workflow `run_checks` action stops at `max_fix_rounds` whatever the
+    /// goal, so it stays a flat field.
     pub fix_rounds: u32,
     pub review_rounds: u32,
     /// Feedback handled so far: review and comment ids.
@@ -530,6 +571,56 @@ impl Ticket {
     /// finished a turn to fix it yet.
     pub fn fixing_checks(&self) -> bool {
         self.checks.as_ref().is_some_and(|c| c.failure.is_some())
+    }
+
+    /// The implementation payload, when this is an implementation ticket.
+    pub const fn impl_data(&self) -> Option<&ImplementationData> {
+        match &self.data {
+            TicketData::Implement(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The implementation payload to change, when this is an implementation
+    /// ticket.
+    pub const fn impl_data_mut(&mut self) -> Option<&mut ImplementationData> {
+        match &mut self.data {
+            TicketData::Implement(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The implementation payload to change, or an error naming the ticket and
+    /// its goal. Write paths use this instead of `impl_data_mut()` so a write
+    /// meant for an implementation ticket never silently does nothing on
+    /// another goal (see AGENTS.md: do not swallow writes).
+    pub fn impl_data_mut_or_err(&mut self) -> anyhow::Result<&mut ImplementationData> {
+        let (reference, goal) = (self.reference(), self.goal.as_str());
+        self.impl_data_mut()
+            .ok_or_else(|| anyhow::anyhow!("{reference} is a {goal} ticket, not an implementation"))
+    }
+
+    /// The pull request this ticket waits for a person to choose babysit or
+    /// takeover for, if any.
+    pub fn awaiting_mode(&self) -> Option<u64> {
+        self.impl_data().and_then(|d| d.awaiting_mode)
+    }
+
+    /// Turn the ticket into an analysis, keeping `goal` and `data` in step:
+    /// both must change together, so callers use this instead of setting one.
+    pub const fn set_analyze(&mut self) {
+        self.goal = Goal::Analyze;
+        self.data = TicketData::Analyze;
+    }
+
+    /// Whether `goal` and the `data` variant name the same goal. The goal is
+    /// stored twice — as `goal` and as `data`'s tag — so the store refuses to
+    /// save a ticket where they disagree (`set_analyze` keeps them in step).
+    pub const fn data_matches_goal(&self) -> bool {
+        matches!(
+            (self.goal, &self.data),
+            (Goal::Implement, TicketData::Implement(_)) | (Goal::Analyze, TicketData::Analyze)
+        )
     }
 
     pub fn new(id: i64, repo: String, number: u64, title: String, origin: Origin) -> Self {
@@ -739,6 +830,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.kind, Kind::GitHub);
+    }
+
+    #[test]
+    fn ticket_data_round_trips() {
+        let implement = TicketData::Implement(ImplementationData {
+            adopt_mode: Some(AdoptMode::Babysit),
+            supersedes: Some(7),
+            ..ImplementationData::default()
+        });
+        let json = serde_json::to_value(&implement).unwrap();
+        assert_eq!(json["goal"], "implement");
+        assert_eq!(json["supersedes"], 7);
+        assert_eq!(
+            serde_json::from_value::<TicketData>(json).unwrap(),
+            implement
+        );
+
+        let analyze = TicketData::Analyze;
+        let json = serde_json::to_value(&analyze).unwrap();
+        assert_eq!(json, serde_json::json!({ "goal": "analyze" }));
+        assert_eq!(serde_json::from_value::<TicketData>(json).unwrap(), analyze);
+
+        assert_eq!(
+            TicketData::default(),
+            TicketData::Implement(ImplementationData::default())
+        );
+    }
+
+    /// The `goal` column and the ticket JSON must name the goal the same way.
+    #[test]
+    fn goal_as_str_matches_serde() {
+        for goal in [Goal::Implement, Goal::Analyze] {
+            assert_eq!(serde_json::to_value(goal).unwrap(), goal.as_str());
+        }
+    }
+
+    /// A write meant for an implementation ticket errors on another goal
+    /// instead of silently doing nothing.
+    #[test]
+    fn a_write_on_an_analyze_ticket_errors() {
+        let mut analysis = Ticket::new(1, "me/app".into(), 1, "t".into(), Origin::Manual);
+        analysis.set_analyze();
+        assert!(analysis.impl_data_mut_or_err().is_err());
+        let mut implement = Ticket::new(2, "me/app".into(), 2, "t".into(), Origin::Manual);
+        assert!(implement.impl_data_mut_or_err().is_ok());
     }
 
     #[test]

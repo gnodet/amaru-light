@@ -79,6 +79,23 @@ export interface ReviewRound {
   replies: Reply[]
 }
 
+/** Fields only a `Goal::Implement` ticket carries, as `ImplementationData`
+ * in src/ticket.rs. */
+export interface ImplementationData {
+  goal: 'implement'
+  adopt_mode?: AdoptMode | null
+  awaiting_mode?: number | null
+  supersedes?: number | null
+}
+
+/** A `Goal::Analyze` ticket carries no extra fields. */
+export interface AnalyzeData {
+  goal: 'analyze'
+}
+
+/** The goal-specific payload, as `TicketData` in src/ticket.rs. */
+export type TicketData = ImplementationData | AnalyzeData
+
 /** A ticket with links, as `TicketView` in src/web/api.rs. */
 export interface Ticket {
   id: number
@@ -98,9 +115,7 @@ export interface Ticket {
   session_id: string | null
   session_agent: string | null
   pr_number: number | null
-  adopt_mode: AdoptMode | null
-  awaiting_mode?: number | null
-  supersedes?: number | null
+  data: TicketData
   fix_rounds: number
   review_rounds: number
   blocked_at: string | null

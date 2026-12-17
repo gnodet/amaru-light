@@ -1394,7 +1394,7 @@ async fn resolves_the_ticket_already_on_a_reference() {
 
     let mut ticket = fake.claim(1).await;
     ticket.state = crate::ticket::State::Blocked;
-    ticket.awaiting_mode = Some(50);
+    ticket.impl_data_mut().unwrap().awaiting_mode = Some(50);
     fake.svc.store.save(&mut ticket).unwrap();
     let (_, body) = resolve(&app, "me/app#1").await;
     let existing = &body["existing_ticket"];

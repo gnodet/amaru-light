@@ -155,7 +155,7 @@ async fn blocks_an_analysis_without_a_file() {
     let fake = Fake::new("").await;
     std::fs::write(fake.dir.path().join("agent/no-analysis"), "").unwrap();
     let mut ticket = fake.claim(1).await;
-    ticket.goal = crate::ticket::Goal::Analyze;
+    ticket.set_analyze();
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::Blocked);
     assert_eq!(ticket.blocked_from, Some(State::Analyzing));
@@ -576,7 +576,7 @@ async fn existing_pr_blocks_without_mode_then_adopts_with_it() {
     // Claim without a mode: blocks asking the user to choose.
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::Blocked);
-    assert_eq!(ticket.awaiting_mode, Some(50));
+    assert_eq!(ticket.impl_data().unwrap().awaiting_mode, Some(50));
     let reason = ticket.reason.clone().unwrap();
     assert!(reason.contains("choose babysit or takeover"), "{reason}");
     assert!(
@@ -591,12 +591,13 @@ async fn existing_pr_blocks_without_mode_then_adopts_with_it() {
     let crate::actions::Claimed::Queued(ticket) = chosen else {
         unreachable!("choosing a mode lets the ticket go on")
     };
-    assert_eq!(ticket.awaiting_mode, None);
+    assert_eq!(ticket.impl_data().unwrap().awaiting_mode, None);
     let ticket = drive(&fake, *ticket).await;
     assert_eq!(ticket.origin, Origin::Adopted);
-    assert_eq!(ticket.adopt_mode, Some(crate::ticket::AdoptMode::Takeover));
     assert_eq!(ticket.state, State::AwaitingReview);
-    assert_eq!(ticket.supersedes, Some(50));
+    let adopted = ticket.impl_data().unwrap();
+    assert_eq!(adopted.adopt_mode, Some(crate::ticket::AdoptMode::Takeover));
+    assert_eq!(adopted.supersedes, Some(50));
     assert_ne!(ticket.pr_number, Some(50), "takeover opens a new PR");
     let body = fake.forge.state().prs.last().unwrap().body.clone();
     assert!(body.starts_with("Closes #1"), "{body}");
@@ -623,7 +624,7 @@ async fn autonomous_claim_asks_how_to_adopt_an_existing_pr() {
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
     assert_ne!(ticket.origin, Origin::Adopted);
-    assert_eq!(ticket.awaiting_mode, Some(50));
+    assert_eq!(ticket.impl_data().unwrap().awaiting_mode, Some(50));
     assert_eq!(ticket.pr_number, None, "no pull request of its own");
     assert!(fake.prompts().is_empty(), "nothing implemented");
 }
@@ -2766,7 +2767,7 @@ async fn an_unanswered_line_comment_keeps_its_thread_open() {
 async fn a_pull_request_adopted_before_modes_blocks_instead_of_guessing() {
     let fake = Fake::new("").await;
     let mut ticket = claim_takeover(&fake).await;
-    ticket.adopt_mode = None;
+    ticket.impl_data_mut().unwrap().adopt_mode = None;
     fake.svc.store.save(&mut ticket).unwrap();
     let ticket = drive(&fake, ticket).await;
     assert_eq!(ticket.state, State::Blocked);
@@ -2788,7 +2789,7 @@ async fn a_review_round_on_a_pull_request_adopted_before_modes_blocks_before_pus
     let ticket = drive(&fake, claim_takeover(&fake).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
     let mut ticket = fake.svc.store.get(ticket.id).unwrap().unwrap();
-    ticket.adopt_mode = None;
+    ticket.impl_data_mut().unwrap().adopt_mode = None;
     fake.svc.store.save(&mut ticket).unwrap();
     let branch = ticket.branch.clone().unwrap();
     let pushed = fake.upstream_git(&["rev-parse", &branch]).await.unwrap();

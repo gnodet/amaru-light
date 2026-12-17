@@ -228,18 +228,18 @@ again. A push that fails because the access is gone blocks the ticket too,
 instead of retrying.
 
 Takeover works on a bot-owned branch and opens its own pull request. Its
-body supersedes the original (`Ticket::supersedes`); a takeover that came
-from an issue also closes the issue, as the pull request it continues
-claimed to. While the original stays open, its unresolved review is
+body supersedes the original (`ImplementationData::supersedes`); a takeover
+that came from an issue also closes the issue, as the pull request it
+continues claimed to. While the original stays open, its unresolved review is
 carried over to the new pull request, and the answers go back to the
 original, where the review was left.
 
 The daemon never chooses a mode for external work itself. A ticket whose
 issue already has an open pull request from someone else, claimed by a
 person or picked up by label or milestone, blocks and names the pull
-request (`Ticket::awaiting_mode`). Claiming it again with a mode, from the
-claim dialog or with `amaru claim … --babysit` / `--takeover`, settles the
-choice and lets it go on. The claim dialog is the exception for the
+request (`ImplementationData::awaiting_mode`). Claiming it again with a mode,
+from the claim dialog or with `amaru claim … --babysit` / `--takeover`,
+settles the choice and lets it go on. The claim dialog is the exception for the
 daemon's own work — a pull request it authored, or an issue whose open
 pull requests are all on its own repository: it hides the choice and
 babysits implicitly, since the daemon can always push to its own branch.

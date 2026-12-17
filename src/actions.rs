@@ -84,6 +84,12 @@ pub struct ClaimOpts<'a> {
 /// caller must ask the user to choose. Claiming a ticket that waits for
 /// that choice (`Ticket::awaiting_mode`) with a mode settles it.
 pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Result<Claimed> {
+    // An analysis is not an implementation, so it has no adoption mode: the
+    // two options together would drop the mode when the ticket becomes an
+    // analysis (its payload has no `adopt_mode`).
+    if opts.analyze && opts.adopt_mode.is_some() {
+        bail!("--analyze cannot be combined with --babysit or --takeover");
+    }
     let r = resolve_ref(svc, reference)?;
     if let Some(agent) = opts.agent {
         let agent = known_agent(svc, agent)?;
@@ -141,14 +147,16 @@ async fn claimed_again(
     mut ticket: Ticket,
     mode: Option<AdoptMode>,
 ) -> Result<Claimed> {
-    let Some(mode) = mode.filter(|_| ticket.awaiting_mode.is_some()) else {
+    let awaiting = ticket.awaiting_mode().is_some();
+    let Some(mode) = mode.filter(|_| awaiting) else {
         return Ok(Claimed::Exists(Box::new(ticket)));
     };
     if ticket.state != State::Blocked {
         return Ok(Claimed::Exists(Box::new(ticket)));
     }
-    ticket.adopt_mode = Some(mode);
-    ticket.awaiting_mode = None;
+    let d = ticket.impl_data_mut_or_err()?;
+    d.adopt_mode = Some(mode);
+    d.awaiting_mode = None;
     let ticket = reopen(svc, ticket).await?;
     Ok(Claimed::Queued(Box::new(ticket)))
 }
@@ -305,7 +313,7 @@ fn enqueue_adopted(
     let repo = &adopt.repo;
     let number = adopt.number;
     match svc.store.claim_pr(adopt)? {
-        Some(t) => Ok(Claimed::Queued(setup(svc, t, false, agent)?)),
+        Some(t) => Ok(Claimed::Queued(setup(svc, t, agent)?)),
         None => Ok(Claimed::Exists(Box::new(
             svc.store
                 .open_ticket(repo, &Kind::PullRequest, number)?
@@ -323,13 +331,26 @@ fn enqueue(
     agent: Option<&str>,
 ) -> Result<Claimed> {
     let (repo, kind) = (&project.repo, Kind::issues_of(project));
-    match svc.store.claim_issue(repo, &kind, issue, Origin::Manual)? {
+    // The goal is fixed at claim time so the ticket's `(repo, kind, goal,
+    // number)` key never changes after insert (see `Store::claim_issue`).
+    let goal = if opts.analyze {
+        Goal::Analyze
+    } else {
+        Goal::Implement
+    };
+    let new = crate::db::NewIssue {
+        kind: &kind,
+        issue,
+        goal,
+        origin: Origin::Manual,
+    };
+    match svc.store.claim_issue(repo, &new)? {
         Some(mut ticket) => {
             if let Some(mode) = opts.adopt_mode {
-                ticket.adopt_mode = Some(mode);
+                ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
                 svc.store.save(&mut ticket)?;
             }
-            Ok(Claimed::Queued(setup(svc, ticket, opts.analyze, agent)?))
+            Ok(Claimed::Queued(setup(svc, ticket, agent)?))
         }
         None => {
             let existing = svc.store.open_ticket(repo, &kind, issue.number)?;
@@ -340,19 +361,11 @@ fn enqueue(
     }
 }
 
-/// Give a newly claimed ticket its goal and the agent chosen for it. Returns
-/// the ticket boxed, so the claim paths that build a `Claimed` keep their
-/// stack frames under the `large_stack_frames` threshold.
-fn setup(
-    svc: &Services,
-    mut ticket: Ticket,
-    analyze: bool,
-    agent: Option<&str>,
-) -> Result<Box<Ticket>> {
-    if analyze {
-        ticket.goal = Goal::Analyze;
-        svc.store.save(&mut ticket)?;
-    }
+/// Give a newly claimed ticket the agent chosen for it. Returns the ticket
+/// boxed, so the claim paths that build a `Claimed` keep their stack frames
+/// under the `large_stack_frames` threshold. The goal is already set at claim
+/// time (`Store::claim_issue`), so it is not switched here.
+fn setup(svc: &Services, ticket: Ticket, agent: Option<&str>) -> Result<Box<Ticket>> {
     if let Some(agent) = agent {
         svc.store
             .choose_agent(&AgentScope::Ticket(ticket.id), Some(agent))?;
@@ -707,6 +720,29 @@ mod tests {
         assert_eq!(stored.goal, Goal::Analyze);
     }
 
+    /// An analysis has no adoption mode, so the two cannot be asked for
+    /// together: the mode would be dropped when the ticket became an analysis.
+    #[tokio::test]
+    async fn analyze_with_a_mode_is_refused() {
+        let fake = Fake::new("").await;
+        let result = claim(
+            &fake.svc,
+            "me/app#6",
+            ClaimOpts {
+                analyze: true,
+                agent: None,
+                adopt_mode: Some(AdoptMode::Takeover),
+            },
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("--analyze cannot be combined"), "{error}");
+        assert!(
+            fake.svc.store.get(1).unwrap().is_none(),
+            "no ticket created"
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn claims_resumes_and_cancels() {
@@ -879,7 +915,10 @@ mod tests {
         };
         assert_eq!(ticket.origin, Origin::Adopted);
         assert_eq!(ticket.pr_number, Some(100));
-        assert_eq!(ticket.adopt_mode, Some(AdoptMode::Takeover));
+        assert_eq!(
+            ticket.impl_data().unwrap().adopt_mode,
+            Some(AdoptMode::Takeover)
+        );
         assert_eq!(ticket.branch.as_deref(), Some("amaru/adopt-100"));
         assert!(matches!(
             claim(&fake.svc, pr_url, opts(None, mode)).await.unwrap(),
