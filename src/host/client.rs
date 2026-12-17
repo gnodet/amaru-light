@@ -232,9 +232,11 @@ struct Transport {
 
 impl Transport {
     fn new(config: &Config) -> Self {
-        // The default configuration reads HTTPS_PROXY and NO_PROXY. Status
-        // codes are answers, not errors.
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .http_status_as_error(false)
             .build()
             .into();
@@ -1235,6 +1237,19 @@ mod tests {
         for url in bad {
             assert!(check_url(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn transport_uses_the_platform_certificate_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::new("https://example.com", "mac1", dir.path(), "tok").unwrap();
+        let transport = Transport::new(&config);
+        let tls = transport.agent.config().tls_config();
+        assert!(
+            matches!(tls.root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+            "expected PlatformVerifier, got {:?}",
+            tls.root_certs()
+        );
     }
 
     #[test]
