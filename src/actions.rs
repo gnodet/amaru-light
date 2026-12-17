@@ -1277,6 +1277,29 @@ mod tests {
         assert!(ids.is_empty(), "retry uses bare notify, not queue_wake");
     }
 
+    /// The loser of a claim race reads the winner's ticket as already
+    /// claimed: the winner's row is complete as soon as it is visible, so the
+    /// loser's lookup never meets a half-written row.
+    #[tokio::test]
+    async fn a_claim_that_loses_the_race_is_already_claimed() {
+        let fake = Fake::new("").await;
+        let mut winner = Ticket::new(0, "me/app".into(), 6, "t".into(), Origin::Manual);
+        assert!(fake.svc.store.insert_unchecked(&mut winner).unwrap());
+        let mut loser = Ticket::new(0, "me/app".into(), 6, "t".into(), Origin::Manual);
+        assert!(!fake.svc.store.insert_unchecked(&mut loser).unwrap());
+        let claimed = claim(&fake.svc, "me/app#6", opts(None, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&claimed, Claimed::Exists(t) if t.id == winner.id),
+            "a second claim queued another ticket"
+        );
+        assert_eq!(
+            fake.svc.store.events(winner.id, 0).unwrap()[0].kind,
+            "CLAIMED"
+        );
+    }
+
     #[tokio::test]
     async fn cancel_wakes_scheduler() {
         let fake = Fake::new("").await;

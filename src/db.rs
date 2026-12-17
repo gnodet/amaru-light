@@ -393,57 +393,75 @@ impl Store {
         title: &str,
         origin: Origin,
     ) -> Result<Option<Ticket>> {
-        let Some(id) = self.insert(repo, &Kind::GitHub, number)? else {
-            return Ok(None);
-        };
-        let mut ticket = Ticket::new(id, repo.into(), number, title.into(), origin);
+        let mut ticket = Ticket::new(0, repo.into(), number, title.into(), origin);
         let claimed = serde_json::json!({ "origin": origin });
-        self.save_with_event(&mut ticket, None, "CLAIMED", &claimed)?;
-        Ok(Some(ticket))
+        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
 
-    /// Add the row of a new ticket, unless an unfinished ticket for the
-    /// same item exists, whatever its goal; returns its id. The check and the
-    /// insert run under separate locks, so two claims can both pass the
-    /// check: the `tickets_open_item` index then refuses the second insert,
-    /// which is reported the same way, as already claimed.
-    fn insert(&self, repo: &str, kind: &Kind, number: u64) -> Result<Option<i64>> {
-        if self.open_ticket(repo, kind, number)?.is_some() {
-            return Ok(None);
+    /// Add a new ticket with its `CLAIMED` event, unless an unfinished ticket
+    /// for the same item exists, whatever its goal; gives `ticket` its id and
+    /// returns whether it was added. The check and the insert run under
+    /// separate locks, so two claims can both pass the check: the
+    /// `tickets_open_item` index then refuses the second insert, which is
+    /// reported the same way, as already claimed.
+    fn insert(&self, ticket: &mut Ticket, claimed: &Value) -> Result<bool> {
+        if self
+            .open_ticket(&ticket.repo, &ticket.kind, ticket.number)?
+            .is_some()
+        {
+            return Ok(false);
         }
-        self.insert_row(repo, kind, number)
+        self.insert_row(ticket, claimed)
     }
 
-    /// Insert the row of a new ticket, or `None` when the `tickets_open_item`
-    /// index refuses it: another claim of the item won the race.
-    fn insert_row(&self, repo: &str, kind: &Kind, number: u64) -> Result<Option<i64>> {
+    /// Insert the complete ticket and its `CLAIMED` event in one transaction,
+    /// so no other claim ever reads a half-written row; `false` when the
+    /// `tickets_open_item` index refuses it: another claim of the item won.
+    fn insert_row(&self, ticket: &mut Ticket, claimed: &Value) -> Result<bool> {
         self.with(|c| {
+            let tx = c.unchecked_transaction()?;
             let at = now();
-            let inserted = c.execute(
+            let inserted = tx.execute(
                 "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?5)",
-                params![repo, number, kind.name(), State::Queued.as_str(), at],
+                params![
+                    ticket.repo,
+                    ticket.number,
+                    ticket.kind.name(),
+                    ticket.state.as_str(),
+                    at
+                ],
             );
             match inserted {
-                Ok(_) => Ok(Some(c.last_insert_rowid())),
+                Ok(_) => {}
                 Err(rusqlite::Error::SqliteFailure(e, _))
                     if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
                 {
-                    Ok(None)
+                    return Ok(false);
                 }
-                Err(e) => Err(e.into()),
+                Err(e) => return Err(e.into()),
             }
+            ticket.id = tx.last_insert_rowid();
+            write_ticket(&tx, ticket)?;
+            insert_event(&tx, ticket.id, None, "CLAIMED", claimed)?;
+            tx.commit()?;
+            ticket.version += 1;
+            Ok(true)
         })
+    }
+
+    /// `insert_row` without the duplicate check, for tests that play the
+    /// winner of a claim race.
+    #[cfg(test)]
+    pub(crate) fn insert_unchecked(&self, ticket: &mut Ticket) -> Result<bool> {
+        self.insert_row(ticket, &serde_json::json!({ "origin": ticket.origin }))
     }
 
     /// Queue a pull request for adoption: creates a ticket from a PR number,
     /// setting its PR number and branch so the lifecycle checks out the
     /// existing branch instead of creating one.
     pub fn claim_pr(&self, pr: &AdoptPr) -> Result<Option<Ticket>> {
-        let Some(id) = self.insert(&pr.repo, &Kind::PullRequest, pr.number)? else {
-            return Ok(None);
-        };
-        let mut ticket = Ticket::new(id, pr.repo.clone(), pr.number, pr.title.clone(), pr.origin);
+        let mut ticket = Ticket::new(0, pr.repo.clone(), pr.number, pr.title.clone(), pr.origin);
         ticket.kind = Kind::PullRequest;
         ticket.pr_number = Some(pr.number);
         ticket.branch = Some(pr.branch.clone());
@@ -456,8 +474,7 @@ impl Store {
         ticket.head_ref.clone_from(&pr.head_ref);
         ticket.push_to.clone_from(&pr.push_to);
         let claimed = serde_json::json!({ "origin": pr.origin, "pr": pr.number, "adopt_mode": pr.adopt_mode });
-        self.save_with_event(&mut ticket, None, "CLAIMED", &claimed)?;
-        Ok(Some(ticket))
+        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
 
     /// Queue an issue of the given kind and goal, keeping its Jira key, unless
@@ -465,11 +482,8 @@ impl Store {
     /// `--analyze` passes `Goal::Analyze` so the ticket is created with its
     /// goal from the start.
     pub fn claim_issue(&self, repo: &str, new: &NewIssue) -> Result<Option<Ticket>> {
-        let Some(id) = self.insert(repo, new.kind, new.issue.number)? else {
-            return Ok(None);
-        };
         let mut ticket = Ticket::new(
-            id,
+            0,
             repo.into(),
             new.issue.number,
             new.issue.title.clone(),
@@ -481,8 +495,7 @@ impl Store {
             ticket.set_analyze();
         }
         let claimed = serde_json::json!({ "origin": new.origin, "goal": new.goal.as_str() });
-        self.save_with_event(&mut ticket, None, "CLAIMED", &claimed)?;
-        Ok(Some(ticket))
+        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
 
     /// Give the tickets of `repo` claimed before tickets had a kind the
@@ -1090,8 +1103,9 @@ mod tests {
             .unwrap()
             .unwrap();
         // The other claim inserts between this one's check and its insert.
-        let lost = store.insert_row("me/app", &Kind::GitHub, 1).unwrap();
-        assert_eq!(lost, None);
+        let mut loser = Ticket::new(0, "me/app".into(), 1, "t".into(), Origin::Manual);
+        let lost = store.insert_row(&mut loser, &json!({})).unwrap();
+        assert!(!lost);
         let open = store
             .open_ticket("me/app", &Kind::GitHub, 1)
             .unwrap()
