@@ -189,6 +189,8 @@ export interface ProjectSettings {
   base_branch: string
   fork: string | null
   branch_prefix: string
+  /** Delete the pushed branch once its pull request merges. */
+  delete_merged_branches: boolean
   jira: JiraSettings | null
   tickets_from: string | null
   intake: {

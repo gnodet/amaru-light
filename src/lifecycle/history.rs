@@ -166,6 +166,12 @@ impl Job<'_> {
         self.ticket.stacked_on = None;
         self.ticket.rebase_turns = 0;
         self.ticket.fork_point = Some(fork);
+        // Saved with the new base, so the parent's branch is never seen as
+        // free while the pull request still targets it on the forge.
+        self.ticket.retarget_pending = old
+            .clone()
+            .filter(|_| self.ticket.pr_number.is_some() && self.project.fork.is_none())
+            .map(crate::ticket::BranchName::boxed);
         self.log(&format!(
             "#{parent} merged: retargeted from {} to {base}",
             old.as_deref().unwrap_or("(none)")
@@ -175,21 +181,21 @@ impl Job<'_> {
             &json!({ "from": old, "to": base, "because": format!("#{parent} merged") }),
         )?;
         self.save()?;
-        self.retarget_pr(&base).await;
-        Ok(())
+        self.retarget_pr(&base).await
     }
 
     /// Change the pull request's base on the forge to match the retarget.
-    /// Best-effort: a forge that refuses only leaves the base as it was, which
-    /// a person can fix; it must not stop the ticket. Skipped for fork
-    /// projects, whose pull requests already target the base branch.
-    async fn retarget_pr(&self, base: &str) {
+    /// A forge that refuses must not stop the ticket: `retarget_pending`
+    /// stays, which keeps the parent's branch on the remote, and
+    /// `poll_review` tries again. Skipped for fork projects, whose pull
+    /// requests already target the base branch.
+    async fn retarget_pr(&mut self, base: &str) -> Result<()> {
         let Some(pr) = self
             .ticket
             .pr_number
-            .filter(|_| self.project.fork.is_none())
+            .filter(|_| self.ticket.retarget_pending.is_some())
         else {
-            return;
+            return Ok(());
         };
         if let Err(e) = self
             .svc
@@ -198,7 +204,10 @@ impl Job<'_> {
             .await
         {
             self.log(&format!("cannot retarget PR #{pr} to {base}: {e:#}"));
+            return Ok(());
         }
+        self.ticket.retarget_pending = None;
+        self.save()
     }
 
     fn clear_fork_point(&mut self) -> Result<()> {

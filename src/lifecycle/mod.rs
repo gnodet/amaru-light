@@ -2,6 +2,7 @@
 //! human merges, with review feedback handled in the same agent session.
 
 mod analyze;
+mod branch;
 pub(crate) mod context;
 mod graph;
 mod guide;
@@ -37,6 +38,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
+pub use branch::delete_owed;
 pub use graph::{answer, run_graph, start as start_run, sync_run};
 pub use mcp::McpChoice;
 pub use resolve::Resolved;
