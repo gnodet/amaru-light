@@ -6,6 +6,7 @@ use crate::{
     forge::{Feedback, FeedbackKind, Issue, notice},
     guard::{Guard, Verdict, fingerprint},
     settings::{GuardInput, GuardOnError},
+    ticket::PrRef,
 };
 use anyhow::Result;
 use serde_json::json;
@@ -226,7 +227,7 @@ impl Job<'_> {
     /// marked handled, so it is never given to the agent, and gets a reply.
     pub(super) async fn screen_feedback(
         &mut self,
-        pr: u64,
+        pr: &PrRef,
         feedback: Vec<Feedback>,
     ) -> Result<Vec<Feedback>> {
         let mut kept = Vec::with_capacity(feedback.len());
@@ -250,8 +251,10 @@ impl Job<'_> {
                 notice::REJECTED,
                 rejection.reason
             );
-            let repo = self.ticket.repo.clone();
-            self.svc.forge.reply(&repo, pr, &item, &note).await?;
+            self.svc
+                .forge
+                .reply(&pr.repo, pr.number, &item, &note)
+                .await?;
         }
         Ok(kept)
     }

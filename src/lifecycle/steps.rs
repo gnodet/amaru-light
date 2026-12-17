@@ -1088,6 +1088,10 @@ impl Job<'_> {
             self.ticket.set_pr(pr.number);
             (pr, known)
         };
+        let own = self
+            .ticket
+            .pr()
+            .context("the published ticket has no pull request")?;
         self.event(
             "BRANCH_PUSHED",
             &serde_json::json!({
@@ -1100,7 +1104,7 @@ impl Job<'_> {
         )?;
         self.save()?;
         if known {
-            self.answer_review(&pr).await?;
+            self.answer_review((&own, &pr)).await?;
         }
         self.ticket.checks_skipped_by = None;
         self.ticket.flaky_checks.clear();
