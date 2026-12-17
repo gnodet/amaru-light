@@ -245,7 +245,13 @@ impl Job<'_> {
         let agent = self.step_agent(t.node)?.context("the step has no agent")?;
         let mode = session(t.spec.session);
         Box::pin(self.prepare_agent_input()).await?;
-        let prompt = self.step_prompt(t)?;
+        let placeholder = crate::workflow::builtin::PROMOTION_PLACEHOLDER;
+        let promotion = if t.spec.contract.objective.contains(placeholder) {
+            Box::pin(self.promotion_brief()).await?
+        } else {
+            String::new()
+        };
+        let prompt = self.step_prompt(t, &promotion)?;
         let prompt = self.with_guidance(prompt)?;
         let report = self.step_turn(&agent, &prompt, mode).await?;
         let (report, invalid) = Box::pin(self.challenge(t, &agent, report)).await?;
@@ -324,11 +330,15 @@ impl Job<'_> {
         crate::lifecycle::comment_on(self.svc, item.as_ref(), &body).await
     }
 
-    fn step_prompt(&self, t: &Task<'_>) -> Result<String> {
+    /// The step's prompt. `promotion` fills the objective's `{{promotion}}`,
+    /// which only the objective may hold: it follows the contract's own
+    /// variables and comes before the earlier steps' outputs.
+    fn step_prompt(&self, t: &Task<'_>, promotion: &str) -> Result<String> {
         let mut vars = self.issue_vars();
         vars.push(("workflow".into(), t.run.workflow_name.clone()));
         vars.push(("step".into(), t.node.name.clone()));
         vars.extend(contract_vars(&t.spec.contract));
+        vars.push(("promotion".into(), promotion.to_owned()));
         vars.push(("before".into(), self.before(t)?));
         vars.push(("handover".into(), self.handed_over(t)?));
         vars.push(("answers".into(), self.answers(t)?));

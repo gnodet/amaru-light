@@ -404,6 +404,32 @@ pub struct ImplementationData {
     /// supersedes. [`Ticket::pr`] names the new pull request once it is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<u64>,
+    /// Work on the fork first and be promoted upstream: set when the ticket is
+    /// claimed and fixed once its workflow starts, so neither a settings change
+    /// nor the page moves a ticket halfway through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_first: bool,
+    /// Set from the first Promote attempt; each field is saved as soon as
+    /// the forge call that makes it returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<Promotion>,
+}
+
+/// How far promoting a fork-first ticket's work upstream got: see
+/// `Job::promote_step`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Promotion {
+    /// The pull request inside the fork that the upstream one replaces.
+    pub fork_pr: u64,
+    /// The upstream issue created for a ticket from a fork issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_issue: Option<u64>,
+    /// The upstream pull request, once open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_pr: Option<u64>,
+    /// Whether the fork pull request was closed.
+    #[serde(default)]
+    pub fork_pr_closed: bool,
 }
 
 /// Where an agent session lives: see `Ticket::session_pin`.
@@ -715,12 +741,51 @@ impl Ticket {
 
     /// The ticket's pull request, once it has one: the one it opened, the
     /// adopted one it babysits, or for a takeover the one it supersedes until
-    /// it opens its own. Always in the ticket's repository for now.
-    pub fn pr(&self) -> Option<PrRef> {
+    /// it opens its own. In [`Ticket::pr_repo`].
+    pub fn pr(&self, project: &ProjectSettings) -> Option<PrRef> {
         self.pr_number.map(|number| PrRef {
-            repo: self.repo.clone(),
+            repo: self.pr_repo(project).to_owned(),
             number,
         })
+    }
+
+    /// The repository `pr_number` lives in; never read `pr_number` without
+    /// it. The project's fork while a fork-first ticket is not promoted
+    /// (its pull request is inside the fork), else the ticket's repository.
+    pub fn pr_repo<'a>(&'a self, project: &'a ProjectSettings) -> &'a str {
+        match &project.fork {
+            Some(fork) if self.fork_first_unpromoted() => fork,
+            _ => &self.repo,
+        }
+    }
+
+    /// Whether the ticket works on the fork first and is promoted upstream.
+    pub fn fork_first(&self) -> bool {
+        self.impl_data().is_some_and(|d| d.fork_first)
+    }
+
+    /// Whether the ticket's pull request is still the one inside the fork.
+    pub fn fork_first_unpromoted(&self) -> bool {
+        self.fork_first() && !self.promoted()
+    }
+
+    /// How far promoting the ticket got, once it started.
+    pub fn promotion(&self) -> Option<&Promotion> {
+        self.impl_data().and_then(|d| d.promotion.as_ref())
+    }
+
+    /// Whether the upstream pull request of a fork-first ticket is open.
+    pub fn promoted(&self) -> bool {
+        self.promotion().is_some_and(|p| p.upstream_pr.is_some())
+    }
+
+    /// The upstream issue the work is for: the one promotion created, else
+    /// the ticket's own GitHub issue.
+    pub fn upstream_issue(&self) -> Option<u64> {
+        if let Some(n) = self.promotion().and_then(|p| p.upstream_issue) {
+            return Some(n);
+        }
+        (self.kind == Kind::GitHub).then_some(self.number)
     }
 
     /// The pull request a takeover continues, which its own pull request
@@ -880,6 +945,11 @@ mod tests {
         assert_eq!(t.base_ref().as_deref(), Some("origin/amaru/3-x"));
     }
 
+    fn project(fork: Option<&str>) -> ProjectSettings {
+        let fork = fork.map(|f| format!("fork: {f}\n")).unwrap_or_default();
+        serde_yaml::from_str(&format!("repo: me/app\nagent: claude\n{fork}")).unwrap()
+    }
+
     fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
         Ticket {
             repo: "me/app".into(),
@@ -992,7 +1062,7 @@ mod tests {
         ] {
             let t = ticket(kind, Some("APP-12"));
             assert_eq!(t.forge_item(), item("me/app", 12), "{:?}", t.kind);
-            assert_eq!(t.pr(), None, "{:?}", t.kind);
+            assert_eq!(t.pr(&project(None)), None, "{:?}", t.kind);
             assert!(!t.has_pr());
         }
     }
@@ -1005,27 +1075,91 @@ mod tests {
         let mut babysat = ticket(Kind::PullRequest, None);
         babysat.set_pr(12);
         assert_eq!(
-            (babysat.pr(), babysat.forge_item()),
+            (babysat.pr(&project(None)), babysat.forge_item()),
             (pr("me/app", 12), item("me/app", 12))
         );
         // A takeover tracks the pull request it supersedes, then its own.
         let mut takeover = ticket(Kind::PullRequest, None);
         takeover.set_pr(12);
         takeover.set_pr(100);
-        assert_eq!(takeover.pr(), pr("me/app", 100));
+        assert_eq!(takeover.pr(&project(None)), pr("me/app", 100));
         assert_eq!(takeover.forge_item(), item("me/app", 12));
         takeover.impl_data_mut_or_err().unwrap().supersedes = Some(12);
         assert_eq!(takeover.superseded_pr(), pr("me/app", 12));
         assert_eq!(babysat.superseded_pr(), None);
         let mut adopting = ticket(Kind::GitHub, None);
         adopting.set_pr(50);
-        assert_eq!(adopting.pr(), pr("me/app", 50));
+        assert_eq!(adopting.pr(&project(None)), pr("me/app", 50));
         assert_eq!(adopting.forge_item(), item("me/app", 12));
         assert!(adopting.has_pr());
         let json = serde_json::to_value(&adopting).unwrap();
         assert_eq!(json["pr_number"], 50, "stored as before");
         let read: Ticket = serde_json::from_value(json).unwrap();
-        assert_eq!(read.pr(), pr("me/app", 50));
+        assert_eq!(read.pr(&project(None)), pr("me/app", 50));
+    }
+
+    /// A fork-first ticket's pull request is inside the fork until it is
+    /// promoted, then upstream.
+    #[test]
+    fn a_fork_first_pull_request_moves_upstream_on_promotion() {
+        let fork = project(Some("bot/app"));
+        let mut t = ticket(Kind::GitHub, None);
+        t.set_pr(3);
+        assert_eq!(t.pr(&fork), pr("me/app", 3), "not fork-first");
+        t.impl_data_mut_or_err().unwrap().fork_first = true;
+        assert_eq!(t.pr_repo(&fork), "bot/app");
+        assert_eq!(t.pr(&fork), pr("bot/app", 3));
+        assert_eq!(t.pr_repo(&project(None)), "me/app", "no fork to work on");
+        let d = t.impl_data_mut_or_err().unwrap();
+        d.promotion = Some(Promotion {
+            fork_pr: 3,
+            ..Promotion::default()
+        });
+        assert!(!t.promoted());
+        assert_eq!(t.pr_repo(&fork), "bot/app", "promotion started only");
+        t.impl_data_mut_or_err()
+            .unwrap()
+            .promotion
+            .as_mut()
+            .unwrap()
+            .upstream_pr = Some(9);
+        t.set_pr(9);
+        assert!(t.promoted());
+        assert_eq!(t.pr(&fork), pr("me/app", 9));
+    }
+
+    #[test]
+    fn the_upstream_issue_of_each_kind() {
+        assert_eq!(ticket(Kind::GitHub, None).upstream_issue(), Some(12));
+        for kind in [
+            Kind::Jira,
+            Kind::External("org/lib".into()),
+            Kind::PullRequest,
+        ] {
+            assert_eq!(ticket(kind, Some("APP-12")).upstream_issue(), None);
+        }
+        let mut created = ticket(Kind::PullRequest, None);
+        created.impl_data_mut_or_err().unwrap().promotion = Some(Promotion {
+            upstream_issue: Some(40),
+            ..Promotion::default()
+        });
+        assert_eq!(created.upstream_issue(), Some(40));
+    }
+
+    /// A ticket saved before fork-first existed reads as not fork-first,
+    /// and is saved without the new fields.
+    #[test]
+    fn a_ticket_saved_before_fork_first_reads_as_before() {
+        let old = r#"{"id":1,"repo":"me/app","number":12,"title":"T","origin":"manual",
+            "state":"AWAITING_REVIEW","reason":null,"branch":"b","base":"main",
+            "stacked_on":null,"worktree":null,"session_id":null,"pr_number":5,
+            "data":{"goal":"implement"},"fix_rounds":0,"review_rounds":0,
+            "handled_feedback":[],"blocked_at":null}"#;
+        let t: Ticket = serde_json::from_str(old).unwrap();
+        assert!(!t.fork_first() && t.promotion().is_none());
+        assert_eq!(t.pr(&project(Some("bot/app"))), pr("me/app", 5));
+        let data = serde_json::to_value(&t.data).unwrap();
+        assert_eq!(data, serde_json::json!({ "goal": "implement" }));
     }
 
     /// A Jira issue has a key: without one, the number is a GitHub issue's.

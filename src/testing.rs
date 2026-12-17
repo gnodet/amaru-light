@@ -265,6 +265,10 @@ pub struct ForgeState {
     pub issues_disabled: Vec<String>,
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
     pub synced_forks: Vec<(String, String)>,
+    /// Calls that fail once, as a daemon that stops at that point sees it:
+    /// `open_pr` and `close_pr` fail before they act, `open_pr:after` and
+    /// `close_pr:after` after (the answer was lost).
+    pub fail_once: Vec<&'static str>,
 }
 
 /// A pull request the forge knows about, opened outside Amaru, with the title
@@ -418,12 +422,35 @@ impl FakeForge {
         Ok(())
     }
     /// Mark a pull request the forge knows closed without merging it.
-    fn close_known_pr(&self, repo: &str, number: u64) -> Result<()> {
+    /// Fail `call` if a test asked it to fail once.
+    fn fault(&self, call: &str) -> Result<()> {
         let mut state = self.state();
-        let own = number
+        if let Some(at) = state.fail_once.iter().position(|c| *c == call) {
+            state.fail_once.remove(at);
+            bail!("{call} failed (HTTP 502)");
+        }
+        Ok(())
+    }
+    /// Whether the pull request at `index` is in `repo`, as GitHub numbers
+    /// each repository's own: one Amaru opened is in its target's upstream,
+    /// one added by a test in any repository.
+    fn in_repo(&self, index: usize, repo: &str) -> bool {
+        let state = self.state();
+        let target = state.pr_states.get(index).and_then(|s| s.target.as_ref());
+        target.is_none_or(|t| t.upstream.eq_ignore_ascii_case(repo))
+    }
+    fn close_known_pr(&self, repo: &str, number: u64) -> Result<()> {
+        let index = number
             .checked_sub(100)
-            .and_then(|i| usize::try_from(i).ok())
-            .filter(|i| *i < state.pr_states.len());
+            .and_then(|i| usize::try_from(i).ok());
+        if let Some(index) = index.filter(|i| *i < self.state().prs.len()) {
+            anyhow::ensure!(
+                self.in_repo(index, repo),
+                "{repo}#{number}: Not Found (HTTP 404)"
+            );
+        }
+        let mut state = self.state();
+        let own = index.filter(|i| *i < state.pr_states.len());
         // A merged pull request stays merged: GitHub refuses to change its
         // state.
         let merged = "state cannot be changed. The pull request has been merged. (HTTP 422)";
@@ -654,8 +681,11 @@ impl Forge for FakeForge {
         state.login_calls += 1;
         state.login.clone().context("no login set")
     }
-    async fn find_pr(&self, _: &Target, branch: &str) -> Result<Option<PullRequest>> {
-        let index = self.state().prs.iter().position(|p| p.branch == branch);
+    /// Like GitHub, the pull request of the branch in the target's upstream.
+    async fn find_pr(&self, target: &Target, branch: &str) -> Result<Option<PullRequest>> {
+        let count = self.state().prs.len();
+        let index = (0..count)
+            .find(|i| self.state().prs[*i].branch == branch && self.in_repo(*i, &target.upstream));
         Ok(index.map(|i| self.pr_for(i)))
     }
     /// Like GitHub, make the fork as a copy of the upstream repository when
@@ -689,6 +719,7 @@ impl Forge for FakeForge {
         Ok(())
     }
     async fn open_pr(&self, target: &Target, pr: &NewPullRequest) -> Result<PullRequest> {
+        self.fault("open_pr")?;
         let (index, gate) = {
             let mut state = self.state();
             let index = state.prs.len();
@@ -703,9 +734,19 @@ impl Forge for FakeForge {
         if let Some(gate) = gate {
             gate.acquire().await?.forget();
         }
+        self.fault("open_pr:after")?;
         Ok(self.pr_for(index))
     }
-    async fn pr(&self, _: &str, number: u64) -> Result<PullRequest> {
+    async fn pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        let index = number
+            .checked_sub(100)
+            .and_then(|i| usize::try_from(i).ok());
+        if let Some(index) = index.filter(|i| *i < self.state().prs.len()) {
+            anyhow::ensure!(
+                self.in_repo(index, repo),
+                "{repo}#{number}: Not Found (HTTP 404)"
+            );
+        }
         if let Some(e) = self
             .state()
             .external_prs
@@ -785,8 +826,10 @@ impl Forge for FakeForge {
     /// Like GitHub: the comment is posted, then the pull request closed.
     async fn close_pr(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
         anyhow::ensure!(self.is_pr(number), "{repo}#{number}: Not Found (HTTP 404)");
+        self.fault("close_pr")?;
         self.comment(repo, number, comment).await?;
-        self.close_known_pr(repo, number)
+        self.close_known_pr(repo, number)?;
+        self.fault("close_pr:after")
     }
     /// Bring the fork's bare repository branch up to the one of the
     /// repository it was cloned from, as GitHub's `merge-upstream` does: a
@@ -1120,6 +1163,7 @@ impl Fake {
             issue: &issue,
             goal: crate::ticket::Goal::Implement,
             origin: Origin::Manual,
+            fork_first: project.promote.is_some(),
         };
         self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }
@@ -1281,7 +1325,7 @@ mod tests {
     async fn refuses_pull_request_numbers_as_issues_like_github() {
         let fake = Fake::new("").await;
         let ticket = published(&fake).await;
-        let pr = ticket.pr().unwrap().number;
+        let pr = ticket.pr_number().unwrap();
         let err = fake.forge.issue("me/app", pr).await.unwrap_err();
         assert_eq!(err.to_string(), format!("me/app#{pr} is not an issue"));
         let external = PullRequest {
@@ -1357,7 +1401,7 @@ mod tests {
     async fn closing_a_pull_request_comments_and_refuses_unknown_numbers() {
         let fake = Fake::new("").await;
         let ticket = published(&fake).await;
-        let pr = ticket.pr().unwrap().number;
+        let pr = ticket.pr_number().unwrap();
         fake.forge.close_pr("me/app", pr, "Moved").await.unwrap();
         let closed = fake.forge.pr("me/app", pr).await.unwrap();
         assert!(!closed.open && !closed.merged);
@@ -1373,7 +1417,7 @@ mod tests {
     #[tokio::test]
     async fn closing_a_merged_pull_request_keeps_it_merged() {
         let fake = Fake::new("").await;
-        let pr = published(&fake).await.pr().unwrap().number;
+        let pr = published(&fake).await.pr_number().unwrap();
         fake.forge.merge().await;
         let error = fake.forge.close_pr("me/app", pr, "x").await.unwrap_err();
         assert!(error.to_string().contains("HTTP 422"), "{error:#}");

@@ -7,11 +7,12 @@
 
 use super::Exec;
 use crate::{
-    lifecycle::{Job, StepEnd, analyze::read_analysis, blocked},
+    lifecycle::{Job, StepEnd, analyze::read_analysis, blocked, promote::Drafts},
     ticket::State,
     workflow::{
-        model::SystemAction,
-        plan::{Outcome, OutcomeKind},
+        model::{Graph, NodeKind, SystemAction},
+        plan::{Outcome, OutcomeKind, StepStatus},
+        records::Run,
     },
 };
 use anyhow::Result;
@@ -41,6 +42,8 @@ impl Job<'_> {
             SystemAction::AwaitReview => Ok(Exec::Wait),
             SystemAction::AddressReview => Box::pin(self.address_step()).await,
             SystemAction::PostAnalysis => Box::pin(self.post_analysis()).await,
+            // It reads the run's drafts: `execute` calls `promote_step`.
+            SystemAction::Promote => anyhow::bail!("promote runs with its run"),
         }
     }
 
@@ -114,5 +117,57 @@ impl Job<'_> {
         let item = self.ticket.forge_item();
         crate::lifecycle::comment_on(self.svc, item.as_ref(), &body).await?;
         Ok(ended(&[]))
+    }
+}
+
+/// A text output of a step, trimmed; `None` when empty or missing.
+fn text_output(outcome: &Outcome, name: &str) -> Option<String> {
+    let text = outcome.outputs.get(name)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+impl Job<'_> {
+    /// Open the upstream pull request for work done on the fork, from the
+    /// drafts a person approved. A ticket promoted already ends at once, so
+    /// running the step again opens nothing twice. Never waits: the engine
+    /// only knows how to end a review wait.
+    pub(super) async fn promote_step(&mut self, run: &Run, graph: &Graph) -> Result<Exec> {
+        if let Some(pr) = Box::pin(self.promoted_already()).await? {
+            return Ok(ended(&[("pull_request", json!(pr))]));
+        }
+        let drafts = self.drafts(run, graph)?;
+        let fork_pr = Box::pin(self.start_promotion()).await?;
+        for _ in 0..MAX_PUBLISH_ROUNDS {
+            self.ticket.state = State::Publishing;
+            if let Some(pr) = Box::pin(self.promote(fork_pr, &drafts)).await? {
+                return Ok(ended(&[("pull_request", json!(pr))]));
+            }
+            if let Exec::Yield = Box::pin(self.checks_until_green()).await? {
+                return Ok(Exec::Yield);
+            }
+        }
+        Err(blocked("the branch kept changing on the way to the push"))
+    }
+
+    /// The upstream texts: the outputs of the run's latest completed agent
+    /// step that declares a `pr_body`, whatever the step is called.
+    fn drafts(&self, run: &Run, graph: &Graph) -> Result<Drafts> {
+        let steps = self.svc.store.steps(run.id)?;
+        let declares = |node: &str| {
+            matches!(graph.node(node).map(|n| &n.kind),
+                Some(NodeKind::Agent(a)) if a.outputs.iter().any(|f| f.name == "pr_body"))
+        };
+        let latest = steps
+            .into_iter()
+            .rev()
+            .filter(|s| s.status == StepStatus::Done && declares(&s.node))
+            .find_map(|s| s.outcome);
+        let missing = || blocked("no step wrote the upstream text: nothing to promote");
+        let outcome = latest.ok_or_else(missing)?;
+        Ok(Drafts {
+            upstream_title: text_output(&outcome, "upstream_title"),
+            upstream_body: text_output(&outcome, "upstream_body"),
+            pr_body: text_output(&outcome, "pr_body").ok_or_else(missing)?,
+        })
     }
 }
