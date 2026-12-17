@@ -6,6 +6,11 @@
 //! markup the reader can still make out is better than a lossy guess. The
 //! content of `{code}` and `{noformat}` blocks, and of `{{inline}}` code, is
 //! never changed.
+//!
+//! Jira text also holds Markdown: Amaru's own comments (see `to_wiki`) and
+//! what people paste. Jira gives Markdown code fences and table separator
+//! rows no meaning, so they are kept as they are, and so is the code
+//! inside the fences.
 
 /// Turn Jira wiki markup into Markdown.
 pub fn from_wiki(wiki: &str) -> String {
@@ -21,7 +26,8 @@ pub fn from_wiki(wiki: &str) -> String {
     doc.lines.join("\n")
 }
 
-/// A `{code}` or `{noformat}` block found in the text.
+/// A `{code}` or `{noformat}` block, or a Markdown code fence, found in
+/// the text.
 struct Block<'a> {
     /// Where its opening tag starts.
     start: usize,
@@ -31,11 +37,72 @@ struct Block<'a> {
     /// The `title` parameter, which often names the file.
     title: &'a str,
     content: &'a str,
+    /// A Markdown fence: `content` holds it whole, fence lines included,
+    /// and is copied as it is.
+    verbatim: bool,
+}
+
+/// The first code block in `text`.
+fn next_block(text: &str) -> Option<Block<'_>> {
+    match (wiki_block(text), fence_block(text)) {
+        (Some(wiki), Some(fence)) => Some(if fence.start < wiki.start {
+            fence
+        } else {
+            wiki
+        }),
+        (wiki, fence) => wiki.or(fence),
+    }
+}
+
+/// The first Markdown code fence in `text`: a line starting with three or
+/// more backticks or tildes, up to the line that closes it with as many.
+/// A fence that is never closed runs to the end, as in Markdown.
+fn fence_block(text: &str) -> Option<Block<'_>> {
+    let mut lines = line_offsets(text);
+    let (start, fence) = lines.find_map(|(at, line)| fence_of(line).map(|f| (at, f)))?;
+    let end = lines
+        .find(|(_, line)| closes_fence(line, fence))
+        .map_or(text.len(), |(at, line)| at + line.len());
+    Some(Block {
+        start,
+        end,
+        language: "",
+        title: "",
+        content: &text[start..end],
+        verbatim: true,
+    })
+}
+
+/// Each line of `text` with where it starts.
+fn line_offsets(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split('\n').scan(0, |at, line| {
+        let start = *at;
+        *at += line.len() + 1;
+        Some((start, line))
+    })
+}
+
+/// The fence a line opens: its run of backticks or tildes.
+pub(super) fn fence_of(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let c = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let run = &line[..line.len() - line.trim_start_matches(c).len()];
+    // Markdown takes a backtick in the info string for inline code.
+    let info_ok = c == '~' || !line[run.len()..].contains('`');
+    (run.len() >= 3 && info_ok).then_some(run)
+}
+
+/// Whether `line` closes `fence`: as many marks or more, then nothing.
+pub(super) fn closes_fence(line: &str, fence: &str) -> bool {
+    let line = line.trim();
+    fence_of(line).is_some_and(|run| {
+        run.starts_with(fence) && run.len() >= fence.len() && run.len() == line.len()
+    })
 }
 
 /// The first `{code}` or `{noformat}` block in `text`. A block that is
 /// never closed runs to the end, as Jira shows it.
-fn next_block(text: &str) -> Option<Block<'_>> {
+fn wiki_block(text: &str) -> Option<Block<'_>> {
     let (start, name) = ["{code", "{noformat"]
         .iter()
         .filter_map(|tag| open_at(text, tag).map(|at| (at, &tag[1..])))
@@ -53,6 +120,7 @@ fn next_block(text: &str) -> Option<Block<'_>> {
         language: if name == "code" { language(params) } else { "" },
         title: param(params, "title"),
         content: &text[tag_end..content_end],
+        verbatim: false,
     })
 }
 
@@ -63,7 +131,9 @@ fn next_block(text: &str) -> Option<Block<'_>> {
 fn open_at(text: &str, tag: &str) -> Option<usize> {
     find_outside_code(text, tag, |at| {
         let after = &text[at + tag.len()..];
-        after.starts_with('}') || (after.starts_with(':') && after.contains('}'))
+        // The parameters end on the tag's own line.
+        let line = after.split('\n').next().unwrap_or_default();
+        after.starts_with('}') || (after.starts_with(':') && line.contains('}'))
     })
 }
 
@@ -122,6 +192,8 @@ struct Doc {
     /// Inside `{quote}`.
     quoting: bool,
     last: Last,
+    /// Where the empty header line given to the table being written is.
+    made_header: Option<usize>,
 }
 
 /// What the last line leaves open.
@@ -165,6 +237,12 @@ impl Doc {
 
     fn code(&mut self, block: &Block<'_>) {
         self.end_table();
+        if block.verbatim {
+            for line in block.content.split('\n') {
+                self.push(line);
+            }
+            return;
+        }
         let content = block.content.strip_prefix('\n').unwrap_or(block.content);
         let content = content.strip_suffix('\n').unwrap_or(content);
         let fence = "`".repeat(longest_run(content, '`').max(2) + 1);
@@ -232,6 +310,9 @@ impl Doc {
     /// A table row: `||head||head||` or `|cell|cell|`. A table without a
     /// header row gets an empty one, which Markdown needs.
     fn row(&mut self, line: &str) {
+        if self.markdown_header(line) {
+            return;
+        }
         let header = line.starts_with("||");
         // A `|` in a cell, even in inline code, would split it in Markdown.
         let cells: Vec<String> = cells(line)
@@ -241,6 +322,7 @@ impl Doc {
         let starts = self.last != Last::Row;
         let separator = format!("|{}", " --- |".repeat(cells.len()));
         if starts && !header {
+            self.made_header = Some(self.lines.len());
             self.push(&format!("|{}", "  |".repeat(cells.len())));
             self.push(&separator);
         }
@@ -250,6 +332,33 @@ impl Doc {
         }
         self.last = Last::Row;
     }
+
+    /// A Markdown separator row (`|---|:-:|`) right after the first row of
+    /// a table: that table is Markdown, so its first row is the header.
+    /// Takes back the empty header given to it and keeps the row.
+    fn markdown_header(&mut self, line: &str) -> bool {
+        let Some(at) = self.made_header.take() else {
+            return false;
+        };
+        let first_row = self.last == Last::Row && self.lines.len() == at + 3;
+        if !first_row || !is_separator_row(line) {
+            return false;
+        }
+        self.lines.drain(at..at + 2);
+        self.push(line.trim());
+        self.last = Last::Row;
+        true
+    }
+}
+
+/// `|---|:-:|`: each cell is dashes, with an optional colon at either end.
+fn is_separator_row(line: &str) -> bool {
+    let cells = cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let c = c.trim().trim_start_matches(':').trim_end_matches(':');
+            !c.is_empty() && c.chars().all(|d| d == '-')
+        })
 }
 
 /// The longest run of `c` in `text`.

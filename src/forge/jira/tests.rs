@@ -237,3 +237,25 @@ fn converts_markdown_to_wiki_markup() {
     assert_eq!(to_wiki("odd ` tick"), "odd ` tick");
     assert_eq!(to_wiki("> a\n>\n> b"), "{quote}\na\n\nb\n{quote}");
 }
+
+#[test]
+fn writes_headings_as_wiki_headings_and_leaves_code_fences_alone() {
+    assert_eq!(to_wiki("## Proposed fix"), "h2. Proposed fix");
+    assert_eq!(
+        to_wiki("#hashtag and ####### seven"),
+        "#hashtag and ####### seven"
+    );
+    assert_eq!(
+        to_wiki("```sh\n# build the module\n> not a quote `x`\n```\n> quoted"),
+        "```sh\n# build the module\n> not a quote `x`\n```\n{quote}\nquoted\n{quote}"
+    );
+}
+
+#[test]
+fn reads_back_its_own_comments() {
+    let md = "## Proposed fix\n\nThe `mapper` drops it.\n\n```yaml\nsteps:\n  - name: build\n    \
+              run: mvn -B verify # fast\n  image: {{ .Values.image }}\n```\n\nThen:\n\n```java\n/**\n \
+              * Maps the {@code headers}.\n * @param in the message\n */\n```\n\n\
+              | Step | Result |\n|---|:-:|\n| build | ok |\n\n> quoted";
+    assert_eq!(from_wiki(&to_wiki(md)), md);
+}

@@ -233,3 +233,31 @@ fn turns_braced_effects_into_markdown() {
     assert_eq!(from_wiki("Camel{*}Context{*}"), "Camel**Context**");
     assert_eq!(from_wiki("a {*} alone"), "a {*} alone");
 }
+
+#[test]
+fn keeps_markdown_code_fences_and_their_content() {
+    let md = "Run:\n```sh\n# build the module\n* not a list {{x}}\n```\nh2. After";
+    assert_eq!(
+        from_wiki(md),
+        "Run:\n```sh\n# build the module\n* not a list {{x}}\n```\n## After"
+    );
+    assert_eq!(from_wiki("~~~~\n```\n*a*\n~~~~"), "~~~~\n```\n*a*\n~~~~");
+    assert_eq!(from_wiki("```\nh1. open"), "```\nh1. open");
+    assert_eq!(from_wiki("a ```b``` c"), "a ```b``` c");
+}
+
+#[test]
+fn keeps_a_markdown_table_with_its_header() {
+    assert_eq!(
+        from_wiki("| a | *b* |\n|---|:-:|\n| c | d |"),
+        "| a | **b** |\n|---|:-:|\n| c | d |"
+    );
+}
+
+#[test]
+fn reads_code_parameters_on_the_tag_line_only() {
+    assert_eq!(
+        from_wiki("Use {code:x=\nhidden one\nhidden two} after"),
+        "Use {code:x=\nhidden one\nhidden two} after"
+    );
+}
