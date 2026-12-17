@@ -1,8 +1,23 @@
-import type { JiraSettings, ProjectSettings } from '@/lib/api/types'
+import type {
+  EffortSettings,
+  JiraSettings,
+  LevelAgents,
+  PhaseAgents,
+  ProjectSettings,
+} from '@/lib/api/types'
+import { effortProblem, LEVELS, PHASES } from '@/lib/effort'
 import { isRepo } from '@/lib/setup'
 
 /** Where a project's tickets come from. */
 export type Source = 'repo' | 'other' | 'jira'
+
+/** The effort block the daemon fills in when a project declares none. */
+const EFFORT_DEFAULTS: EffortSettings = { default: 'balanced', max: 'max', escalate: false }
+
+/** The project with an effort block, so the editor and the diff see one even when it is absent. */
+export function withEffortDefaults(p: ProjectSettings): ProjectSettings {
+  return p.effort ? p : { ...p, effort: EFFORT_DEFAULTS }
+}
 
 /** A new project with the defaults the daemon would fill in (src/settings.rs). */
 export function newProject(agent: string): ProjectSettings {
@@ -93,6 +108,8 @@ export function settingsProblem(p: ProjectSettings): string | null {
     return 'Give an issue label or an assignee, so Amaru knows which issues to take.'
   if (p.review.self === 'other_agent' && !p.review.reviewer_agent)
     return 'Choose the agent that reviews.'
+  const effort = effortProblem(p.plan ?? 'off', p.review.self, p.effort)
+  if (effort) return effort
   for (const span of [p.step_timeout, p.idle_timeout])
     if (!isSpan(span)) return `“${span}” is not a duration such as 30m or 2h.`
   for (const c of p.checks) {
@@ -103,6 +120,33 @@ export function settingsProblem(p: ProjectSettings): string | null {
 }
 
 const none = (s: string | null) => (s?.trim() ? s.trim() : null)
+
+/** The agent matrix with empty cells and empty phases dropped. */
+function cleanAgents(agents: PhaseAgents | undefined): PhaseAgents | undefined {
+  if (!agents) return undefined
+  const out: PhaseAgents = {}
+  for (const phase of PHASES) {
+    const byLevel = agents[phase]
+    if (!byLevel) continue
+    const kept: LevelAgents = {}
+    for (const level of LEVELS) {
+      const agent = byLevel[level]?.trim()
+      if (agent) kept[level] = agent
+    }
+    if (Object.keys(kept).length) out[phase] = kept
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** The effort block with an empty triage, empty globs and empty agents dropped. */
+function cleanedEffort(e: EffortSettings): EffortSettings {
+  return {
+    ...e,
+    triage: none(e.triage ?? null),
+    risk_paths: e.risk_paths?.filter((g) => g.trim()),
+    agents: cleanAgents(e.agents),
+  }
+}
 
 /** The project with empty optional text turned into null, ready to send. */
 export function cleaned(p: ProjectSettings): ProjectSettings {
@@ -130,6 +174,7 @@ export function cleaned(p: ProjectSettings): ProjectSettings {
       ...p.review,
       reviewer_agent: p.review.self === 'other_agent' ? p.review.reviewer_agent : null,
     },
+    effort: p.effort ? cleanedEffort(p.effort) : undefined,
   }
 }
 
@@ -142,6 +187,7 @@ export const SECTIONS = [
   'accounts',
   'checks',
   'review',
+  'effort',
   'workspace',
 ] as const
 export type SectionKey = (typeof SECTIONS)[number]
@@ -154,6 +200,8 @@ const PICK: Record<SectionKey, (p: ProjectSettings) => unknown> = {
   accounts: (p) => Boolean(p.own_accounts_only),
   checks: (p) => [p.checks, p.max_fix_rounds],
   review: (p) => p.review,
+  // A project with no effort reads the same as one filled with the defaults.
+  effort: (p) => [p.plan ?? 'off', withEffortDefaults(p).effort],
   workspace: (p) => p.workspace,
 }
 
