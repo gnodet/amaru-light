@@ -285,7 +285,8 @@ impl Job<'_> {
             return Ok(());
         }
         let detail = found.detail.lines().next().unwrap_or_default().to_owned();
-        self.svc.sign_ins.record(agent, found);
+        let key = crate::scheduler::sign_in_key(self.site().host(), agent);
+        self.svc.sign_ins.record(&key, found);
         self.event(
             "AGENT_SIGNED_OUT",
             &json!({ "agent": agent, "detail": detail }),

@@ -1,9 +1,9 @@
 //! The daemon loop: claim work, keep tickets moving, watch pull requests.
 
 use crate::{db::now, forge::Issue, lifecycle::Services, live::Live};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -38,6 +38,29 @@ pub enum Intake {
     Milestone { repo: String, milestone: String },
     /// Only tickets claimed by hand.
     Manual,
+}
+
+/// The key a host's sign-in is recorded under: `<host>/<agent>`. Without a
+/// host it is the agent's own name, the daemon's machine.
+pub fn sign_in_key(host: Option<&str>, agent: &str) -> String {
+    host.map_or_else(|| agent.to_owned(), |h| format!("{h}/{agent}"))
+}
+
+/// Refuse a command that runs the scheduler without the web page when hosts
+/// are enabled: hosts connect through the web page, so none could.
+pub fn refuse_without_web(settings: &crate::settings::Settings, intake: &Intake) -> Result<()> {
+    let command = match intake {
+        Intake::Manual => "claim --now",
+        Intake::Milestone { .. } => "drain",
+        Intake::Autonomous => "serve",
+    };
+    if settings.daemon.hosts.enabled {
+        bail!(
+            "amaru {command} needs the web page when hosts.enabled is set; \
+             use amaru serve"
+        );
+    }
+    Ok(())
 }
 
 pub fn log(message: &str) {
@@ -208,40 +231,42 @@ impl Scheduler {
         self.resize();
         let result = self.poll().await;
         // Even when GitHub cannot be reached, the disk is freed.
-        if let Err(e) = self.sweep().await {
+        if let Err(e) = Box::pin(self.sweep()).await {
             log(&format!("worktree cleanup failed: {e:#}"));
         }
         result
     }
 
     async fn poll(self: &Arc<Self>) -> Result<()> {
-        self.check_agents().await;
+        Box::pin(self.check_agents()).await;
         self.claim_new().await?;
-        for ticket in self.svc().store.unfinished()? {
-            if let Err(e) = Box::pin(self.maintain(ticket)).await {
-                log(&format!("ticket update failed: {e:#}"));
-            }
-        }
+        self.maintain_all().await?;
         self.dispatch()
     }
 
-    /// Delete the worktrees no unfinished ticket uses, build output and all.
-    /// The first poll after a start also catches what older versions left.
-    async fn sweep(&self) -> Result<()> {
-        let running = lock(&self.running).keys().copied().collect();
-        let options = crate::cleanup::Sweep {
-            running,
-            ..Default::default()
-        };
-        for gone in crate::cleanup::sweep(&self.svc(), &options).await? {
-            let path = gone.path.display();
-            match gone.error {
-                Some(e) => log(&format!("cannot remove the worktree {path}: {e}")),
-                None => log(&format!(
-                    "removed the worktree {path} ({})",
-                    crate::cleanup::human(gone.bytes)
-                )),
-            }
+    /// Keep every unfinished ticket in step. The tickets of one host go one
+    /// after the other; the hosts and the daemon's machine go at the same
+    /// time, so a host that stops answering holds up only its own tickets.
+    async fn maintain_all(self: &Arc<Self>) -> Result<()> {
+        let mut groups: BTreeMap<Option<String>, Vec<crate::ticket::Ticket>> = BTreeMap::new();
+        let hosts = self.svc().hub.is_some();
+        for ticket in self.svc().store.unfinished()? {
+            let host = ticket.host.clone().filter(|_| hosts);
+            groups.entry(host).or_default().push(ticket);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for tickets in groups.into_values() {
+            let me = Arc::clone(self);
+            set.spawn(async move {
+                for ticket in tickets {
+                    if let Err(e) = Box::pin(me.maintain(ticket)).await {
+                        log(&format!("ticket update failed: {e:#}"));
+                    }
+                }
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            log_err(done.map_err(Into::into), "ticket update task");
         }
         Ok(())
     }
@@ -283,10 +308,13 @@ impl Scheduler {
     }
 }
 
+mod hosts;
 mod intake;
 mod maintain;
 mod run;
 mod sign_in;
 
+#[cfg(test)]
+mod hosts_test;
 #[cfg(test)]
 mod tests;
