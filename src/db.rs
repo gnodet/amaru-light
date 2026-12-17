@@ -209,7 +209,9 @@ pub struct AdoptPr {
     /// `None` for takeover. Stored so the daemon can keep later commits the
     /// contributor pushes.
     pub head_sha: Option<String>,
-    /// The repository to push to when it differs from the project's fork.
+    /// The repository the pull request's branch is on, when it differs from
+    /// the project's fork. The upstream repository here means "push to the
+    /// upstream, no fork" (a maintainer's PR); `Job::target()` reads it so.
     pub push_to: Option<String>,
 }
 

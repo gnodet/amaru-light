@@ -1077,6 +1077,39 @@ async fn a_silent_agent_is_stopped_and_retried_in_its_session() {
 
 const FORK: &str = "fork: bot/app\n";
 
+/// Babysitting a pull request whose branch is on the upstream itself (#367):
+/// the stored `push_to = <upstream>` must read back as `fork: None`, so
+/// `ensure_fork` is a no-op and the branch goes to the upstream, not the fork.
+#[tokio::test]
+async fn an_upstream_push_to_targets_the_upstream_without_a_fork() {
+    let fake = Fake::with_project("", FORK).await;
+    let base = fake.claim(1).await;
+
+    // A branch on the upstream itself: push there, no fork.
+    let mut on_upstream = base.clone();
+    on_upstream.push_to = Some("me/app".into());
+    let job = Job::new(&fake.svc, on_upstream, None).unwrap();
+    let target = job.target();
+    assert_eq!(target.upstream, "me/app");
+    assert_eq!(target.fork, None);
+
+    // The owner match is case-insensitive, as GitHub owners are.
+    let mut mixed_case = base.clone();
+    mixed_case.push_to = Some("ME/App".into());
+    let job = Job::new(&fake.svc, mixed_case, None).unwrap();
+    assert_eq!(job.target().fork, None);
+
+    // A contributor's repository stays the fork to push to.
+    let mut on_fork = base.clone();
+    on_fork.push_to = Some("alice/app".into());
+    let job = Job::new(&fake.svc, on_fork, None).unwrap();
+    assert_eq!(job.target().fork.as_deref(), Some("alice/app"));
+
+    // No `push_to` falls through to the project's own fork.
+    let job = Job::new(&fake.svc, base, None).unwrap();
+    assert_eq!(job.target().fork.as_deref(), Some("bot/app"));
+}
+
 #[tokio::test]
 async fn creates_the_fork_and_pushes_only_there() {
     let fake = Fake::with_project("", FORK).await;

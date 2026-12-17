@@ -466,6 +466,27 @@ impl TicketSource for FakeForge {
     }
 }
 
+/// Refuse a fork like GitHub's `check_fork` does, so unit tests catch what
+/// GitHub would. The upstream is not a fork of itself (a ticket reaching here
+/// with `fork == upstream` is the #367 bug), and `fork_unusable` stands for a
+/// repository that exists but is not a fork. No fork configured: nothing to do.
+fn refuse_bad_fork(target: &Target, fork_unusable: bool) -> Result<()> {
+    let Some(fork) = &target.fork else {
+        return Ok(());
+    };
+    if fork.eq_ignore_ascii_case(&target.upstream) {
+        return Err(ForkError(format!(
+            "{fork} exists but is not a fork of {}",
+            target.upstream
+        ))
+        .into());
+    }
+    if fork_unusable {
+        return Err(ForkError("bot/app exists but is not a fork".into()).into());
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Forge for FakeForge {
     async fn can_push(&self, repo: &str) -> Result<bool> {
@@ -491,9 +512,7 @@ impl Forge for FakeForge {
         let remotes = {
             let mut state = self.state();
             state.fork_checks += 1;
-            if target.fork.is_some() && state.fork_unusable {
-                return Err(ForkError("bot/app exists but is not a fork".into()).into());
-            }
+            refuse_bad_fork(target, state.fork_unusable)?;
             state.remotes.clone()
         };
         let (Some(fork), Some(remotes)) = (&target.fork, remotes) else {

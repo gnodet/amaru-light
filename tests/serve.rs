@@ -1449,6 +1449,27 @@ async fn a_jira_that_refuses_comments_does_not_stop_the_work() {
 
 const ALICE_BRANCH: &str = "alice-feature";
 
+/// A branch on `me/app` itself (a maintainer's pull request, not from a fork).
+const UPSTREAM_BRANCH: &str = "me-feature";
+
+/// `me` opens a pull request from a branch on `me/app` itself (a maintainer's
+/// PR, not from a fork) that adds `feature.txt`. Gives back its number.
+async fn me_opens_a_pull_request(world: &World) -> u64 {
+    let pull = Item {
+        title: "Add a feature".into(),
+        body: "Adds it".into(),
+        user: "me".into(),
+        ..Item::default()
+    };
+    let head = ("me/app", UPSTREAM_BRANCH);
+    let files = [("feature.txt", "done\n")];
+    world
+        .hub
+        .open_pull("me/app", head, pull, &files)
+        .await
+        .unwrap()
+}
+
 /// curl's arguments for a claim through the web API, as the dialog sends it.
 const CLAIM_POST: [&str; 11] = [
     "-sS",
@@ -2193,6 +2214,56 @@ async fn babysits_the_pull_request_of_a_claimed_issue() {
     world.hub.merge("me/app", pr).await.unwrap();
     world.wait_for(number, "DONE").await;
     assert!(!world.hub.item("me/app", number).unwrap().open);
+    check_invariants(&world);
+}
+
+/// Babysitting a pull request whose branch is on the upstream repository
+/// itself (a maintainer's PR) in a fork-configured project (#367). The bot can
+/// push to `me/app`, so babysit pushes the review's work to the PR's own branch
+/// there, never to the fork, and the ticket does not block on `ensure_fork`
+/// ("is not a fork"). Without the fix the ticket stores `push_to = me/app`,
+/// `Job::target()` builds `fork: Some("me/app")`, and the address-review round
+/// blocks because the upstream is not a fork of itself.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn babysits_a_pull_request_on_the_upstream_branch() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&json!({ "turns": [docs_turn()] }));
+    let pr = me_opens_a_pull_request(&world).await;
+    // The bot can push to the upstream, where the PR's branch lives.
+    world.hub.grant("me/app", "bot").unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{pr}"), "babysit").await;
+    let ticket = world.wait_for(pr, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["pr_number"], pr, "babysit tracks the adopted PR");
+
+    // A reviewer asks for a change; the agent adds docs. The round goes through
+    // `ensure_fork`: without the fix it blocks here with "is not a fork".
+    review(&world, pr);
+    world.answered(pr).await;
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    assert_eq!(kinds(&world), ["address_review"]);
+
+    // The commit landed on the PR's own branch upstream, so the PR moved.
+    let upstream = world.hub.repo_path("me/app");
+    let on_branch = format!("{UPSTREAM_BRANCH}:docs.txt");
+    assert_eq!(git(&upstream, &["show", &on_branch]).await, "docs");
+    // Nothing went to the fork: with the branch on the upstream, babysit needs
+    // no fork, so `bot/app` is never created or pushed to.
+    assert!(
+        !world.hub.repo_path("bot/app").exists(),
+        "the fork bot/app was created or pushed to"
+    );
+    assert_eq!(
+        bot_branches(&world, "me/app").await,
+        "",
+        "a bot branch upstream"
+    );
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
+
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(pr, "DONE").await;
+    assert_eq!(git(&upstream, &["show", "main:docs.txt"]).await, "docs");
     check_invariants(&world);
 }
 

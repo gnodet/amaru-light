@@ -282,8 +282,12 @@ async fn resolve_title(svc: &Services, repo: &str, pr_number: u64) -> String {
 }
 
 /// Where babysitting `pr` pushes: `Some(None)` to the project's own push
-/// repository, `Some(Some(repo))` to the contributor's repository, and
+/// repository, `Some(Some(repo))` to a contributor's repository or to the
+/// upstream itself (a maintainer's PR in a fork-configured project), and
 /// `None` when the daemon cannot push to the pull request's branch.
+///
+/// `Job::target()` reads the stored repository back: the upstream there means
+/// "push to the upstream, no fork".
 pub(crate) async fn push_target(
     svc: &Services,
     project: &ProjectSettings,
@@ -292,6 +296,19 @@ pub(crate) async fn push_target(
     let push_repo = project.fork.as_deref().unwrap_or(&project.repo);
     if on_push_repo(&pr.head_repo, push_repo) {
         return Ok(Some(None));
+    }
+    // A pull request whose branch is on the upstream repository itself (a
+    // maintainer's PR in a fork-configured project). Babysit must push to the
+    // upstream, where the head lives, not to the fork: store the upstream so
+    // `Job::target()` reads it as `fork: None`. The daemon can only do this
+    // when it can push to the upstream; otherwise it must take the PR over.
+    // Keep this before the fork `can_push` checks so nobody "fixes" it to
+    // `Some(None)` (which would push to the fork and never move the PR, #175).
+    if project.fork.is_some() && pr.head_repo.eq_ignore_ascii_case(&project.repo) {
+        if svc.forge.can_push(&project.repo).await? {
+            return Ok(Some(Some(project.repo.clone())));
+        }
+        return Ok(None);
     }
     if svc.forge.can_push(&pr.head_repo).await? {
         return Ok(Some(Some(pr.head_repo.clone())));
@@ -1283,6 +1300,39 @@ mod tests {
             msg.contains("use takeover instead"),
             "expected push-access error, got: {msg}"
         );
+    }
+
+    /// A pull request whose branch is on the upstream itself (a maintainer's
+    /// PR) in a fork-configured project (#367): babysit pushes to the upstream,
+    /// where the head lives, when the bot can push there, and refuses it
+    /// otherwise.
+    #[tokio::test]
+    async fn push_target_for_an_upstream_branch() {
+        let fake = Fake::with_project("", "fork: bot/app\n").await;
+        let project = fake.svc.settings.project("me/app").unwrap();
+        let pr = crate::forge::PullRequest {
+            number: 100,
+            url: "https://example.com/pr/100".into(),
+            open: true,
+            merged: false,
+            author: String::new(),
+            head_sha: "abc".into(),
+            head_ref: "feature".into(),
+            head_repo: "me/app".into(),
+            maintainer_can_modify: false,
+            mergeable: None,
+        };
+
+        // The bot can push to the upstream: push the PR's branch there, and
+        // store the upstream so `Job::target()` reads it as `fork: None`.
+        fake.forge.state().pushable_repos = vec!["me/app".into()];
+        let target = push_target(&fake.svc, project, &pr).await.unwrap();
+        assert_eq!(target, Some(Some("me/app".into())));
+
+        // The bot cannot push to the upstream: babysit is refused (takeover).
+        fake.forge.state().pushable_repos = vec!["bot/app".into()];
+        let target = push_target(&fake.svc, project, &pr).await.unwrap();
+        assert_eq!(target, None);
     }
 
     #[tokio::test]
