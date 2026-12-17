@@ -880,6 +880,21 @@ async fn two_hosts_publish_at_the_same_time_on_a_first_clone() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn a_host_clone_uses_the_servers_identity() {
+    let on = on_host().await;
+    on.ws.sync(&on.fx.target).await.unwrap();
+    let mirror = on.ws.mirror(&on.fx.target.upstream);
+    let name = run(&mirror, &["config", "user.name"]).await;
+    let email = run(&mirror, &["config", "user.email"]).await;
+    let server_mirror = on.fx.ws.mirror(&on.fx.target.upstream);
+    let server_name = run(&server_mirror, &["config", "user.name"]).await;
+    let server_email = run(&server_mirror, &["config", "user.email"]).await;
+    assert_eq!(name.trim(), server_name.trim());
+    assert_eq!(email.trim(), server_email.trim());
+    on.handle.abort();
+}
+
 #[test]
 fn git_never_prompts_on_a_host() {
     let on_host = git_spec(&Gone, Path::new("/"), &["status"]);

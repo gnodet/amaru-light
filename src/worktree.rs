@@ -230,7 +230,8 @@ impl Workspace {
         .await?;
         ensure_identity(&*self.site, &mirror).await?;
         if self.site.host().is_some() {
-            host_safety(&*self.site, &mirror).await?;
+            let pub_mirror = self.publisher().map(|p| p.mirror(&target.upstream));
+            host_safety(&*self.site, &mirror, pub_mirror.as_deref()).await?;
         }
         Ok(mirror)
     }
@@ -1113,17 +1114,37 @@ async fn ensure_identity(site: &dyn Site, mirror: &Path) -> Result<()> {
 }
 
 /// Settings that keep git from waiting for a person on a host: commits are
-/// not signed (a passphrase-protected key would hang), and have an author.
-async fn host_safety(site: &dyn Site, mirror: &Path) -> Result<()> {
-    let email = "amaru-light@users.noreply.github.com";
-    for (key, value) in [
-        ("commit.gpgsign", "false"),
-        ("user.name", "Amaru Light"),
-        ("user.email", email),
-    ] {
-        git(site, mirror, &["config", key, value]).await?;
-    }
+/// not signed (a passphrase-protected key would hang), and have an author
+/// that matches the server's clone.
+async fn host_safety(site: &dyn Site, mirror: &Path, server_mirror: Option<&Path>) -> Result<()> {
+    git(site, mirror, &["config", "commit.gpgsign", "false"]).await?;
+    let (name, email) = server_identity(server_mirror).await;
+    git(site, mirror, &["config", "user.name", &name]).await?;
+    git(site, mirror, &["config", "user.email", &email]).await?;
     Ok(())
+}
+
+async fn server_identity(server_mirror: Option<&Path>) -> (String, String) {
+    let fallback_name = "Amaru Light";
+    let fallback_email = "amaru-light@users.noreply.github.com";
+    let Some(mirror) = server_mirror.filter(|m| m.join(".git").exists()) else {
+        return (fallback_name.to_owned(), fallback_email.to_owned());
+    };
+    let name = git_try(&LocalSite, mirror, &["config", "user.name"])
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_owned());
+    let email = git_try(&LocalSite, mirror, &["config", "user.email"])
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_email.to_owned());
+    (name, email)
 }
 
 /// Keep the agent's result file out of commits in every worktree.
