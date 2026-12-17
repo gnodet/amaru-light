@@ -669,3 +669,102 @@ async fn finds_open_prs_that_close_a_github_issue() {
         .unwrap();
     assert!(none.is_empty());
 }
+
+/// A fake `gh` for the issue and fork writes promotion makes.
+const WRITES: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  ("api -X POST repos/org/app/issues -f title="*) echo '{"number":7,"title":"Title","body":"Body","state":"open","labels":[],"assignees":[],"created_at":"2026-01-01T00:00:00Z"}' ;;
+  ("api -X GET search/issues"*) echo '{"items":[{"number":3,"body":"amaru marker words apart","state":"open"},{"number":4,"body":"<!-- amaru:fork bot/app#2 -->","state":"open","pull_request":{}},{"number":5,"body":"see <!-- amaru:fork bot/app#2 -->","state":"open"}]}' ;;
+  ("api -X POST repos/bot/app/merge-upstream -f branch=stale") echo 'gh: There are merge conflicts (HTTP 409)' >&2; exit 1 ;;
+  ("api -X POST repos/bot/app/merge-upstream -f branch=down") echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1 ;;
+  ("api repos/org/app") echo '{"full_name":"org/app","has_issues":true}' ;;
+  ("api repos/bot/app") echo '{"full_name":"bot/app","has_issues":false}' ;;
+  ("api repos/bot/gone") echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  (*) echo '{}' ;;
+esac
+"#;
+
+#[tokio::test]
+async fn creates_an_issue_and_closes_it_with_a_comment_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), WRITES);
+    let issue = gh.create_issue("org/app", "Title", "Body").await.unwrap();
+    assert_eq!((issue.number, issue.open), (7, true));
+    gh.close_issue("org/app", 7, "Done upstream").await.unwrap();
+    let log = calls(dir.path());
+    assert!(
+        log.contains("-X POST repos/org/app/issues -f title=Title -f body=Body"),
+        "{log}"
+    );
+    let comment = log
+        .find("repos/org/app/issues/7/comments -f body=Done upstream")
+        .unwrap();
+    let close = log
+        .find("-X PATCH repos/org/app/issues/7 -f state=closed -f state_reason=completed")
+        .unwrap();
+    assert!(comment < close, "the comment goes first: {log}");
+}
+
+#[tokio::test]
+async fn closes_a_pull_request_with_a_comment_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), WRITES);
+    gh.close_pr("org/app", 30, "Moved upstream").await.unwrap();
+    let log = calls(dir.path());
+    let comment = log
+        .find("repos/org/app/issues/30/comments -f body=Moved upstream")
+        .unwrap();
+    let close = log
+        .find("-X PATCH repos/org/app/pulls/30 -f state=closed")
+        .unwrap();
+    assert!(comment < close, "the comment goes first: {log}");
+}
+
+#[tokio::test]
+async fn finds_the_open_issue_whose_body_holds_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), WRITES);
+    let marker = "<!-- amaru:fork bot/app#2 -->";
+    let found = gh.find_issue("org/app", marker).await.unwrap();
+    // #3 only shares words and #4 is a pull request: #5 holds the marker.
+    assert_eq!(found.map(|i| i.number), Some(5));
+    let log = calls(dir.path());
+    assert!(
+        log.contains(&format!(
+            "-X GET search/issues -f q=repo:org/app is:issue is:open in:body \"{marker}\""
+        )),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1, "one search call: {log}");
+    let none = gh.find_issue("org/app", "absent").await.unwrap();
+    assert!(none.is_none());
+}
+
+#[tokio::test]
+async fn syncs_a_fork_and_blocks_when_it_has_diverged() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), WRITES);
+    gh.sync_fork("bot/app", "main").await.unwrap();
+    assert!(calls(dir.path()).contains("-X POST repos/bot/app/merge-upstream -f branch=main"));
+    let error = gh.sync_fork("bot/app", "stale").await.unwrap_err();
+    assert!(error.is::<crate::lifecycle::Blocked>(), "{error:#}");
+    let message = error.to_string();
+    assert!(
+        message.contains("bot/app") && message.contains("stale"),
+        "{message}"
+    );
+    // Any other failure may pass on a retry: it does not block.
+    let error = gh.sync_fork("bot/app", "down").await.unwrap_err();
+    assert!(!error.is::<crate::lifecycle::Blocked>(), "{error:#}");
+}
+
+#[tokio::test]
+async fn reads_whether_a_repository_has_issues() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), WRITES);
+    assert!(gh.issues_enabled("org/app").await.unwrap());
+    assert!(!gh.issues_enabled("bot/app").await.unwrap());
+    let error = gh.issues_enabled("bot/gone").await.unwrap_err();
+    assert!(error.to_string().contains("bot/gone"), "{error:#}");
+}
