@@ -682,7 +682,7 @@ project's Workflows tab, and a live monitor for each run.
 | `lifecycle/` | Steps, turns, review rounds, analysis, guidance, screening |
 | `workflow/`, `db/workflows.rs`, `lifecycle/graph.rs`, `lifecycle/graph/` | Workflow graphs, their checks and planning; versions, runs and requests in the store; running a ticket through its workflow |
 | `agent/` | Claude Code, Codex, IBM Bob, OpenCode and oh-my-pi drivers |
-| `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl` |
+| `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl`, their wiki markup turned into Markdown |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
 | `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
 | `checks.rs`, `process.rs` | Project checks and child processes |

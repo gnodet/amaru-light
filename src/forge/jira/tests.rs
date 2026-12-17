@@ -103,6 +103,30 @@ async fn reads_an_issue_with_its_comments_and_blockers() {
 }
 
 #[tokio::test]
+async fn reads_wiki_markup_as_markdown() {
+    let mut raw = raw_issue();
+    raw["fields"]["description"] = json!(
+        "h2. Cause\r\nThe *mapper* drops {{kafka.HEADERS}}.\r\n{code:java}\r\nmap(*h*);\r\n{code}"
+    );
+    raw["fields"]["comment"]["comments"][0]["body"] =
+        json!("# Keep [the API|https://example.org/api]\n# Add a _test_");
+    let http = Arc::new(FakeHttp {
+        answers: vec![("issue/CAMEL-42", raw)],
+        ..FakeHttp::default()
+    });
+    let issue = jira(&http, Auth::Anonymous)
+        .issue("apache/camel", 42)
+        .await
+        .unwrap();
+    assert_eq!(
+        issue.body,
+        "## Cause\nThe **mapper** drops `kafka.HEADERS`.\n```java\nmap(*h*);\n```\n\n\
+         ## Comments on CAMEL-42\n\n**Claus** (2026-11-02T10:00:00.000+0000):\n\n\
+         1. Keep [the API](https://example.org/api)\n1. Add a *test*\n"
+    );
+}
+
+#[tokio::test]
 async fn searches_with_jql() {
     let http = Arc::new(FakeHttp {
         answers: vec![("search?jql=", json!({ "issues": [raw_issue()] }))],
@@ -212,4 +236,26 @@ fn converts_markdown_to_wiki_markup() {
     assert_eq!(to_wiki("on branch `amaru/x`."), "on branch {{amaru/x}}.");
     assert_eq!(to_wiki("odd ` tick"), "odd ` tick");
     assert_eq!(to_wiki("> a\n>\n> b"), "{quote}\na\n\nb\n{quote}");
+}
+
+#[test]
+fn writes_headings_as_wiki_headings_and_leaves_code_fences_alone() {
+    assert_eq!(to_wiki("## Proposed fix"), "h2. Proposed fix");
+    assert_eq!(
+        to_wiki("#hashtag and ####### seven"),
+        "#hashtag and ####### seven"
+    );
+    assert_eq!(
+        to_wiki("```sh\n# build the module\n> not a quote `x`\n```\n> quoted"),
+        "```sh\n# build the module\n> not a quote `x`\n```\n{quote}\nquoted\n{quote}"
+    );
+}
+
+#[test]
+fn reads_back_its_own_comments() {
+    let md = "## Proposed fix\n\nThe `mapper` drops it.\n\n```yaml\nsteps:\n  - name: build\n    \
+              run: mvn -B verify # fast\n  image: {{ .Values.image }}\n```\n\nThen:\n\n```java\n/**\n \
+              * Maps the {@code headers}.\n * @param in the message\n */\n```\n\n\
+              | Step | Result |\n|---|:-:|\n| build | ok |\n\n> quoted";
+    assert_eq!(from_wiki(&to_wiki(md)), md);
 }

@@ -21,6 +21,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{fmt, sync::Arc, time::Duration};
 
+mod wiki;
+use wiki::from_wiki;
+
 /// The fields the daemon reads from an issue.
 const FIELDS: &str =
     "summary,description,labels,assignee,fixVersions,created,status,issuelinks,comment";
@@ -187,32 +190,48 @@ fn is_open(fields: &Value) -> bool {
     fields["status"]["statusCategory"]["key"] != "done"
 }
 
-/// Turn the daemon's Markdown comments into Jira wiki markup: inline code
-/// and quoted lines.
+/// Turn the daemon's Markdown comments into Jira wiki markup: headings,
+/// inline code and quoted lines. Code fences and what they hold are left
+/// as they are; `from_wiki` keeps them too, so the comment reads back as
+/// it was written.
 pub fn to_wiki(markdown: &str) -> String {
     let mut out = Vec::new();
     let mut quoting = false;
+    let mut fence: Option<&str> = None;
     for line in markdown.lines() {
+        if let Some(open) = fence {
+            fence = (!wiki::closes_fence(line, open)).then_some(open);
+            out.push(line.to_owned());
+            continue;
+        }
         let quote = line
             .strip_prefix("> ")
             .or_else(|| (line == ">").then_some(""));
-        match (quote, quoting) {
-            (Some(_), false) => {
-                out.push("{quote}".to_owned());
-                quoting = true;
-            }
-            (None, true) => {
-                out.push("{quote}".to_owned());
-                quoting = false;
-            }
-            _ => {}
+        if quote.is_some() != quoting {
+            out.push("{quote}".to_owned());
+            quoting = !quoting;
         }
-        out.push(inline_code(quote.unwrap_or(line)));
+        fence = wiki::fence_of(line).filter(|_| quote.is_none());
+        let line = quote.unwrap_or(line);
+        out.push(if fence.is_some() {
+            line.to_owned()
+        } else {
+            wiki_line(line)
+        });
     }
     if quoting {
         out.push("{quote}".to_owned());
     }
     out.join("\n")
+}
+
+/// One line of Markdown outside code: `## Title` becomes `h2. Title`.
+fn wiki_line(line: &str) -> String {
+    let level = line.len() - line.trim_start_matches('#').len();
+    match line[level..].strip_prefix(' ') {
+        Some(title) if (1..=6).contains(&level) => format!("h{level}. {}", inline_code(title)),
+        _ => inline_code(line),
+    }
 }
 
 fn inline_code(line: &str) -> String {
@@ -370,9 +389,11 @@ impl Jira {
     }
 }
 
-/// The description followed by the discussion, as the agent reads it.
+/// The description followed by the discussion, as the agent reads it: in
+/// Markdown, which the prompts and the ticket page expect, rather than the
+/// wiki markup Jira gives.
 fn body(key: &str, fields: &Value) -> String {
-    let mut body = text(&fields["description"]);
+    let mut body = from_wiki(&text(&fields["description"]));
     let comments = items(&fields["comment"]["comments"]);
     if !comments.is_empty() {
         body.push_str(&format!("\n\n## Comments on {key}\n"));
@@ -385,7 +406,7 @@ fn body(key: &str, fields: &Value) -> String {
         body.push_str(&format!(
             "\n**{author}** ({}):\n\n{}\n",
             text(&c["created"]),
-            text(&c["body"]).trim()
+            from_wiki(text(&c["body"]).trim())
         ));
     }
     body
