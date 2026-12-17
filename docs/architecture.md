@@ -79,6 +79,7 @@ lifecycle, one ticket at a time.
 | Web interface | The pages and JSON API served by `amaru serve` | `src/web/`, assets in `web/` |
 | Prompt guard | Screens untrusted text before the agent reads it | `src/guard.rs`, `src/lifecycle/screen.rs`, crate `guard/` |
 | Bot runner | Runs coding bot images on a host and scaffolds new ones; not part of the daemon | crate `bot/` (`amaru-bot`) |
+| Remote hosts | Run agent turns and checks on other machines; the server keeps the database and the forge | `src/host/`, `src/site.rs`, `src/scheduler/hosts.rs` |
 
 The daemon acts as a separate bot GitHub account; its token comes from
 `GH_TOKEN`, either in the daemon's environment or stored as a secret.
@@ -170,6 +171,24 @@ turn of the ticket's own session that exhausts `step_timeout` is resumed
 twice (`prompts/timeout.md`), then the ticket blocks. An idle or failed turn
 is resumed after a pause (1, 5, 15, then 60 minutes); the fifth error in a
 row blocks the ticket.
+
+### Remote hosts
+
+With `hosts: {enabled: true}`, every new ticket runs on a remote host
+(`amaru host`) instead of on the daemon's machine. The `Site` trait
+(`src/site.rs`) abstracts where processes and file access run:
+`LocalSite` for the daemon, `RemoteSite` (`src/host/remote.rs`) for a
+host. The hub (`src/host/hub.rs`) tracks connected hosts and dispatches
+calls; the client (`src/host/client.rs`) is the host-side loop.
+
+The scheduler assigns each ticket to a free host and records it
+(`ticket.host`). `Services::for_ticket` builds a `Services` with the
+right workspace and site for the ticket's host, and returns `HostGone`
+when the host is offline — never the server. The host pushes through
+Git bundles that the server imports and pushes to GitHub; the token
+never leaves the server.
+
+See [remote-host-poc.md](remote-host-poc.md) for setup and operation.
 
 ## Ticket lifecycle
 
@@ -499,6 +518,7 @@ project's Workflows tab, and a live monitor for each run.
 | `agent/` | Claude Code, Codex, IBM Bob and OpenCode drivers |
 | `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl` |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
+| `host/`, `site.rs` | Remote hosts: the hub, protocol, client and `RemoteSite` |
 | `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
 | `checks.rs`, `process.rs` | Project checks and child processes |
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
