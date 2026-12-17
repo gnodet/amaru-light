@@ -301,11 +301,7 @@ async fn remote_status(
         program: agent.command.clone(),
         args: probe,
         env: agent.env.clone(),
-        cwd: if site.host().is_some() {
-            PathBuf::new()
-        } else {
-            PathBuf::from("/")
-        },
+        cwd: PathBuf::new(),
         timeout: STATUS_TIMEOUT,
         ..Spec::default()
     };
@@ -336,8 +332,8 @@ fn verdict(command: &str, unchecked: bool, exit: Exit, said: &str) -> (bool, Str
     (signed_in, detail)
 }
 
-/// Run `spec` on `site`: how it ended and what it printed, or `None` when it
-/// could not start. Only a host that went away is an error.
+/// Run `spec` on `site`: how it ended and what it printed, or `Err` when it
+/// could not start. Only a host that went away is a top-level error.
 async fn run_on(site: &dyn Site, spec: &Spec) -> Result<Result<(Exit, String), anyhow::Error>> {
     let mut text = String::new();
     let run = site
