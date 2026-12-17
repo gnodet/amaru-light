@@ -51,8 +51,16 @@ function initial(role: Role, profile?: Profile): ProfileSpec {
   if (profile) {
     // reasoning_effort has no editor control yet (Part E); carry it through
     // so editing a profile does not drop a value set through the API.
-    const { name, role: r, runtime, model, reasoning_effort, account, resources, mcp_servers } =
-      profile
+    const {
+      name,
+      role: r,
+      runtime,
+      model,
+      reasoning_effort,
+      account,
+      resources,
+      mcp_servers,
+    } = profile
     return { name, role: r, runtime, model, reasoning_effort, account, resources, mcp_servers }
   }
   return {
