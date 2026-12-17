@@ -8,7 +8,7 @@
 use crate::{
     forge::Target,
     process,
-    site::{self, LocalSite, Site},
+    site::{LocalSite, Site},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -16,6 +16,34 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+/// Where a server's clone keeps the commits a host sent in a bundle.
+const INCOMING: &str = "refs/amaru/incoming";
+
+/// What [`Workspace::publish`] pushes, and where.
+struct Publish<'a> {
+    worktree: &'a Path,
+    target: &'a Target,
+    branch: &'a str,
+    /// `--force-with-lease=...` for a rewritten branch.
+    lease: Option<&'a str>,
+}
+
+impl<'a> Publish<'a> {
+    const fn new(
+        worktree: &'a Path,
+        target: &'a Target,
+        branch: &'a str,
+        lease: Option<&'a str>,
+    ) -> Self {
+        Self {
+            worktree,
+            target,
+            branch,
+            lease,
+        }
+    }
+}
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -39,21 +67,25 @@ pub struct Workspace {
     publisher: Option<Box<Workspace>>,
 }
 
-async fn git(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<String> {
-    site::capture(site, "git", args, cwd, GIT_TIMEOUT).await
-}
-
-/// Run git and tell whether it succeeded: its output for exit code 0, `None`
-/// for any other exit code (git said no). Anything else, such as a timeout,
-/// a signal, a cancellation or a lost host, is an error: it answers nothing.
-async fn git_try(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<Option<String>> {
-    let spec = process::Spec {
+/// A git command for `site`. On a host git must never wait for someone to
+/// type: no prompt for a password or a passphrase.
+fn git_spec(site: &dyn Site, cwd: &Path, args: &[&str]) -> process::Spec {
+    let mut spec = process::Spec {
         program: "git".into(),
         args: args.iter().map(|a| (*a).to_owned()).collect(),
         cwd: cwd.to_path_buf(),
         timeout: GIT_TIMEOUT,
         ..process::Spec::default()
     };
+    if site.host().is_some() {
+        spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    }
+    spec
+}
+
+/// Run git: how it ended and what it printed on stdout.
+async fn git_run(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<(process::Output, String)> {
+    let spec = git_spec(site, cwd, args);
     let mut text = String::new();
     let output = site
         .run_watched(&spec, None, &mut |line| {
@@ -62,6 +94,27 @@ async fn git_try(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<Option<St
             true
         })
         .await?;
+    Ok((output, text))
+}
+
+async fn git(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<String> {
+    let (output, text) = git_run(site, cwd, args).await?;
+    if !output.success() {
+        bail!(
+            "git {} failed ({:?}): {}",
+            args.join(" "),
+            output.exit,
+            output.stderr.trim(),
+        );
+    }
+    Ok(text)
+}
+
+/// Run git and tell whether it succeeded: its output for exit code 0, `None`
+/// for any other exit code (git said no). Anything else, such as a timeout,
+/// a signal, a cancellation or a lost host, is an error: it answers nothing.
+async fn git_try(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<Option<String>> {
+    let (output, text) = git_run(site, cwd, args).await?;
     match output.exit {
         process::Exit::Code(0) => Ok(Some(text)),
         process::Exit::Code(_) => Ok(None),
@@ -167,7 +220,23 @@ impl Workspace {
         )
         .await?;
         ensure_identity(&*self.site, &mirror).await?;
+        if self.site.host().is_some() {
+            host_safety(&*self.site, &mirror).await?;
+        }
         Ok(mirror)
+    }
+
+    /// This workspace on a remote host: its processes and files go through
+    /// `site`, under `root` on the host. `self` stays its publisher: it
+    /// clones, fetches the bundles the host makes and pushes, because the
+    /// host holds no credentials for the forge.
+    pub fn on_host(&self, site: Arc<dyn Site>, root: &Path) -> Self {
+        Self {
+            root: root.join("repos"),
+            url_base: self.url_base.clone(),
+            site,
+            publisher: Some(Box::new(self.clone())),
+        }
     }
 
     /// Fetch `branch` from the push repository of `target` so that a stacked
@@ -461,9 +530,14 @@ impl Workspace {
     }
 
     /// Push the worktree's HEAD to `branch` on `origin`, after making sure
-    /// `origin` is still the push repository of `target`.
+    /// `origin` is still the push repository of `target`. For a worktree on
+    /// a host the server pushes, by URL: see [`Workspace::publish`].
     pub async fn push(&self, worktree: &Path, target: &Target, branch: &str) -> Result<()> {
         self.ensure_remotes(target, Some(worktree)).await?;
+        if self.site.host().is_some() {
+            let job = Publish::new(worktree, target, branch, None);
+            return Box::pin(self.publish(&job)).await;
+        }
         let refspec = format!("HEAD:refs/heads/{branch}");
         git(
             &*self.site,
@@ -486,8 +560,12 @@ impl Workspace {
         expected: &str,
     ) -> Result<()> {
         self.ensure_remotes(target, Some(worktree)).await?;
-        let refspec = format!("HEAD:refs/heads/{branch}");
         let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+        if self.site.host().is_some() {
+            let job = Publish::new(worktree, target, branch, Some(&lease));
+            return Box::pin(self.publish(&job)).await;
+        }
+        let refspec = format!("HEAD:refs/heads/{branch}");
         git(
             &*self.site,
             worktree,
@@ -495,6 +573,111 @@ impl Workspace {
         )
         .await?;
         Ok(())
+    }
+
+    /// Push a host worktree's HEAD through the server. The host makes a
+    /// bundle of what upstream lacks, the server reads it, fetches it into
+    /// `refs/amaru/incoming/<branch>` and pushes from there, by URL: the
+    /// server's clone is shared by the tickets of a project, and a babysit
+    /// ticket points its `origin` at another repository. A branch with no
+    /// commits of its own needs no bundle (git refuses an empty one): the
+    /// server has its commit already. Both bundle files are removed at the end.
+    async fn publish(&self, job: &Publish<'_>) -> Result<()> {
+        let publisher = self.publisher().context("a host has no publisher")?;
+        let mirror = publisher.refresh(job.target).await?;
+        let head = self.head(job.worktree).await?;
+        let range = ["--not", "--remotes=upstream"];
+        let args = [&["rev-list", "--count", "HEAD"][..], &range].concat();
+        let own = git(&*self.site, job.worktree, &args).await?;
+        let source = if own.trim() == "0" {
+            head
+        } else {
+            self.carry(publisher, job, &mirror).await?
+        };
+        let refspec = format!("{source}:refs/heads/{}", job.branch);
+        let url = publisher.url(job.target.push_repo());
+        let mut args = vec!["push", "--quiet"];
+        args.extend(job.lease);
+        args.extend([url.as_str(), refspec.as_str()]);
+        let pushed = git(&*publisher.site, &mirror, &args).await;
+        publisher.drop_incoming(&mirror, job.branch).await;
+        pushed.map(drop)
+    }
+
+    /// Bring the commits of a host worktree to the server in a bundle, and
+    /// return the ref they were fetched into.
+    async fn carry(&self, publisher: &Self, job: &Publish<'_>, mirror: &Path) -> Result<String> {
+        let name = format!("{}.bundle", job.branch.replace('/', "-"));
+        let theirs = job.worktree.join(".amaru").join(&name);
+        let incoming = publisher.root.join(&job.target.upstream).join("incoming");
+        let ours = incoming.join(&name);
+        let moved = self
+            .move_bundle(publisher, job.worktree, &theirs, &ours)
+            .await;
+        let fetched = match moved {
+            Ok(()) => publisher.fetch_bundle(&ours, mirror, job.branch).await,
+            Err(e) => Err(e),
+        };
+        let removed = tokio::join!(self.site.remove(&theirs), publisher.site.remove(&ours));
+        for failed in [removed.0, removed.1].into_iter().filter_map(Result::err) {
+            // The push has its answer already: a leftover file only waits
+            // for the next push of the branch to overwrite it.
+            crate::scheduler::log(&format!("cannot remove a bundle: {failed:#}"));
+        }
+        fetched
+    }
+
+    /// Make the bundle on the host, then copy it to the server.
+    async fn move_bundle(
+        &self,
+        publisher: &Self,
+        worktree: &Path,
+        theirs: &Path,
+        ours: &Path,
+    ) -> Result<()> {
+        if let Some(dir) = theirs.parent() {
+            self.site.make_dir(dir).await?;
+        }
+        let path = theirs.to_string_lossy();
+        let args = ["bundle", "create", "--quiet", &path, "HEAD"];
+        let args = [&args[..], &["--not", "--remotes=upstream"]].concat();
+        git(&*self.site, worktree, &args).await?;
+        let data = (self.site.read(theirs).await?).context("the host made no bundle")?;
+        publisher.site.write(ours, &data, 0o600).await
+    }
+
+    /// Fetch a bundle into `refs/amaru/incoming/<branch>` of `mirror`.
+    async fn fetch_bundle(&self, bundle: &Path, mirror: &Path, branch: &str) -> Result<String> {
+        let incoming = format!("{INCOMING}/{branch}");
+        let refspec = format!("HEAD:{incoming}");
+        let path = bundle.to_string_lossy();
+        let args = ["fetch", "--quiet", "--force", &path, &refspec];
+        git(&*self.site, mirror, &args).await?;
+        Ok(incoming)
+    }
+
+    /// Remove the ref a bundle was fetched into.
+    async fn drop_incoming(&self, mirror: &Path, branch: &str) {
+        let incoming = format!("{INCOMING}/{branch}");
+        if let Err(e) = git(&*self.site, mirror, &["update-ref", "-d", &incoming]).await {
+            // The ref only keeps objects alive: the next push replaces it.
+            crate::scheduler::log(&format!("cannot remove {incoming}: {e:#}"));
+        }
+    }
+
+    /// The clone of `target` with upstream's branches fetched, without
+    /// touching its remotes: tickets of a project share it, and each one
+    /// sets `origin` for itself.
+    async fn refresh(&self, target: &Target) -> Result<PathBuf> {
+        let mirror = self.mirror(&target.upstream);
+        if !self.site.exists(&mirror.join(".git")).await? {
+            return self.sync(target).await;
+        }
+        let url = self.url(&target.upstream);
+        let spec = format!("+refs/heads/*:refs/remotes/{UPSTREAM_REMOTE}/*");
+        let args = ["fetch", "--quiet", "--force", "--prune", &url, &spec];
+        git(&*self.site, &mirror, &args).await?;
+        Ok(mirror)
     }
 
     /// Whether `commit` is in the history of the worktree's HEAD: false
@@ -882,6 +1065,20 @@ async fn ensure_identity(site: &dyn Site, mirror: &Path) -> Result<()> {
         git(site, mirror, &["config", "user.name", "Amaru Light"]).await?;
         let email = "amaru-light@users.noreply.github.com";
         git(site, mirror, &["config", "user.email", email]).await?;
+    }
+    Ok(())
+}
+
+/// Settings that keep git from waiting for a person on a host: commits are
+/// not signed (a passphrase-protected key would hang), and have an author.
+async fn host_safety(site: &dyn Site, mirror: &Path) -> Result<()> {
+    let email = "amaru-light@users.noreply.github.com";
+    for (key, value) in [
+        ("commit.gpgsign", "false"),
+        ("user.name", "Amaru Light"),
+        ("user.email", email),
+    ] {
+        git(site, mirror, &["config", key, value]).await?;
     }
     Ok(())
 }

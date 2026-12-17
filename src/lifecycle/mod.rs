@@ -20,12 +20,12 @@ mod turn;
 use crate::{
     db::{AgentScope, Conflict, Store, now},
     forge::{Forge, ForkError, Target, TicketSource},
-    host::Hub,
+    host::{Hub, RemoteSite},
     login::SignIns,
     process::Cancel,
     prompts::Prompts,
     settings::{ProjectSettings, SelfReview, Settings},
-    site::{HostGone, Site},
+    site::{HostGone, LocalSite, Site},
     ticket::{State, Ticket},
     worktree::Workspace,
 };
@@ -36,6 +36,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::Notify;
 
@@ -45,6 +46,11 @@ pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
 pub use steps::waiting_for;
+
+/// How long a remote host may stay silent during a call.
+const HOST_WAIT: Duration = Duration::from_secs(600);
+/// The same, for the scheduler's main loop.
+const QUICK_WAIT: Duration = Duration::from_secs(30);
 
 /// Marks an issue the daemon is working on.
 pub const WORKING_LABEL: &str = "amaru:working";
@@ -89,10 +95,30 @@ impl Services {
         self.wake.notify_one();
     }
 
-    /// The site where `ticket` runs processes and reads files. Today the
-    /// workspace's; the workspace of a remote host answers for its tickets.
-    pub fn site_of(&self, _ticket: &Ticket) -> &dyn Site {
-        self.workspace.site()
+    /// A site for `ticket`: the host's `RemoteSite` when the ticket has a
+    /// host and the hub knows it, else the local site.
+    pub fn at(&self, ticket: &Ticket) -> Box<dyn Site> {
+        self.site_with(ticket, HOST_WAIT)
+    }
+
+    /// Like [`at`](Self::at), for the scheduler's main loop: a host that
+    /// stays silent for 30 seconds is gone, so it never holds up the others.
+    pub fn at_quick(&self, ticket: &Ticket) -> Box<dyn Site> {
+        self.site_with(ticket, QUICK_WAIT)
+    }
+
+    fn site_with(&self, ticket: &Ticket, wait: Duration) -> Box<dyn Site> {
+        if let (Some(hub), Some(host)) = (&self.hub, ticket.host.as_deref())
+            && hub.online(host)
+        {
+            return Box::new(RemoteSite::new(Arc::clone(hub), host, wait));
+        }
+        Box::new(LocalSite)
+    }
+
+    /// The site where `ticket` runs processes and reads files.
+    pub fn site_of(&self, ticket: &Ticket) -> Box<dyn Site> {
+        self.at(ticket)
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web
@@ -374,7 +400,7 @@ impl<'a> Job<'a> {
     }
 
     /// Where this ticket's processes and files are.
-    fn site(&self) -> &dyn Site {
+    fn site(&self) -> Box<dyn Site> {
         self.svc.site_of(&self.ticket)
     }
 
@@ -384,7 +410,7 @@ impl<'a> Job<'a> {
     fn context_root(&self) -> Result<PathBuf> {
         let state = self.svc.settings.state_dir();
         Ok(context_root_at(
-            self.site(),
+            &*self.site(),
             &state,
             self.ticket.id,
             self.worktree()?,
@@ -581,7 +607,7 @@ impl<'a> Job<'a> {
     /// Recreate a missing worktree (after cleanup or on a new machine).
     async fn ensure_worktree(&mut self) -> Result<()> {
         let needs = !matches!(self.ticket.state, State::Queued | State::Preparing);
-        let present = worktree_present(self.site(), self.ticket.worktree.as_deref()).await?;
+        let present = worktree_present(&*self.site(), self.ticket.worktree.as_deref()).await?;
         if needs && !present {
             self.create_worktree().await?;
             self.save()?;

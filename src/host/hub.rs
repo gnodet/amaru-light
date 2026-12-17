@@ -103,6 +103,8 @@ struct CallRec {
     op: Op,
     tx: mpsc::UnboundedSender<CallEvent>,
     last_seq: Option<u64>,
+    /// The caller asked the host to stop the call but still wants its `Done`.
+    cancelling: bool,
 }
 
 #[derive(Debug)]
@@ -208,6 +210,14 @@ impl CallHandle {
                 }
             }
         }
+    }
+
+    /// Tell the host to stop the call but keep it: its `Done` still arrives
+    /// through [`next`](Self::next). Unlike [`cancel`](Self::cancel), the hub
+    /// goes on tracking the call, so the caller knows the process is dead
+    /// before it lets another one use the same worktree.
+    pub fn request_cancel(&self) {
+        self.hub.request_cancel(&self.host, &self.session, &self.id);
     }
 
     /// Stop wanting the call: the host is told to stop it.
@@ -344,14 +354,17 @@ impl Hub {
         let running: HashSet<&str> = p.running.iter().map(String::as_str).collect();
         rec.finished.retain(|id| running.contains(id.as_str()));
         let calls = (rec.calls.iter())
-            .filter(|(id, _)| !running.contains(id.as_str()))
+            .filter(|(id, c)| !running.contains(id.as_str()) && !c.cancelling)
             .map(|(id, c)| Call {
                 id: id.clone(),
                 op: c.op.clone(),
             })
             .collect();
         let cancel = (p.running.iter())
-            .filter(|id| !rec.calls.contains_key(*id) && !rec.finished.contains(*id))
+            .filter(|id| match rec.calls.get(*id) {
+                Some(call) => call.cancelling,
+                None => !rec.finished.contains(*id),
+            })
             .cloned()
             .collect();
         Ok(PollAnswer { calls, cancel })
@@ -428,6 +441,7 @@ impl Hub {
                 op,
                 tx,
                 last_seq: None,
+                cancelling: false,
             };
             rec.calls.insert(id.clone(), call);
             rec.session.clone()
@@ -469,6 +483,21 @@ impl Hub {
         let inner = self.lock();
         let rec = inner.hosts.get(host).filter(|r| r.session == session)?;
         Some(rec.last_poll + LOST)
+    }
+
+    /// Mark a call as to be stopped, and keep it.
+    fn request_cancel(&self, host: &str, session: &str, id: &str) {
+        let marked = {
+            let mut inner = self.lock();
+            (inner.hosts.get_mut(host))
+                .filter(|r| r.session == session)
+                .and_then(|r| r.calls.get_mut(id))
+                .map(|call| call.cancelling = true)
+                .is_some()
+        };
+        if marked {
+            self.wake.notify_waiters();
+        }
     }
 
     /// Drop a call: a host that still runs it is told to stop it.

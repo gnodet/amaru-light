@@ -96,7 +96,7 @@ impl Job<'_> {
     /// project. A refused account blocks the ticket before anything runs.
     fn allowed(&self, agent: &str, session: Option<&str>) -> Result<AgentSettings> {
         let resolved = self.resolved(agent, session)?;
-        if names_account_on_host(self.site(), &resolved) {
+        if names_account_on_host(&*self.site(), &resolved) {
             return Err(blocked(format!(
                 "agent {agent} cannot run here: hosts use the CLI's own sign-in, \
                  and its profile names an account"
@@ -114,9 +114,9 @@ impl Job<'_> {
     }
 
     /// Where and for how long a turn runs.
-    fn workplace<'p>(&'p self, cwd: &'p Path) -> Workplace<'p> {
+    fn workplace<'p>(&'p self, site: &'p dyn Site, cwd: &'p Path) -> Workplace<'p> {
         Workplace {
-            site: self.site(),
+            site,
             cwd,
             timeout: self.timeout.unwrap_or(self.project.step_timeout.0),
             idle: Some(self.project.idle_timeout.0).filter(|d| !d.is_zero()),
@@ -133,7 +133,8 @@ impl Job<'_> {
         let agent = Agent::new(self.allowed(agent_name, session)?);
         let mcp = self.mcp_servers(agent_name, &agent, session)?;
         let cwd = self.worktree()?;
-        let place = self.workplace(&cwd);
+        let site = self.site();
+        let place = self.workplace(&*site, &cwd);
         let how = session.map_or_else(|| "new session".to_owned(), |s| format!("session {s}"));
         self.log(&format!("{agent_name} turn started ({how})"));
         self.record_prompt(prompt);
@@ -279,7 +280,7 @@ impl Job<'_> {
         let settings = self
             .resolved(agent, self.ticket.session_id.as_deref())?
             .settings;
-        let found = login::readiness_at(self.site(), &settings).await?;
+        let found = login::readiness_at(&*self.site(), &settings).await?;
         if found.ready {
             return Ok(());
         }
@@ -464,12 +465,12 @@ impl Job<'_> {
     ) -> Result<T> {
         let worktree = self.worktree()?;
         self.ensure_remotes().await?;
-        contract::clear(self.site(), &worktree).await?;
+        contract::clear(&*self.site(), &worktree).await?;
         let root = self.context_root()?;
         let prompt = self.with_profile(agent, prompt, mode, &root)?;
         self.send_context(&worktree, &root).await?;
         let first = self.attempt(agent, &prompt, mode).await?;
-        let mut error = match contract::load(self.site(), &worktree, read).await? {
+        let mut error = match contract::load(&*self.site(), &worktree, read).await? {
             Ok(report) => return Ok(report),
             Err(error) => error,
         };
@@ -481,7 +482,7 @@ impl Job<'_> {
                 .render("missing_result", &[("error", &format!("{error:#}"))]);
             let retry = self.run_agent(agent, &ask, session.as_deref()).await?;
             self.signed_in(agent, &retry).await?;
-            match contract::load(self.site(), &worktree, read).await? {
+            match contract::load(&*self.site(), &worktree, read).await? {
                 Ok(report) => return Ok(report),
                 Err(e) => error = e,
             }
@@ -494,7 +495,7 @@ impl Job<'_> {
     /// On a remote host, copy the context staged on the server to the
     /// host's worktree; see [`super::context::send`].
     async fn send_context(&self, worktree: &Path, root: &Path) -> Result<()> {
-        super::context::send(self.site(), worktree, root).await
+        super::context::send(&*self.site(), worktree, root).await
     }
 
     /// The ticket's own turns while implementing start with the agent's role:
