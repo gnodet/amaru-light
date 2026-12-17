@@ -44,6 +44,8 @@ const CONFLICT_WAIT: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// The most output lines sent in one request.
 const LINES_PER_REQUEST: usize = 200;
+/// The most bytes sent in one `lines` request.
+const LINES_SIZE_LIMIT: usize = 512 * 1024;
 
 /// The pauses and time limits. The defaults are the protocol's; tests shorten
 /// them.
@@ -291,7 +293,7 @@ impl Transport {
             200..=299 => Ok(text),
             409 => Err(Failure::Conflict),
             410 => Err(Failure::Gone),
-            401 | 403 | 426 => Err(Failure::Fatal(format!(
+            401 | 403 | 413 | 426 => Err(Failure::Fatal(format!(
                 "the daemon answered {status}: {}",
                 text.trim()
             ))),
@@ -638,8 +640,10 @@ impl Lane {
         let mut seq = 0;
         while let Some(first) = queue.recv().await {
             let mut lines = vec![first];
-            while lines.len() < LINES_PER_REQUEST {
+            let mut size: usize = lines[0].len();
+            while lines.len() < LINES_PER_REQUEST && size < LINES_SIZE_LIMIT {
                 let Ok(line) = queue.try_recv() else { break };
+                size += line.len();
                 lines.push(line);
             }
             let batch = Lines {
@@ -1257,6 +1261,25 @@ mod tests {
         for url in bad {
             assert!(check_url(url).is_err(), "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_line_is_sent_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(LINES_SIZE_LIMIT + 1);
+        let script = format!("echo {}; echo short", big);
+        let steps = vec![Step::Calls(vec![sh("c1", &script)])];
+        let (script_state, host, handle) = start(steps, dir.path()).await;
+        until("done", || !dones(&script_state).is_empty()).await;
+        let out = output(&script_state);
+        let big_alone = out
+            .iter()
+            .any(|(_, lines)| lines.len() == 1 && lines[0].len() > LINES_SIZE_LIMIT);
+        assert!(
+            big_alone,
+            "expected the long line in a batch by itself: {out:?}"
+        );
+        stop(&host, handle).await;
     }
 
     #[test]
