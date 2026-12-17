@@ -864,7 +864,7 @@ async fn adopt_babysit(fake: &Fake) -> Ticket {
     fake.create_pr_ref(50).await;
     adoptable(fake);
     let mut ticket = fake.claim(1).await;
-    ticket.adopt_mode = Some(crate::ticket::AdoptMode::Babysit);
+    ticket.impl_data_mut().unwrap().adopt_mode = Some(crate::ticket::AdoptMode::Babysit);
     fake.svc.store.save(&mut ticket).unwrap();
     fake.drive(ticket).await
 }

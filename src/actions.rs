@@ -1377,6 +1377,8 @@ mod tests {
             head_repo: "me/app".into(),
             maintainer_can_modify: false,
             mergeable: None,
+            updated_at: String::new(),
+            review_comments: 0,
         };
 
         // The bot can push to the upstream: push the PR's branch there, and

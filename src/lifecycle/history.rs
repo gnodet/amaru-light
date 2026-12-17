@@ -491,7 +491,8 @@ impl Job<'_> {
     /// is taken earlier (by `refresh` before a review turn), so that guard would
     /// skip this.
     pub(super) async fn remember_babysit_commits(&mut self) -> Result<()> {
-        if self.ticket.adopt_mode != Some(crate::ticket::AdoptMode::Babysit)
+        if self.ticket.impl_data().and_then(|d| d.adopt_mode)
+            != Some(crate::ticket::AdoptMode::Babysit)
             || self.ticket.babysit_commits.is_some()
         {
             return Ok(());

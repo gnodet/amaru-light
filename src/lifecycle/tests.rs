@@ -302,7 +302,7 @@ async fn a_jira_ticket_ignores_a_github_pull_request() {
     assert_eq!(ticket.state, State::AwaitingReview);
     assert_eq!(ticket.reference(), "APP-1");
     assert_ne!(ticket.origin, Origin::Adopted);
-    assert!(ticket.awaiting_mode.is_none());
+    assert!(ticket.awaiting_mode().is_none());
 }
 
 /// A fork pull request whose title starts with the key is APP-1's: the ticket
@@ -315,7 +315,7 @@ async fn a_jira_ticket_adopts_a_pull_request_that_names_its_key() {
         .add_candidate_pr("APP-1: add the feature", "", jira_pr(50, "contributor/app"));
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::Blocked);
-    assert_eq!(ticket.awaiting_mode, Some(50));
+    assert_eq!(ticket.awaiting_mode(), Some(50));
 }
 
 /// A Jira dependency is not satisfied by a pull request that only closes the
@@ -343,6 +343,8 @@ fn jira_pr(number: u64, head_repo: &str) -> crate::forge::PullRequest {
         head_repo: head_repo.into(),
         maintainer_can_modify: false,
         mergeable: None,
+        updated_at: String::new(),
+        review_comments: 0,
     }
 }
 
@@ -918,13 +920,14 @@ async fn an_adopted_ticket_without_a_mode_blocks_asking_how_to_adopt() {
     let adopted = adopt_pr_on(&fake).await;
     // A pre-#177 row has no `adopt_mode` field at all: it deserialises to None.
     let mut json = serde_json::to_value(&adopted).unwrap();
-    json.as_object_mut().unwrap().remove("adopt_mode");
+    json["data"].as_object_mut().unwrap().remove("adopt_mode");
     let legacy: Ticket = serde_json::from_value(json).unwrap();
-    assert_eq!(legacy.adopt_mode, None);
+    assert_eq!(legacy.impl_data().unwrap().adopt_mode, None);
     // Make the stored row look pre-#177: no mode, and nothing a takeover set.
     let mut stored = fake.svc.store.get(adopted.id).unwrap().unwrap();
-    stored.adopt_mode = None;
-    stored.supersedes = None;
+    let data = stored.impl_data_mut().unwrap();
+    data.adopt_mode = None;
+    data.supersedes = None;
     stored.complete = false;
     fake.svc.store.save(&mut stored).unwrap();
 
