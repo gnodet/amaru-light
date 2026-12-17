@@ -216,6 +216,42 @@ async fn rejects_invalid_projects() {
 }
 
 #[tokio::test]
+async fn saves_the_plan_and_effort_the_editor_sends() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    // A web project to edit, as the editor's PUT would send it.
+    let base = json!({"repo": "me/web", "agent": "claude", "intake": {"labels": ["amaru"]}});
+    let (status, body) = call(&app, post("/api/projects", &base.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // An adaptive plan with no triage agent is refused, as validate_effort does.
+    let bad = json!({
+        "repo": "me/web", "agent": "claude", "intake": {"labels": ["amaru"]},
+        "plan": "adaptive",
+    });
+    let (status, body) = call(&app, put("/api/projects/me/web", &bad.to_string())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("triage"), "{body}");
+    // With a triage agent it saves, and /api/info returns the plan and effort.
+    let good = json!({
+        "repo": "me/web", "agent": "claude", "intake": {"labels": ["amaru"]},
+        "plan": "adaptive",
+        "effort": {"default": "balanced", "max": "max", "escalate": true, "triage": "claude"},
+    });
+    let (status, body) = call(&app, put("/api/projects/me/web", &good.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, info) = call(&app, get("/api/info")).await;
+    let web = info["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["repo"] == "me/web")
+        .unwrap();
+    assert_eq!(web["plan"], "adaptive");
+    assert_eq!(web["effort"]["triage"], "claude");
+    assert_eq!(web["effort"]["escalate"], true);
+}
+
+#[tokio::test]
 async fn edits_the_policy_but_not_the_file_keys() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);

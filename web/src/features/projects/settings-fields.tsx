@@ -23,14 +23,20 @@ import { Field } from '@/features/agents/field'
 import { secretsQuery } from '@/lib/api/config-queries'
 import { accountsQuery } from '@/lib/api/queries'
 import type {
+  Adaptive,
   AgentOption,
+  EffortSettings,
+  Level,
+  LevelAgents,
+  PhaseAgents,
   ProjectSettings,
   Reaction,
   SelfReview,
   TicketsWork,
 } from '@/lib/api/types'
 import { accountRefusal, scopeLabel } from '@/lib/agents'
-import { withSource, type Source } from '@/lib/project-settings'
+import { LEVELS, PHASES, levelLabel, phaseLabel, planLabel, type Phase } from '@/lib/effort'
+import { withEffortDefaults, withSource, type Source } from '@/lib/project-settings'
 import { optionLabel } from '@/lib/agents'
 import { items } from '@/lib/setup'
 
@@ -651,6 +657,8 @@ const SELF: { value: SelfReview; label: string }[] = [
   { value: 'off', label: 'Off' },
   { value: 'same_agent', label: 'Same agent' },
   { value: 'other_agent', label: 'Another agent' },
+  { value: 'on', label: 'On' },
+  { value: 'adaptive', label: 'Adaptive (triage decides)' },
 ]
 
 const REACTIONS: { value: Reaction; label: string }[] = [
@@ -679,7 +687,15 @@ export function ReviewFields({
         <Field
           id="settings-self-review"
           label="Self-review"
-          hint="Review the diff before opening the pull request."
+          hint={
+            r.self === 'adaptive' && !p.effort?.triage?.trim() ? (
+              <span className="text-destructive">
+                Adaptive needs a triage agent — set one in Plan &amp; effort below.
+              </span>
+            ) : (
+              'Review the diff before opening the pull request.'
+            )
+          }
         >
           <Select
             value={r.self}
@@ -796,6 +812,184 @@ export function ReviewFields({
           </Pair>
         </>
       )}
+    </div>
+  )
+}
+
+const PLANS: Adaptive[] = ['off', 'on', 'adaptive']
+
+/** The agent matrix with one cell set, or cleared when the value is empty. */
+function withAgent(
+  agents: PhaseAgents | undefined,
+  phase: Phase,
+  level: Level,
+  agent: string,
+): PhaseAgents {
+  const byLevel: LevelAgents = { ...agents?.[phase] }
+  if (agent) byLevel[level] = agent
+  else delete byLevel[level]
+  return { ...agents, [phase]: byLevel }
+}
+
+export function EffortFields({
+  value: p,
+  onChange,
+  disabled,
+  options,
+}: FieldsProps & { options: AgentOption[] }) {
+  const e = withEffortDefaults(p).effort!
+  const plan = p.plan ?? 'off'
+  const needsTriage = (plan === 'adaptive' || p.review.self === 'adaptive') && !e.triage?.trim()
+  const scope = p.repo ? { repo: p.repo, ownAccountsOnly: p.own_accounts_only } : undefined
+  const setEffort = (patch: Partial<EffortSettings>) =>
+    onChange({ ...p, effort: { ...e, ...patch } })
+  return (
+    <div className="flex flex-col gap-4">
+      <Field
+        id="settings-plan"
+        label="Plan phase"
+        hint="Write .amaru/plan.md before implementing. Adaptive: triage decides per ticket."
+      >
+        <Select
+          value={plan}
+          disabled={disabled}
+          onValueChange={(v) => onChange({ ...p, plan: v as Adaptive })}
+        >
+          <SelectTrigger id="settings-plan" aria-label="Plan phase">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {PLANS.map((v) => (
+              <SelectItem key={v} value={v}>
+                {planLabel(v)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Field>
+      <Pair>
+        <Field
+          id="settings-effort-default"
+          label="Default level"
+          hint="When nothing else assesses it."
+        >
+          <Select
+            value={e.default}
+            disabled={disabled}
+            onValueChange={(v) => setEffort({ default: v as Level })}
+          >
+            <SelectTrigger id="settings-effort-default" aria-label="Default level">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {LEVELS.map((l) => (
+                <SelectItem key={l} value={l}>
+                  {levelLabel(l)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+        <Field id="settings-effort-max" label="Ceiling" hint="The most an assessment may reach.">
+          <Select
+            value={e.max}
+            disabled={disabled}
+            onValueChange={(v) => setEffort({ max: v as Level })}
+          >
+            <SelectTrigger id="settings-effort-max" aria-label="Ceiling">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {LEVELS.map((l) => (
+                <SelectItem key={l} value={l}>
+                  {levelLabel(l)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </Pair>
+      <Field
+        id="settings-effort-triage"
+        label="Triage agent"
+        hint={
+          needsTriage ? (
+            <span className="text-destructive">
+              Required when the plan or the self-review is adaptive.
+            </span>
+          ) : (
+            'The lightweight agent that judges the level and whether to plan.'
+          )
+        }
+      >
+        <AgentSelect
+          id="settings-effort-triage"
+          label="Triage agent"
+          options={options}
+          project={scope}
+          value={e.triage ?? ''}
+          defaultLabel="None"
+          disabled={disabled}
+          onChange={(triage) => setEffort({ triage: triage || null })}
+        />
+      </Field>
+      <SwitchRow
+        id="settings-effort-escalate"
+        label="Escalates"
+        hint="Raise a level when a ticket struggles, before the second opinion."
+        checked={e.escalate}
+        disabled={disabled}
+        onChange={(escalate) => setEffort({ escalate })}
+      />
+      <Field
+        id="settings-effort-risk"
+        label="Risky paths"
+        hint="Globs. A change touching one gets a max self review."
+      >
+        <ListInput
+          id="settings-effort-risk"
+          value={e.risk_paths ?? []}
+          disabled={disabled}
+          placeholder="src/auth/**, **/*.sql"
+          onChange={(risk_paths) => setEffort({ risk_paths })}
+        />
+      </Field>
+      <div className="flex flex-col gap-2">
+        <Label htmlFor="settings-effort-agents">Agent per phase and level</Label>
+        <div id="settings-effort-agents" className="flex flex-col gap-4">
+          {PHASES.map((phase) => (
+            <div key={phase} className="flex flex-col gap-1.5">
+              <span className="text-label font-medium text-muted-foreground">
+                {phaseLabel(phase)}
+              </span>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {LEVELS.map((level) => (
+                  <div key={level} className="flex flex-col gap-1">
+                    <span className="text-label font-normal text-muted-foreground">
+                      {levelLabel(level)}
+                    </span>
+                    <AgentSelect
+                      id={`settings-effort-agent-${phase}-${level}`}
+                      label={`${phaseLabel(phase)} ${levelLabel(level)} agent`}
+                      options={options}
+                      project={scope}
+                      value={e.agents?.[phase]?.[level] ?? ''}
+                      defaultLabel="Ticket's agent"
+                      disabled={disabled}
+                      onChange={(agent) =>
+                        setEffort({ agents: withAgent(e.agents, phase, level, agent) })
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+        <p className="text-label font-normal text-muted-foreground">
+          The agent each level of each phase uses. Empty: the ticket's agent.
+        </p>
+      </div>
     </div>
   )
 }
