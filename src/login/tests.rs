@@ -206,7 +206,13 @@ impl Site for Host {
         Box<dyn std::future::Future<Output = Result<crate::process::Output>> + Send + 'a>,
     > {
         match self {
-            Self::Runs => LocalSite.run_watched(spec, cancel, on_line),
+            Self::Runs => {
+                let mut spec = spec.clone();
+                if spec.cwd.as_os_str().is_empty() {
+                    spec.cwd = std::path::PathBuf::from("/tmp");
+                }
+                Box::pin(async move { crate::process::run_watched(&spec, cancel, on_line).await })
+            }
             Self::Gone => Box::pin(async { Err(HostGone("mac".into()).into()) }),
             Self::NoCommand => Box::pin(async { Err(anyhow::anyhow!("cannot start")) }),
         }

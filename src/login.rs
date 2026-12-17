@@ -301,7 +301,11 @@ async fn remote_status(
         program: agent.command.clone(),
         args: probe,
         env: agent.env.clone(),
-        cwd: PathBuf::new(),
+        cwd: if site.host().is_some() {
+            PathBuf::new()
+        } else {
+            PathBuf::from("/")
+        },
         timeout: STATUS_TIMEOUT,
         ..Spec::default()
     };

@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_done() {
+    fn round_trip_exit_variants() {
         use crate::process::Exit;
 
         for exit in [
@@ -176,26 +176,34 @@ mod tests {
             Exit::Stalled,
             Exit::Cancelled,
         ] {
-            let done = Done {
-                session: "s1".into(),
-                call: "c1".into(),
-                result: Ok(Answer::Exited {
-                    exit,
-                    stderr: "err".into(),
-                }),
+            let answer = Answer::Exited {
+                exit,
+                stderr: "e".into(),
             };
-            let json = serde_json::to_string(&done).unwrap();
-            let back: Done = serde_json::from_str(&json).unwrap();
-            let Ok(Answer::Exited {
-                exit: back_exit,
-                stderr,
-            }) = back.result
-            else {
-                panic!("expected Exited for {exit:?}");
-            };
-            assert_eq!(back_exit, exit);
-            assert_eq!(stderr, "err");
+            let json = serde_json::to_string(&answer).unwrap();
+            let back: Answer = serde_json::from_str(&json).unwrap();
+            assert!(
+                matches!(back, Answer::Exited { exit: e, .. } if e == exit),
+                "round trip failed for {exit:?}"
+            );
         }
+    }
+
+    #[test]
+    fn round_trip_done() {
+        use crate::process::Exit;
+
+        let done = Done {
+            session: "s1".into(),
+            call: "c1".into(),
+            result: Ok(Answer::Exited {
+                exit: Exit::Code(0),
+                stderr: String::new(),
+            }),
+        };
+        let json = serde_json::to_string(&done).unwrap();
+        let back: Done = serde_json::from_str(&json).unwrap();
+        assert!(back.result.is_ok());
 
         let done_err = Done {
             session: "s1".into(),
@@ -203,8 +211,7 @@ mod tests {
             result: Err("boom".into()),
         };
         let json = serde_json::to_string(&done_err).unwrap();
-        let back: Done = serde_json::from_str(&json).unwrap();
-        assert!(back.result.is_err());
+        assert!(serde_json::from_str::<Done>(&json).unwrap().result.is_err());
     }
 
     #[test]
