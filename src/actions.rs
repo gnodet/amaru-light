@@ -402,6 +402,9 @@ pub const MAX_GUIDANCE: usize = 20_000;
 
 /// Reopen a terminal ticket so the agent can act on new guidance.
 fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
+    if ticket.is_discussion() {
+        return reopen_discussion(svc, ticket, by);
+    }
     if ticket.state == State::Done && ticket.pr_number.is_some() {
         bail!("the pull request has merged; open a new issue for follow-up work");
     }
@@ -428,6 +431,30 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
     let reopened = serde_json::json!({ "to": next, "by": by });
     svc.store
         .save_with_event(ticket, None, "REOPENED", &reopened)
+}
+
+/// Reopen a resolved discussion by starting a fresh Discuss run and moving it
+/// to `Implementing`. The message that reopened it is added as guidance right
+/// after (see [`guide`]) and folded into the new run's first `respond` turn.
+///
+/// A discussion must never return through `Queued`: the classic prepare step
+/// would fetch, label and comment on the forge issue that shares its number.
+/// Starting a fresh run instead makes the reopen behave exactly like the first
+/// start, which the web page promises ("reopen it by sending a message").
+fn reopen_discussion(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
+    let discuss = crate::workflow::builtin::DISCUSS_ID;
+    let version = svc
+        .store
+        .workflow(discuss)?
+        .and_then(|w| w.published)
+        .context("the Discuss workflow has no published version")?;
+    ticket.reason = None;
+    ticket.state = State::Implementing;
+    let reopened = serde_json::json!({ "to": State::Implementing, "by": by });
+    svc.store
+        .save_with_event(ticket, None, "REOPENED", &reopened)?;
+    crate::lifecycle::start_run(svc, ticket.id, discuss, version)?;
+    Ok(())
 }
 
 /// Give the ticket's agent directions in its own session. A blocked ticket
@@ -475,6 +502,116 @@ fn clear_review_guard(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         svc.store.save(ticket)?;
     }
     Ok(())
+}
+
+/// Longest discussion title the daemon accepts, in bytes.
+pub const MAX_DISCUSSION_TITLE: usize = 500;
+
+/// Start a discussion: a conversation with the agent about a topic, with no
+/// forge issue and no pull request. The ticket runs the built-in Discuss
+/// workflow (respond, await the next message, respond again), so it is created
+/// in `Implementing` with its run started; the scheduler drives the first
+/// agent turn at its next poll.
+pub async fn start_discussion(
+    svc: &Services,
+    repo: &str,
+    title: &str,
+    topic: &str,
+    agent: Option<&str>,
+) -> Result<Ticket> {
+    let (title, topic) = check_discussion(title.trim(), topic.trim())?;
+    let project = svc
+        .settings
+        .project(repo.trim())
+        .with_context(|| format!("{repo} is not a configured project"))?;
+    let agent = agent.map(|a| known_agent(svc, a)).transpose()?;
+    let discuss = crate::workflow::builtin::DISCUSS_ID;
+    let version = svc
+        .store
+        .workflow(discuss)?
+        .and_then(|w| w.published)
+        .context("the Discuss workflow has no published version")?;
+    let (id, number) = svc.store.create_discussion(&project.repo)?;
+    let mut ticket = new_discussion(project, id, number, title, topic);
+    // The opening message the timeline shows: the title is the user's question,
+    // the topic any detail they added. The topic is also the ticket body, which
+    // the agent's first turn reads.
+    let created = serde_json::json!({ "title": title, "topic": topic });
+    svc.store
+        .save_with_event(&mut ticket, None, "CREATED", &created)?;
+    if let Some(agent) = agent {
+        svc.store
+            .choose_agent(&AgentScope::Ticket(id), Some(agent))?;
+        svc.store
+            .event(id, "AGENT_CHOSEN", &serde_json::json!({ "agent": agent }))?;
+    }
+    crate::lifecycle::start_run(svc, id, discuss, version)?;
+    svc.wake.notify_one();
+    Ok(ticket)
+}
+
+/// Check a discussion's title and topic, returning them as given (already
+/// trimmed by the caller).
+fn check_discussion<'a>(title: &'a str, topic: &'a str) -> Result<(&'a str, &'a str)> {
+    if title.is_empty() {
+        bail!("a discussion needs a title");
+    }
+    if title.len() > MAX_DISCUSSION_TITLE {
+        bail!("the title is limited to {MAX_DISCUSSION_TITLE} bytes");
+    }
+    if topic.len() > MAX_GUIDANCE {
+        bail!("the topic is limited to {MAX_GUIDANCE} bytes");
+    }
+    Ok((title, topic))
+}
+
+/// A fresh discussion ticket: `Implementing` straight away (its Discuss run
+/// drives it), with the opening topic as the body and a local checkout branch
+/// for the agent to read the code; nothing is ever pushed.
+fn new_discussion(
+    project: &ProjectSettings,
+    id: i64,
+    number: u64,
+    title: &str,
+    topic: &str,
+) -> Ticket {
+    Ticket {
+        id,
+        repo: project.repo.clone(),
+        number,
+        kind: Kind::Discussion,
+        title: title.to_owned(),
+        body: topic.to_owned(),
+        origin: Origin::Manual,
+        // A discussion keeps the default goal and data; its kind is the marker.
+        state: State::Implementing,
+        branch: Some(format!("{}discuss-{number}", project.branch_prefix)),
+        base: Some(project.base_branch.clone()),
+        ..Ticket::default()
+    }
+}
+
+/// Resolve a discussion: mark it done once the user is finished with it.
+/// Only discussions resolve this way; an implementation ticket reaches `Done`
+/// by merging its pull request.
+pub fn resolve_discussion(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
+    let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    if !ticket.is_discussion() {
+        bail!("ticket {id} is not a discussion");
+    }
+    if ticket.state.is_terminal() {
+        bail!("ticket {id} is already {}", ticket.state);
+    }
+    let from = ticket.state;
+    ticket.state = State::Done;
+    ticket.reason = None;
+    let resolved = serde_json::json!({ "from": from, "to": State::Done, "by": by });
+    svc.store
+        .save_with_event(&mut ticket, None, "RESOLVED", &resolved)?;
+    // End the Discuss workflow run the same way: a done ticket ends its run.
+    crate::lifecycle::sync_run(svc, &ticket)?;
+    svc.wake.notify_one();
+    Ok(ticket)
 }
 
 /// Skip the ticket's checks once: the next time they would run, the ticket
@@ -606,6 +743,14 @@ pub fn choose_default_agent(svc: &Services, repo: &str, agent: Option<&str>) -> 
 pub fn retry(svc: &Services, id: i64) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
     match ticket.state {
+        // A cancelled discussion reopens on a fresh Discuss run, never through
+        // `Queued` and the classic prepare step (which would act on the forge
+        // issue that shares its number). It behaves like reopening by message.
+        State::Cancelled if ticket.is_discussion() => {
+            reopen_discussion(svc, &mut ticket, "operator")?;
+            svc.wake.notify_one();
+            Ok(ticket)
+        }
         State::Cancelled => {
             ticket.state = ticket.blocked_from.unwrap_or(State::Queued);
             ticket.blocked_from = None;
@@ -740,6 +885,48 @@ mod tests {
         assert!(
             fake.svc.store.get(1).unwrap().is_none(),
             "no ticket created"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn starts_numbers_and_resolves_discussions() {
+        let fake = Fake::new("").await;
+        let first = start_discussion(&fake.svc, "me/app", "Caching?", "mind the TTLs", None)
+            .await
+            .unwrap();
+        assert!(first.is_discussion());
+        assert_eq!(first.kind, Kind::Discussion);
+        assert_eq!(first.number, 1);
+        assert_eq!(first.state, State::Implementing);
+        assert_eq!(first.reference(), "me/app ~ 1");
+        // The opening topic is the ticket body the agent's first turn reads.
+        assert_eq!(first.body, "mind the TTLs");
+        assert!(first.branch.as_deref().unwrap().contains("discuss-1"));
+        // Its Discuss workflow run is started and active.
+        assert!(fake.svc.store.active_run(first.id).unwrap().is_some());
+        // It is stored as a discussion, numbered in its own namespace.
+        let stored = fake.svc.store.get(first.id).unwrap().unwrap();
+        assert!(stored.is_discussion());
+        assert_eq!(stored.number, 1);
+        let second = start_discussion(&fake.svc, "me/app", "Another topic", "", None)
+            .await
+            .unwrap();
+        assert_eq!(second.number, 2);
+
+        // Resolving marks a discussion done, once.
+        let resolved = resolve_discussion(&fake.svc, first.id, "op").unwrap();
+        assert_eq!(resolved.state, State::Done);
+        assert!(resolve_discussion(&fake.svc, first.id, "op").is_err());
+
+        // An implementation ticket cannot be resolved this way, and a
+        // discussion needs a title.
+        let issue = fake.claim(5).await;
+        assert!(resolve_discussion(&fake.svc, issue.id, "op").is_err());
+        assert!(
+            start_discussion(&fake.svc, "me/app", "   ", "", None)
+                .await
+                .is_err()
         );
     }
 

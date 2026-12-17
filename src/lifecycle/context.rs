@@ -41,6 +41,14 @@ impl Job<'_> {
     /// the caller already fetched, or `None` when it has none.
     pub(super) async fn prepare_input(&mut self, pr: Option<&PullRequest>) -> Result<()> {
         let worktree = self.worktree()?;
+        if self.ticket.is_discussion() {
+            // A discussion has no forge issue to fetch or screen: the agent
+            // works from the topic (the ticket body, user-authored like
+            // guidance) and the conversation so far. Just clear stale context.
+            fresh_dir(&worktree)?;
+            self.context_files.clear();
+            return Ok(());
+        }
         if self.ticket.number_is_pr() {
             // There is no issue: the agent works from the pull request and
             // its feedback, which the review round or guidance writes.

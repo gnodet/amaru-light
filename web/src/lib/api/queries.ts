@@ -304,7 +304,17 @@ export function useClaim() {
   })
 }
 
-export type TicketAction = 'unblock' | 'publish' | 'skip-checks' | 'retry' | 'cancel'
+export type TicketAction = 'unblock' | 'publish' | 'skip-checks' | 'retry' | 'cancel' | 'resolve'
+
+/** Start a discussion: a conversation with the agent, no forge issue. */
+export function useStartDiscussion() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (body: { repo: string; title: string; topic: string; agent?: string }) =>
+      api.post<Claimed>('/api/discussions', body),
+    onSuccess: () => client.invalidateQueries({ queryKey: keys.tickets }),
+  })
+}
 
 /** Refresh everything a change to one ticket shows up in. */
 function refreshTicket(client: QueryClient, ticket: Ticket) {

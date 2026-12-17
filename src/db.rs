@@ -613,6 +613,35 @@ impl Store {
         rows.iter().map(|(d, v)| decode(d, *v)).collect()
     }
 
+    /// Add the row of a new discussion and return its id and number. Unlike
+    /// [`Store::insert`], it does not look for an open ticket of the same
+    /// number first: a discussion has no forge issue, so its number comes from
+    /// its own `kind = 'discussion'` namespace and never stands for an issue or
+    /// pull request. The number and the insert share one transaction so two
+    /// discussions started at once cannot take the same one. The caller fills
+    /// the `data` in straight away (see `actions::start_discussion`).
+    pub fn create_discussion(&self, repo: &str) -> Result<(i64, u64)> {
+        let kind = Kind::Discussion.name();
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let number: u64 = tx.query_row(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM tickets
+                 WHERE repo = ?1 COLLATE NOCASE AND kind = ?2",
+                params![repo, kind],
+                |r| r.get(0),
+            )?;
+            let at = now();
+            tx.execute(
+                "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?5)",
+                params![repo, number, kind, State::Implementing.as_str(), at],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            Ok((id, number))
+        })
+    }
+
     /// Whether a ticket for the item reached DONE: its pull request merged.
     /// An unsettled ticket matches any kind, as in [`Store::open_ticket`].
     pub fn was_done(&self, repo: &str, kind: &Kind, number: u64) -> Result<bool> {
@@ -1127,6 +1156,41 @@ mod tests {
         implement.set_analyze();
         let error = format!("{:#}", store.save(&mut implement).unwrap_err());
         assert!(error.contains("already has another unfinished"), "{error}");
+    }
+
+    /// A discussion's own `Kind::Discussion` keeps it apart from the issue that
+    /// shares its number: `open_ticket` and `was_done` separate the two, so a
+    /// discussion never hides issue `#N` from intake or makes it look done. Its
+    /// number comes from the `kind = 'discussion'` namespace.
+    #[test]
+    fn a_discussion_does_not_hide_the_issue_of_the_same_number() {
+        let (_dir, store) = store();
+        let issue = store
+            .claim("me/app", 1, "Issue one", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        let (did, number) = store.create_discussion("me/app").unwrap();
+        assert_eq!(number, 1);
+        assert_eq!(store.create_discussion("me/app").unwrap().1, 2);
+        // create_discussion leaves a placeholder the caller fills in; do the same.
+        let mut d = Ticket {
+            id: did,
+            repo: "me/app".into(),
+            number: 1,
+            kind: Kind::Discussion,
+            state: State::Implementing,
+            ..Ticket::default()
+        };
+        store.save(&mut d).unwrap();
+        // Issue #1 stays the GitHub ticket; the discussion has its own kind.
+        let open = |k: &Kind| store.open_ticket("me/app", k, 1).unwrap().map(|t| t.id);
+        assert_eq!(open(&Kind::GitHub), Some(issue.id));
+        assert_eq!(open(&Kind::Discussion), Some(did));
+        // Resolving the discussion does not make issue #1 look done.
+        d.state = State::Done;
+        store.save(&mut d).unwrap();
+        assert!(!store.was_done("me/app", &Kind::GitHub, 1).unwrap());
+        assert!(store.was_done("me/app", &Kind::Discussion, 1).unwrap());
     }
 
     #[test]

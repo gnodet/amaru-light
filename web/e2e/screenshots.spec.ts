@@ -9,6 +9,9 @@ import { ANSWERS, READS, NOW } from './fixtures'
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
   { name: 'ticket', path: '/#/tickets/1' },
+  { name: 'discussions', path: '/#/discussions' },
+  { name: 'discussion', path: '/#/tickets/6' },
+  { name: 'new-discussion', path: '/', setup: openDiscussionDialog },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
@@ -148,6 +151,12 @@ async function openClaimDialog(page: Page, reference: string) {
   await page.getByRole('button', { name: 'Claim work' }).click()
   await page.getByPlaceholder('owner/name#42').fill(reference)
   await page.waitForResponse((r) => r.url().includes('/api/resolve'))
+  await page.waitForLoadState('networkidle')
+}
+
+async function openDiscussionDialog(page: Page) {
+  await page.getByRole('button', { name: 'New discussion' }).click()
+  await page.getByLabel('Title').fill('How should we shape the plugin API?')
   await page.waitForLoadState('networkidle')
 }
 

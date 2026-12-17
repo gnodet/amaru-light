@@ -1,12 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useRouterState } from '@tanstack/react-router'
-import { Menu, Plus, Search, Timer } from 'lucide-react'
+import { Menu, MessagesSquare, Plus, Search, Timer } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Kbd } from '@/components/ui/kbd'
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ClaimDialog } from '@/features/tickets/claim-dialog'
+import { StartDiscussionDialog } from '@/features/tickets/discussion-dialog'
 import { spanLabel } from '@/lib/settings'
 import { infoQuery, ticketCountsQuery } from '@/lib/api/queries'
 import { countsToGroups } from '@/lib/tickets'
@@ -122,6 +123,7 @@ function Sidebar({ className, onNavigate }: { className?: string; onNavigate?: (
 export function AppShell({ children }: { children: ReactNode }) {
   const [palette, setPalette] = useState(false)
   const [claim, setClaim] = useState(false)
+  const [discuss, setDiscuss] = useState(false)
 
   // The navigation sheet belongs to the page it was opened on: any change
   // of page closes it.
@@ -132,7 +134,11 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const openPalette = useCallback(() => setPalette(true), [])
   const openClaim = useCallback(() => setClaim(true), [])
-  const actions = useMemo(() => ({ openPalette, openClaim }), [openPalette, openClaim])
+  const openDiscussion = useCallback(() => setDiscuss(true), [])
+  const actions = useMemo(
+    () => ({ openPalette, openClaim, openDiscussion }),
+    [openPalette, openClaim, openDiscussion],
+  )
 
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
@@ -197,6 +203,24 @@ export function AppShell({ children }: { children: ReactNode }) {
             <div className="ml-auto flex items-center gap-1">
               <ConnectionIndicator className="mr-2" />
               <Button
+                variant="outline"
+                size="sm"
+                onClick={openDiscussion}
+                className="hidden sm:inline-flex"
+              >
+                <MessagesSquare />
+                New discussion
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={openDiscussion}
+                className="sm:hidden"
+                aria-label="New discussion"
+              >
+                <MessagesSquare />
+              </Button>
+              <Button
                 variant="primary"
                 size="sm"
                 onClick={openClaim}
@@ -228,6 +252,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
       <CommandPalette open={palette} onOpenChange={setPalette} />
       <ClaimDialog open={claim} onOpenChange={setClaim} />
+      <StartDiscussionDialog open={discuss} onOpenChange={setDiscuss} />
     </ShellContext>
   )
 }

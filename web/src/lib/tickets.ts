@@ -50,6 +50,17 @@ export function isOpen(t: Pick<Ticket, 'state'>): boolean {
   return t.state !== 'DONE' && t.state !== 'CANCELLED'
 }
 
+/** A discussion: a conversation with the agent, with no forge issue or PR. It
+ * is marked by its kind, not a goal. */
+export function isDiscussion(t: Pick<Ticket, 'kind'>): boolean {
+  return t.kind === 'discussion'
+}
+
+/** Whether the "Resolve" action applies: an open discussion the user can end. */
+export function canResolve(t: Pick<Ticket, 'state' | 'kind'>): boolean {
+  return isDiscussion(t) && isOpen(t)
+}
+
 const PUBLISHABLE_FROM: readonly TicketState[] = [
   'IMPLEMENTING',
   'CHECKING',
@@ -58,10 +69,13 @@ const PUBLISHABLE_FROM: readonly TicketState[] = [
 ]
 
 /** Whether the ticket stopped with committed work it has not published. */
-export function canPublish(t: Pick<Ticket, 'state' | 'goal' | 'blocked_from' | 'branch'>): boolean {
+export function canPublish(
+  t: Pick<Ticket, 'state' | 'goal' | 'kind' | 'blocked_from' | 'branch'>,
+): boolean {
   return (
     t.state === 'BLOCKED' &&
-    t.goal !== 'analyze' &&
+    !isDiscussion(t) &&
+    t.goal === 'implement' &&
     t.branch !== null &&
     t.blocked_from !== null &&
     PUBLISHABLE_FROM.includes(t.blocked_from)
@@ -77,9 +91,11 @@ const CHECKS_AHEAD: readonly TicketState[] = [
 
 /** Whether the ticket has checks ahead, or is blocked on failing ones. */
 export function canSkipChecks(
-  t: Pick<Ticket, 'state' | 'blocked_from'>,
+  t: Pick<Ticket, 'state' | 'blocked_from' | 'kind'>,
   project?: Pick<ProjectSettings, 'checks'>,
 ): boolean {
+  // A discussion changes no code and runs no checks.
+  if (isDiscussion(t)) return false
   // A project without checks has nothing to skip.
   if (project && !project.checks.length) return false
   if (t.state === 'BLOCKED') return t.blocked_from === 'CHECKING'
@@ -90,8 +106,11 @@ export function canUnblock(t: Pick<Ticket, 'state'>): boolean {
   return t.state === 'BLOCKED'
 }
 
-/** Whether retrying makes sense: cancelled, or active but not running. */
-export function canRetry(t: Pick<Ticket, 'state'>): boolean {
+/** Whether retrying makes sense: cancelled, or active but not running. A
+ * discussion is reopened by sending it a message, not retried, so it never
+ * offers Retry (which would otherwise drop it onto the classic lifecycle). */
+export function canRetry(t: Pick<Ticket, 'state' | 'kind'>): boolean {
+  if (isDiscussion(t)) return false
   return t.state === 'CANCELLED' || isRetryableActive(t.state)
 }
 
@@ -111,7 +130,12 @@ function isRetryableActive(state: TicketState): boolean {
 }
 
 /** What happens to guidance sent now, by the ticket's state. */
-export function guideHint(t: Pick<Ticket, 'state' | 'pr_number'>): string {
+export function guideHint(t: Pick<Ticket, 'state' | 'pr_number' | 'kind'>): string {
+  if (isDiscussion(t)) {
+    return t.state === 'AWAITING_REVIEW'
+      ? 'The agent reads your message and replies.'
+      : 'The agent replies when it finishes the current turn.'
+  }
   switch (t.state) {
     case 'BLOCKED':
       return 'The ticket continues with your directions.'
@@ -163,6 +187,8 @@ export interface TicketFilters {
   agent?: string
   origin?: Ticket['origin']
   goal?: Ticket['goal']
+  /** The ticket kind, used to pin the Discussions page to `discussion`. */
+  kind?: Ticket['kind']
   /** Only tickets whose workflow run waits for your answer. */
   waiting?: boolean
   page?: number
@@ -192,7 +218,7 @@ export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
   })
   const groups = groupStates(f.group, states)
   if (groups.length) params.set('state', groups.join(','))
-  for (const key of ['q', 'repo', 'agent', 'origin', 'goal', 'sort', 'dir'] as const) {
+  for (const key of ['q', 'repo', 'agent', 'origin', 'goal', 'kind', 'sort', 'dir'] as const) {
     const value = f[key]?.trim()
     if (value) params.set(key, value)
   }

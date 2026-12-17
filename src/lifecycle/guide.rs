@@ -41,8 +41,13 @@ impl Job<'_> {
     ///
     /// Exception: `Implementing` without a session is the first turn, where
     /// `implement()` folds the guidance into the implementation prompt via
-    /// `with_guidance()` — better context for a cold start.
+    /// `with_guidance()` — better context for a cold start. A discussion is
+    /// driven by its workflow run, not this classic path, and folds each
+    /// message into its agent step.
     pub(super) fn wants_guidance_turn(&self) -> Result<bool> {
+        if self.ticket.is_discussion() {
+            return Ok(false);
+        }
         let guidable = matches!(
             self.ticket.state,
             State::Implementing

@@ -21,7 +21,7 @@ import {
 } from '@/components/ui/table'
 import type { Ticket } from '@/lib/api/types'
 import { firstLine, relative, stamp } from '@/lib/format'
-import type { SortKey } from '@/lib/tickets'
+import { isDiscussion, type SortKey } from '@/lib/tickets'
 import { cn } from '@/lib/utils'
 
 // The daemon sorts and pages the tickets; the table only shows the order.
@@ -58,6 +58,7 @@ const columns = column.columns([
           {t.reference}
           {t.agent ? ` · ${t.agent}` : ''}
           {t.goal === 'analyze' ? ' · analyze' : ''}
+          {isDiscussion(t) ? ' · discussion' : ''}
         </span>
         <StateBadge state={t.state} className="mt-1 w-fit sm:hidden" />
         {t.state === 'BLOCKED' && t.reason ? (

@@ -3,6 +3,7 @@ import {
   DollarSign,
   HardDrive,
   ListTodo,
+  MessagesSquare,
   Settings,
   Bot,
   FolderGit2,
@@ -10,7 +11,7 @@ import {
 } from 'lucide-react'
 
 export interface NavItem {
-  to: '/' | '/projects' | '/agents' | '/costs' | '/cron' | '/disk' | '/settings'
+  to: '/' | '/discussions' | '/projects' | '/agents' | '/costs' | '/cron' | '/disk' | '/settings'
   label: string
   icon: LucideIcon
   description: string
@@ -20,6 +21,12 @@ export interface NavItem {
 
 export const NAV: NavItem[] = [
   { to: '/', label: 'Tickets', icon: ListTodo, description: 'Issues the daemon works on' },
+  {
+    to: '/discussions',
+    label: 'Discussions',
+    icon: MessagesSquare,
+    description: 'Conversations with the agent',
+  },
   {
     to: '/projects',
     label: 'Projects',

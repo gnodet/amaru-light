@@ -24,7 +24,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde_json::json;
 
-pub use human::{answer, sync_run};
+pub use human::{answer, deliver_guidance, sync_run};
 
 /// What running a step came to.
 enum Exec {
@@ -51,7 +51,7 @@ const fn mirror(node: &Node) -> State {
             SystemAction::RunChecks => State::Checking,
             SystemAction::SelfReview => State::SelfReview,
             SystemAction::Publish | SystemAction::PostAnalysis => State::Publishing,
-            SystemAction::AwaitReview => State::AwaitingReview,
+            SystemAction::AwaitReview | SystemAction::AwaitGuidance => State::AwaitingReview,
             SystemAction::AddressReview => State::AddressingReview,
         },
         _ => State::Implementing,
@@ -360,7 +360,8 @@ impl Job<'_> {
             .collect();
         let reviewing = waiting.iter().any(|s| {
             matches!(graph.node(&s.node).map(|n| &n.kind),
-                     Some(NodeKind::System(sys)) if sys.action == SystemAction::AwaitReview)
+                     Some(NodeKind::System(sys))
+                         if matches!(sys.action, SystemAction::AwaitReview | SystemAction::AwaitGuidance))
         });
         if reviewing {
             if self.ticket.state != State::AwaitingReview {

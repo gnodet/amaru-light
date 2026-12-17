@@ -46,18 +46,18 @@ impl Job<'_> {
         self.choose_base(&issue.blocked_by)?;
         self.start_mapped(&issue.labels)?;
         try_label(self.svc, &mut self.ticket, WORKING_LABEL).await;
-        self.announce_issue(&repo, number).await?;
+        self.announce_issue().await?;
         Ok(State::Preparing)
     }
 
-    async fn announce_issue(&self, repo: &str, number: u64) -> Result<()> {
+    async fn announce_issue(&self) -> Result<()> {
         let branch = self.ticket.branch.clone().unwrap_or_default();
         let note = if self.ticket.goal == Goal::Analyze {
             "Amaru is analyzing this issue.".to_owned()
         } else {
             format!("Amaru is working on this issue on branch `{branch}`.")
         };
-        self.svc.source.comment(repo, number, &note).await
+        self.comment_on_issue(&note).await
     }
 
     /// An open pull request for the issue. A failed lookup fails the turn:
@@ -651,8 +651,7 @@ impl Job<'_> {
         self.ticket.flaky_checks.clear();
         if !known {
             let note = format!("Amaru opened {} for this issue.", pr.url);
-            let (repo, number) = (&self.ticket.repo, self.ticket.number);
-            self.svc.source.comment(repo, number, &note).await?;
+            self.comment_on_issue(&note).await?;
         }
         self.wake_dependents();
         Ok(StepEnd::Published(pr.number))

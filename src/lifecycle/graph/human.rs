@@ -238,6 +238,29 @@ fn complete_human(
     settle_waiting(svc, run, graph, step, &outcome)
 }
 
+/// Deliver a discussion's next message to its run: settle the waiting
+/// `AwaitGuidance` step with `result = message` so the run loops back to the
+/// agent step, which folds the pending message into its reply. True when a step
+/// was settled. (Closing is not here: resolving a discussion ends the ticket,
+/// and `sync_run` ends the run with it.)
+pub fn deliver_guidance(svc: &Services, ticket_id: i64) -> Result<bool> {
+    let Some(run) = svc.store.active_run(ticket_id)? else {
+        return Ok(false);
+    };
+    let graph = run_graph(svc, &run)?;
+    for step in svc.store.steps(run.id)? {
+        let awaiting = matches!(graph.node(&step.node).map(|n| &n.kind),
+            Some(NodeKind::System(s)) if s.action == SystemAction::AwaitGuidance);
+        if awaiting && step.status == StepStatus::Waiting {
+            let mut outcome = Outcome::of(OutcomeKind::Completed);
+            outcome.outputs.insert("result".into(), json!("message"));
+            settle_waiting(svc, &run, &graph, &step, &outcome)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// End a waiting step with `outcome` and apply what follows.
 fn settle_waiting(
     svc: &Services,

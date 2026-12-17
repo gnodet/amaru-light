@@ -497,23 +497,38 @@ impl Job<'_> {
         String::new()
     }
 
-    /// Placeholders that describe the ticket's issue and branch.
-    pub(super) fn issue_vars(&self) -> Vec<(String, String)> {
+    /// How the step prompt's first line names the work: `discussion ~N` for a
+    /// discussion (which has no forge issue), else `issue #N`.
+    fn subject_line(&self) -> String {
+        if self.ticket.is_discussion() {
+            format!("discussion ~{}", self.ticket.number)
+        } else {
+            format!("issue {}", self.issue_name())
+        }
+    }
+
+    /// The note for a tests-for-another-repo ticket, empty for the rest.
+    fn tested_note(&self) -> String {
         let t = &self.ticket;
-        let subject = t.subject();
-        let latest = self.latest();
-        let conventions = subject.jira_key().map_or_else(String::new, |key| {
-            format!(
-                "\n- The issue is {key} in Jira. Start the subject of every commit message with `{key}: `, as the project requires."
-            )
-        });
-        let tested = subject.tested_repo().map_or_else(String::new, |from| {
+        t.subject().tested_repo().map_or_else(String::new, |from| {
             format!(
                 "\n\n{repo} holds the tests for {from}, and you write the tests that {issue} asks for. When {issue} is a pull request, its head is the code under test: it is normally open and not merged into {from}'s default branch, because the tests verify it before it merges. Amaru's checks build {from} from that head, and Amaru opens the pull request in {repo} that links {issue}. That the change is not merged, or that {from}'s default branch does not have it yet, is never a reason to stop, report \"blocked\" or wait for the merge.",
                 repo = t.repo,
                 issue = self.issue_name(),
             )
+        })
+    }
+
+    /// Placeholders that describe the ticket's issue and branch.
+    pub(super) fn issue_vars(&self) -> Vec<(String, String)> {
+        let t = &self.ticket;
+        let latest = self.latest();
+        let conventions = t.subject().jira_key().map_or_else(String::new, |key| {
+            format!(
+                "\n- The issue is {key} in Jira. Start the subject of every commit message with `{key}: `, as the project requires."
+            )
         });
+        let tested = self.tested_note();
         let context_manifest = super::context::manifest(&self.context_files);
         vec![
             ("repo".into(), t.repo.clone()),
@@ -521,6 +536,7 @@ impl Job<'_> {
             ("tested".into(), tested),
             ("number".into(), t.number.to_string()),
             ("issue".into(), self.issue_name()),
+            ("subject".into(), self.subject_line()),
             ("latest".into(), latest),
             ("context_manifest".into(), context_manifest),
             ("conventions".into(), conventions),

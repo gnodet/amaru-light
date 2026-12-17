@@ -72,6 +72,7 @@ case "$prompt" in
     echo '{"status":"done","summary":"Followed the guidance"}' > .amaru/result.json ;;
   *"You are analyzing issue"*) if [ ! -f "$dir/no-analysis" ]; then printf 'Root cause: the parser.\n' > .amaru/analysis.md; fi
     echo '{"status":"done","summary":"Analyzed"}' > .amaru/result.json ;;
+  *"think a topic through"*) echo '{"status":"done","summary":"Shared some thoughts"}' > .amaru/result.json ;;
   *"You are writing tests"*) echo tested >> tests.txt; c add tests.txt; c commit -qm tests
     echo '{"status":"done","summary":"Added the tests","complete":true}' > .amaru/result.json ;;
   *"You are working on issue"*) echo done >> feature.txt; c add feature.txt; c commit -qm feature

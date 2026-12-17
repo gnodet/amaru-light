@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
-import { FolderGit2, Plus } from 'lucide-react'
+import { FolderGit2, MessagesSquare, Plus } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Dialog as DialogPrimitive } from 'radix-ui'
 import {
@@ -28,7 +28,7 @@ export function CommandPalette({
   onOpenChange: (open: boolean) => void
 }) {
   const navigate = useNavigate()
-  const { openClaim } = useShell()
+  const { openClaim, openDiscussion } = useShell()
   const { setChoice } = useTheme()
   const [search, setSearch] = useState('')
   const [asked, setAsked] = useState('')
@@ -69,6 +69,10 @@ export function CommandPalette({
                 <CommandItem value="claim work issue pr adopt" onSelect={() => run(openClaim)}>
                   <Plus />
                   Claim work…
+                </CommandItem>
+                <CommandItem value="new discussion chat topic" onSelect={() => run(openDiscussion)}>
+                  <MessagesSquare />
+                  New discussion…
                 </CommandItem>
               </CommandGroup>
               <CommandGroup heading="Pages">

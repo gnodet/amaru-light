@@ -5,14 +5,16 @@
 //! `PRAGMA user_version` counts the ones a database already has.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 /// One schema change: either a batch of SQL, or a step that needs Rust (the
-/// open-item index names existing duplicates before it refuses them, which
-/// plain SQL cannot).
+/// open-item index names existing duplicates before it refuses them, and the
+/// legacy-row rewrite numbers each converted discussion in turn, which plain
+/// SQL cannot).
 enum Step {
     Sql(&'static str),
     OpenItemIndex,
+    LegacyRows,
 }
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
@@ -28,6 +30,7 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(MCP_SERVERS),
     Step::Sql(TICKET_DATA),
     Step::OpenItemIndex,
+    Step::LegacyRows,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -278,6 +281,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         let result = match step {
             Step::Sql(sql) => tx.execute_batch(sql).map_err(anyhow::Error::from),
             Step::OpenItemIndex => create_open_item_index(&tx),
+            Step::LegacyRows => rewrite_legacy_rows(&tx),
         };
         result.with_context(|| format!("database migration {version}"))?;
         tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
@@ -338,6 +342,86 @@ fn duplicate_open_items(tx: &Connection, terminal: &str) -> Result<Vec<String>> 
     Ok(dups)
 }
 
+/// Rewrite ticket rows two earlier iterations of this work left in shapes the
+/// current [`crate::ticket::Ticket`] cannot read, so `Store::get` stops failing
+/// with "corrupt ticket row" (and `Store::listed` with it). Two shapes:
+///
+/// 1. A row that kept its check-fix count inside the typed payload
+///    (`"data":{…,"fix_rounds":N}`) instead of as the flat `fix_rounds` field
+///    the struct now requires. Lift it to the top level and default a missing
+///    `fix_rounds` or `review_rounds` to 0.
+/// 2. A DONE row from the dropped `Goal::Discuss` design (`"goal":"discuss"`),
+///    from before discussions became [`crate::ticket::Kind::Discussion`]. Turn
+///    it into a discussion: kind `discussion`, the default implementation goal
+///    and payload, numbered in its repository's discussion namespace exactly as
+///    [`crate::db::Store::create_discussion`] numbers one so the numbers do not
+///    collide, keeping its `topic` as the discussion's body (where a discussion
+///    keeps its subject). It must not stay kind `github`, where its number would
+///    name a GitHub issue.
+///
+/// A store without such rows is left untouched: each guard matches only the
+/// broken shapes, and every upstream store has neither.
+fn rewrite_legacy_rows(tx: &Connection) -> Result<()> {
+    lift_payload_rounds(tx)?;
+    convert_discuss_rows(tx)?;
+    Ok(())
+}
+
+/// Shape 1: lift the check-fix count out of the payload and give the row the
+/// flat round counts the struct needs. The `fix_rounds` value and the guard
+/// read the original column; `json_remove` drops the stale payload copy. A row
+/// that already has a flat `fix_rounds` (every healthy one does) is skipped.
+fn lift_payload_rounds(tx: &Connection) -> Result<()> {
+    tx.execute_batch(
+        "UPDATE tickets
+         SET data = json_set(
+             json_remove(data, '$.data.fix_rounds'),
+             '$.fix_rounds',
+             COALESCE(json_extract(data, '$.data.fix_rounds'), json_extract(data, '$.fix_rounds'), 0),
+             '$.review_rounds',
+             COALESCE(json_extract(data, '$.review_rounds'), 0)
+         )
+         WHERE json_extract(data, '$.fix_rounds') IS NULL;",
+    )?;
+    Ok(())
+}
+
+/// Shape 2: turn each dropped-goal discuss row into a discussion. Number them
+/// one at a time (oldest first), each picking up the next number in its
+/// repository's discussion namespace, so two in one repository do not share a
+/// number and none collides with a discussion the current code already made.
+fn convert_discuss_rows(tx: &Connection) -> Result<()> {
+    let legacy: Vec<(i64, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, repo FROM tickets WHERE goal = 'discuss' ORDER BY id")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, repo) in legacy {
+        let number: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM tickets
+             WHERE repo = ?1 COLLATE NOCASE AND kind = 'discussion'",
+            params![repo],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE tickets
+             SET kind = 'discussion', goal = 'implement', number = ?2,
+                 data = json_set(
+                     json_remove(data, '$.data'),
+                     '$.kind', 'discussion',
+                     '$.goal', 'implement',
+                     '$.number', ?2,
+                     '$.body', COALESCE(json_extract(data, '$.data.topic'), json_extract(data, '$.body')),
+                     '$.data', json_object('goal', 'implement')
+                 )
+             WHERE id = ?1;",
+            params![id, number],
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 /// How many migrations exist: the version of an up-to-date database.
 pub const fn latest() -> usize {
@@ -347,8 +431,9 @@ pub const fn latest() -> usize {
 #[cfg(test)]
 mod tests {
     use super::migrate;
-    use crate::ticket::{AdoptMode, Ticket, TicketData};
-    use rusqlite::Connection;
+    use crate::db::Store;
+    use crate::ticket::{AdoptMode, Kind, Ticket, TicketData};
+    use rusqlite::{Connection, params};
 
     /// Insert tickets whose JSON still has the flat goal fields, run every
     /// migration, and read each ticket back.
@@ -439,5 +524,92 @@ mod tests {
         let message = format!("{:#}", migrate(&conn).unwrap_err());
         assert!(message.contains("me/app#5"), "{message}");
         assert!(message.contains("resolve these first"), "{message}");
+    }
+
+    /// A store at `user_version` 10 holding the two legacy shapes earlier
+    /// iterations wrote — a ticket whose check-fix count lived inside the
+    /// payload, and DONE `Goal::Discuss` rows — migrates so that `Store::get`
+    /// and `Store::listed` read them again: `fix_rounds` keeps its value and the
+    /// discuss rows come out as `Kind::Discussion`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn migration_rewrites_legacy_payload_and_discuss_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+
+        // The common tail every row needs: the flat Option fields with no serde
+        // default, so the row is otherwise a valid ticket.
+        let common = r#""reason":null,"branch":null,"base":null,"stacked_on":null,
+            "worktree":null,"session_id":null,"handled_feedback":[],"blocked_at":null"#;
+        // Shape 1: no flat `fix_rounds`/`review_rounds`; the count is in `data`.
+        let payload_round = format!(
+            r#"{{"id":1,"repo":"me/app","number":42,"title":"t","origin":"manual",
+                "goal":"implement","state":"IMPLEMENTING","kind":"github","pr_number":null,
+                "data":{{"goal":"implement","adopt_mode":"babysit","fix_rounds":3}},{common}}}"#
+        );
+        // Shape 2: a dropped-goal discussion, kind github, numbers 1 and 2.
+        let discuss = |id: i64, number: u64, topic: &str| {
+            format!(
+                r#"{{"id":{id},"repo":"me/app","number":{number},"title":"Caching?",
+                    "origin":"manual","goal":"discuss","state":"DONE","kind":"github",
+                    "pr_number":null,"fix_rounds":0,"review_rounds":0,
+                    "data":{{"goal":"discuss","topic":"{topic}","rounds":4}},{common}}}"#
+            )
+        };
+        let rows = [
+            (1_i64, 42_u64, "github", "implement", payload_round),
+            (2, 1, "github", "discuss", discuss(2, 1, "mind the TTLs")),
+            (3, 2, "github", "discuss", discuss(3, 2, "scope it first")),
+        ];
+
+        // Build the schema fully, then step `user_version` back to 10 so the
+        // legacy-row migration (11) runs over the rows, as it will on a store
+        // deployed at version 10.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(crate::db::SCHEMA).unwrap();
+            migrate(&conn).unwrap();
+            conn.execute_batch("PRAGMA user_version = 10;").unwrap();
+            for (id, number, kind, goal, data) in &rows {
+                let state = if *goal == "discuss" {
+                    "DONE"
+                } else {
+                    "IMPLEMENTING"
+                };
+                conn.execute(
+                    "INSERT INTO tickets
+                     (id, repo, number, state, data, kind, goal, version, created_at, updated_at)
+                     VALUES (?1, 'me/app', ?2, ?3, ?4, ?5, ?6, 0, '', '')",
+                    params![id, number, state, data, kind, goal],
+                )
+                .unwrap();
+            }
+            migrate(&conn).unwrap();
+        }
+
+        // Both reads that failed before now succeed, over every row.
+        let store = Store::open(&path).unwrap();
+        let listed = store.listed(100).unwrap();
+        assert_eq!(listed.len(), 3);
+
+        // The check-fix count moved out of the payload and kept its value.
+        let implement = store.get(1).unwrap().unwrap();
+        assert_eq!(implement.fix_rounds, 3);
+        assert_eq!(implement.kind, Kind::GitHub);
+
+        // Both discuss rows are discussions now, numbered in their own namespace,
+        // with the topic kept as the discussion's body.
+        for (id, topic) in [(2, "mind the TTLs"), (3, "scope it first")] {
+            let d = store.get(id).unwrap().unwrap();
+            assert!(d.is_discussion(), "ticket {id} should be a discussion");
+            assert_eq!(d.kind, Kind::Discussion);
+            assert_eq!(d.data, TicketData::default());
+            assert_eq!(d.body, topic);
+        }
+        let numbers: Vec<u64> = [2, 3]
+            .into_iter()
+            .map(|id| store.get(id).unwrap().unwrap().number)
+            .collect();
+        assert_eq!(numbers, vec![1, 2]);
     }
 }

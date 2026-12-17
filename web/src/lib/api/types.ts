@@ -19,6 +19,9 @@ export const TICKET_STATES = [
 
 export type TicketState = (typeof TICKET_STATES)[number]
 export type Goal = 'implement' | 'analyze'
+/** What a ticket's number names, as `Kind` in src/ticket.rs. A discussion has
+ * its own `discussion` kind; `external:owner/name` names a foreign repo's item. */
+export type Kind = 'github' | 'jira' | 'pull_request' | 'discussion' | string
 export type Origin = 'manual' | 'milestone' | 'autonomous' | 'adopted'
 export type AdoptMode = 'babysit' | 'takeover'
 export type RefKind = 'issue' | 'pull_request'
@@ -93,7 +96,8 @@ export interface AnalyzeData {
   goal: 'analyze'
 }
 
-/** The goal-specific payload, as `TicketData` in src/ticket.rs. */
+/** The goal-specific payload, as `TicketData` in src/ticket.rs. A discussion is
+ * marked by its `kind`, not a goal, so it carries the default implement data. */
 export type TicketData = ImplementationData | AnalyzeData
 
 /** A ticket with links, as `TicketView` in src/web/api.rs. */
@@ -106,6 +110,7 @@ export interface Ticket {
   body: string
   origin: Origin
   goal: Goal
+  kind: Kind
   state: TicketState
   reason: string | null
   branch: string | null

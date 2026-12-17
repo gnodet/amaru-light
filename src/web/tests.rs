@@ -94,6 +94,60 @@ async fn keeps_guidance_for_the_agent() {
 }
 
 #[tokio::test]
+async fn starts_and_resolves_a_discussion() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let body = r#"{"repo":"me/app","title":"Explore caching","topic":"mind the TTLs"}"#;
+    let (status, body) = call(&app, post("/api/discussions", body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["outcome"], "queued");
+    let ticket = &body["ticket"];
+    assert_eq!(ticket["kind"], "discussion");
+    assert_eq!(ticket["state"], "IMPLEMENTING");
+    assert_eq!(ticket["reference"], "me/app ~ 1");
+    // A discussion has no forge issue or pushed branch.
+    assert_eq!(ticket["issue_url"], "");
+    assert_eq!(ticket["pr_url"], Value::Null);
+    assert_eq!(ticket["branch_url"], Value::Null);
+    let id = ticket["id"].as_i64().unwrap();
+
+    // A title is required.
+    let (status, _) = call(
+        &app,
+        post("/api/discussions", r#"{"repo":"me/app","title":"  "}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Resolving marks it done.
+    let (status, body) = call(&app, post(&format!("/api/tickets/{id}/resolve"), "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "DONE");
+
+    // An implementation ticket cannot be resolved this way.
+    let issue = fake.claim(4).await.id;
+    let (status, body) = call(&app, post(&format!("/api/tickets/{issue}/resolve"), "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("not a discussion"));
+}
+
+/// The Discussions page lists tickets filtered by kind=discussion; the query
+/// must accept that kind and return the discussion (whose goal is the default
+/// `implement`), so the page is not empty.
+#[tokio::test]
+async fn lists_discussions_by_kind() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let body = r#"{"repo":"me/app","title":"Explore caching","topic":"mind the TTLs"}"#;
+    let (status, _) = call(&app, post("/api/discussions", body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, list) = call(&app, get("/api/tickets?kind=discussion")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["kind"], "discussion");
+}
+
+#[tokio::test]
 async fn chooses_agents_for_tickets_and_projects() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);

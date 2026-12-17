@@ -31,7 +31,12 @@ fn ended(outputs: &[(&str, serde_json::Value)]) -> Exec {
 
 impl Job<'_> {
     pub(super) async fn system_step(&mut self, action: SystemAction) -> Result<Exec> {
-        if action != SystemAction::AwaitReview {
+        // The await actions do no work of their own: they rest until something
+        // outside the run (a review, or the user's next message) arrives.
+        if !matches!(
+            action,
+            SystemAction::AwaitReview | SystemAction::AwaitGuidance
+        ) {
             // The step's own work follows whatever the guidance changed.
             Box::pin(self.guide()).await?;
         }
@@ -39,7 +44,7 @@ impl Job<'_> {
             SystemAction::RunChecks => Box::pin(self.checks_until_green()).await,
             SystemAction::SelfReview => Box::pin(self.review_step()).await,
             SystemAction::Publish => Box::pin(self.publish_step()).await,
-            SystemAction::AwaitReview => Ok(Exec::Wait),
+            SystemAction::AwaitReview | SystemAction::AwaitGuidance => Ok(Exec::Wait),
             SystemAction::AddressReview => Box::pin(self.address_step()).await,
             SystemAction::PostAnalysis => Box::pin(self.post_analysis()).await,
         }
@@ -112,8 +117,7 @@ impl Job<'_> {
             ));
         }
         let body = format!("Amaru's analysis of this issue:\n\n{}", text.trim());
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-        self.svc.source.comment(&repo, number, &body).await?;
+        self.comment_on_issue(&body).await?;
         Ok(ended(&[]))
     }
 }
