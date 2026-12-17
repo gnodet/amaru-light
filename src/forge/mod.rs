@@ -400,7 +400,12 @@ pub trait Forge: Send + Sync {
     /// Bring `branch` of the fork `fork` up to the same branch of the
     /// repository it was forked from, so that a pull request from the fork
     /// does not show upstream's newer commits as its own. Fails with a
-    /// blocked error when the fork's branch has commits upstream lacks.
+    /// blocked error when the fork's branch has commits upstream lacks
+    /// ([`fork_diverged`]): GitHub then either refuses on a conflict, leaving
+    /// the branch as it was, or merges upstream in with a merge commit, which
+    /// leaves the branch different from upstream's. A fork branch that is
+    /// not behind upstream is left as it is, even with commits of its own:
+    /// GitHub answers that there is nothing to merge.
     async fn sync_fork(&self, fork: &str, branch: &str) -> Result<()> {
         anyhow::bail!("cannot sync {branch} of {fork}: not supported by this forge")
     }
@@ -408,6 +413,21 @@ pub trait Forge: Send + Sync {
     async fn issues_enabled(&self, repo: &str) -> Result<bool> {
         anyhow::bail!("cannot tell whether {repo} has issues: not supported by this forge")
     }
+}
+
+/// The blocked error of a fork sync that could not make the fork's `branch`
+/// the same as upstream's because the fork has commits upstream lacks:
+/// `merged` when the forge merged upstream in with a merge commit, otherwise
+/// it refused on a conflict and left the branch as it was.
+pub fn fork_diverged(fork: &str, branch: &str, merged: bool) -> anyhow::Error {
+    let what = if merged {
+        "GitHub merged upstream into it with a merge commit"
+    } else {
+        "merging upstream into it conflicts"
+    };
+    crate::lifecycle::blocked(format!(
+        "cannot bring {branch} of the fork {fork} up to upstream: it has commits upstream does not have and {what}; reset it to upstream's {branch} by hand"
+    ))
 }
 
 /// Sends each project's ticket calls to its tracker: Jira for the

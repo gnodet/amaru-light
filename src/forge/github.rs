@@ -971,13 +971,15 @@ impl Forge for GitHub {
         let path = format!("repos/{fork}/merge-upstream");
         let field = format!("branch={branch}");
         match self.api(&["-X", "POST", &path, "-f", &field]).await {
+            // A fork branch with its own commits that merges cleanly gets a
+            // merge commit: it is no longer upstream's branch.
+            Ok(answer) if answer["merge_type"] == "merge" => {
+                Err(super::fork_diverged(fork, branch, true))
+            }
             Ok(_) => Ok(()),
-            // GitHub answers 409 when the fork's branch has commits upstream
-            // lacks: only a person can say which side to keep.
+            // GitHub answers 409 when merging upstream into it conflicts.
             Err(e) if format!("{e:#}").contains("HTTP 409") => {
-                Err(crate::lifecycle::blocked(format!(
-                    "cannot bring {branch} of the fork {fork} up to upstream: it has commits upstream does not have; reset it to upstream's {branch} or merge it by hand"
-                )))
+                Err(super::fork_diverged(fork, branch, false))
             }
             Err(e) => Err(e),
         }

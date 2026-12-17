@@ -507,40 +507,53 @@ fn update_issue(hub: &Hub, req: &Req, repo: &str, number: u64) -> Answer {
     (StatusCode::OK, model::issue_json(r, &item))
 }
 
-/// Edit a pull request: close or reopen it, change its title or body. Like
-/// GitHub, a merged pull request cannot change state.
+/// Edit a pull request: close or reopen it, change its title, body or base
+/// branch. Like GitHub, a merged pull request cannot change state, and the
+/// new base must be a branch of the repository.
 async fn update_pull(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer> {
-    {
-        let mut state = hub.lock();
-        let Some(r) = state.repo_mut(repo) else {
-            return Ok(not_found());
-        };
-        let Some(item) = r.item(number).filter(|i| i.pr.is_some()) else {
-            return Ok(not_found());
-        };
-        if !may_edit(r, item, &req.login) {
-            return Ok(fail(
-                StatusCode::FORBIDDEN,
-                "Must have admin rights to Repository.",
-            ));
-        }
-        let merged = item.pr.as_ref().is_some_and(|p| p.merged);
-        if merged && !req.field("state").is_empty() {
-            return Ok(invalid(
-                "Validation Failed: state cannot be changed. The pull request has been merged.",
-            ));
-        }
-        if let Some(item) = r.item_mut(number) {
-            edit(item, req);
-        }
+    let base = req.field("base");
+    if !base.is_empty() && git::head_sha(&hub.path(repo), &base).await?.is_empty() {
+        return Ok(invalid("Validation Failed: base"));
+    }
+    if let Err(refused) = edit_pull(hub, req, repo, number, base) {
+        return Ok(refused);
     }
     let value = pull(hub, repo, number).await?;
     Ok(value.map_or_else(not_found, |v| (StatusCode::OK, v)))
 }
 
+/// Apply an edit to a stored pull request, or the answer refusing it.
+fn edit_pull(hub: &Hub, req: &Req, repo: &str, number: u64, base: String) -> Result<(), Answer> {
+    let mut state = hub.lock();
+    let r = state.repo_mut(repo).ok_or_else(not_found)?;
+    let item = r
+        .item(number)
+        .filter(|i| i.pr.is_some())
+        .ok_or_else(not_found)?;
+    if !may_edit(r, item, &req.login) {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Must have admin rights to Repository.",
+        ));
+    }
+    let merged = item.pr.as_ref().is_some_and(|p| p.merged);
+    if merged && !req.field("state").is_empty() {
+        return Err(invalid(
+            "Validation Failed: state cannot be changed. The pull request has been merged.",
+        ));
+    }
+    let item = r.item_mut(number).ok_or_else(not_found)?;
+    edit(item, req);
+    if let Some(pr) = item.pr.as_mut().filter(|_| !base.is_empty()) {
+        pr.base = base;
+    }
+    Ok(())
+}
+
 /// Bring a branch of a fork up to its upstream, as GitHub's `merge-upstream`
-/// does. Simhub only fast-forwards: a fork branch with commits upstream lacks
-/// answers 409, as GitHub does when it cannot merge.
+/// does: a fast-forward when it can, a merge commit (`merge_type: merge`)
+/// when the fork's branch has its own commits and merges cleanly, and 409
+/// when the merge conflicts.
 async fn merge_upstream(hub: &Hub, req: &Req, fork: &str) -> Result<Answer> {
     let branch = req.field("branch");
     let parent = {
@@ -576,7 +589,11 @@ fn merged_upstream(parent: &str, branch: &str, synced: &git::Sync) -> Answer {
             "fast-forward",
             format!("Successfully fetched and fast-forwarded from upstream {base}."),
         ),
-        git::Sync::Diverged => return fail(StatusCode::CONFLICT, "There are merge conflicts"),
+        git::Sync::Merged => (
+            "merge",
+            format!("Successfully fetched and merged from upstream {base}."),
+        ),
+        git::Sync::Conflict => return fail(StatusCode::CONFLICT, "There are merge conflicts"),
     };
     let value = json!({ "message": message, "merge_type": kind, "base_branch": base });
     (StatusCode::OK, value)
@@ -1340,15 +1357,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_upstream_refuses_a_diverged_fork_and_keeps_its_commit() {
+    async fn merge_upstream_merges_a_diverged_fork_that_merges_cleanly() {
         let (_dir, sim) = hub().await;
         let ours = sim.push("bot/app", "main", &[("mine", "mine\n")]).await;
-        sim.push("org/app", "main", &[("later", "later\n")])
+        // Ahead but not behind: nothing to merge.
+        let (status, value) = sync(&sim, "bot", "bot/app").await;
+        assert_eq!(
+            (status, value["merge_type"].as_str()),
+            (StatusCode::OK, Some("none"))
+        );
+        let theirs = sim.push("org/app", "main", &[("later", "later\n")]).await;
+        let (status, value) = sync(&sim, "bot", "bot/app").await;
+        assert_eq!(
+            (status, value["merge_type"].as_str()),
+            (StatusCode::OK, Some("merge"))
+        );
+        let fork = sim.repo_path("bot/app");
+        let parents = git::git(&fork, &["rev-parse", "main^1", "main^2"])
+            .await
+            .unwrap();
+        assert_eq!(parents, format!("{}\n{}", ours.unwrap(), theirs.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn merge_upstream_refuses_a_conflicting_fork_and_keeps_its_commit() {
+        let (_dir, sim) = hub().await;
+        let ours = sim.push("bot/app", "main", &[("README", "fork\n")]).await;
+        sim.push("org/app", "main", &[("README", "upstream\n")])
             .await
             .unwrap();
         let (status, _) = sync(&sim, "bot", "bot/app").await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(fork_main(&sim).await, ours.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retargets_a_pull_request_to_an_existing_branch() {
+        let (_dir, sim) = hub().await;
+        sim.push("org/app", "main", &[("x", "x\n")]).await.unwrap();
+        let open = sim.open_pull("org/app", ("bot/app", "one"), by("bot"), &[("a", "a\n")]);
+        let path = format!("/repos/org/app/pulls/{}", open.await.unwrap());
+        let (status, _) = patch(&sim, "bot", &path, json!({ "base": "nowhere" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        sim.push("org/app", "main", &[("y", "y\n")]).await.unwrap();
+        let repo = sim.repo_path("org/app");
+        git::git(&repo, &["branch", "release", "main"])
+            .await
+            .unwrap();
+        let (status, value) = patch(&sim, "bot", &path, json!({ "base": "release" })).await;
+        assert_eq!(
+            (status, value["base"]["ref"].as_str()),
+            (StatusCode::OK, Some("release"))
+        );
+        let number = path.rsplit('/').next().unwrap().parse().unwrap();
+        assert_eq!(
+            sim.item("org/app", number).unwrap().pr.unwrap().base,
+            "release"
+        );
+        sim.check_no_unknown().unwrap();
     }
 
     /// A query string as `gh` sends it: spaces as `+`, the rest escaped.

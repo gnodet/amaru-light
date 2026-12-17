@@ -663,6 +663,7 @@ case "$*" in
   ("api -X POST repos/org/app/issues -f title="*) echo '{"number":7,"title":"Title","body":"Body","state":"open","labels":[],"assignees":[],"created_at":"2026-01-01T00:00:00Z"}' ;;
   ("api -X GET search/issues"*) echo '{"items":[{"number":3,"body":"amaru marker words apart","state":"open"},{"number":4,"body":"<!-- amaru:fork bot/app#2 -->","state":"open","pull_request":{}},{"number":5,"body":"see <!-- amaru:fork bot/app#2 -->","state":"open"}]}' ;;
   ("api -X POST repos/bot/app/merge-upstream -f branch=stale") echo 'gh: There are merge conflicts (HTTP 409)' >&2; exit 1 ;;
+  ("api -X POST repos/bot/app/merge-upstream -f branch=mine") echo '{"message":"Successfully fetched and merged from upstream org:mine.","merge_type":"merge","base_branch":"org:mine"}' ;;
   ("api -X POST repos/bot/app/merge-upstream -f branch=down") echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1 ;;
   ("api repos/org/app") echo '{"full_name":"org/app","has_issues":true}' ;;
   ("api repos/bot/app") echo '{"full_name":"bot/app","has_issues":false}' ;;
@@ -740,6 +741,12 @@ async fn syncs_a_fork_and_blocks_when_it_has_diverged() {
         message.contains("bot/app") && message.contains("stale"),
         "{message}"
     );
+    assert!(message.contains("conflicts"), "{message}");
+    // A clean merge leaves a merge commit on the fork's branch: it is not
+    // upstream's branch, so that blocks too.
+    let error = gh.sync_fork("bot/app", "mine").await.unwrap_err();
+    assert!(error.is::<crate::lifecycle::Blocked>(), "{error:#}");
+    assert!(error.to_string().contains("merge commit"), "{error:#}");
     // Any other failure may pass on a retry: it does not block.
     let error = gh.sync_fork("bot/app", "down").await.unwrap_err();
     assert!(!error.is::<crate::lifecycle::Blocked>(), "{error:#}");
