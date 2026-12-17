@@ -57,7 +57,7 @@ const effort: EffortSettings = {
   triage: 'claude',
   escalate: true,
   risk_paths: ['src/auth/**'],
-  agents: { implement: { max: 'claude' }, review: { max: 'claude' } },
+  agents: { plan: { max: 'claude' }, implement: { max: 'claude' }, review: { max: 'claude' } },
 }
 
 const project: Project = {
@@ -74,7 +74,7 @@ const project: Project = {
   analyze_label: null,
   assignee: null,
   checks: ['check'],
-  self_review: 'same_agent',
+  self_review: 'adaptive',
   reviewers: ['octocat'],
   plan: 'adaptive',
   effort,
@@ -100,7 +100,7 @@ const project: Project = {
     checks: [{ name: 'check', run: 'make check', timeout: '30m', remote: false }],
     max_fix_rounds: 3,
     review: {
-      self: 'same_agent',
+      self: 'adaptive',
       reviewer_agent: null,
       respond: true,
       reviewers: ['octocat'],

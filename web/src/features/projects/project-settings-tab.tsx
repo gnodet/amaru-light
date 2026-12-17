@@ -3,10 +3,12 @@ import {
   Bot,
   Check,
   CircleDot,
+  ClipboardList,
   FolderGit2,
   Funnel,
   Gauge,
   GitBranch,
+  Hammer,
   Inbox,
   KeyRound,
   ListChecks,
@@ -41,11 +43,13 @@ import {
   AccountsFields,
   AgentFields,
   ChecksFields,
-  EffortFields,
+  ImplementationFields,
   IntakeFields,
+  PlanFields,
   RepositoryFields,
   ReviewFields,
   SourceFields,
+  TriageFields,
   WorkspaceFields,
   type FieldsProps,
 } from './settings-fields'
@@ -92,6 +96,26 @@ const AREAS: {
       "The provider accounts this project's agents may sign in with. Checked every time an agent starts.",
   },
   {
+    key: 'triage',
+    title: 'Triage',
+    icon: Gauge,
+    description: () =>
+      "A lightweight pass that picks a ticket's effort level, and the default and ceiling it works within.",
+  },
+  {
+    key: 'plan',
+    title: 'Plan',
+    icon: ClipboardList,
+    description: () =>
+      'Whether a ticket writes a plan before implementing, and the agent that plans.',
+  },
+  {
+    key: 'implementation',
+    title: 'Implementation',
+    icon: Hammer,
+    description: () => 'The agent that implements, and whether a struggling ticket escalates.',
+  },
+  {
     key: 'checks',
     title: 'Checks',
     icon: ListChecks,
@@ -102,13 +126,6 @@ const AREAS: {
     title: 'Review',
     icon: MessageSquare,
     description: () => 'Before and after the pull request opens.',
-  },
-  {
-    key: 'effort',
-    title: 'Plan & effort',
-    icon: Gauge,
-    description: () =>
-      'How much each ticket gets: whether it plans first, its level, and the agent per phase.',
   },
   {
     key: 'workspace',
@@ -150,12 +167,16 @@ function fields(
       )
     case 'accounts':
       return <AccountsFields {...props} />
+    case 'triage':
+      return <TriageFields {...props} options={options} />
+    case 'plan':
+      return <PlanFields {...props} options={options} />
+    case 'implementation':
+      return <ImplementationFields {...props} options={options} />
     case 'checks':
       return <ChecksFields {...props} />
     case 'review':
       return <ReviewFields {...props} options={options} />
-    case 'effort':
-      return <EffortFields {...props} options={options} />
     case 'workspace':
       return <WorkspaceFields {...props} />
   }
