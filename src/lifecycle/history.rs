@@ -144,15 +144,20 @@ impl Job<'_> {
     }
 
     /// Refresh the parent's `origin/<branch>` tracking ref before retargeting.
-    /// It survives the branch's deletion on merge, so the fork point stays the
-    /// parent tip our commits sit on. A failed fetch is fine (the branch may be
-    /// gone), but log it so a stale fork point has a visible cause.
+    /// A failed fetch is fine (the branch may be gone), but a lost host is
+    /// returned so a connection loss is not hidden by an optional fetch.
     async fn refresh_base(&self, parent_branch: &str) {
         let target = self.target();
-        if let Err(e) = self.svc.workspace.fetch_ref(&target, parent_branch).await {
-            self.log(&format!(
-                "could not refresh base {parent_branch} before retarget: {e:#}"
-            ));
+        match self.svc.workspace.fetch_ref(&target, parent_branch).await {
+            Ok(_) => {}
+            Err(e) if e.is::<crate::site::HostGone>() => {
+                self.log(&format!("host gone while refreshing {parent_branch}"));
+            }
+            Err(e) => {
+                self.log(&format!(
+                    "could not refresh base {parent_branch} before retarget: {e:#}"
+                ));
+            }
         }
     }
 

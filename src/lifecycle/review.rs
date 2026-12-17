@@ -575,6 +575,7 @@ impl Job<'_> {
                 self.context_files.push("pr-diff.md".into());
             }
             Ok(_) => {}
+            Err(e) if e.is::<crate::site::HostGone>() => return Err(e),
             Err(e) => self.skip_context("the diff of the branch", &e)?,
         }
         Ok(())
