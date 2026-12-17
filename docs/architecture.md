@@ -423,8 +423,13 @@ through `POST /api/tickets/{id}/effort`; every decision is recorded as an
 `EFFORT_ASSESSED` event with its reasons. The `Triage` role judges a
 ticket's effort without doing the work.
 
-The web page shows this: the project settings list the `plan` and `effort`
-settings, the claim dialog and the ticket page offer the effort level and the
+The web page shows and edits this: the project settings editor follows the
+ticket's lifecycle — a Triage area (`effort.triage`, `effort.default`,
+`effort.max`), a Plan area (`plan` and the plan agent row), an Implementation
+area (the implement agent row and `effort.escalate`), and the Review area (the
+self review, the review agent row and `effort.risk_paths`) — saved whole through
+`PUT /api/projects/{owner}/{name}`; a daemon-file project shows the same split
+read-only. The claim dialog and the ticket page offer the effort level and the
 plan choice (the ticket page's controls disable once implementation starts),
 the ticket's Effort block shows the level, its source, the reasons, any
 escalation and the plan, and the timeline reads the `EFFORT_ASSESSED` and

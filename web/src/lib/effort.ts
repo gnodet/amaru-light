@@ -79,6 +79,37 @@ export function effortAgents(effort: EffortSettings | undefined): [Phase, Level,
 }
 
 /**
+ * Whether the agent matrix uses more than one level across its phases, so the
+ * level matters and triage picks it. Mirrors `many_levels` in
+ * src/lifecycle/plan.rs.
+ */
+export function manyLevels(agents: EffortSettings['agents']): boolean {
+  const levels = new Set<Level>()
+  for (const phase of PHASES) {
+    const byLevel = agents?.[phase]
+    if (!byLevel) continue
+    for (const level of LEVELS) if (byLevel[level]?.trim()) levels.add(level)
+  }
+  return levels.size > 1
+}
+
+/**
+ * Whether a triage turn ever runs for a project with these settings. Mirrors
+ * `triage_needed` in src/lifecycle/plan.rs, minus the per-ticket parts (a
+ * person's level is final): triage runs when the plan is adaptive, the
+ * self-review is adaptive, or the matrix uses several levels and a triage
+ * agent is set.
+ */
+export function triageRuns(
+  plan: Adaptive,
+  self: SelfReview,
+  effort: EffortSettings | undefined,
+): boolean {
+  const many = manyLevels(effort?.agents) && !!effort?.triage?.trim()
+  return plan === 'adaptive' || self === 'adaptive' || many
+}
+
+/**
  * Why the effort settings cannot be saved, or null. Mirrors the daemon's
  * `validate_effort` in src/settings.rs: `effort.max` must not be below
  * `effort.default`, and `effort.triage` is required when the plan or the self
