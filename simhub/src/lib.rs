@@ -340,6 +340,11 @@ impl Simhub {
         self.hub.lock().faults.push(fault);
     }
 
+    /// Drop the faults still waiting, so every request gets its route again.
+    pub fn clear_faults(&self) {
+        self.hub.lock().faults.clear();
+    }
+
     /// The reactions added so far: (node id, content).
     pub fn reactions(&self) -> Vec<(String, String)> {
         self.hub.lock().reactions.clone()
