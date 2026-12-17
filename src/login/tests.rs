@@ -185,3 +185,93 @@ async fn sign_ins_report_only_changes() {
     assert!(sign_ins.record("claude", found(false)));
     assert_eq!(sign_ins.all().len(), 2);
 }
+
+/// A host named `mac` that runs commands here, or has gone away, or cannot
+/// start the command.
+#[derive(Debug)]
+enum Host {
+    Runs,
+    Gone,
+    NoCommand,
+}
+
+#[async_trait::async_trait]
+impl Site for Host {
+    fn run_watched<'a>(
+        &'a self,
+        spec: &'a Spec,
+        cancel: Option<crate::process::Cancel>,
+        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::process::Output>> + Send + 'a>,
+    > {
+        match self {
+            Self::Runs => LocalSite.run_watched(spec, cancel, on_line),
+            Self::Gone => Box::pin(async { Err(HostGone("mac".into()).into()) }),
+            Self::NoCommand => Box::pin(async { Err(anyhow::anyhow!("cannot start")) }),
+        }
+    }
+    async fn exists(&self, _: &std::path::Path) -> Result<bool> {
+        Ok(true)
+    }
+    async fn read(&self, _: &std::path::Path) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    async fn write(&self, _: &std::path::Path, _: &[u8], _: u32) -> Result<()> {
+        Ok(())
+    }
+    async fn remove(&self, _: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+    async fn make_dir(&self, _: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+    async fn replace_dir(&self, _: &std::path::Path, _: Vec<(String, Vec<u8>)>) -> Result<()> {
+        Ok(())
+    }
+    async fn subdirs(&self, _: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+    fn host(&self) -> Option<&str> {
+        Some("mac")
+    }
+}
+
+#[tokio::test]
+async fn readiness_on_a_host_runs_the_status_command_there() {
+    let signed_in = readiness_at(&Host::Runs, &shell("true", "echo 'Logged in'"))
+        .await
+        .unwrap();
+    assert!(signed_in.ready);
+    assert_eq!(signed_in.detail, "Logged in");
+    let signed_out = readiness_at(&Host::Runs, &shell("true", "echo 'Not logged in'; exit 1"))
+        .await
+        .unwrap();
+    assert!(!signed_out.ready);
+    assert_eq!(signed_out.detail, "Not logged in");
+}
+
+#[tokio::test]
+async fn a_command_that_cannot_start_on_a_host_is_not_installed_there() {
+    let found = readiness_at(&Host::NoCommand, &shell("true", "true"))
+        .await
+        .unwrap();
+    assert!(!found.ready);
+    assert!(found.detail.contains("not installed on host mac"));
+}
+
+#[tokio::test]
+async fn a_host_that_went_away_is_an_error_not_a_sign_out() {
+    let error = readiness_at(&Host::Gone, &shell("true", "true"))
+        .await
+        .unwrap_err();
+    assert!(error.is::<HostGone>());
+}
+
+#[tokio::test]
+async fn readiness_on_the_daemons_machine_is_unchanged() {
+    let found = readiness_at(&LocalSite, &shell("true", "echo 'Logged in'"))
+        .await
+        .unwrap();
+    assert!(found.ready);
+}

@@ -492,7 +492,7 @@ impl Job<'_> {
                 continue;
             }
             let cancel = self.cancel.clone();
-            if let Some(failure) = checks::run_one(check, worktree, cancel).await? {
+            if let Some(failure) = checks::run_one(self.site(), check, worktree, cancel).await? {
                 return Ok(Some(failure));
             }
             progress.pass(check);
@@ -545,7 +545,8 @@ impl Job<'_> {
         }
         self.log(&format!("running `{}` again", failure.name));
         let worktree = self.worktree()?;
-        let again = checks::run(&checks[at..], &worktree, self.cancel.clone()).await?;
+        let cancel = self.cancel.clone();
+        let again = checks::run(self.site(), &checks[at..], &worktree, cancel).await?;
         if again.is_none() {
             self.log(&format!("`{}` passed the second time: flaky", failure.name));
             self.event("CHECK_FLAKY", &serde_json::json!({ "check": failure.name }))?;
