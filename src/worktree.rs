@@ -55,6 +55,11 @@ pub const UPSTREAM_REMOTE: &str = "upstream";
 /// The fork remote of clones made before `origin` was the fork.
 const OLD_FORK_REMOTE: &str = "fork";
 
+/// Per-repo lock for the server-side part of a host's push: refresh, fetch
+/// of the bundle and the push itself.
+type PublishLocks =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
 /// Mirrors under `<state>/repos/<owner>/<name>/mirror`, worktrees next to them.
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -65,6 +70,9 @@ pub struct Workspace {
     site: Arc<dyn Site>,
     /// The server's own workspace that pushes for a remote host.
     publisher: Option<Box<Workspace>>,
+    /// Serializes the server-side part of `publish` per upstream repository,
+    /// so two hosts pushing at the same time do not race on the clone.
+    publish_locks: PublishLocks,
 }
 
 /// A git command for `site`. On a host git must never wait for someone to
@@ -156,6 +164,7 @@ impl Workspace {
             url_base: "https://github.com/".into(),
             site: Arc::new(LocalSite),
             publisher: None,
+            publish_locks: PublishLocks::default(),
         }
     }
 
@@ -235,6 +244,7 @@ impl Workspace {
             root: root.join("repos"),
             url_base: self.url_base.clone(),
             site,
+            publish_locks: Arc::clone(&self.publish_locks),
             publisher: Some(Box::new(self.clone())),
         }
     }
@@ -584,68 +594,101 @@ impl Workspace {
     /// server has its commit already. Both bundle files are removed at the end.
     async fn publish(&self, job: &Publish<'_>) -> Result<()> {
         let publisher = self.publisher().context("a host has no publisher")?;
-        let mirror = publisher.refresh(job.target).await?;
         let head = self.head(job.worktree).await?;
+        let own = self.own_commits(job.worktree).await?;
+        let bundle = if own {
+            Some(self.make_bundle(job).await?)
+        } else {
+            None
+        };
+        // Serialize the server-side operations per upstream repo: two hosts
+        // publishing at the same time must not race on the clone.
+        let repo_lock = self.publish_lock(&job.target.upstream);
+        let _guard = repo_lock.lock().await;
+        let mirror = publisher.refresh(job.target).await?;
+        let source = match bundle {
+            Some(ref theirs) => self.fetch_and_push(publisher, job, &mirror, theirs).await?,
+            None => head,
+        };
+        self.push_source(publisher, job, &mirror, &source).await
+    }
+
+    async fn own_commits(&self, worktree: &Path) -> Result<bool> {
         let range = ["--not", "--remotes=upstream"];
         let args = [&["rev-list", "--count", "HEAD"][..], &range].concat();
-        let own = git(&*self.site, job.worktree, &args).await?;
-        let source = if own.trim() == "0" {
-            head
-        } else {
-            self.carry(publisher, job, &mirror).await?
-        };
+        let out = git(&*self.site, worktree, &args).await?;
+        Ok(out.trim() != "0")
+    }
+
+    async fn push_source(
+        &self,
+        publisher: &Workspace,
+        job: &Publish<'_>,
+        mirror: &Path,
+        source: &str,
+    ) -> Result<()> {
         let refspec = format!("{source}:refs/heads/{}", job.branch);
         let url = publisher.url(job.target.push_repo());
         let mut args = vec!["push", "--quiet"];
         args.extend(job.lease);
         args.extend([url.as_str(), refspec.as_str()]);
-        let pushed = git(&*publisher.site, &mirror, &args).await;
-        publisher.drop_incoming(&mirror, job.branch).await;
+        let pushed = git(&*publisher.site, mirror, &args).await;
+        publisher.drop_incoming(mirror, job.branch).await;
         pushed.map(drop)
     }
 
-    /// Bring the commits of a host worktree to the server in a bundle, and
-    /// return the ref they were fetched into.
-    async fn carry(&self, publisher: &Self, job: &Publish<'_>, mirror: &Path) -> Result<String> {
-        let name = format!("{}.bundle", job.branch.replace('/', "-"));
-        let theirs = job.worktree.join(".amaru").join(&name);
-        let incoming = publisher.root.join(&job.target.upstream).join("incoming");
-        let ours = incoming.join(&name);
-        let moved = self
-            .move_bundle(publisher, job.worktree, &theirs, &ours)
-            .await;
-        let fetched = match moved {
-            Ok(()) => publisher.fetch_bundle(&ours, mirror, job.branch).await,
-            Err(e) => Err(e),
-        };
-        let removed = tokio::join!(self.site.remove(&theirs), publisher.site.remove(&ours));
-        for failed in [removed.0, removed.1].into_iter().filter_map(Result::err) {
-            // The push has its answer already: a leftover file only waits
-            // for the next push of the branch to overwrite it.
-            crate::scheduler::log(&format!("cannot remove a bundle: {failed:#}"));
-        }
-        fetched
+    fn publish_lock(&self, upstream: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .publish_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(locks.entry(upstream.to_owned()).or_default())
     }
 
-    /// Make the bundle on the host, then copy it to the server.
-    async fn move_bundle(
-        &self,
-        publisher: &Self,
-        worktree: &Path,
-        theirs: &Path,
-        ours: &Path,
-    ) -> Result<()> {
+    /// Create the bundle on the host, before the server-side lock.
+    async fn make_bundle(&self, job: &Publish<'_>) -> Result<PathBuf> {
+        let name = format!("{}.bundle", job.branch.replace('/', "-"));
+        let theirs = job.worktree.join(".amaru").join(&name);
         if let Some(dir) = theirs.parent() {
             self.site.make_dir(dir).await?;
         }
         let path = theirs.to_string_lossy();
         let args = ["bundle", "create", "--quiet", &path, "HEAD"];
         let args = [&args[..], &["--not", "--remotes=upstream"]].concat();
-        git(&*self.site, worktree, &args).await?;
+        git(&*self.site, job.worktree, &args).await?;
+        Ok(theirs)
+    }
+
+    /// Copy the bundle to the server, fetch it and return the incoming ref.
+    async fn fetch_and_push(
+        &self,
+        publisher: &Self,
+        job: &Publish<'_>,
+        mirror: &Path,
+        theirs: &Path,
+    ) -> Result<String> {
+        let name = format!("{}.bundle", job.branch.replace('/', "-"));
+        let incoming = publisher.root.join(&job.target.upstream).join("incoming");
+        let ours = incoming.join(&name);
+        let moved = self.move_bundle_data(publisher, theirs, &ours).await;
+        let fetched = match moved {
+            Ok(()) => publisher.fetch_bundle(&ours, mirror, job.branch).await,
+            Err(e) => Err(e),
+        };
+        let removed = tokio::join!(self.site.remove(theirs), publisher.site.remove(&ours));
+        for failed in [removed.0, removed.1].into_iter().filter_map(Result::err) {
+            crate::scheduler::log(&format!("cannot remove a bundle: {failed:#}"));
+        }
+        fetched
+    }
+
+    async fn move_bundle_data(&self, publisher: &Self, theirs: &Path, ours: &Path) -> Result<()> {
         let data = (self.site.read(theirs).await?).context("the host made no bundle")?;
         publisher.site.write(ours, &data, 0o600).await
     }
 
+    /// Bring the commits of a host worktree to the server in a bundle, and
+    /// return the ref they were fetched into.
     /// Fetch a bundle into `refs/amaru/incoming/<branch>` of `mirror`.
     async fn fetch_bundle(&self, bundle: &Path, mirror: &Path, branch: &str) -> Result<String> {
         let incoming = format!("{INCOMING}/{branch}");

@@ -845,6 +845,48 @@ async fn a_host_pushes_a_branch_without_commits_of_its_own_without_a_bundle() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn two_hosts_publish_at_the_same_time_on_a_first_clone() {
+    let fx = fixture().await;
+    let (hub, handle) = crate::host::remote_test::connected(fx.dir.path()).await;
+    let root = hub.root("mac").unwrap();
+    let site = Arc::new(crate::host::remote_test::site(&hub));
+    let ws = fx.ws.on_host(Arc::clone(&site) as Arc<dyn Site>, &root);
+    ws.sync(&fx.target).await.unwrap();
+
+    let wt1 = ws
+        .create(&fx.target, "amaru/1-a", "upstream/main")
+        .await
+        .unwrap();
+    std::fs::write(wt1.join("a.txt"), "a\n").unwrap();
+    ws.commit_leftovers(&wt1, "a", |_| true).await.unwrap();
+
+    let wt2 = ws
+        .create(&fx.target, "amaru/2-b", "upstream/main")
+        .await
+        .unwrap();
+    std::fs::write(wt2.join("b.txt"), "b\n").unwrap();
+    ws.commit_leftovers(&wt2, "b", |_| true).await.unwrap();
+
+    // Delete the server's mirror so both pushes race on the first clone.
+    let mirror = fx.ws.mirror(&fx.target.upstream);
+    if mirror.exists() {
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    let (ws1, ws2) = (ws.clone(), ws.clone());
+    let target = fx.target.clone();
+    let (a, b) = tokio::join!(
+        ws1.push(&wt1, &target, "amaru/1-a"),
+        ws2.push(&wt2, &target, "amaru/2-b"),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert!(tip(&fx, "bot/app.git", "amaru/1-a").await.is_some());
+    assert!(tip(&fx, "bot/app.git", "amaru/2-b").await.is_some());
+    handle.abort();
+}
+
 #[test]
 fn git_never_prompts_on_a_host() {
     let on_host = git_spec(&Gone, Path::new("/"), &["status"]);
