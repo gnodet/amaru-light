@@ -1443,6 +1443,132 @@ async fn a_jira_that_refuses_comments_does_not_stop_the_work() {
     check_invariants(&world);
 }
 
+/// GET `/api/resolve?ref=...`, as the claim dialog does. Gives back the HTTP
+/// status and the parsed answer.
+async fn resolve(world: &World, reference: &str) -> (u16, Value) {
+    let encoded = reference.replace('#', "%23");
+    let url = format!("http://127.0.0.1:{}/api/resolve?ref={encoded}", world.port);
+    for _ in 0..40 {
+        let out = Command::new("curl")
+            .args(["-sS", "--noproxy", "*", "-w", "\n%{http_code}", &url])
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (answer, status) = text.rsplit_once('\n').unwrap_or(("", "000"));
+        let status: u16 = status.trim().parse().unwrap_or(0);
+        if status != 0 {
+            return (status, serde_json::from_str(answer).unwrap_or(Value::Null));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the daemon never answered resolve\n{}", world.log());
+}
+
+/// Add the Jira issue `key`, titled "Add a feature".
+fn add_jira_feature(world: &World, key: &str, labels: &[&str]) {
+    world.hub.add_jira_issue(JiraIssue {
+        key: key.into(),
+        summary: "Add a feature".into(),
+        description: "Please add it".into(),
+        labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+        ..JiraIssue::default()
+    });
+}
+
+/// The reported bug (#373): the resolve endpoint understands a Jira key, and
+/// claiming it queues a ticket that runs to a pull request.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn resolves_and_queues_a_jira_key() {
+    let setup = Setup {
+        project: JIRA,
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    // Not labelled, so the autonomous intake leaves it for the claim.
+    add_jira_feature(&world, "APP-7", &[]);
+    world.start();
+    let (status, body) = resolve(&world, "APP-7").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["title"], "Add a feature", "{body}");
+    assert_eq!(body["name"], "APP-7", "{body}");
+    assert_eq!(body["repo"], "me/app", "{body}");
+    claimed(&world, "APP-7", "").await;
+    world.wait_for(7, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// A fork pull request that closes GitHub's `#1` is not APP-1's: the Jira
+/// ticket implements its own pull request and leaves the other one alone.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_jira_issue_is_not_derailed_by_a_github_pull_request() {
+    let setup = Setup {
+        project: JIRA,
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let github_one = world.hub.open_issue("me/app", issue("A GitHub issue", &[]));
+    let github_one = github_one.unwrap();
+    let other = alice_opens_a_pull_request(&world, Some(github_one)).await;
+    add_jira_feature(&world, "APP-1", &["amaru"]);
+    world.start();
+    world.wait_for(1, "AWAITING_REVIEW").await;
+    let pulls = world.hub.pulls("me/app");
+    let mine = pulls
+        .iter()
+        .find(|p| p.body.starts_with("Fixes [APP-1]("))
+        .expect("APP-1 opened its own pull request");
+    assert_ne!(
+        mine.number, other,
+        "it did not adopt the GitHub pull request"
+    );
+    assert!(
+        world.hub.item("me/app", other).unwrap().open,
+        "it is untouched"
+    );
+    github_one_untouched(&world);
+    check_invariants(&world);
+}
+
+/// A fork pull request whose title starts with the key is APP-1's: the ticket
+/// stops and asks babysit-or-takeover, as it would for a GitHub issue.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_jira_issue_asks_how_to_adopt_a_pull_request_naming_its_key() {
+    let setup = Setup {
+        project: JIRA,
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.hub.fork("me/app", "alice").await.unwrap();
+    let pull = Item {
+        title: "APP-1: add the feature".into(),
+        body: "Adds it".into(),
+        user: "alice".into(),
+        ..Item::default()
+    };
+    let other = world
+        .hub
+        .open_pull(
+            "me/app",
+            ("alice/app", ALICE_BRANCH),
+            pull,
+            &[("feature.txt", "done\n")],
+        )
+        .await
+        .unwrap();
+    add_jira_feature(&world, "APP-1", &["amaru"]);
+    let alice_head = head(&world, "alice/app", ALICE_BRANCH).await;
+    world.start();
+    let ticket = world.wait_for(1, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("choose babysit or takeover"), "{reason}");
+    nothing_done_to(&world, other, &alice_head).await;
+    check_invariants(&world);
+}
+
 // Adopting someone else's pull request (#171): babysit pushes to the pull
 // request's own branch, takeover continues the work in a new pull request
 // from the bot's fork. `alice` is a contributor with her own fork.

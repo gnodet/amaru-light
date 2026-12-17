@@ -288,6 +288,64 @@ async fn names_a_jira_ticket_by_its_key() {
     );
 }
 
+/// An open pull request in the box that only closes GitHub's `#1` does not
+/// belong to Jira APP-1: the ticket implements from scratch instead of adopting
+/// it or asking for a mode.
+#[tokio::test]
+async fn a_jira_ticket_ignores_a_github_pull_request() {
+    let fake = Fake::jira().await;
+    fake.forge.update_issue(1, |i| i.key = Some("APP-1".into()));
+    // `Fixes #1` names GitHub issue 1, not APP-1.
+    fake.forge
+        .add_external_pr(1, jira_pr(50, "contributor/app"));
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(ticket.reference(), "APP-1");
+    assert_ne!(ticket.origin, Origin::Adopted);
+    assert!(ticket.awaiting_mode.is_none());
+}
+
+/// A fork pull request whose title starts with the key is APP-1's: the ticket
+/// stops and asks babysit-or-takeover, as a GitHub issue's would.
+#[tokio::test]
+async fn a_jira_ticket_adopts_a_pull_request_that_names_its_key() {
+    let fake = Fake::jira().await;
+    fake.forge.update_issue(1, |i| i.key = Some("APP-1".into()));
+    fake.forge
+        .add_candidate_pr("APP-1: add the feature", "", jira_pr(50, "contributor/app"));
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.awaiting_mode, Some(50));
+}
+
+/// A Jira dependency is not satisfied by a pull request that only closes the
+/// GitHub issue of the same number.
+#[tokio::test]
+async fn a_jira_dependency_is_not_satisfied_by_a_github_pull_request() {
+    let fake = Fake::jira().await;
+    fake.forge.set_blocked_by(2, vec![1]);
+    fake.forge
+        .add_external_pr(1, jira_pr(50, "contributor/app"));
+    let ticket = drive(&fake, fake.claim(2).await).await;
+    assert_eq!(ticket.state, State::Waiting, "{:?}", ticket.reason);
+}
+
+/// A pull request the forge knows about, open, on `head_repo`.
+fn jira_pr(number: u64, head_repo: &str) -> crate::forge::PullRequest {
+    crate::forge::PullRequest {
+        number,
+        url: format!("https://example.com/pr/{number}"),
+        open: true,
+        merged: false,
+        author: String::new(),
+        head_sha: "ext".into(),
+        head_ref: "feature".into(),
+        head_repo: head_repo.into(),
+        maintainer_can_modify: false,
+        mergeable: None,
+    }
+}
+
 #[tokio::test]
 async fn fixes_failing_checks_in_the_same_session() {
     let fake = Fake::new("test -f fixed.txt").await;
@@ -615,7 +673,7 @@ async fn a_dependency_with_an_external_pr_does_not_block() {
         updated_at: String::new(),
         review_comments: 0,
     };
-    fake.forge.state().external_prs.push((1, ext));
+    fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(2).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
     assert!(ticket.stacked_on.is_none());
@@ -640,7 +698,7 @@ async fn a_fork_project_sees_an_external_pr_on_its_dependency() {
         updated_at: String::new(),
         review_comments: 0,
     };
-    fake.forge.state().external_prs.push((1, ext));
+    fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(2).await).await;
     assert_eq!(ticket.state, State::AwaitingReview);
     assert!(ticket.stacked_on.is_none());
@@ -662,7 +720,7 @@ fn pr_50_for_issue_1(fake: &Fake) {
         updated_at: String::new(),
         review_comments: 0,
     };
-    fake.forge.state().external_prs.push((1, ext));
+    fake.forge.add_external_pr(1, ext);
 }
 
 /// Claim issue #1 as a person does, with `adopt_mode`.
@@ -759,7 +817,7 @@ async fn existing_pr_from_fork_also_blocks_for_mode_choice() {
         updated_at: String::new(),
         review_comments: 0,
     };
-    fake.forge.state().external_prs.push((1, ext));
+    fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::Blocked);
     let reason = ticket.reason.unwrap();
@@ -843,7 +901,7 @@ async fn existing_pr_with_failing_push_check_still_blocks_for_mode() {
         updated_at: String::new(),
         review_comments: 0,
     };
-    fake.forge.state().external_prs.push((1, ext));
+    fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::Blocked);
     let reason = ticket.reason.unwrap();

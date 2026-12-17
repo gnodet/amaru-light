@@ -23,7 +23,10 @@ async fn dependency_has_pr(
     if parent.is_some_and(|p| p.pr_number.is_some()) {
         return Ok(true);
     }
-    let external = svc.forge.prs_for_issue(repo, dependency).await?;
+    let external = svc
+        .forge
+        .prs_for_issue(repo, &project.issue_ref(dependency))
+        .await?;
     Ok(external.iter().any(|pr| pr.open))
 }
 

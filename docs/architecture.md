@@ -323,11 +323,20 @@ A ticket enters the queue through one of four origins (`Origin` in
 | `Autonomous` | Picked up by label (`intake.label`) |
 | `Adopted` | An existing pull request the daemon takes over |
 
-When an issue already has an open PR that closes it, its ticket adopts
+When an issue already has an open PR that addresses it, its ticket adopts
 that PR in the mode a person chose and switches to the Adopt workflow;
 without a choice, it blocks and asks (see above). This holds for every
 origin, so a labelled issue with a pull request is not passed over in
 silence. Analysis tickets change no code and ignore the pull request.
+
+The search for that PR (`Forge::prs_for_issue`, matched by `pr_addresses` in
+`src/forge/mod.rs`) respects the issue's kind: a GitHub issue is found by a
+closing keyword and `#N` of its own repository, a `tickets_from` issue by
+`Tests for owner/name#N`, and a Jira issue by its key in the pull request's
+title or after a closing keyword — never by a bare `#N`, which would be an
+unrelated GitHub issue. Adopting a pull request directly (a PR reference in
+the claim dialog or on the CLI) stays a GitHub-only feature: for a Jira or
+`tickets_from` project the preview and the claim both refuse it.
 
 ### What a ticket works on
 

@@ -731,15 +731,19 @@ fn check_runs(hub: &Hub, repo: &str, sha: &str) -> Answer {
     })
 }
 
-/// `q=repo:o/n type:pr is:open N in:body`: open pull requests whose body
-/// holds the number.
+/// `q=repo:o/n type:pr is:open N in:body` (or `in:title,body`): open pull
+/// requests whose body — and, when `in:title` is asked, whose title — holds the
+/// search words. Matching the title too keeps simhub honest about the Jira key
+/// search, whose keys live in the title.
 fn search(hub: &Hub, req: &Req) -> Answer {
     let q = req.query.get("q").cloned().unwrap_or_default();
     let mut repo = None;
     let mut words = Vec::new();
+    let mut in_title = false;
     for token in q.split_whitespace() {
         match token.split_once(':') {
             Some(("repo", name)) => repo = Some(name.to_owned()),
+            Some(("in", fields)) => in_title |= fields.contains("title"),
             Some(_) => {}
             None => words.push(token.to_owned()),
         }
@@ -751,8 +755,7 @@ fn search(hub: &Hub, req: &Req) -> Answer {
         let found: Vec<Value> = r
             .items
             .iter()
-            .filter(|i| i.open && i.pr.is_some())
-            .filter(|i| words.iter().all(|w| i.body.contains(w.as_str())))
+            .filter(|i| i.open && i.pr.is_some() && item_matches(i, &words, in_title))
             .map(|i| model::issue_json(r, i))
             .collect();
         (
@@ -760,6 +763,14 @@ fn search(hub: &Hub, req: &Req) -> Answer {
             json!({ "total_count": found.len(), "incomplete_results": false, "items": found }),
         )
     })
+}
+
+/// Whether every search word is in the item's body, or its title when the
+/// query asked for `in:title`.
+fn item_matches(item: &model::Item, words: &[String], in_title: bool) -> bool {
+    words
+        .iter()
+        .all(|w| item.body.contains(w.as_str()) || (in_title && item.title.contains(w.as_str())))
 }
 
 /// The GraphQL calls Amaru makes: `addReaction`, the `reviewThreads` query

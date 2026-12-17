@@ -3,10 +3,10 @@
 use super::{
     Feedback, FeedbackKind, Forge, ForkError, Issue, IssueComment, NewPullRequest, NotAnIssue,
     PullRequest, Reaction, RefKind, ResolvedRef, Selector, Target, TicketSource, body_closes,
-    body_dependencies,
+    body_dependencies, pr_addresses,
 };
-use crate::process;
 use crate::scheduler::lock;
+use crate::{process, ticket::IssueRef};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -873,15 +873,16 @@ impl Forge for GitHub {
         Ok(())
     }
 
-    async fn prs_for_issue(&self, repo: &str, issue_number: u64) -> Result<Vec<PullRequest>> {
-        let query = format!("q=repo:{repo} type:pr is:open {issue_number} in:body");
+    async fn prs_for_issue(&self, repo: &str, issue: &IssueRef) -> Result<Vec<PullRequest>> {
+        let query = search_query(repo, issue);
         let result = self
             .api(&["-X", "GET", "search/issues", "-f", &query])
             .await?;
         let mut prs = Vec::new();
         for item in items(&result["items"]) {
-            let body = text(&item["body"]).to_lowercase();
-            if references_issue(&body, issue_number) {
+            let title = text(&item["title"]);
+            let body = text(&item["body"]);
+            if pr_addresses(&title, &body, repo, issue) {
                 let number = item["number"].as_u64().unwrap_or(0);
                 if number > 0 {
                     let raw = self.api(&[&format!("repos/{repo}/pulls/{number}")]).await?;
@@ -910,47 +911,18 @@ impl Forge for GitHub {
     }
 }
 
-/// Whether the body of a pull request references `issue_number` with a
-/// closing keyword: `Fixes #N`, `Closes #N`, `Resolves #N`, or their
-/// variants with `fix`, `close`, `resolve`. Also matches the cross-repo
-/// form `Fixes owner/repo#N` that fork contributors use.
-fn references_issue(body: &str, issue_number: u64) -> bool {
-    let n = issue_number.to_string();
-    let hash_n = format!("#{n}");
-    for keyword in [
-        "fixes", "fixed", "fix", "closes", "closed", "close", "resolves", "resolved", "resolve",
-    ] {
-        for (at, _) in body.match_indices(keyword) {
-            let after = body[at + keyword.len()..].trim_start();
-            if has_issue_ref(after, &hash_n) {
-                return true;
-            }
+/// The GitHub code search that finds candidate pull requests for an issue: by
+/// its number for a GitHub or `tickets_from` issue, by its key (in the title or
+/// the body) for a Jira issue. [`pr_addresses`] then matches each candidate
+/// precisely.
+fn search_query(repo: &str, issue: &IssueRef) -> String {
+    match issue {
+        IssueRef::GitHub(n) => format!("q=repo:{repo} type:pr is:open {n} in:body"),
+        IssueRef::External { number, .. } => {
+            format!("q=repo:{repo} type:pr is:open {number} in:body")
         }
+        IssueRef::Jira(key) => format!("q=repo:{repo} type:pr is:open {key} in:title,body"),
     }
-    false
-}
-
-/// Whether `text` begins with a reference to the issue: `#N` for the
-/// same repository, or `owner/repo#N` for a cross-repo reference that
-/// fork contributors write.
-fn has_issue_ref(text: &str, hash_n: &str) -> bool {
-    let after = if let Some(rest) = text.strip_prefix(hash_n) {
-        rest
-    } else if let Some(pos) = text.find(hash_n) {
-        let prefix = &text[..pos];
-        let is_repo_ref = !prefix.is_empty()
-            && prefix.contains('/')
-            && prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b));
-        if !is_repo_ref {
-            return false;
-        }
-        &text[pos + hash_n.len()..]
-    } else {
-        return false;
-    };
-    after.is_empty() || !after.starts_with(|c: char| c.is_ascii_digit())
 }
 
 impl GitHub {

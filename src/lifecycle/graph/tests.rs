@@ -796,7 +796,7 @@ fn adoptable(fake: &Fake) {
         updated_at: String::new(),
         review_comments: 0,
     };
-    fake.forge.state().external_prs.push((1, ext));
+    fake.forge.add_external_pr(1, ext);
 }
 
 /// Amaru opened no pull request, and said it opened none.

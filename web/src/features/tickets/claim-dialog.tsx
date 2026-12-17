@@ -205,6 +205,7 @@ export function ClaimDialog({
                   {resolved ? (
                     <p className="text-label text-muted-foreground">
                       {isPr ? 'Pull request' : 'Issue'}
+                      {resolved.name ? ` ${resolved.name}` : ''}
                       {resolved.title ? `: ${resolved.title}` : ''}
                     </p>
                   ) : null}
@@ -227,7 +228,8 @@ export function ClaimDialog({
                       type="button"
                       className="font-medium underline underline-offset-2"
                       onClick={() => {
-                        const repo = parseRef(form.state.values.issue.trim())?.repo
+                        const repo =
+                          resolved?.repo ?? parseRef(form.state.values.issue.trim())?.repo
                         if (repo) {
                           const ref = `${repo}#${n}`
                           form.setFieldValue('issue', ref)
@@ -256,7 +258,8 @@ export function ClaimDialog({
                       type="button"
                       className="font-medium underline underline-offset-2"
                       onClick={() => {
-                        const repo = parseRef(form.state.values.issue.trim())?.repo
+                        const repo =
+                          resolved?.repo ?? parseRef(form.state.values.issue.trim())?.repo
                         if (repo) {
                           const ref = `${repo}#${n}`
                           form.setFieldValue('issue', ref)
@@ -377,8 +380,9 @@ export function ClaimDialog({
                   <form.Subscribe selector={(s) => s.values.issue}>
                     {(issue) => {
                       // Agents the project refuses are disabled once the
-                      // reference names it; the daemon refuses them anyway.
-                      const repo = parseRef(issue.trim())?.repo
+                      // reference names it; the daemon refuses them anyway. The
+                      // resolved repo covers Jira keys, which `parseRef` cannot.
+                      const repo = resolved?.repo ?? parseRef(issue.trim())?.repo
                       const project = repo
                         ? info?.projects.find((p) => p.repo.toLowerCase() === repo.toLowerCase())
                         : undefined

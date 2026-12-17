@@ -60,13 +60,17 @@ impl Job<'_> {
         self.comment_on_issue(&note).await
     }
 
-    /// An open pull request for the issue. A failed lookup fails the turn:
-    /// implementing from scratch could open a second pull request.
+    /// An open pull request for the issue, found the way its kind is
+    /// referenced. A failed lookup fails the turn: implementing from scratch
+    /// could open a second pull request.
     async fn any_pr_for_issue(&self, number: u64) -> Result<Option<crate::forge::PullRequest>> {
+        // `prepare_issue` runs before the Jira key is stored, so derive the
+        // reference from the project, which maps the number to the right kind.
+        let issue = self.project.issue_ref(number);
         let prs = self
             .svc
             .forge
-            .prs_for_issue(&self.ticket.repo, number)
+            .prs_for_issue(&self.ticket.repo, &issue)
             .await?;
         Ok(prs.into_iter().find(|pr| pr.open))
     }
@@ -1195,7 +1199,8 @@ pub async fn waiting_for(
         {
             continue;
         }
-        let external = svc.forge.prs_for_issue(&project.repo, dependency).await?;
+        let dep_issue = project.issue_ref(dependency);
+        let external = svc.forge.prs_for_issue(&project.repo, &dep_issue).await?;
         if external.iter().any(|pr| pr.open) {
             continue;
         }
