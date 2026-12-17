@@ -810,7 +810,7 @@ async fn asks_how_to_adopt_the_pull_request_of_a_claimed_issue() {
     );
     let asked = fake.svc.store.unfinished().unwrap();
     let asked = asked.iter().find(|t| t.number == 1).unwrap();
-    assert_eq!(asked.awaiting_mode, Some(50));
+    assert_eq!(asked.impl_data().unwrap().awaiting_mode, Some(50));
     // It says how to choose, and only a choice lets it go on: more polls
     // neither unblock it nor ask again.
     settle(&scheduler).await;
