@@ -49,7 +49,12 @@ export function setToken(value: string | null): void {
 
 type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
-async function request<T>(method: Method, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: Method,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   const saved = token()
   if (saved) headers.Authorization = `Bearer ${saved}`
@@ -63,10 +68,12 @@ async function request<T>(method: Method, path: string, body?: unknown): Promise
     response = await fetch(
       path,
       method === 'GET'
-        ? { method, headers }
-        : { method, headers, body: JSON.stringify(body ?? {}) },
+        ? { method, headers, signal }
+        : { method, headers, signal, body: JSON.stringify(body ?? {}) },
     )
-  } catch {
+  } catch (error) {
+    // Cancelled by the caller: the daemon did not go away.
+    if (signal?.aborted) throw error
     connected(false)
     throw new ApiError(0, 'The daemon is not reachable.')
   }
@@ -87,7 +94,7 @@ async function request<T>(method: Method, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>('GET', path),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal),
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
   put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body),
   patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, body),

@@ -9,6 +9,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query'
 import { api, ApiError } from './client'
+import { limiter } from '@/lib/limit'
 import type {
   Account,
   Claimed,
@@ -43,6 +44,7 @@ import type {
   TicketPage,
   TicketEvents,
   Worktrees,
+  WorktreeSize,
 } from './types'
 
 /** How often the pages ask again, as the old page did. */
@@ -77,6 +79,7 @@ export const keys = {
   mcpServer: (id: string) => ['mcp-servers', id] as const,
   mcpCatalog: ['mcp-catalog'] as const,
   worktrees: ['worktrees'] as const,
+  worktreeSize: (path: string) => ['worktrees', 'size', path] as const,
   cronJobs: ['cron-jobs'] as const,
   cronLogs: (id: number) => ['cron-logs', id] as const,
 }
@@ -278,12 +281,35 @@ export const mcpCatalogQuery = queryOptions({
   queryFn: () => api.get<McpCatalogEntry[]>('/api/mcp-catalog'),
 })
 
+/** The worktrees on disk, without their sizes: quick. */
 export const worktreesQuery = queryOptions({
-  queryKey: keys.worktrees,
+  queryKey: [...keys.worktrees, 'list'] as const,
   queryFn: () => api.get<Worktrees>('/api/worktrees'),
-  // Measuring walks every file: only on demand.
-  staleTime: Infinity,
 })
+
+/**
+ * Size requests in flight at once. The daemon answers over HTTP/1, where a
+ * browser opens about 6 connections per host: a few walks must not hold
+ * them all and keep the other requests waiting. 4 matches the walks the
+ * daemon runs at once (`cleanup::MEASURING`).
+ */
+const measuring = limiter(4)
+
+/**
+ * The size of one worktree. Measuring walks every file: only on demand. The
+ * request is cancelled when no page shows the size any more.
+ */
+export const worktreeSizeQuery = (path: string) =>
+  queryOptions({
+    queryKey: keys.worktreeSize(path),
+    queryFn: ({ signal }) =>
+      measuring(
+        () => api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(path)}`, signal),
+        signal,
+      ),
+    staleTime: Infinity,
+    retry: false,
+  })
 
 export function resolveRef(reference: string) {
   return api.get<ResolvedRef>(`/api/resolve?ref=${encodeURIComponent(reference)}`)
