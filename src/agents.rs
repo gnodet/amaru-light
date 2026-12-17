@@ -174,7 +174,7 @@ pub struct Role {
 }
 
 /// The roles a new database starts with, from the examples of issue #70.
-pub const BUILT_IN_ROLES: [(&str, &str); 7] = [
+pub const BUILT_IN_ROLES: [(&str, &str); 8] = [
     (
         "Software Architect",
         "Shapes the structure of the system and the decisions behind it.",
@@ -202,6 +202,10 @@ pub const BUILT_IN_ROLES: [(&str, &str); 7] = [
     (
         "DevOps Engineer",
         "Builds and maintains the pipelines, builds and infrastructure code.",
+    ),
+    (
+        "Triage",
+        "Judges how much effort a ticket or a change needs, and why, without doing the work.",
     ),
 ];
 

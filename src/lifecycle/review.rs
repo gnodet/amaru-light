@@ -1,6 +1,6 @@
 //! Watching the pull request and acting on the feedback it receives.
 
-use super::{Job, Services, StepEnd, WORKING_LABEL, blocked, turn::Session};
+use super::{Job, Phase, Services, StepEnd, WORKING_LABEL, blocked, turn::Session};
 use crate::{
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
@@ -506,7 +506,8 @@ impl Job<'_> {
             return Ok(StepEnd::NoFeedback);
         }
         let prompt = self.start_round(&pr, feedback).await?;
-        let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
+        let agent = self.phase_agent(Phase::Implement)?;
+        let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         let (report, challenges) = self.settle(report).await?;
         if let Some(round) = self.ticket.review.as_mut() {
             round.replies.clone_from(&report.replies);

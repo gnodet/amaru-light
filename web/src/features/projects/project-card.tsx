@@ -8,6 +8,7 @@ import { infoQuery, ticketCountsQuery, useDefaultAgent } from '@/lib/api/queries
 import type { AgentOption, CheckSettings, Project } from '@/lib/api/types'
 import { optionLabel, optionSummary } from '@/lib/agents'
 import { reactionLabel, spanLabel } from '@/lib/settings'
+import { effortAgents, levelLabel, phaseLabel, planLabel } from '@/lib/effort'
 import { countsToGroups, selfReviewLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
 import { Mono, none, Section, Setting, Tags, YesNo } from '@/components/app/settings-list'
@@ -278,6 +279,53 @@ function Review({ project: p }: { project: Project }) {
   )
 }
 
+function Effort({ project: p }: { project: Project }) {
+  const e = p.effort
+  const agents = effortAgents(e)
+  return (
+    <Section title="Effort">
+      <Setting name="Plan phase" yaml="plan">
+        {planLabel(p.plan)}
+      </Setting>
+      <Setting name="Default level" yaml="effort.default">
+        {levelLabel(e.default)}
+      </Setting>
+      <Setting name="Ceiling" yaml="effort.max">
+        {levelLabel(e.max)}
+      </Setting>
+      <Setting name="Triage agent" yaml="effort.triage">
+        <Mono value={e.triage} />
+      </Setting>
+      <Setting name="Escalates" yaml="effort.escalate">
+        <YesNo
+          value={e.escalate}
+          yes="Raises a level when a ticket struggles"
+          no="No: a stuck ticket blocks"
+        />
+      </Setting>
+      <Setting name="Risky paths" yaml="effort.risk_paths">
+        <Tags values={e.risk_paths ?? []} />
+      </Setting>
+      <Setting name="Agent per level" yaml="effort.agents">
+        {agents.length ? (
+          <ul className="flex flex-col gap-1">
+            {agents.map(([phase, level, agent]) => (
+              <li key={`${phase}-${level}`} className="flex flex-wrap items-center gap-1.5">
+                <span className="text-muted-foreground">
+                  {phaseLabel(phase)} · {levelLabel(level)}
+                </span>
+                <Mono value={agent} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <span className="text-muted-foreground">The ticket's agent, at every level</span>
+        )}
+      </Setting>
+    </Section>
+  )
+}
+
 function Workspace({ project: p }: { project: Project }) {
   const keep = p.settings.workspace.keep_blocked
   return (
@@ -336,6 +384,7 @@ export function ProjectSettingsSections({
       <Intake project={p} />
       <Checks project={p} />
       <Review project={p} />
+      <Effort project={p} />
       <Workspace project={p} />
     </>
   )

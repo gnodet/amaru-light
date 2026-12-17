@@ -14,12 +14,19 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { toast } from '@/components/ui/toast'
 import { errorText } from '@/components/app/page'
 import { infoQuery, resolveRef, useClaim } from '@/lib/api/queries'
-import type { AdoptMode, ResolvedRef } from '@/lib/api/types'
+import type { AdoptMode, Level, ResolvedRef } from '@/lib/api/types'
 import { adoptChoice } from '@/lib/claim'
 import { stateLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
@@ -79,7 +86,14 @@ export function ClaimDialog({
   const awaitingMode = resolved?.existing_ticket?.awaiting_mode
 
   const form = useForm({
-    defaultValues: { issue: '', agent: '', analyze: false, adopt_mode: '' as '' | AdoptMode },
+    defaultValues: {
+      issue: '',
+      agent: '',
+      analyze: false,
+      adopt_mode: '' as '' | AdoptMode,
+      effort: 'auto',
+      plan: 'auto',
+    },
     onSubmit: async ({ value, formApi }) => {
       try {
         const result = await claim.mutateAsync({
@@ -87,6 +101,8 @@ export function ClaimDialog({
           agent: value.agent,
           analyze: value.analyze,
           adopt_mode: value.adopt_mode || (adopt.implicitBabysit ? 'babysit' : undefined),
+          effort: value.effort === 'auto' ? undefined : (value.effort as Level),
+          plan: value.plan === 'auto' ? undefined : value.plan === 'yes',
         })
         const t = result.ticket
         if (result.outcome === 'queued') {
@@ -431,6 +447,47 @@ export function ClaimDialog({
               </div>
             )}
           </form.Field>
+          <div className="grid grid-cols-2 gap-4">
+            <form.Field name="effort">
+              {(field) => (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="claim-effort">Effort</Label>
+                  <Select value={field.state.value} onValueChange={field.handleChange}>
+                    <SelectTrigger id="claim-effort" aria-label="Effort for the claimed issue">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto" description="Triage or the project default decides">
+                        Auto
+                      </SelectItem>
+                      <SelectItem value="lite">Lite</SelectItem>
+                      <SelectItem value="balanced">Balanced</SelectItem>
+                      <SelectItem value="max">Max</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </form.Field>
+            <form.Field name="plan">
+              {(field) => (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="claim-plan">Plan phase</Label>
+                  <Select value={field.state.value} onValueChange={field.handleChange}>
+                    <SelectTrigger id="claim-plan" aria-label="Plan phase for the claimed issue">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto" description="The project's plan setting decides">
+                        Auto
+                      </SelectItem>
+                      <SelectItem value="yes">Plan first</SelectItem>
+                      <SelectItem value="no">Skip the plan</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </form.Field>
+          </div>
           <DialogFooter>
             <Button onClick={() => handleOpenChange(false)}>Cancel</Button>
             <form.Subscribe

@@ -46,6 +46,9 @@ struct Setup {
     runtime: &'static str,
     /// `review.resolve_threads`: offer again a line comment left unanswered.
     resolve_threads: bool,
+    /// Extra runtime entries in the daemon file, after the main one; `{bin}`
+    /// stands for the simhub-agent path.
+    extra_agents: &'static str,
 }
 
 const DEFAULT: Setup = Setup {
@@ -55,6 +58,7 @@ const DEFAULT: Setup = Setup {
     guard: "{enabled: false}",
     runtime: "",
     resolve_threads: false,
+    extra_agents: "",
 };
 
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
@@ -364,12 +368,12 @@ fn write_files(root: &Path, port: u16, setup: &Setup, jira: &str) {
     std::fs::create_dir_all(root.join("home")).unwrap();
     std::fs::create_dir_all(root.join("agent")).unwrap();
     let driver = setup.driver;
+    let bin = agent_binary().display().to_string();
+    let extra_agents = setup.extra_agents.replace("{bin}", &bin);
     let daemon = format!(
         "state_dir: state\npoll_interval: 1s\ngh: gh\nbot_login: bot\nweb: {{listen: \"127.0.0.1:{port}\"}}\n\
-         agents:\n  {driver}: {{driver: {driver}, command: \"{}\"{}}}\nprojects: [project.yaml]\nguard: {}\n",
-        agent_binary().display(),
-        setup.runtime,
-        setup.guard
+         agents:\n  {driver}: {{driver: {driver}, command: \"{bin}\"{}}}\n{extra_agents}projects: [project.yaml]\nguard: {}\n",
+        setup.runtime, setup.guard
     );
     std::fs::write(root.join("daemon.yaml"), daemon).unwrap();
     let project = format!(
@@ -502,6 +506,27 @@ async fn assert_issue_untouched(world: &World, number: u64) {
         item.labels
     );
     claimed(world, &format!("me/app#{number}"), "").await;
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn the_effort_map_runs_the_phase_with_its_runtime() {
+    // The project keeps `claude` as its agent but names a second runtime for
+    // the implement phase at the balanced (default) effort level.
+    let setup = Setup {
+        project: "effort:\n  agents:\n    implement: {balanced: other}\n",
+        extra_agents: "  other: {driver: codex, command: \"{bin}\"}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let (number, ticket) = world.issue_to_pull_request().await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    // The implement turn ran the effort map's runtime (codex), not the
+    // project's own agent (claude, which stays the default driver).
+    let turns = world.turns();
+    assert_eq!(kinds(&world), ["implement"]);
+    assert_eq!(turns[0]["driver"], "codex", "{turns:#?}");
+    check_invariants(&world);
 }
 
 /// The bot has no write access: its branch is on its fork, the pull request

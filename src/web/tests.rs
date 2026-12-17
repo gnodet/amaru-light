@@ -178,6 +178,121 @@ async fn chooses_agents_for_tickets_and_projects() {
     assert_eq!(body["agent"], "claude");
 }
 
+/// The payload of the most recent EFFORT_ASSESSED event for a ticket.
+fn last_effort(fake: &Fake, id: i64) -> Value {
+    fake.svc
+        .store
+        .events(id, 0)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "EFFORT_ASSESSED")
+        .unwrap()
+        .payload
+}
+
+#[tokio::test]
+async fn sets_the_effort_from_claim_and_endpoint() {
+    use crate::{settings::Level, ticket::EffortSource};
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let effort = |id| fake.svc.store.get(id).unwrap().unwrap().effort.unwrap();
+    // Claiming with an effort level stores it as the person's choice.
+    let claim = r#"{"issue":"me/app#4","effort":"max"}"#;
+    let (status, body) = call(&app, post("/api/tickets", claim)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    assert_eq!(effort(id).source, EffortSource::User);
+    // The endpoint changes it while queued, tagged "endpoint", not "claim".
+    let (status, _) = call(
+        &app,
+        post(&format!("/api/tickets/{id}/effort"), r#"{"level":"lite"}"#),
+    )
+    .await;
+    assert_eq!((status, effort(id).level), (StatusCode::OK, Level::Lite));
+    assert_eq!(last_effort(&fake, id)["phase"], "endpoint");
+}
+
+#[tokio::test]
+async fn refuses_the_effort_endpoint_after_implementation() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let mut ticket = fake.claim(4).await;
+    ticket.state = crate::ticket::State::Implementing;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let path = format!("/api/tickets/{}/effort", ticket.id);
+    let (status, body) = call(&app, post(&path, r#"{"level":"max"}"#)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("can no longer change")
+    );
+    // An unknown ticket is a 404.
+    let (status, _) = call(&app, post("/api/tickets/99/effort", r#"{"level":"max"}"#)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_plan_choice_is_set_kept_or_cleared() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let plan = |id| {
+        fake.svc
+            .store
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .effort
+            .unwrap()
+            .plan_needed
+    };
+    let (_, body) = call(&app, post("/api/tickets", r#"{"issue":"me/app#4"}"#)).await;
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    let path = format!("/api/tickets/{id}/effort");
+    // An explicit choice is stored; a later call without one keeps it.
+    call(&app, post(&path, r#"{"plan":true}"#)).await;
+    assert_eq!(plan(id), Some(true));
+    call(&app, post(&path, r#"{"level":"balanced"}"#)).await;
+    assert_eq!(plan(id), Some(true));
+    // An explicit null clears it back to automatic.
+    call(&app, post(&path, r#"{"plan":null}"#)).await;
+    assert_eq!(plan(id), None);
+}
+
+#[tokio::test]
+async fn reads_the_plan_from_the_worktree() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (_, body) = call(&app, post("/api/tickets", r#"{"issue":"me/app#4"}"#)).await;
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    let path = format!("/api/tickets/{id}/plan");
+    // With no worktree the plan is null, not an error.
+    let (status, body) = call(&app, get(&path)).await;
+    assert_eq!(
+        (status, body["plan"].clone()),
+        (StatusCode::OK, Value::Null)
+    );
+    // A worktree that holds a plan reads it back.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".amaru")).unwrap();
+    std::fs::write(
+        dir.path().join(crate::lifecycle::PLAN_FILE),
+        "## Scope\nDo the thing\n",
+    )
+    .unwrap();
+    let mut ticket = fake.svc.store.get(id).unwrap().unwrap();
+    ticket.worktree = Some(dir.path().to_path_buf());
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (status, body) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["plan"].as_str().unwrap().contains("Scope"));
+    // An unknown ticket is a 404.
+    let (status, _) = call(&app, get("/api/tickets/99/plan")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn shows_the_settings_files_without_secrets() {
     let fake = Fake::new("").await;
@@ -1082,7 +1197,7 @@ async fn creates_edits_and_deletes_roles() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);
     let (_, roles) = call(&app, get("/api/roles")).await;
-    assert_eq!(roles.as_array().unwrap().len(), 7);
+    assert_eq!(roles.as_array().unwrap().len(), 8);
     let (status, _) = send(&app, "/api/roles", r#"{"name":"  "}"#).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, role) = send(&app, "/api/roles", r#"{"name":"Release Manager"}"#).await;

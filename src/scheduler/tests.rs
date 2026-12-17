@@ -787,6 +787,8 @@ async fn claiming_a_ticket_wakes_the_scheduler() {
         analyze: false,
         agent: None,
         adopt_mode: None,
+        effort: None,
+        plan: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -1013,8 +1015,9 @@ async fn guidance_for_a_workflow_ticket_in_review_runs_a_turn_and_pushes() {
     let steps = fake.svc.store.steps(run.id).unwrap();
     let nodes: Vec<&str> = steps.iter().map(|s| s.node.as_str()).collect();
     let round = ["review_result", "address_review", "run_checks"];
-    assert_eq!(nodes[5..8], round);
-    assert_eq!(nodes[8..], ["self_review", "publish", "await_review"]);
+    // The plan step is first in the default workflow, shifting the round by one.
+    assert_eq!(nodes[6..9], round);
+    assert_eq!(nodes[9..], ["self_review", "publish", "await_review"]);
 }
 
 /// A discussion rests at `await_guidance`; a message settles that wait and the
@@ -1191,6 +1194,8 @@ async fn taken_over(fake: &Fake, scheduler: &Arc<Scheduler>) -> crate::ticket::T
         analyze: false,
         agent: None,
         adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
+        effort: None,
+        plan: None,
     };
     let crate::actions::Claimed::Queued(ticket) =
         crate::actions::claim(&fake.svc, "me/app#100", opts)

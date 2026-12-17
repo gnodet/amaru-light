@@ -117,6 +117,7 @@ async fn the_default_workflow_runs_the_pipeline_to_the_merge() {
     assert_eq!(
         names,
         [
+            "plan",
             "implement",
             "run_checks",
             "self_review",
@@ -124,13 +125,40 @@ async fn the_default_workflow_runs_the_pipeline_to_the_merge() {
             "await_review"
         ]
     );
-    assert_eq!(steps(&fake, &run)[4].1, StepStatus::Waiting);
+    assert_eq!(steps(&fake, &run)[5].1, StepStatus::Waiting);
     fake.forge.merge().await;
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
     sync_run(&fake.svc, &ticket).unwrap();
     assert_eq!(ticket.state, State::Done);
     let run = fake.svc.store.run(run.id).unwrap().unwrap();
     assert_eq!(run.status, RunStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn the_plan_step_triages_and_plans_on_the_workflow_path() {
+    let fake = Fake::with_project("", "plan: adaptive\neffort:\n  triage: claude\n").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(
+        fake.prompts()
+            .iter()
+            .any(|p| p.contains("You are triaging"))
+    );
+    assert!(
+        fake.prompts()
+            .iter()
+            .any(|p| p.contains("Write an implementation plan"))
+    );
+    // The plan step reported the effort and the plan as outputs, for later
+    // conditions and contracts.
+    let run = last_run(&fake, &ticket);
+    let steps = fake.svc.store.steps(run.id).unwrap();
+    let plan = steps.iter().find(|s| s.node == "plan").unwrap();
+    let outputs = &plan.outcome.as_ref().unwrap().outputs;
+    assert_eq!(outputs["plan_needed"], true);
+    assert_eq!(outputs["level"], "balanced");
+    assert!(outputs["plan"].as_str().unwrap().contains("Scope"));
 }
 
 #[tokio::test]
@@ -670,7 +698,8 @@ async fn the_default_workflow_addresses_review_feedback_and_publishes_again() {
     let last = fake.forge.state().comments.last().unwrap().1.clone();
     assert!(last.starts_with("Amaru addressed the latest feedback"));
     let run = last_run(&fake, &ticket);
-    assert_eq!(names(&fake, &run)[5..], REVIEW_ROUND);
+    // The plan step is first, so the review round starts one step later.
+    assert_eq!(names(&fake, &run)[6..], REVIEW_ROUND);
     assert_eq!(steps(&fake, &run).last().unwrap().1, StepStatus::Waiting);
     // The round is over: the same feedback is not addressed again.
     let ticket = poll_review(&fake.svc, ticket).await.unwrap();
@@ -1040,4 +1069,158 @@ async fn a_workflow_step_leaves_out_rejected_comments_and_referenced_issues() {
     assert!(!prompt.contains("referenced-issues/2.md"), "{prompt}");
     assert!(prompt.contains("- referenced-issues/3.md"), "{prompt}");
     assert!(has_event(&fake, &ticket, "GUARD_REJECTED"));
+}
+
+// --- The adaptive self review (#30) on the workflow path (Default). ---
+
+/// A project whose self review weighs the change, with the given extra lines.
+const ADAPTIVE_REVIEW: &str =
+    "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n";
+
+/// Queue a plan-phase triage that sets `lite` and asks for no plan.
+fn lite_plan_triage(fake: &Fake) {
+    fake.triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Small","level":"lite","#,
+        r#""plan_needed":false,"reasons":["a small change"],"files":[]}"#
+    )]);
+}
+
+fn review_prompts(fake: &Fake, needle: &str) -> usize {
+    fake.prompts().iter().filter(|p| p.contains(needle)).count()
+}
+
+#[tokio::test]
+async fn the_default_workflow_skips_the_review_of_a_trivial_change() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    map(&fake, "", DEFAULT_ID);
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-docs"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(ticket.self_reviewed);
+    assert_eq!(review_prompts(&fake, "Review the changes on branch"), 0);
+    assert!(
+        ticket
+            .effort
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .skipped
+    );
+}
+
+#[tokio::test]
+async fn the_default_workflow_triages_a_middle_band_review() {
+    let fake = Fake::with_project("", ADAPTIVE_REVIEW).await;
+    map(&fake, "", DEFAULT_ID);
+    lite_plan_triage(&fake);
+    // The review triage judges the middle-band change worth a balanced review.
+    fake.review_triage_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"A normal change","#,
+        r#""level":"balanced","reasons":["a normal change"],"files":[]}"#
+    )]);
+    std::fs::write(fake.dir.path().join("agent/diff-spread"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(review_prompts(&fake, "assessing a change for review"), 1);
+    assert_eq!(review_prompts(&fake, "Review the changes on branch"), 1);
+    assert_eq!(
+        ticket
+            .effort
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .level,
+        crate::settings::Level::Balanced
+    );
+}
+
+#[tokio::test]
+async fn the_default_workflow_forces_max_on_a_risky_path() {
+    let extra = "review:\n  self: adaptive\n  reviewers: [me]\neffort:\n  triage: claude\n  risk_paths: [src/db/migrate.rs]\n";
+    let fake = Fake::with_project("", extra).await;
+    map(&fake, "", DEFAULT_ID);
+    lite_plan_triage(&fake);
+    std::fs::write(fake.dir.path().join("agent/diff-migrate"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(review_prompts(&fake, "assessing a change for review"), 0);
+    assert_eq!(review_prompts(&fake, "Review the changes on branch"), 1);
+    assert_eq!(
+        ticket
+            .effort
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .level,
+        crate::settings::Level::Max
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_keeps_an_explicit_agent_and_maps_an_empty_one() {
+    let extra = "effort:\n  agents:\n    implement: {balanced: other}\n";
+    let fake = Fake::with_project("", extra).await;
+    let flow = json!({
+        "start": "mapped",
+        "nodes": [
+            agent("mapped", &json!({})),
+            agent("explicit", &json!({"agent": "claude"})),
+            end("done", "success"),
+        ],
+        "edges": [edge("mapped", "explicit"), edge("explicit", "done")],
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Done);
+    let turns = fake.turns();
+    // The node with no agent takes the ticket's implement agent from the map.
+    assert!(turns[0].starts_with("other"), "{turns:?}");
+    // The node that names its agent keeps it.
+    assert!(turns[1].starts_with("claude"), "{turns:?}");
+}
+
+// --- Escalation on the workflow path (#31). ---
+
+/// A project whose Default workflow lets a ticket climb from `lite` to
+/// `balanced`, where the stronger agent is the second runtime.
+const ESCALATE: &str = "review:\n  self: on\n  reviewers: [me]\nmax_fix_rounds: 1\neffort:\n  escalate: true\n  default: lite\n  max: balanced\n  agents:\n    implement: {balanced: other}\n    review: {balanced: other}\n";
+
+#[tokio::test]
+async fn the_default_workflow_escalates_out_of_fix_rounds() {
+    let fake = Fake::with_project("test -f fixed.txt", ESCALATE).await;
+    map(&fake, "", DEFAULT_ID);
+    // The lite agent keeps failing the check; the balanced one writes the file.
+    std::fs::write(fake.dir.path().join("agent/weak-cannot-fix"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let escalated = fake
+        .svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "EFFORT_ESCALATED")
+        .count();
+    assert_eq!(escalated, 1, "escalated exactly once");
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.level, crate::settings::Level::Balanced);
+    assert_eq!(effort.source, crate::ticket::EffortSource::Escalated);
+
+    // The balanced fix ran the second runtime in a fresh session on the branch,
+    // and the second opinion was not reached before the ceiling.
+    let turns = fake.turns();
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.starts_with("other") && !t.contains("--resume")),
+        "a fresh balanced session: {turns:?}"
+    );
+    assert!(ticket.worktree.as_ref().unwrap().join("fixed.txt").exists());
 }

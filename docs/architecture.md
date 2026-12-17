@@ -180,9 +180,9 @@ The states are `TicketState` in `src/ticket.rs`; the steps are in
 `src/lifecycle/steps.rs`.
 
 ```text
-QUEUED -> PREPARING -> IMPLEMENTING -> CHECKING -> [SELF_REVIEW] -> PUBLISHING
-                            ^              |
-                            +-- fails -----+
+QUEUED -> PREPARING -> [PLANNING] -> IMPLEMENTING -> CHECKING -> [SELF_REVIEW] -> PUBLISHING
+                                          ^              |
+                                          +-- fails -----+
 PUBLISHING -> AWAITING_REVIEW -> DONE (a human merged the pull request)
                   |      ^
                   v      | push and reply
@@ -193,6 +193,9 @@ AWAITING_REVIEW -> PUBLISHING (a stacked ticket whose base branch moved or
 QUEUED -> WAITING (a dependency has no pull request yet) -> QUEUED
 any state -> BLOCKED (reason posted on the issue) | CANCELLED (issue closed)
 ```
+
+`PLANNING` runs only when a project opts into the plan phase (`plan` or the
+effort agents); a project that does not keeps `PREPARING -> IMPLEMENTING`.
 
 In `ADDRESSING_REVIEW` the agent acts on new feedback, the branch is pushed,
 and each addressed item is answered. A line comment it answers also has its
@@ -433,6 +436,95 @@ file, or finds the guard's config file edited, `Live::reload` drops the
 model and checks run the command, which reads the new settings, until the
 next start loads the model again.
 
+## Effort and the agent per phase
+
+A project can scale how much effort it spends on a ticket (`effort` in the
+project file, `EffortSettings` in `src/settings.rs`). A ticket has an effort
+`Level` (`lite < balanced < max`): its own when set, else the project's
+`default`, clamped to `max` unless a person chose it. The level is only ever
+raised, through `Ticket::raise_effort`, and a person's level is final except
+for a rule forcing `max` on a risky path.
+
+Each phase — plan, implement, review — picks its agent with
+`Services::phase_agent`: a person's choice for the ticket (implement only),
+then the `effort.agents.<phase>[level]` map, then the agent that phase used
+before. A running session keeps its agent, so a profile change never breaks
+`--resume`. A person sets a ticket's effort at claim (`--effort`,
+`--plan`/`--no-plan`, or the claim API) or, before implementation starts,
+through `POST /api/tickets/{id}/effort`; every decision is recorded as an
+`EFFORT_ASSESSED` event with its reasons. The `Triage` role judges a
+ticket's effort without doing the work.
+
+The web page shows this: the project settings list the `plan` and `effort`
+settings, the claim dialog and the ticket page offer the effort level and the
+plan choice (the ticket page's controls disable once implementation starts),
+the ticket's Effort block shows the level, its source, the reasons, any
+escalation and the plan, and the timeline reads the `EFFORT_ASSESSED` and
+`EFFORT_ESCALATED` events. The plan the planner wrote is served, while the
+worktree still holds it, from `GET /api/tickets/{id}/plan`.
+
+### The plan phase
+
+When a project opts in (`plan: on`/`adaptive`, or several effort levels),
+a ticket runs `Job::plan_phase` (`src/lifecycle/plan.rs`) before
+implementing — as the `PLANNING` state on the classic path and the
+`SystemAction::Plan` step on the workflow path. It can run a triage turn
+(with `effort.triage`) that judges the level and whether a plan is needed,
+and a planner turn (with the plan agent) that writes a plan to
+`.amaru/plan.md`, kept out of the branch like the analysis file. Later
+implement turns carry the plan in their prompt and may hand the work back to
+plan once if they hit design the plan missed. Triage clamps to the ceiling
+and records an `EFFORT_ASSESSED { phase: "plan" }` event; a triage that
+fails falls back to `effort.default` so the work never stops. `plan: adaptive`
+and `review.self: adaptive` require a triage agent.
+
+### The adaptive self review
+
+With `review.self: adaptive`, the self-review step first weighs the actual
+change with deterministic rules (`src/lifecycle/risk.rs`, no network calls):
+the diff size, how many directories it spreads into, dependency manifests,
+risky paths (`effort.risk_paths` globs), whether it only touches tests, docs
+or deletions, and what the agent reported (decisions, check-fix rounds,
+challenges). The rules give a `floor` (never below the ticket's level, forced
+to `max` on a risky path) and a `score` that falls in a Low, Middle or High
+band. A Low-band change with a `lite` floor is trivial: the review is skipped
+and the ticket counts as reviewed. A High band, or a forced risky path, goes
+to `max` with no extra turn. Only the middle band runs a triage turn
+(`prompts/triage_review.md`, `effort.triage`). The level is then
+`max(floor, triage)`, clamped to `effort.max` except where a risk path forces
+`max`, applied through `raise_effort` and recorded as an
+`EFFORT_ASSESSED { phase: "review" }` event. The review itself runs the
+`effort.agents.review[level]` profile, with the self-review prompt framed for
+the level (lighter at `lite`, more thorough at `max`). The pull-request body
+says how the change was reviewed. Both the classic path (`steps.rs::self_review`)
+and the workflow path (`graph/system.rs::review_step`) share this code.
+
+### Escalation
+
+With `effort.escalate: true`, a ticket whose implementation struggles at its
+level redoes it at the next one instead of blocking (`Job::escalate`,
+`src/lifecycle/escalate.rs`). The signals are the ones the engine already
+tracks: the fix rounds run out (`steps.rs::fix_checks`, before the second
+opinion), the agent is challenged to exhaustion (`settle.rs` on the classic
+path, `graph/agent.rs` on the workflow path), a classic implement turn times
+out (a `Struggle` from `turn.rs::judge`, handled in `drive`'s `stop`), or an
+implement turn hands its work back to plan a second time after the re-plan.
+Escalation raises the level through `raise_effort` (recording an
+`EFFORT_ESCALATED { from, to, signal, reason }` event), pushes the old level
+onto `effort.escalations` so each level is left at most once, and starts a fresh
+session — a session cannot change its model or runtime — clearing the session
+id, agent and pin and resetting the fix rounds and the second opinion. The
+branch and its commits are kept; a handover note of what was tried, the failure
+and the plan is written to `.amaru/handover.md` (out of the branch like the
+plan) and carried in the next implement, fix or step prompt. The level only
+ever rises and never passes `effort.max`, so at the ceiling the second opinion
+stays the last resort before the ticket blocks. A ticket whose agent a person
+chose, a workflow step with an explicit `agent`, a person's level, and a
+terminal ticket are never escalated: the choice wins. The fix-round signal is
+shared by both paths (the workflow's `run_checks` fixes through the same
+`fix_checks`); the workflow's challenge signal retries the agent step with the
+stronger agent.
+
 ## Project workflows
 
 The engine owns the lifecycle, the project defines the workflow, and the
@@ -440,8 +532,8 @@ agent owns the implementation.
 
 A workflow is a graph of steps (`src/workflow/model.rs`): agent steps,
 human steps (an approval or a form), system steps that wrap the built-in
-pipeline's work (run checks, self review, publish, await and address the
-review, post an analysis), conditions, parallel splits and joins, and ends.
+pipeline's work (plan, run checks, self review, publish, await and address
+the review, post an analysis), conditions, parallel splits and joins, and ends.
 Connections follow an outcome: `completed`, `failed`, `blocked`,
 `needs_input` or `handover`. A condition's connections carry a condition
 over earlier steps' outputs: either a declarative predicate

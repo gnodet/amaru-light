@@ -216,6 +216,9 @@ pub struct HumanStep {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemAction {
+    /// Triage the effort and, when it is wanted, write a plan before the
+    /// implementation (#29). Outputs `level`, `plan_needed` and `plan`.
+    Plan,
     /// Run the project's checks; the agent of the last agent step fixes
     /// failures. Outputs `passed`.
     RunChecks,
@@ -241,6 +244,7 @@ impl SystemAction {
     /// What the action reports, for conditions.
     pub const fn outputs(self) -> &'static [&'static str] {
         match self {
+            Self::Plan => &["level", "plan_needed", "plan"],
             Self::RunChecks => &["passed"],
             Self::AwaitReview | Self::AwaitGuidance => &["result"],
             _ => &[],

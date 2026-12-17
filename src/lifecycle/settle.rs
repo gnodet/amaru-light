@@ -6,7 +6,7 @@
 use super::{Job, blocked, turn::Session};
 use crate::{
     contract::{Blocker, Report, Status},
-    ticket::Goal,
+    ticket::{Goal, State},
 };
 use anyhow::Result;
 use serde_json::json;
@@ -141,9 +141,10 @@ fn reason(report: &Report, challenges: u32) -> String {
 }
 
 impl Job<'_> {
-    /// Act on the agent's report: go on when it is done, else the stop it
-    /// asks for.
-    pub(super) async fn accept(&mut self, report: Report) -> Result<()> {
+    /// Act on the agent's report: `None` to go on to the step's normal next
+    /// state, `Some(state)` when a struggling level escalated and the ticket
+    /// resumes there (#31), else the stop it asks for.
+    pub(super) async fn accept(&mut self, report: Report) -> Result<Option<State>> {
         let (report, challenges) = self.settle(report).await?;
         self.conclude(report, challenges).await
     }
@@ -174,8 +175,14 @@ impl Job<'_> {
         Ok((report, challenges))
     }
 
-    /// Record the report; an error when its status stops the ticket.
-    pub(super) async fn conclude(&mut self, report: Report, challenges: u32) -> Result<()> {
+    /// Record the report; `Some(state)` when a struggling level escalated and
+    /// the ticket resumes there (#31), `None` when it is done, an error when
+    /// its status stops the ticket.
+    pub(super) async fn conclude(
+        &mut self,
+        report: Report,
+        challenges: u32,
+    ) -> Result<Option<State>> {
         self.ticket.summary = Some(report.summary.clone());
         self.ticket.complete = report.complete;
         for assumption in &report.assumptions {
@@ -185,8 +192,19 @@ impl Job<'_> {
         }
         self.save()?;
         match report.status {
-            Status::Done => Ok(()),
-            Status::Blocked => Err(blocked(reason(&report, challenges))),
+            Status::Done => Ok(None),
+            Status::Blocked => {
+                // An implement turn challenged to exhaustion is a struggling
+                // level: redo it at a stronger one before blocking (#31). Only
+                // while implementing or fixing checks, not during a review.
+                if challenges >= MAX_CHALLENGES
+                    && matches!(self.ticket.state, State::Implementing | State::Checking)
+                    && let Some(next) = Box::pin(self.escalate("challenged to exhaustion")).await?
+                {
+                    return Ok(Some(next));
+                }
+                Err(blocked(reason(&report, challenges)))
+            }
             Status::NeedsClarification => {
                 let question = report.question.clone().unwrap_or(report.summary);
                 let body =
@@ -216,6 +234,7 @@ mod tests {
             }),
             question: None,
             replies: Vec::new(),
+            handover: None,
         }
     }
 

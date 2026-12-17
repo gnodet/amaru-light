@@ -3,6 +3,7 @@ import type { StateInfo, Ticket } from './api/types'
 import {
   canPublish,
   canResolve,
+  canSetEffort,
   canSkipChecks,
   countsToGroups,
   groupOf,
@@ -208,5 +209,16 @@ group('labels', () => {
   it('reads states and settings as words', () => {
     expect(stateLabel('SELF_REVIEW')).toBe('self review')
     expect(selfReviewLabel('same_agent')).toBe('same agent')
+    expect(selfReviewLabel('on')).toContain('ticket')
+    expect(selfReviewLabel('adaptive')).toContain('per change')
+  })
+})
+
+group('effort', () => {
+  it('lets a person set the effort only before implementation', () => {
+    expect(canSetEffort('QUEUED')).toBe(true)
+    expect(canSetEffort('PLANNING')).toBe(true)
+    expect(canSetEffort('IMPLEMENTING')).toBe(false)
+    expect(canSetEffort('DONE')).toBe(false)
   })
 })

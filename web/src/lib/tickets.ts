@@ -18,6 +18,7 @@ const FALLBACK: Record<TicketState, Group> = {
   WAITING: 'active',
   PREPARING: 'active',
   ANALYZING: 'active',
+  PLANNING: 'active',
   IMPLEMENTING: 'active',
   CHECKING: 'active',
   SELF_REVIEW: 'active',
@@ -144,6 +145,7 @@ export function guideHint(t: Pick<Ticket, 'state' | 'pr_number' | 'kind'>): stri
     case 'QUEUED':
     case 'WAITING':
     case 'PREPARING':
+    case 'PLANNING':
       return 'The agent gets them with the issue when it starts.'
     case 'DONE':
       if (t.pr_number != null) return 'The pull request has merged; open a new issue instead.'
@@ -157,7 +159,22 @@ export function guideHint(t: Pick<Ticket, 'state' | 'pr_number' | 'kind'>): stri
 
 /** `SameAgent` from the daemon reads as "same agent". */
 export function selfReviewLabel(value: SelfReview): string {
-  return { off: 'off', same_agent: 'same agent', other_agent: 'another agent' }[value]
+  return {
+    off: 'off',
+    on: 'on, at the ticket’s level',
+    adaptive: 'adaptive, assessed per change',
+    same_agent: 'same agent',
+    other_agent: 'another agent',
+  }[value]
+}
+
+/**
+ * Whether a person can still set the ticket's effort: only before it starts
+ * implementing (`before_implementation` in src/actions.rs). The daemon refuses
+ * it afterwards, so a running session is left alone.
+ */
+export function canSetEffort(state: TicketState): boolean {
+  return state === 'QUEUED' || state === 'WAITING' || state === 'PREPARING' || state === 'PLANNING'
 }
 
 /** `2 of 3`, or the count alone when the limit is unknown. */

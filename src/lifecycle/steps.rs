@@ -1,12 +1,16 @@
 //! The steps from a laimed issue to an open pull request.
 
-use super::{Job, StepEnd, WORKING_LABEL, blocked, try_label, turn::Session, turn::as_refs};
+use super::{
+    Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, effort_assessed, plan::LEVELS,
+    plan::Replan, risk, try_label, turn::Session, turn::as_refs,
+};
 use crate::{
     checks::{self, Progress},
-    contract::Status,
+    contract::{Report, Status},
     forge::{NewPullRequest, PullRequest, Target},
-    settings::{GuardInput, SelfReview},
-    ticket::{Goal, Kind, State, slug},
+    lifecycle::risk::RiskAssessment,
+    settings::{GuardInput, Level, SelfReview},
+    ticket::{Effort, EffortSource, Goal, Kind, ReviewEffort, State, slug},
 };
 use anyhow::{Context, Result};
 
@@ -312,6 +316,10 @@ impl Job<'_> {
         self.ticket.worktree = Some(path);
         Ok(if self.ticket.goal == Goal::Analyze {
             State::Analyzing
+        } else if self.needs_plan_phase() {
+            // A project that opts into effort or the plan phase triages and
+            // plans first; one that does not goes straight to implementing.
+            State::Planning
         } else {
             State::Implementing
         })
@@ -383,14 +391,35 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
+        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("handover".into(), self.handover_section()));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         let prompt = self.with_guidance(prompt)?;
-        let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
-        self.accept(report).await?;
+        self.assess_default_effort()?;
+        let agent = self.phase_agent(Phase::Implement)?;
+        let report = self.turn(&agent, &prompt, Session::Ticket).await?;
+        if let Some(next) = Box::pin(self.after_implement_turn(&report)).await? {
+            return Ok(next);
+        }
+        // `accept` returns the escalated state when a struggling level was
+        // challenged to exhaustion; otherwise the checks run next.
+        let next = self.accept(report).await?.unwrap_or(State::Checking);
         self.commit_leftovers("Complete the agent's changes")
             .await?;
         self.require_commits().await?;
-        Ok(State::Checking)
+        Ok(next)
+    }
+
+    /// Go back to plan, or escalate a struggling level, after an implement
+    /// turn (#31); `None` to accept the report and run the checks.
+    async fn after_implement_turn(&mut self, report: &Report) -> Result<Option<State>> {
+        match self.handover_to_plan(report)? {
+            Replan::Yes => Ok(Some(State::Planning)),
+            // A second handover after the re-plan means this level is out of
+            // its depth: redo the implementation at a stronger one.
+            Replan::Exhausted => Box::pin(self.escalate("a second handover to plan")).await,
+            Replan::No => Ok(None),
+        }
     }
 
     /// Stop the ticket when its branch has nothing on top of the base.
@@ -408,7 +437,7 @@ impl Job<'_> {
     }
 
     /// The classic lifecycle's next state after a shared step ended.
-    pub(super) fn next_state(&self, end: StepEnd) -> State {
+    pub(super) const fn next_state(&self, end: StepEnd) -> State {
         match end {
             StepEnd::ChecksPassed => self.after_checks(),
             StepEnd::ReviewPassed => State::Publishing,
@@ -417,9 +446,30 @@ impl Job<'_> {
         }
     }
 
+    /// On the ticket's first implement turn with no effort set yet, record
+    /// the project's default as the ticket's effort and announce it. A
+    /// person's level, or one the daemon raised, is left alone.
+    fn assess_default_effort(&mut self) -> Result<()> {
+        if self.ticket.effort.is_some() {
+            return Ok(());
+        }
+        let level = self.ticket.effort_level(self.project);
+        let effort = crate::ticket::Effort {
+            level,
+            source: crate::ticket::EffortSource::Default,
+            ..crate::ticket::Effort::default()
+        };
+        self.event(
+            "EFFORT_ASSESSED",
+            &super::effort_assessed("implement", &effort, false),
+        )?;
+        self.ticket.effort = Some(Box::new(effort));
+        self.save()
+    }
+
     /// The state after the checks pass.
-    fn after_checks(&self) -> State {
-        let review = self.project.review.self_review != SelfReview::Off;
+    const fn after_checks(&self) -> State {
+        let review = self.project.review.self_review.is_on();
         if review && !self.ticket.self_reviewed {
             State::SelfReview
         } else {
@@ -468,7 +518,7 @@ impl Job<'_> {
                 "check `{}` failed on this commit; the agent fixes it",
                 failure.name
             ));
-            return self.fix_checks(&failure).await;
+            return Box::pin(self.fix_checks(&failure)).await;
         }
         progress.failure = None;
         if let Some(failure) = self.run_checks(&worktree, &mut progress).await? {
@@ -546,7 +596,7 @@ impl Job<'_> {
             self.log("the agent fixes it once it has a worker slot");
             return Ok(StepEnd::NeedsFix);
         }
-        self.fix_checks(&failure).await
+        Box::pin(self.fix_checks(&failure)).await
     }
 
     /// Run a failed local check again, with the checks after it, before
@@ -579,16 +629,27 @@ impl Job<'_> {
     /// counted already.
     async fn fix_checks(&mut self, failure: &checks::Failure) -> Result<StepEnd> {
         if self.out_of_fix_rounds() {
+            // Redo the implementation at a stronger level first; the second
+            // opinion stays as the last resort at the ceiling (#31). Escalation
+            // resumes the fix loop (State::Checking) with the stronger agent.
+            if Box::pin(self.escalate("the fix rounds ran out"))
+                .await?
+                .is_some()
+            {
+                return Ok(StepEnd::NeedsFix);
+            }
             return Box::pin(self.second_opinion(failure)).await;
         }
         let what = format!("the output of `{}`", failure.name);
         Box::pin(self.screen_or_block(GuardInput::Checks, &what, &failure.output)).await?;
+        let handover = self.handover_section();
         let vars = [
             ("check", failure.command.as_str()),
             ("output", failure.output.as_str()),
+            ("handover", handover.as_str()),
         ];
         let prompt = self.svc.prompts.render("fix_checks", &vars);
-        let agent = self.agent()?;
+        let agent = self.phase_agent(Phase::Implement)?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.forget_check_failure();
         self.accept(report).await?;
@@ -596,20 +657,34 @@ impl Job<'_> {
         Ok(StepEnd::Changed)
     }
 
-    /// An independent reviewer session looks at the change before it is published.
+    /// An independent reviewer session looks at the change before it is
+    /// published. An adaptive project (#30) first weighs the actual diff: it
+    /// may skip a trivial change, or raise the review to a stronger profile.
     pub(super) async fn self_review(&mut self) -> Result<StepEnd> {
-        let reviewer = match self.project.review.self_review {
-            SelfReview::OtherAgent => self.project.review.reviewer_agent.clone(),
-            _ => None,
-        };
-        let reviewer = match reviewer {
-            Some(reviewer) => reviewer,
-            None => self.agent()?,
-        };
-        let prompt = self
-            .svc
-            .prompts
-            .render("self_review", &as_refs(&self.issue_vars()));
+        match Box::pin(self.assess_review()).await? {
+            None => self.skip_review(),
+            Some(level) => Box::pin(self.run_review(level)).await,
+        }
+    }
+
+    /// A trivial change counts as reviewed, with no review turn.
+    fn skip_review(&mut self) -> Result<StepEnd> {
+        self.ticket.self_reviewed = true;
+        self.save()?;
+        self.event(
+            "SELF_REVIEW",
+            &serde_json::json!({ "status": "Skipped", "summary": "trivial change" }),
+        )?;
+        self.log("skipped the review of a trivial change");
+        Ok(StepEnd::ReviewPassed)
+    }
+
+    /// Run the review turn at `level`, then address what it found.
+    async fn run_review(&mut self, level: Level) -> Result<StepEnd> {
+        let reviewer = self.phase_agent(Phase::Review)?;
+        let mut vars = self.issue_vars();
+        vars.push(("level".into(), review_framing(level).to_owned()));
+        let prompt = self.svc.prompts.render("self_review", &as_refs(&vars));
         let review = self.turn(&reviewer, &prompt, Session::Separate).await?;
         self.ticket.self_reviewed = true;
         self.event("SELF_REVIEW", &serde_json::json!({ "status": format!("{:?}", review.status), "summary": review.summary }))?;
@@ -620,10 +695,213 @@ impl Job<'_> {
             .svc
             .prompts
             .render("address_self_review", &[("findings", &review.summary)]);
-        let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
+        let agent = self.phase_agent(Phase::Implement)?;
+        let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.accept(report).await?;
         self.commit_leftovers("Address the review findings").await?;
         Ok(StepEnd::Changed)
+    }
+
+    /// Weigh the change and decide the review: `None` skips it as trivial,
+    /// `Some(level)` reviews at `level`. A non-adaptive project reviews at the
+    /// ticket's level; an adaptive one runs the rules and, in the middle band,
+    /// a triage turn, raising the effort and recording why.
+    async fn assess_review(&mut self) -> Result<Option<Level>> {
+        if self.project.review.self_review != SelfReview::Adaptive {
+            let level = self.ticket.effort_level(self.project);
+            self.record_review(level, Vec::new(), false);
+            self.save()?;
+            return Ok(Some(level));
+        }
+        let diff = self.diff_facts().await?;
+        let report = self.report_facts()?;
+        let effort = self.ticket.effort.as_deref().cloned().unwrap_or_default();
+        let assessment = risk::assess(&diff, &report, &effort, &self.project.effort);
+        let forced = risk::forces_max(&diff.files, &self.project.effort).is_some();
+        if !forced
+            && risk::band(assessment.score) == risk::Band::Low
+            && assessment.floor == Level::Lite
+        {
+            self.record_review(Level::Lite, vec!["trivial change".into()], true);
+            self.save()?;
+            return Ok(None);
+        }
+        let pick = Box::pin(self.review_target(forced, &assessment)).await?;
+        Box::pin(self.apply_review(&assessment, pick))
+            .await
+            .map(Some)
+    }
+
+    /// Raise the effort to the reviewed level, record it and announce it.
+    async fn apply_review(
+        &mut self,
+        assessment: &RiskAssessment,
+        pick: ReviewPick,
+    ) -> Result<Level> {
+        let mut reasons = assessment.reasons.clone();
+        reasons.extend(pick.reasons);
+        let (level, ceiling) = risk::review_level(
+            assessment.floor,
+            pick.target,
+            pick.forced,
+            self.project.effort.max,
+        );
+        self.ticket
+            .raise_effort(level, pick.source, reasons.clone());
+        let actual = self.ticket.effort_level(self.project);
+        self.record_review(actual, reasons, false);
+        self.save()?;
+        let effort = self.ticket.effort.clone().unwrap_or_default();
+        self.event(
+            "EFFORT_ASSESSED",
+            &effort_assessed("review", &effort, ceiling),
+        )?;
+        self.log(&format!("reviewing at {actual} effort"));
+        Ok(actual)
+    }
+
+    /// The level the review aims for, with its source and the reasons triage
+    /// added: `max` for a forced or clearly risky change, the rules' floor for
+    /// a quiet one, and a triage turn's verdict in between.
+    async fn review_target(
+        &mut self,
+        forced: bool,
+        assessment: &RiskAssessment,
+    ) -> Result<ReviewPick> {
+        if forced {
+            return Ok(ReviewPick::new(
+                Level::Max,
+                EffortSource::Rules,
+                Vec::new(),
+                true,
+            ));
+        }
+        match risk::band(assessment.score) {
+            risk::Band::High => Ok(ReviewPick::new(
+                self.project.effort.max,
+                EffortSource::Rules,
+                vec!["a clearly risky change".into()],
+                false,
+            )),
+            risk::Band::Low => Ok(ReviewPick::new(
+                assessment.floor,
+                EffortSource::Rules,
+                Vec::new(),
+                false,
+            )),
+            risk::Band::Middle => {
+                let (level, reasons) = self.review_triage(assessment).await?;
+                Ok(ReviewPick::new(level, EffortSource::Triage, reasons, false))
+            }
+        }
+    }
+
+    /// Ask a triage turn how much review a middle-band change needs, falling
+    /// back to the default effort when it cannot judge, so it never blocks.
+    async fn review_triage(&mut self, assessment: &RiskAssessment) -> Result<(Level, Vec<String>)> {
+        let Some(agent) = self.project.effort.triage.clone() else {
+            return Ok((
+                self.project.effort.default,
+                vec!["no triage agent: the default effort".into()],
+            ));
+        };
+        let vars = self.review_triage_vars(assessment).await?;
+        let prompt = self.svc.prompts.text("triage_review", &as_refs(&vars));
+        match self.review_triage_turn(&agent, &prompt).await {
+            Ok(report) => {
+                let level = report.level.unwrap_or(self.project.effort.default);
+                let mut reasons = report.reasons.clone();
+                if reasons.is_empty() && !report.summary.trim().is_empty() {
+                    reasons.push(report.summary.trim().to_owned());
+                }
+                Ok((level, reasons))
+            }
+            Err(e) if e.is::<Cancelled>() => Err(e),
+            Err(e) => {
+                self.log(&format!(
+                    "review triage failed ({e:#}); using the default effort"
+                ));
+                Ok((
+                    self.project.effort.default,
+                    vec![format!("review triage failed: {e:#}")],
+                ))
+            }
+        }
+    }
+
+    /// Placeholders for the review-triage prompt: the diff stat, the rules'
+    /// reasons, the agent's decisions and the ticket's current level.
+    async fn review_triage_vars(
+        &self,
+        assessment: &RiskAssessment,
+    ) -> Result<Vec<(String, String)>> {
+        let (_, stat) = self
+            .svc
+            .workspace
+            .summary(&self.worktree()?, &self.base_ref()?)
+            .await?;
+        let level = self.ticket.effort_level(self.project);
+        let mut vars = self.issue_vars();
+        vars.push(("stat".into(), stat));
+        vars.push(("reasons".into(), bullets(&assessment.reasons)));
+        vars.push(("decisions".into(), bullets(&self.ticket.assumptions)));
+        vars.push(("level".into(), level.to_string()));
+        vars.push(("levels".into(), LEVELS.to_owned()));
+        Ok(vars)
+    }
+
+    /// The change's diff, measured for the rules.
+    async fn diff_facts(&self) -> Result<risk::DiffFacts> {
+        let rows = self
+            .svc
+            .workspace
+            .numstat(&self.worktree()?, &self.base_ref()?)
+            .await?;
+        let (mut lines, mut added) = (0u32, 0u32);
+        let mut files = Vec::with_capacity(rows.len());
+        for (path, a, d) in rows {
+            added = added.saturating_add(a);
+            lines = lines.saturating_add(a).saturating_add(d);
+            files.push(path);
+        }
+        let deleted_only = added == 0 && lines > 0;
+        Ok(risk::DiffFacts {
+            lines,
+            files,
+            deleted_only,
+        })
+    }
+
+    /// What the agent said about its work, for the rules.
+    fn report_facts(&self) -> Result<risk::ReportFacts> {
+        let challenges = self
+            .svc
+            .store
+            .events(self.ticket.id, 0)?
+            .iter()
+            .filter(|e| e.kind == "REPORT_CHALLENGED")
+            .count();
+        Ok(risk::ReportFacts {
+            decisions: self.ticket.assumptions.len(),
+            fix_rounds: self.ticket.fix_rounds,
+            challenges: u32::try_from(challenges).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Record what the review decided, for the pull-request body.
+    fn record_review(&mut self, level: Level, reasons: Vec<String>, skipped: bool) {
+        let effort = self.ticket.effort.get_or_insert_with(|| {
+            Box::new(Effort {
+                level,
+                source: EffortSource::Default,
+                ..Effort::default()
+            })
+        });
+        effort.review = Some(ReviewEffort {
+            level,
+            reasons,
+            skipped,
+        });
     }
 
     /// Push the branch and open (or find) the pull request. On a branch
@@ -1134,9 +1412,43 @@ impl Job<'_> {
         let summary = t.summary.clone().unwrap_or_default();
         let decisions = decisions(&t.assumptions);
         format!(
-            "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
+            "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
             subject.markdown(self.project.jira.as_ref()),
+            self.effort_section(),
             self.verification(),
+        )
+    }
+
+    /// The effort the ticket ran at and whether it was planned, for the pull
+    /// request. Shown only when a project opted into the effort or plan phase,
+    /// so a project that did not keeps today's pull request body.
+    fn effort_section(&self) -> String {
+        let opted_in = self.project.plan != crate::settings::Adaptive::Off
+            || self.project.effort != crate::settings::EffortSettings::default();
+        if !opted_in {
+            return String::new();
+        }
+        let planned = !self.read_plan().trim().is_empty();
+        let Some(effort) = self.ticket.effort.as_deref() else {
+            return String::new();
+        };
+        let source = match effort.source {
+            crate::ticket::EffortSource::Default => "default",
+            crate::ticket::EffortSource::User => "you",
+            crate::ticket::EffortSource::Triage => "triage",
+            crate::ticket::EffortSource::Rules => "a rule",
+            crate::ticket::EffortSource::Escalated => "escalation",
+        };
+        let reason = effort
+            .reasons
+            .first()
+            .map(|r| format!(": {}", r.trim()))
+            .unwrap_or_default();
+        let level = self.ticket.effort_level(self.project);
+        format!(
+            "\n\n## Effort\n- Effort: {level} ({source}){reason}\n- Planned: {}{}",
+            if planned { "yes" } else { "no" },
+            reviewed_line(effort.review.as_ref()),
         )
     }
 
@@ -1162,6 +1474,70 @@ impl Job<'_> {
             .collect();
         checks.join("\n")
     }
+}
+
+/// What the review assessment picked: the level it aims for, who chose it, the
+/// reasons it added, and whether a risk path forced the maximum.
+struct ReviewPick {
+    target: Level,
+    source: EffortSource,
+    reasons: Vec<String>,
+    forced: bool,
+}
+
+impl ReviewPick {
+    const fn new(target: Level, source: EffortSource, reasons: Vec<String>, forced: bool) -> Self {
+        Self {
+            target,
+            source,
+            reasons,
+            forced,
+        }
+    }
+}
+
+/// The pull-request line that says how the change was reviewed (#30): the
+/// level and the reasons, or that a trivial change skipped the review. Empty
+/// when the review has not run.
+fn reviewed_line(review: Option<&ReviewEffort>) -> String {
+    let Some(review) = review else {
+        return String::new();
+    };
+    if review.skipped {
+        return "\n- Reviewed: skipped (trivial change)".to_owned();
+    }
+    let reasons = if review.reasons.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", review.reasons.join("; "))
+    };
+    format!("\n- Reviewed at {}{reasons}", review.level)
+}
+
+/// How the self-review prompt is framed for the chosen level: a light pass at
+/// `lite`, a thorough one at `max`, today's review at `balanced`.
+const fn review_framing(level: Level) -> &'static str {
+    match level {
+        Level::Lite => {
+            "Keep this to a single pass: look only for obvious bugs and plainly unmet requirements."
+        }
+        Level::Balanced => "",
+        Level::Max => {
+            "Be thorough: check the tests, the edge cases and the error paths, not only the happy path."
+        }
+    }
+}
+
+/// Markdown bullets for a list of lines, or `(none)` when it is empty.
+fn bullets(items: &[String]) -> String {
+    if items.is_empty() {
+        return "(none)".to_owned();
+    }
+    items
+        .iter()
+        .map(|i| format!("- {}", i.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The choices the agent made where the issue was silent, as a section for

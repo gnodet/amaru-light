@@ -4,8 +4,9 @@
 //! existing table. Each later change is a migration, applied once in order;
 //! `PRAGMA user_version` counts the ones a database already has.
 
+use crate::workflow::{builtin, model::Graph};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// One schema change: either a batch of SQL, or a step that needs Rust (the
 /// open-item index names existing duplicates before it refuses them, and the
@@ -287,6 +288,66 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
         tx.commit()?;
     }
+    add_default_plan_step(conn)?;
+    Ok(())
+}
+
+/// Give the built-in Default workflow its plan step (#29), once, in a database
+/// that still has the unedited pre-plan Default. A project that changed the
+/// Default is left alone, and so are runs in flight, which keep their version.
+/// Idempotent: a Default that already has the plan step is left as it is.
+fn add_default_plan_step(conn: &Connection) -> Result<()> {
+    // No published Default yet: a new database seeds the plan step as version 1.
+    let Some(current) = latest_default_graph(conn)? else {
+        return Ok(());
+    };
+    if current == builtin::default_graph() {
+        return Ok(()); // Already has the plan step.
+    }
+    if current != builtin::default_graph_v1() {
+        crate::scheduler::log("the Default workflow was edited: its plan step (#29) was not added");
+        return Ok(());
+    }
+    publish_default_plan_step(conn)
+}
+
+/// The graph of the Default workflow's latest published version, if any.
+fn latest_default_graph(conn: &Connection) -> Result<Option<Graph>> {
+    let graph: Option<String> = conn
+        .query_row(
+            "SELECT graph FROM workflow_versions
+             WHERE workflow_id = ?1 AND published_at IS NOT NULL
+             ORDER BY version DESC LIMIT 1",
+            [builtin::DEFAULT_ID],
+            |r| r.get(0),
+        )
+        .optional()?;
+    graph
+        .map(|g| serde_json::from_str(&g).context("corrupt Default workflow graph"))
+        .transpose()
+}
+
+/// Insert and publish a new Default version with the plan step.
+fn publish_default_plan_step(conn: &Connection) -> Result<()> {
+    let next: i64 = conn.query_row(
+        "SELECT MAX(version) + 1 FROM workflow_versions WHERE workflow_id = ?1",
+        [builtin::DEFAULT_ID],
+        |r| r.get(0),
+    )?;
+    let at = crate::db::now();
+    let graph = serde_json::to_string(&builtin::default_graph())?;
+    conn.execute(
+        "INSERT INTO workflow_versions (workflow_id, version, graph, issues, note,
+         created_at, updated_at, published_at) VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?5, ?5)",
+        params![builtin::DEFAULT_ID, next, graph, "Built in: plan step", at],
+    )?;
+    conn.execute(
+        "UPDATE workflows SET updated_at = ?2 WHERE id = ?1",
+        params![builtin::DEFAULT_ID, at],
+    )?;
+    crate::scheduler::log(&format!(
+        "added the plan step to the Default workflow as version {next}"
+    ));
     Ok(())
 }
 
@@ -430,7 +491,7 @@ pub const fn latest() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::migrate;
+    use super::*;
     use crate::db::Store;
     use crate::ticket::{AdoptMode, Kind, Ticket, TicketData};
     use rusqlite::{Connection, params};
@@ -611,5 +672,107 @@ mod tests {
             .map(|id| store.get(id).unwrap().unwrap().number)
             .collect();
         assert_eq!(numbers, vec![1, 2]);
+    }
+
+    /// A database with just the two tables the plan-step migration touches,
+    /// and the built-in Default workflow row.
+    fn setup() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE workflows (id TEXT PRIMARY KEY, repo TEXT NOT NULL DEFAULT '',
+                name TEXT, description TEXT, builtin INTEGER, archived INTEGER,
+                created_at TEXT, updated_at TEXT);
+             CREATE TABLE workflow_versions (workflow_id TEXT, version INTEGER, graph TEXT,
+                issues TEXT, note TEXT, created_at TEXT, updated_at TEXT, published_at TEXT,
+                PRIMARY KEY (workflow_id, version));",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO workflows (id, name, description, builtin, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, 0, 't', 't')",
+            params![builtin::DEFAULT_ID, builtin::DEFAULT_NAME, builtin::DEFAULT_DESCRIPTION],
+        )
+        .unwrap();
+        c
+    }
+
+    fn insert(c: &Connection, version: i64, graph: &Graph, published: bool) {
+        let at = if published { Some("t") } else { None };
+        c.execute(
+            "INSERT INTO workflow_versions (workflow_id, version, graph, issues, note,
+             created_at, updated_at, published_at) VALUES (?1, ?2, ?3, '[]', '', 't', 't', ?4)",
+            params![
+                builtin::DEFAULT_ID,
+                version,
+                serde_json::to_string(graph).unwrap(),
+                at
+            ],
+        )
+        .unwrap();
+    }
+
+    /// The published versions, as (version, graph), newest first.
+    fn published(c: &Connection) -> Vec<(i64, Graph)> {
+        let mut stmt = c
+            .prepare(
+                "SELECT version, graph FROM workflow_versions
+                 WHERE workflow_id = ?1 AND published_at IS NOT NULL ORDER BY version DESC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([builtin::DEFAULT_ID], |r| {
+                let graph: String = r.get(1)?;
+                Ok((r.get::<_, i64>(0)?, serde_json::from_str(&graph).unwrap()))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn an_unedited_default_gets_version_2() {
+        let c = setup();
+        insert(&c, 1, &builtin::default_graph_v1(), true);
+        add_default_plan_step(&c).unwrap();
+        add_default_plan_step(&c).unwrap(); // idempotent
+        let versions = published(&c);
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].0, 2);
+        assert_eq!(versions[0].1, builtin::default_graph());
+        // The note names the change.
+        let note: String = c
+            .query_row(
+                "SELECT note FROM workflow_versions WHERE workflow_id = ?1 AND version = 2",
+                [builtin::DEFAULT_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note, "Built in: plan step");
+    }
+
+    #[test]
+    fn an_edited_default_is_left_alone() {
+        let c = setup();
+        let mut edited = builtin::default_graph_v1();
+        edited.start = "run_checks".into();
+        insert(&c, 1, &edited, true);
+        add_default_plan_step(&c).unwrap();
+        let versions = published(&c);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].1, edited);
+    }
+
+    #[test]
+    fn a_default_that_already_has_the_plan_step_is_untouched() {
+        let c = setup();
+        insert(&c, 1, &builtin::default_graph(), true);
+        add_default_plan_step(&c).unwrap();
+        assert_eq!(published(&c).len(), 1);
+    }
+
+    #[test]
+    fn no_published_default_is_a_no_op() {
+        let c = setup();
+        add_default_plan_step(&c).unwrap();
+        assert!(published(&c).is_empty());
     }
 }
