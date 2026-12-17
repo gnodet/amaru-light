@@ -392,6 +392,9 @@ pub struct Promotion {
     /// Whether the fork pull request was closed.
     #[serde(default)]
     pub fork_pr_closed: bool,
+    /// Whether the upstream issue was told about the upstream pull request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub announced: bool,
 }
 
 /// Where an agent session lives: see `Ticket::session_pin`.

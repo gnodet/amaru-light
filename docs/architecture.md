@@ -335,8 +335,10 @@ from the worktree's `HEAD`, opens the upstream pull request from the same fork
 branch with the approved description, closes the fork one, comments on the
 issue and records `PROMOTED`. Each forge call is followed by a save of what it
 made (`Promotion`), so a daemon that stops halfway opens one upstream pull
-request and closes the fork one once; a fork pull request left open is closed
-at the next review poll.
+request, closes the fork one once and comments on the issue once (the step run
+again after a restart finishes what is missing); a fork pull request left open
+is closed at the next review poll. A human step the run reaches again says
+which round its request is in the issue notice.
 
 ### Ticket origins
 
