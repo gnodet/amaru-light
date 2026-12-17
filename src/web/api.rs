@@ -122,13 +122,25 @@ pub(super) struct TicketView {
     answer_on_page: bool,
 }
 
+/// The page of what the ticket works on; for a Jira issue without the
+/// project's Jira settings, the GitHub page of its forge item.
+fn issue_url(svc: &Services, t: &crate::ticket::Ticket) -> String {
+    let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
+    t.subject()
+        .link(&t.repo, jira)
+        .or_else(|| {
+            let item = t.forge_item()?;
+            Some(format!(
+                "https://github.com/{}/issues/{}",
+                item.repo, item.number
+            ))
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
-    let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
-    let issue_url = t
-        .subject()
-        .link(&t.repo, jira)
-        .unwrap_or_else(|| format!("https://github.com/{}/issues/{}", t.repo, t.number));
+    let issue_url = issue_url(svc, t);
     let pr_url = t
         .pr()
         .map(|pr| format!("https://github.com/{}/pull/{}", pr.repo, pr.number));

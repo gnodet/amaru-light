@@ -676,6 +676,14 @@ impl Ticket {
         })
     }
 
+    /// The pull request a takeover continues, which its own pull request
+    /// supersedes, with its repository: the project's, where it was adopted.
+    pub fn superseded_pr(&self) -> Option<PrRef> {
+        let number = self.impl_data()?.supersedes?;
+        let repo = self.repo.clone();
+        Some(PrRef { repo, number })
+    }
+
     /// Whether the ticket has a pull request: see [`Ticket::pr`].
     pub const fn has_pr(&self) -> bool {
         self.pr_number.is_some()
@@ -903,6 +911,9 @@ mod tests {
         takeover.set_pr(100);
         assert_eq!(takeover.pr(), pr("me/app", 100));
         assert_eq!(takeover.forge_item(), item("me/app", 12));
+        takeover.impl_data_mut_or_err().unwrap().supersedes = Some(12);
+        assert_eq!(takeover.superseded_pr(), pr("me/app", 12));
+        assert_eq!(babysat.superseded_pr(), None);
         let mut adopting = ticket(Kind::GitHub, None);
         adopting.set_pr(50);
         assert_eq!(adopting.pr(), pr("me/app", 50));
