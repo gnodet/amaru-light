@@ -112,7 +112,10 @@ pub struct Done {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
-    Exited { exit: i32, stderr: String },
+    Exited {
+        exit: crate::process::Exit,
+        stderr: String,
+    },
     Exists(bool),
     Data(Option<String>),
     Paths(Vec<PathBuf>),
@@ -162,17 +165,36 @@ mod tests {
 
     #[test]
     fn round_trip_done() {
-        let done = Done {
-            session: "s1".into(),
-            call: "c1".into(),
-            result: Ok(Answer::Exited {
-                exit: 0,
-                stderr: String::new(),
-            }),
-        };
-        let json = serde_json::to_string(&done).unwrap();
-        let back: Done = serde_json::from_str(&json).unwrap();
-        assert!(back.result.is_ok());
+        use crate::process::Exit;
+
+        for exit in [
+            Exit::Code(0),
+            Exit::Code(1),
+            Exit::Signal,
+            Exit::TimedOut,
+            Exit::Stalled,
+            Exit::Cancelled,
+        ] {
+            let done = Done {
+                session: "s1".into(),
+                call: "c1".into(),
+                result: Ok(Answer::Exited {
+                    exit,
+                    stderr: "err".into(),
+                }),
+            };
+            let json = serde_json::to_string(&done).unwrap();
+            let back: Done = serde_json::from_str(&json).unwrap();
+            let Ok(Answer::Exited {
+                exit: back_exit,
+                stderr,
+            }) = back.result
+            else {
+                panic!("expected Exited for {exit:?}");
+            };
+            assert_eq!(back_exit, exit);
+            assert_eq!(stderr, "err");
+        }
 
         let done_err = Done {
             session: "s1".into(),
