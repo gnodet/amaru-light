@@ -48,11 +48,12 @@ pub(super) fn settings<'a>(web: &'a Web, name: &str) -> Result<&'a AgentSettings
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no runtime {name}")))
 }
 
-const KNOWN: [DriverKind; 4] = [
+const KNOWN: [DriverKind; 5] = [
     DriverKind::Claude,
     DriverKind::Codex,
     DriverKind::Bob,
     DriverKind::OpenCode,
+    DriverKind::Omp,
 ];
 
 async fn runtimes(State(web): State<Web>) -> Json<Value> {
@@ -93,6 +94,7 @@ const fn driver_name(driver: DriverKind) -> &'static str {
         DriverKind::Codex => "codex",
         DriverKind::Bob => "bob",
         DriverKind::OpenCode => "opencode",
+        DriverKind::Omp => "omp",
     }
 }
 

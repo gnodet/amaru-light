@@ -306,9 +306,9 @@ async fn discovers_known_runtimes_and_reports_missing_ones() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);
     let (_, list) = call(&app, get("/api/runtimes")).await;
-    // Codex, Bob and OpenCode are known but not in the daemon file.
+    // Codex, Bob, OpenCode and omp are known but not in the daemon file.
     let available = list["available"].as_array().unwrap();
-    assert_eq!(available.len(), 3);
+    assert_eq!(available.len(), 4);
     assert!(
         available[2]["snippet"]
             .as_str()
@@ -327,6 +327,23 @@ async fn discovers_known_runtimes_and_reports_missing_ones() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&app, post("/api/runtimes/claude/install/cancel", "")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn lists_omp_as_an_available_cli_installed_with_bun() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (_, list) = call(&app, get("/api/runtimes")).await;
+    let omp = &list["available"].as_array().unwrap()[3];
+    assert_eq!(omp["name"], "omp");
+    assert_eq!(omp["provider"], "oh-my-pi");
+    assert_eq!(omp["package"], "@oh-my-pi/pi-coding-agent");
+    assert!(
+        omp["install_command"]
+            .as_str()
+            .unwrap()
+            .starts_with("bun install --global")
+    );
 }
 
 #[tokio::test]
