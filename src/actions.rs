@@ -476,11 +476,29 @@ fn setup(
 
 /// Let a blocked ticket continue from the step where it stopped.
 pub async fn resume(svc: &Services, id: i64) -> Result<Ticket> {
+    let ticket = resumable(svc, id)?;
+    reopen(svc, ticket).await
+}
+
+/// The blocked ticket `id`, when unblocking it lets it go on. Unblocking
+/// does not answer an approval or a required form: the run would only stop
+/// again with the same request.
+fn resumable(svc: &Services, id: i64) -> Result<Ticket> {
     let ticket = svc.store.get(id)?.context("no such ticket")?;
     if ticket.state != State::Blocked {
         bail!("ticket {id} is {}, not blocked", ticket.state);
     }
-    reopen(svc, ticket).await
+    if let Some(waiting) = crate::lifecycle::waits_on_page(svc, id)? {
+        let what = match waiting.kind {
+            crate::workflow::records::InterventionKind::Approval => "an approval",
+            _ => "input",
+        };
+        bail!(
+            "the workflow waits for {what} at step {}: answer it on the web page",
+            waiting.node
+        );
+    }
+    Ok(ticket)
 }
 
 async fn reopen(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
@@ -530,7 +548,8 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
 }
 
 /// Give the ticket's agent directions in its own session. A blocked ticket
-/// continues at once; a running agent is stopped and resumed with the
+/// continues at once, unless its workflow waits for an approval or a
+/// required form; a running agent is stopped and resumed with the
 /// guidance; a ticket waiting for review runs a turn for it and pushes.
 /// The daemon acts on it at its next poll.
 pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Ticket> {
@@ -555,12 +574,23 @@ pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Tick
         &serde_json::json!({ "by": by, "text": text, "state": ticket.state }),
     )?;
     if ticket.state == State::Blocked {
-        // `reopen` -> `unblock` clears the guard on this path.
-        return reopen(svc, ticket).await;
+        return Box::pin(guide_blocked(svc, ticket)).await;
     }
     clear_review_guard(svc, &mut ticket)?;
     svc.queue_wake(id);
     Ok(ticket)
+}
+
+/// A blocked ticket continues with the guidance, unless its workflow waits
+/// for an answer on the web page (an approval, a required form): guidance
+/// does not answer it, so the ticket stays blocked and the guidance waits
+/// for the next agent step.
+async fn guide_blocked(svc: &Services, ticket: Ticket) -> Result<Ticket> {
+    if crate::lifecycle::waits_on_page(svc, ticket.id)?.is_some() {
+        return Ok(ticket);
+    }
+    // `reopen` -> `unblock` clears the guard on this path.
+    reopen(svc, ticket).await
 }
 
 /// Clear the addressing guard on a ticket waiting for review, so the guidance

@@ -385,7 +385,11 @@ async fn stall(
          addressed automatically: {}",
         ids.join(", ")
     );
-    super::block(svc, project, ticket, &reason, None).await
+    let why = super::Why {
+        reason: &reason,
+        answer: super::Answer::Anywhere,
+    };
+    super::block(svc, project, ticket, &why, None).await
 }
 
 /// The base this branch is stacked on merged or advanced: publish again so

@@ -5,7 +5,7 @@
 use super::{plan_steps, run_graph};
 use crate::{
     db::Finish,
-    lifecycle::{BLOCKED_LABEL, Services, unblock},
+    lifecycle::{Answer, BLOCKED_LABEL, Services, unblock},
     ticket::{State, Ticket},
     workflow::{
         model::{EdgeOn, Graph, HumanKind, NodeKind, SystemAction},
@@ -98,9 +98,16 @@ pub(super) fn reason(i: &Intervention) -> String {
             .to_owned()
     };
     match i.kind {
-        InterventionKind::Approval => {
-            format!("the workflow waits for an approval: {}", text("prompt"))
-        }
+        InterventionKind::Approval => format!(
+            "the workflow waits for an approval: {} Approve or reject it on the web page: \
+             guidance, comments and unblocking do not answer it.",
+            sentence(&text("prompt"))
+        ),
+        InterventionKind::Input if has_required(&i.request) => format!(
+            "the workflow waits for input: {} Fill in the form on the web page: guidance, \
+             comments and unblocking do not answer it.",
+            sentence(&text("prompt"))
+        ),
         InterventionKind::Input => format!("the workflow waits for input: {}", text("prompt")),
         InterventionKind::Question => {
             let questions: Vec<&str> = i.request["questions"]
@@ -113,13 +120,23 @@ pub(super) fn reason(i: &Intervention) -> String {
     }
 }
 
+/// `text` ending as a sentence does, for another one to follow.
+fn sentence(text: &str) -> String {
+    if text.ends_with(['.', '?', '!']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
+    }
+}
+
 /// A person unblocked the ticket: settle what the run waited for, as far
-/// as unblocking answers it. An input form with required fields waits for
-/// its answer on the web page.
+/// as unblocking answers it. Guidance, a reviewer's comment, `amaru
+/// unblock` and removing the label all unblock it, so none of them may
+/// answer a gate: an approval, or an input form with required fields,
+/// waits for its answer on the web page.
 pub(super) fn resume(svc: &Services, run: &Run, graph: &Graph) -> Result<()> {
     for i in svc.store.interventions(None, Some(run.id), true)? {
-        let needs_form = i.kind == InterventionKind::Input && has_required(&i.request);
-        if needs_form {
+        if needs_page(&i) {
             continue;
         }
         let response = json!({ "approved": true, "resumed": true });
@@ -128,6 +145,40 @@ pub(super) fn resume(svc: &Services, run: &Run, graph: &Graph) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Only an answer on the web page (or its API) settles this request:
+/// unblocking the ticket must not.
+fn needs_page(i: &Intervention) -> bool {
+    match i.kind {
+        InterventionKind::Approval => true,
+        InterventionKind::Input => has_required(&i.request),
+        InterventionKind::Question | InterventionKind::Unblock => false,
+    }
+}
+
+/// Where a person answers the open requests of a run: on the web page
+/// only when none of them resumes on unblock.
+pub(super) fn answered_where(open: &[Intervention]) -> Answer {
+    if open.iter().all(needs_page) {
+        Answer::OnPage
+    } else {
+        Answer::Anywhere
+    }
+}
+
+/// The request the ticket's active run waits for, when every open request
+/// needs an answer on the web page: unblocking the ticket would only block
+/// it again.
+pub fn waits_on_page(svc: &Services, ticket_id: i64) -> Result<Option<Intervention>> {
+    let Some(run) = svc.store.active_run(ticket_id)? else {
+        return Ok(None);
+    };
+    let open = svc.store.interventions(None, Some(run.id), true)?;
+    if open.iter().all(needs_page) {
+        return Ok(open.into_iter().next());
+    }
+    Ok(None)
 }
 
 fn has_required(request: &Value) -> bool {

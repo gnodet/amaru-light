@@ -455,6 +455,123 @@ fn approve_then_b() -> Value {
     })
 }
 
+/// Whether `run` has a step of `node`.
+fn ran(fake: &Fake, run: &Run, node: &str) -> bool {
+    steps(fake, run).iter().any(|s| s.0 == node)
+}
+
+#[tokio::test]
+async fn guidance_does_not_approve() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let run = last_run(&fake, &ticket);
+    actions::guide(&fake.svc, ticket.id, "Not yet: rename this first", "me")
+        .await
+        .unwrap();
+    let ticket = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked, "guidance approved the step");
+    let request = open_request(&fake, &run);
+    assert_eq!(request.kind, InterventionKind::Approval);
+    assert!(!ran(&fake, &run, "b"), "{:?}", steps(&fake, &run));
+    assert_eq!(fake.prompts().len(), 1);
+    let reason = ticket.reason.clone().unwrap();
+    assert!(
+        reason.contains("Approve or reject it on the web page"),
+        "{reason}"
+    );
+    let last = fake.forge.state().comments.last().unwrap().1.clone();
+    assert!(
+        last.contains("Approve or reject it on the web page"),
+        "{last}"
+    );
+    assert!(
+        !last.contains("Remove the") && !last.contains("amaru unblock"),
+        "{last}"
+    );
+    approve_with_guidance_kept(&fake, request.id).await;
+}
+
+/// An approval on the web page lets the run go on, with the guidance kept
+/// for the next agent step.
+async fn approve_with_guidance_kept(fake: &Fake, request: i64) {
+    answer(&fake.svc, request, &json!({"approved": true}), "me")
+        .await
+        .unwrap();
+    let asked = fake.svc.store.intervention(request).unwrap().unwrap();
+    let ticket = fake.svc.store.get(asked.ticket_id).unwrap().unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Done);
+    let prompts = fake.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("**b**"));
+    assert!(prompts[1].contains("Not yet: rename this first"));
+}
+
+#[tokio::test]
+async fn unblocking_does_not_approve() {
+    let fake = Fake::new("").await;
+    let mut ticket = run_flow(&fake, &approve_then_b()).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let run = last_run(&fake, &ticket);
+    // What removing the label does.
+    unblock(&mut ticket);
+    fake.svc.store.save(&mut ticket).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let request = open_request(&fake, &run);
+    assert!(request.response.is_none(), "{request:?}");
+    assert!(!ran(&fake, &run, "b"));
+    let answered = fake
+        .svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .into_iter()
+        .any(|e| e.kind == "INTERVENTION_ANSWERED");
+    assert!(!answered);
+}
+
+#[tokio::test]
+async fn amaru_unblock_refuses_while_an_approval_waits() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let error = actions::resume(&fake.svc, ticket.id).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("waits for an approval"), "{error}");
+    assert!(error.contains("web page"), "{error}");
+    let ticket = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(ticket.state, State::Blocked);
+    let unblocked = fake
+        .svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .into_iter()
+        .any(|e| e.kind == "UNBLOCKED");
+    assert!(!unblocked);
+}
+
+#[tokio::test]
+async fn a_rejection_without_a_failed_edge_cancels_the_run() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    let request = open_request(&fake, &run);
+    let response = json!({"approved": false, "comment": "Not this way"});
+    answer(&fake.svc, request.id, &response, "me")
+        .await
+        .unwrap();
+    let ticket = fake.svc.store.get(run.ticket_id).unwrap().unwrap();
+    fake.drive(ticket).await;
+    let run = fake.svc.store.run(run.id).unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert_eq!(run.error.as_deref(), Some("rejected by a person"));
+    assert!(!ran(&fake, &run, "b"));
+}
+
 #[tokio::test]
 async fn cancelling_the_ticket_cancels_its_run() {
     let fake = Fake::new("").await;

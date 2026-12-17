@@ -24,7 +24,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde_json::json;
 
-pub use human::{answer, sync_run};
+pub use human::{answer, sync_run, waits_on_page};
 
 /// What running a step came to.
 enum Exec {
@@ -383,9 +383,10 @@ impl Job<'_> {
             .store
             .set_run_status(run.id, RunStatus::Suspended, None)?;
         let reason = human::reason(first);
+        let answer = human::answered_where(&open);
         // Unblocking resumes the workflow: it goes back to a step state.
         self.ticket.state = State::Implementing;
-        self.block(&reason).await
+        self.block_for(&reason, answer).await
     }
 
     /// The run ended: so does the ticket, unless the run failed, which

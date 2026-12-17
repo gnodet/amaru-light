@@ -548,8 +548,13 @@ code.
   (`prompts/step_challenge.md`) before it fails the step.
 - **People step in through requests.** An approval, a form, an agent's
   essential question or a stopped step opens an intervention: the ticket
-  blocks with its reason on the issue, and the answer on the web page (or
-  removing the label) resumes the run (`src/lifecycle/graph/human.rs`).
+  blocks with its reason on the issue, and the answer on the web page
+  resumes the run (`src/lifecycle/graph/human.rs`). An approval or a form
+  with required fields is answered only there: guidance, a reviewer's
+  comment, `amaru unblock` or removing the label never approve it, and
+  guidance given meanwhile waits for the next agent step. A question, a
+  stopped step or a form with nothing required also resumes when the
+  ticket is unblocked in any of those ways.
   Non-essential questions are posted on the issue and the run goes on.
 
 The web page draws a workflow with React Flow: a designer under the
