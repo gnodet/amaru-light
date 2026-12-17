@@ -1280,7 +1280,8 @@ fn jira_start(mut world: World) -> World {
     world.hub.add_jira_issue(JiraIssue {
         key: "APP-1".into(),
         summary: "Add a feature".into(),
-        description: "Please add it, says Jira".into(),
+        // Wiki markup, as Jira gives it: the agent reads Markdown.
+        description: "h2. Request\nPlease add it, says {{Jira}}".into(),
         labels: vec!["amaru".into()],
         ..JiraIssue::default()
     });
@@ -1315,7 +1316,11 @@ async fn takes_a_jira_issue_to_a_merged_pull_request() {
     world.wait_for(1, "AWAITING_REVIEW").await;
     let pr = jira_pull_request(&world);
     let prompt = world.turns()[0]["prompt"].as_str().unwrap().to_owned();
-    assert!(prompt.contains("Please add it, says Jira"), "{prompt}");
+    assert!(
+        prompt.contains("## Request\nPlease add it, says `Jira`"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("h2."), "{prompt}");
     let comments = world.hub.jira_issue("APP-1").unwrap().comments;
     assert!(!comments.is_empty(), "the bot tells Jira");
     assert!(

@@ -103,6 +103,30 @@ async fn reads_an_issue_with_its_comments_and_blockers() {
 }
 
 #[tokio::test]
+async fn reads_wiki_markup_as_markdown() {
+    let mut raw = raw_issue();
+    raw["fields"]["description"] = json!(
+        "h2. Cause\r\nThe *mapper* drops {{kafka.HEADERS}}.\r\n{code:java}\r\nmap(*h*);\r\n{code}"
+    );
+    raw["fields"]["comment"]["comments"][0]["body"] =
+        json!("# Keep [the API|https://example.org/api]\n# Add a _test_");
+    let http = Arc::new(FakeHttp {
+        answers: vec![("issue/CAMEL-42", raw)],
+        ..FakeHttp::default()
+    });
+    let issue = jira(&http, Auth::Anonymous)
+        .issue("apache/camel", 42)
+        .await
+        .unwrap();
+    assert_eq!(
+        issue.body,
+        "## Cause\nThe **mapper** drops `kafka.HEADERS`.\n```java\nmap(*h*);\n```\n\n\
+         ## Comments on CAMEL-42\n\n**Claus** (2026-11-02T10:00:00.000+0000):\n\n\
+         1. Keep [the API](https://example.org/api)\n1. Add a *test*\n"
+    );
+}
+
+#[tokio::test]
 async fn searches_with_jql() {
     let http = Arc::new(FakeHttp {
         answers: vec![("search?jql=", json!({ "issues": [raw_issue()] }))],

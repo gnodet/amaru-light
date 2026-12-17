@@ -21,6 +21,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{fmt, sync::Arc, time::Duration};
 
+mod wiki;
+use wiki::from_wiki;
+
 /// The fields the daemon reads from an issue.
 const FIELDS: &str =
     "summary,description,labels,assignee,fixVersions,created,status,issuelinks,comment";
@@ -370,9 +373,11 @@ impl Jira {
     }
 }
 
-/// The description followed by the discussion, as the agent reads it.
+/// The description followed by the discussion, as the agent reads it: in
+/// Markdown, which the prompts and the ticket page expect, rather than the
+/// wiki markup Jira gives.
 fn body(key: &str, fields: &Value) -> String {
-    let mut body = text(&fields["description"]);
+    let mut body = from_wiki(&text(&fields["description"]));
     let comments = items(&fields["comment"]["comments"]);
     if !comments.is_empty() {
         body.push_str(&format!("\n\n## Comments on {key}\n"));
@@ -385,7 +390,7 @@ fn body(key: &str, fields: &Value) -> String {
         body.push_str(&format!(
             "\n**{author}** ({}):\n\n{}\n",
             text(&c["created"]),
-            text(&c["body"]).trim()
+            from_wiki(text(&c["body"]).trim())
         ));
     }
     body
