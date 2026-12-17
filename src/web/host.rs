@@ -7,7 +7,7 @@
 
 use super::{Web, authorized, error};
 use crate::host::{
-    hub::{NameTaken, UnknownSession},
+    hub::{HelloError, NameTaken, UnknownSession},
     protocol::{Done, Hello, Lines, PROTOCOL, Poll},
 };
 use axum::{
@@ -87,10 +87,14 @@ async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
             web.svc.wake.notify_one();
             Json(welcome).into_response()
         }
-        Err(NameTaken(name)) => {
+        Err(HelloError::Taken(NameTaken(name))) => {
             let message = format!("a host named {name} is already connected");
             error(StatusCode::CONFLICT, &message)
         }
+        Err(HelloError::Closed(_)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the daemon is shutting down",
+        ),
     }
 }
 

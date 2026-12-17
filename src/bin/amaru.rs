@@ -310,8 +310,11 @@ async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
             let _ = ctrl_c.send(true);
         }
     });
-    let result = Box::pin(Arc::new(Scheduler::live(live, intake)).run(stop_rx)).await;
+    let result = Box::pin(Arc::new(Scheduler::live(Arc::clone(&live), intake)).run(stop_rx)).await;
     let _ = stop.send(true);
+    if let Some(hub) = &live.current().hub {
+        hub.close();
+    }
     if let Some(server) = server {
         // The server ends with the stop signal; a panic in it is not ours.
         let _ = server.await;

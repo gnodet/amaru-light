@@ -36,6 +36,25 @@ pub const ONLINE: Duration = Duration::from_secs(60);
 /// A call in flight fails with `HostGone` after no poll for this long.
 pub const LOST: Duration = Duration::from_secs(10 * 60);
 
+/// The hub is shut down.
+#[derive(Debug)]
+pub struct Closed;
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the daemon is shutting down")
+    }
+}
+
+impl std::error::Error for Closed {}
+
+/// Why [`Hub::hello`] failed.
+#[derive(Debug)]
+pub enum HelloError {
+    Taken(NameTaken),
+    Closed(Closed),
+}
+
 /// Another host with this name is connected.
 #[derive(Debug)]
 pub struct NameTaken(pub String);
@@ -120,6 +139,7 @@ struct Inner {
     hosts: BTreeMap<String, HostRec>,
     /// Host name by session.
     sessions: HashMap<String, String>,
+    closed: bool,
 }
 
 /// Tracks connected hosts, dispatches calls and collects results.
@@ -240,6 +260,22 @@ impl Hub {
         &self.changed
     }
 
+    /// Shut the hub down: held and new polls end at once with
+    /// `UnknownSession` (410), and hello gets `Closed`.
+    pub fn close(&self) {
+        let mut inner = self.lock();
+        inner.closed = true;
+        inner.sessions.clear();
+        for rec in inner.hosts.values_mut() {
+            for call in std::mem::take(&mut rec.calls).into_values() {
+                let _ = call.tx.send(CallEvent::Gone("hub closed".into()));
+            }
+        }
+        drop(inner);
+        self.wake.notify_waiters();
+        self.announce();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // The state stays consistent between statements: go on after a
         // panic elsewhere.
@@ -254,16 +290,19 @@ impl Hub {
 
     /// A host says hello. A new hello for a name fails the calls its old
     /// session had in flight and replaces the session.
-    pub fn hello(&self, h: Hello) -> Result<Welcome, NameTaken> {
+    pub fn hello(&self, h: Hello) -> Result<Welcome, HelloError> {
         let now = Instant::now();
         let session = random_id();
         {
             let mut inner = self.lock();
+            if inner.closed {
+                return Err(HelloError::Closed(Closed));
+            }
             let mut ticket = None;
             if let Some(old) = inner.hosts.remove(&h.name) {
                 if old.instance != h.instance && now < old.last_poll + ONLINE {
                     inner.hosts.insert(h.name.clone(), old);
-                    return Err(NameTaken(h.name));
+                    return Err(HelloError::Taken(NameTaken(h.name)));
                 }
                 inner.sessions.remove(&old.session);
                 ticket = old.ticket;
@@ -741,5 +780,32 @@ mod tests {
             .await
             .unwrap();
         assert!(hub.poll(poll(&s, &[]), Duration::ZERO).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_ends_held_polls_and_refuses_hello() {
+        let hub = Hub::new();
+        let s = hello(&hub, "mac", "i1");
+        let mut handle = hub.start("mac", op()).unwrap();
+        let id = once(&hub, &s, &[]).await.calls[0].id.clone();
+        let waiting = {
+            let (hub, s, id) = (Arc::clone(&hub), s.clone(), id.clone());
+            tokio::spawn(async move { hub.poll(poll(&s, &[&id]), Duration::from_secs(25)).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        hub.close();
+        let result = waiting.await.unwrap();
+        assert!(result.is_err(), "held poll ended with an error after close");
+        assert!(matches!(handle.next().await, CallEvent::Gone(_)));
+        let h = Hello {
+            protocol: 1,
+            name: "mac".into(),
+            instance: "i1".into(),
+            root: PathBuf::new(),
+            platform: "test".into(),
+            version: "0".into(),
+        };
+        assert!(matches!(hub.hello(h), Err(super::HelloError::Closed(_))));
     }
 }
