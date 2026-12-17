@@ -311,15 +311,22 @@ async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
         }
     });
     let result = Box::pin(Arc::new(Scheduler::live(Arc::clone(&live), intake)).run(stop_rx)).await;
+    shutdown(live, stop, server).await;
+    result
+}
+
+async fn shutdown(
+    live: Arc<Live>,
+    stop: watch::Sender<bool>,
+    server: Option<tokio::task::JoinHandle<()>>,
+) {
     let _ = stop.send(true);
     if let Some(hub) = &live.current().hub {
         hub.close();
     }
     if let Some(server) = server {
-        // The server ends with the stop signal; a panic in it is not ours.
         let _ = server.await;
     }
-    result
 }
 
 fn start_cron(live: Arc<amaru_light::live::Live>, stop: watch::Receiver<bool>) {

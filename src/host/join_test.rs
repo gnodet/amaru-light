@@ -133,6 +133,35 @@ mod tests {
         handle.abort();
     }
 
+    async fn read_pid(file: &std::path::Path) -> i32 {
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(file)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        std::fs::read_to_string(file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    async fn assert_dead(pid: i32) {
+        for _ in 0..100 {
+            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err(),
+            "process {pid} still alive"
+        );
+    }
+
     #[tokio::test]
     async fn cancel_a_running_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -144,19 +173,7 @@ mod tests {
         let (hub, _host, handle) = start(dir.path()).await;
         let op = run_op("sh", &["-c", &script], 60_000);
         let mut call = hub.start("mac", op).unwrap();
-        for _ in 0..200 {
-            if pid_file.exists()
-                && std::fs::read_to_string(&pid_file).is_ok_and(|t| !t.trim().is_empty())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let pid: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let pid = read_pid(&pid_file).await;
         call.cancel();
         let event = tokio::time::timeout(Duration::from_secs(10), call.next())
             .await
@@ -167,16 +184,7 @@ mod tests {
                 if matches!(exit, Exit::Cancelled | Exit::Signal)
         ) || matches!(&event, CallEvent::Gone(_));
         assert!(ok, "expected cancel or gone, got {event:?}");
-        for _ in 0..100 {
-            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err(),
-            "process {pid} still alive after cancel"
-        );
+        assert_dead(pid).await;
         handle.abort();
     }
 

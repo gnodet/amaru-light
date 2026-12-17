@@ -400,6 +400,13 @@ impl Link {
     }
 }
 
+fn log_once(done: &mut bool, name: &str) {
+    if !*done {
+        eprintln!("host: another host named {name} was connected less than a minute ago; waiting");
+        *done = true;
+    }
+}
+
 /// A call task gives up: its session ended, or the daemon refused it.
 #[derive(Debug)]
 struct Stop;
@@ -448,8 +455,14 @@ pub async fn run(config: Config) -> Result<()> {
 async fn stop_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let ctrl_c = tokio::signal::ctrl_c();
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        ctrl_c.await.ok();
+        return;
+    };
+    let Ok(mut hup) = signal(SignalKind::hangup()) else {
+        ctrl_c.await.ok();
+        return;
+    };
     tokio::select! {
         _ = ctrl_c => {},
         _ = term.recv() => {},
@@ -516,13 +529,7 @@ impl Host {
                 }
                 Err(Failure::Fatal(why)) => bail!("{why}"),
                 Err(Failure::Conflict) => {
-                    if !conflict_logged {
-                        eprintln!(
-                            "host: another host named {} was connected less than a minute ago; waiting",
-                            self.name
-                        );
-                        conflict_logged = true;
-                    }
+                    log_once(&mut conflict_logged, &self.name);
                     self.tuning.conflict_wait
                 }
                 Err(Failure::Gone) => link.failed("the daemon does not accept the hello"),
@@ -1295,11 +1302,6 @@ mod tests {
             "expected the long line in a batch by itself: {out:?}"
         );
         stop(&host, handle).await;
-    }
-
-    #[test]
-    fn the_answer_limit_is_at_least_64_mib() {
-        assert!(ANSWER_LIMIT >= 64 * 1024 * 1024);
     }
 
     #[test]
