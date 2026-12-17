@@ -5,10 +5,10 @@ import { errorText } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
 import { toast } from '@/components/ui/toast'
 import { infoQuery, ticketCountsQuery, useDefaultAgent } from '@/lib/api/queries'
-import type { AgentOption, CheckSettings, Project } from '@/lib/api/types'
+import type { AgentOption, CheckSettings, EffortSettings, Level, Project } from '@/lib/api/types'
 import { optionLabel, optionSummary } from '@/lib/agents'
 import { reactionLabel, spanLabel } from '@/lib/settings'
-import { effortAgents, levelLabel, phaseLabel, planLabel } from '@/lib/effort'
+import { effortAgents, levelLabel, planLabel, type Phase } from '@/lib/effort'
 import { countsToGroups, selfReviewLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
 import { AccessProblem } from './access-status'
@@ -273,6 +273,12 @@ function Review({ project: p }: { project: Project }) {
       <Setting name="Reviewer agent" yaml="review.reviewer_agent">
         {r.reviewer_agent ?? none}
       </Setting>
+      <Setting name="Review agent per level" yaml="effort.agents.review">
+        <AgentList rows={phaseRows(p.effort, 'review')} />
+      </Setting>
+      <Setting name="Risky paths" yaml="effort.risk_paths">
+        <Tags values={p.effort.risk_paths ?? []} />
+      </Setting>
       <Setting name="Reviewers" yaml="review.reviewers">
         <Tags values={r.reviewers} />
       </Setting>
@@ -298,13 +304,34 @@ function Review({ project: p }: { project: Project }) {
   )
 }
 
-function Effort({ project: p }: { project: Project }) {
-  const e = p.effort
-  const agents = effortAgents(e)
+/** One phase's agent rows, by level; the phase prefix is the section's title. */
+function phaseRows(e: EffortSettings, phase: Phase): [Level, string][] {
+  return effortAgents(e)
+    .filter(([p]) => p === phase)
+    .map(([, level, agent]) => [level, agent])
+}
+
+function AgentList({ rows }: { rows: [Level, string][] }) {
+  if (!rows.length)
+    return <span className="text-muted-foreground">The ticket's agent, at every level</span>
   return (
-    <Section title="Plan & effort">
-      <Setting name="Plan phase" yaml="plan">
-        {planLabel(p.plan)}
+    <ul className="flex flex-col gap-1">
+      {rows.map(([level, agent]) => (
+        <li key={level} className="flex flex-wrap items-center gap-1.5">
+          <span className="text-muted-foreground">{levelLabel(level)}</span>
+          <Mono value={agent} />
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function Triage({ project: p }: { project: Project }) {
+  const e = p.effort
+  return (
+    <Section title="Triage">
+      <Setting name="Triage agent" yaml="effort.triage">
+        <Mono value={e.triage} />
       </Setting>
       <Setting name="Default level" yaml="effort.default">
         {levelLabel(e.default)}
@@ -312,8 +339,29 @@ function Effort({ project: p }: { project: Project }) {
       <Setting name="Ceiling" yaml="effort.max">
         {levelLabel(e.max)}
       </Setting>
-      <Setting name="Triage agent" yaml="effort.triage">
-        <Mono value={e.triage} />
+    </Section>
+  )
+}
+
+function Plan({ project: p }: { project: Project }) {
+  return (
+    <Section title="Plan">
+      <Setting name="Plan phase" yaml="plan">
+        {planLabel(p.plan)}
+      </Setting>
+      <Setting name="Plan agent per level" yaml="effort.agents.plan">
+        <AgentList rows={phaseRows(p.effort, 'plan')} />
+      </Setting>
+    </Section>
+  )
+}
+
+function Implementation({ project: p }: { project: Project }) {
+  const e = p.effort
+  return (
+    <Section title="Implementation">
+      <Setting name="Implement agent per level" yaml="effort.agents.implement">
+        <AgentList rows={phaseRows(e, 'implement')} />
       </Setting>
       <Setting name="Escalates" yaml="effort.escalate">
         <YesNo
@@ -321,25 +369,6 @@ function Effort({ project: p }: { project: Project }) {
           yes="Raises a level when a ticket struggles"
           no="No: a stuck ticket blocks"
         />
-      </Setting>
-      <Setting name="Risky paths" yaml="effort.risk_paths">
-        <Tags values={e.risk_paths ?? []} />
-      </Setting>
-      <Setting name="Agent per level" yaml="effort.agents">
-        {agents.length ? (
-          <ul className="flex flex-col gap-1">
-            {agents.map(([phase, level, agent]) => (
-              <li key={`${phase}-${level}`} className="flex flex-wrap items-center gap-1.5">
-                <span className="text-muted-foreground">
-                  {phaseLabel(phase)} · {levelLabel(level)}
-                </span>
-                <Mono value={agent} />
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <span className="text-muted-foreground">The ticket's agent, at every level</span>
-        )}
       </Setting>
     </Section>
   )
@@ -403,8 +432,10 @@ export function ProjectSettingsSections({
       <Jira project={p} />
       <Intake project={p} />
       <Checks project={p} />
+      <Triage project={p} />
+      <Plan project={p} />
+      <Implementation project={p} />
       <Review project={p} />
-      <Effort project={p} />
       <Workspace project={p} />
     </>
   )

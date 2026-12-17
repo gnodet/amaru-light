@@ -129,18 +129,24 @@ export function settingsProblem(p: ProjectSettings): string | null {
 
 const none = (s: string | null) => (s?.trim() ? s.trim() : null)
 
+/** One phase's row with empty cells dropped; `{}` when none is set. */
+function cleanRow(byLevel: LevelAgents | undefined): LevelAgents {
+  const kept: LevelAgents = {}
+  if (byLevel) {
+    for (const level of LEVELS) {
+      const agent = byLevel[level]?.trim()
+      if (agent) kept[level] = agent
+    }
+  }
+  return kept
+}
+
 /** The agent matrix with empty cells and empty phases dropped. */
 function cleanAgents(agents: PhaseAgents | undefined): PhaseAgents | undefined {
   if (!agents) return undefined
   const out: PhaseAgents = {}
   for (const phase of PHASES) {
-    const byLevel = agents[phase]
-    if (!byLevel) continue
-    const kept: LevelAgents = {}
-    for (const level of LEVELS) {
-      const agent = byLevel[level]?.trim()
-      if (agent) kept[level] = agent
-    }
+    const kept = cleanRow(agents[phase])
     if (Object.keys(kept).length) out[phase] = kept
   }
   return Object.keys(out).length ? out : undefined
@@ -186,30 +192,45 @@ export function cleaned(p: ProjectSettings): ProjectSettings {
   }
 }
 
-/** The sections of the settings page, in order. */
+/** The sections of the settings page, in the ticket's lifecycle order. */
 export const SECTIONS = [
   'repository',
   'source',
   'intake',
   'agent',
   'accounts',
+  'triage',
+  'plan',
+  'implementation',
   'checks',
   'review',
-  'effort',
   'workspace',
 ] as const
 export type SectionKey = (typeof SECTIONS)[number]
 
+// Each area's own fields, so editing one does not mark another dirty. A project
+// with no effort block reads the same as one filled with the daemon's defaults,
+// and empty matrix cells are normalised the way `cleaned` drops them.
 const PICK: Record<SectionKey, (p: ProjectSettings) => unknown> = {
   repository: (p) => [p.base_branch, p.branch_prefix, p.fork, p.delete_merged_branches],
   source: (p) => [p.jira, p.tickets_from, p.tickets_work ?? 'tests'],
   intake: (p) => p.intake,
   agent: (p) => [p.agent, p.step_timeout, p.idle_timeout],
   accounts: (p) => Boolean(p.own_accounts_only),
+  triage: (p) => {
+    const e = withEffortDefaults(p).effort!
+    return [none(e.triage ?? null), e.default, e.max]
+  },
+  plan: (p) => [p.plan ?? 'off', cleanRow(withEffortDefaults(p).effort!.agents?.plan)],
+  implementation: (p) => {
+    const e = withEffortDefaults(p).effort!
+    return [cleanRow(e.agents?.implement), e.escalate]
+  },
   checks: (p) => [p.checks, p.max_fix_rounds],
-  review: (p) => p.review,
-  // A project with no effort reads the same as one filled with the defaults.
-  effort: (p) => [p.plan ?? 'off', withEffortDefaults(p).effort],
+  review: (p) => {
+    const e = withEffortDefaults(p).effort!
+    return [p.review, cleanRow(e.agents?.review), (e.risk_paths ?? []).filter((g) => g.trim())]
+  },
   workspace: (p) => p.workspace,
 }
 

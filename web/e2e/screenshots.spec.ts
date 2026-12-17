@@ -24,9 +24,24 @@ const SCREENS: Screen[] = [
     setup: leaveUnsavedSettings,
   },
   {
-    name: 'project-settings-effort',
+    name: 'project-settings-triage',
     path: '/#/projects/acme/widgets/settings',
-    setup: (page) => page.locator('#settings-effort').scrollIntoViewIfNeeded(),
+    setup: (page) => page.locator('#settings-triage').scrollIntoViewIfNeeded(),
+  },
+  {
+    name: 'project-settings-plan',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-plan').scrollIntoViewIfNeeded(),
+  },
+  {
+    name: 'project-settings-implementation',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-implementation').scrollIntoViewIfNeeded(),
+  },
+  {
+    name: 'project-settings-review',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-review').scrollIntoViewIfNeeded(),
   },
   { name: 'project-settings-file', path: '/#/projects/acme/gadgets/settings' },
   // Its Jira refuses the token: the Connection card says why.
