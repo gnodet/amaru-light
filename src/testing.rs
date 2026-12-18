@@ -323,6 +323,10 @@ pub struct ForgeState {
     /// repository that has any read only these there, so that its `#1` is
     /// not the project's `#1` in `issues`.
     pub repo_issues: Vec<(String, Issue)>,
+    /// Pull requests of another repository than the project's, such as its
+    /// fork: `issue` refuses their numbers and `resolve` names them pull
+    /// requests, as GitHub does.
+    pub repo_prs: Vec<(String, u64)>,
     /// Every comment on an issue or pull request, with its repository.
     pub commented: Vec<(String, u64, String)>,
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
@@ -458,6 +462,14 @@ impl FakeForge {
             ..Issue::default()
         };
         self.state().repo_issues.push((repo.to_owned(), issue));
+    }
+    pub fn add_repo_pr(&self, repo: &str, number: u64) {
+        self.state().repo_prs.push((repo.to_owned(), number));
+    }
+    fn is_repo_pr(&self, repo: &str, number: u64) -> bool {
+        let state = self.state();
+        let mut prs = state.repo_prs.iter();
+        prs.any(|(r, n)| r.eq_ignore_ascii_case(repo) && *n == number)
     }
     /// The issues of `repo` when it is another repository than the
     /// project's: see `ForgeState::repo_issues`.
@@ -693,6 +705,9 @@ impl TicketSource for FakeForge {
         if let Some(issue) = self.created(repo, number) {
             return Ok(issue);
         }
+        if self.is_repo_pr(repo, number) {
+            return Err(NotAnIssue(format!("{repo}#{number}")).into());
+        }
         if let Some(issues) = self.other_repo(repo) {
             let issue = issues.into_iter().find(|i| i.number == number);
             return issue.with_context(|| format!("{repo}#{number}: Not Found (HTTP 404)"));
@@ -756,7 +771,15 @@ impl TicketSource for FakeForge {
         let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
         Ok(on.map(|(_, c)| c.clone()).collect())
     }
-    async fn resolve(&self, _: &str, number: u64) -> Result<ResolvedRef> {
+    async fn resolve(&self, repo: &str, number: u64) -> Result<ResolvedRef> {
+        if self.is_repo_pr(repo, number) {
+            return Ok(ResolvedRef {
+                kind: RefKind::PullRequest,
+                title: format!("PR #{number}"),
+                open: true,
+                ..Default::default()
+            });
+        }
         Ok(self.resolve_ref(number))
     }
     async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue> {

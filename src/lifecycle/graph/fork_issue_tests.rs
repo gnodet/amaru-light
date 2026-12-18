@@ -285,3 +285,86 @@ async fn a_fork_issue_gets_screened_context() {
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
     assert!(fake.prompts().is_empty());
 }
+
+/// The project's Contributor workflow with one more edge: a blocked
+/// Promote goes back to drafting the upstream texts.
+fn redrafting_on_block(fake: &Fake) {
+    let mut graph = crate::workflow::builtin::contributor_graph();
+    graph.edges.push(crate::workflow::model::Edge {
+        id: "promote-prepare_upstream".into(),
+        from: "promote".into(),
+        to: "prepare_upstream".into(),
+        on: crate::workflow::model::EdgeOn::Blocked,
+        when: None,
+        cel: None,
+        label: String::new(),
+    });
+    let spec = crate::workflow::records::WorkflowSpec {
+        name: "Redraft".into(),
+        description: String::new(),
+    };
+    let store = &fake.svc.store;
+    let flow = store.create_workflow("me/app", &spec, &graph).unwrap();
+    store.publish(&flow.id, 1).unwrap();
+    let mapping = crate::workflow::records::Mapping {
+        label: String::new(),
+        workflow_id: flow.id,
+    };
+    store.set_mappings("me/app", &[mapping]).unwrap();
+}
+
+/// Open or close the fork pull request #100, as a person on GitHub.
+fn set_fork_pr(fake: &Fake, ending: Ending) {
+    fake.forge.state().pr_states[0].ending = ending;
+}
+
+/// A promotion that opened the upstream issue and then failed to open the
+/// pull request; a person closed the fork pull request before the next
+/// attempt, which blocks and goes back to drafting.
+async fn redrafting_after_the_upstream_issue(fake: &Fake) -> Ticket {
+    let ticket = in_review(fake).await;
+    fake.forge.state().fail_once.push("open_pr");
+    let ticket = approved(fake, &ticket, DRAFT).await;
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    assert!(
+        job.drive().await.is_err(),
+        "the upstream pull request fails"
+    );
+    let ticket = stored(fake, job.ticket());
+    assert_eq!(ticket.upstream_issue(), Some(201));
+    assert!(!ticket.promoted());
+    set_fork_pr(fake, Ending::Closed);
+    fake.step_results(&[NO_ISSUE_DRAFT]);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
+    set_fork_pr(fake, Ending::Open);
+    ticket
+}
+
+/// Drafting again after the upstream issue exists leaves the issue's texts
+/// out, as the prompt tells the agent once the issue exists, and the
+/// promotion reuses that issue.
+#[tokio::test]
+async fn drafts_again_without_issue_texts_once_the_upstream_issue_exists() {
+    let fake = fork_issues().await;
+    redrafting_on_block(&fake);
+    let ticket = Box::pin(redrafting_after_the_upstream_issue(&fake)).await;
+    let id = request_id(&fake, &ticket);
+    answer(&fake.svc, id, &json!({"approved": true}), "me")
+        .await
+        .unwrap();
+    let ticket = fake.drive(stored(&fake, &ticket)).await;
+    assert!(ticket.promoted(), "{:?}", ticket.reason);
+    let drafting = fake.prompts().last().unwrap().clone();
+    assert!(
+        drafting.contains("The upstream issue is me/app#201"),
+        "{drafting}"
+    );
+    let forge = fake.forge.state();
+    assert_eq!(forge.created_issues.len(), 1, "one upstream issue");
+    assert!(
+        forge.prs[1].body.contains("Fixes #201"),
+        "{}",
+        forge.prs[1].body
+    );
+}
