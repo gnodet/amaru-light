@@ -1982,57 +1982,7 @@ async fn the_view_says_when_the_workflow_cannot_take_promote() {
     assert_eq!(refused["error"], body["promote_refusal"], "{refused}");
 }
 
-/// An in-memory Site double for the plan API test: files in a HashMap, not
-/// on the server's disk. Same contract as the one in `lifecycle::tests`.
-#[derive(Debug, Default)]
-struct MemorySite(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>);
-
-#[async_trait::async_trait]
-impl crate::site::Site for MemorySite {
-    fn run_watched<'a>(
-        &'a self,
-        spec: &'a crate::process::Spec,
-        cancel: Option<crate::process::Cancel>,
-        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<crate::process::Output>> + Send + 'a>,
-    > {
-        crate::site::LocalSite.run_watched(spec, cancel, on_line)
-    }
-    async fn exists(&self, p: &std::path::Path) -> anyhow::Result<bool> {
-        Ok(self.0.lock().unwrap().contains_key(p))
-    }
-    async fn read(&self, p: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(self.0.lock().unwrap().get(p).cloned())
-    }
-    async fn write(&self, p: &std::path::Path, data: &[u8], _mode: u32) -> anyhow::Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(p.to_path_buf(), data.to_vec());
-        Ok(())
-    }
-    async fn remove(&self, p: &std::path::Path) -> anyhow::Result<()> {
-        self.0.lock().unwrap().remove(p);
-        Ok(())
-    }
-    async fn make_dir(&self, _: &std::path::Path) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn replace_dir(
-        &self,
-        _: &std::path::Path,
-        _: Vec<(String, Vec<u8>)>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn subdirs(&self, _: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
-        Ok(Vec::new())
-    }
-    fn host(&self) -> Option<&str> {
-        Some("memory-host")
-    }
-}
+use crate::testing::MemorySite;
 
 #[tokio::test]
 async fn plan_api_reads_through_the_host_site() {
@@ -2091,4 +2041,78 @@ async fn plan_api_returns_unavailable_when_the_host_is_away() {
         body["unavailable"].as_str().is_some(),
         "should include unavailable text: {body}"
     );
+}
+
+fn host_hello(hub: &crate::host::Hub, name: &str) -> String {
+    use crate::host::protocol::Hello;
+    hub.hello(Hello {
+        protocol: 1,
+        name: name.into(),
+        instance: "i1".into(),
+        root: "/host".into(),
+        platform: "test".into(),
+        version: "0".into(),
+    })
+    .unwrap()
+    .session
+}
+
+/// A fake host that answers every file read with `data` (base64-encoded).
+fn reading_host(
+    hub: &std::sync::Arc<crate::host::Hub>,
+    name: &str,
+    data: String,
+) -> tokio::task::JoinHandle<()> {
+    use crate::host::protocol::{Answer, Done, Op, Poll as HostPoll};
+    let session = host_hello(hub, name);
+    let hub = std::sync::Arc::clone(hub);
+    tokio::spawn(async move {
+        loop {
+            let poll = HostPoll {
+                session: session.clone(),
+                running: Vec::new(),
+            };
+            let Ok(answer) = hub.poll(poll, std::time::Duration::from_secs(1)).await else {
+                return;
+            };
+            for call in answer.calls {
+                let result = match &call.op {
+                    Op::Read { .. } => Ok(Answer::Data(Some(data.clone()))),
+                    _ => Ok(Answer::Unit),
+                };
+                let _ = hub.done(Done {
+                    session: session.clone(),
+                    call: call.id,
+                    result,
+                });
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn plan_api_reads_from_an_online_host() {
+    use base64::prelude::{BASE64_STANDARD, Engine};
+
+    let fake = Fake::new("").await;
+    let hub = crate::host::Hub::new();
+    let data = BASE64_STANDARD.encode(b"## Scope\nThe plan on the host\n");
+    let host_task = reading_host(&hub, "mac1", data);
+
+    let mut svc_copy = (*fake.svc).clone();
+    svc_copy.hub = Some(hub);
+    let svc = std::sync::Arc::new(svc_copy);
+    let app = router(std::sync::Arc::clone(&svc), None);
+
+    let mut ticket = fake.claim(1).await;
+    ticket.host = Some("mac1".into());
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    svc.store.save(&mut ticket).unwrap();
+
+    let path = format!("/api/tickets/{}/plan", ticket.id);
+    let (status, body) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    let plan_text = body["plan"].as_str().unwrap();
+    assert!(plan_text.contains("plan on the host"), "got: {plan_text}");
+    host_task.abort();
 }

@@ -1,5 +1,6 @@
 //! Test doubles shared by the lifecycle and scheduler tests: an in-memory
-//! forge, a scripted agent CLI and local git remotes.
+//! forge, a scripted agent CLI, local git remotes, and a `MemorySite` that
+//! stores files in a `HashMap` instead of on disk.
 
 use crate::{
     db::Store,
@@ -1505,6 +1506,74 @@ impl Fake {
         .await
         .unwrap();
         out.contains(branch)
+    }
+}
+
+/// An in-memory Site double: files live in a HashMap, not on the server's
+/// disk. Missing reads return `Ok(None)`, removing a missing file succeeds.
+/// Process calls delegate to `LocalSite`.
+#[derive(Debug, Default)]
+pub struct MemorySite {
+    files: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::site::Site for MemorySite {
+    fn run_watched<'a>(
+        &'a self,
+        spec: &'a crate::process::Spec,
+        cancel: Option<crate::process::Cancel>,
+        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<crate::process::Output>> + Send + 'a>,
+    > {
+        crate::site::LocalSite.run_watched(spec, cancel, on_line)
+    }
+
+    async fn exists(&self, path: &std::path::Path) -> anyhow::Result<bool> {
+        Ok(self.files.lock().unwrap().contains_key(path))
+    }
+
+    async fn read(&self, path: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.files.lock().unwrap().get(path).cloned())
+    }
+
+    async fn write(&self, path: &std::path::Path, data: &[u8], _mode: u32) -> anyhow::Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), data.to_vec());
+        Ok(())
+    }
+
+    async fn remove(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    async fn make_dir(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn replace_dir(
+        &self,
+        dir: &std::path::Path,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> anyhow::Result<()> {
+        let mut map = self.files.lock().unwrap();
+        map.retain(|k, _| !k.starts_with(dir));
+        for (name, data) in files {
+            map.insert(dir.join(name), data);
+        }
+        Ok(())
+    }
+
+    async fn subdirs(&self, _dir: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    fn host(&self) -> Option<&str> {
+        Some("memory-host")
     }
 }
 

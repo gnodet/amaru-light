@@ -10,7 +10,7 @@ use crate::{
     settings::{Adaptive, Level, SelfReview},
     ticket::{EffortSource, Goal, State},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 
 /// Where the plan is kept, under the worktree. Excluded from git, like the
@@ -232,7 +232,7 @@ impl Job<'_> {
         };
         match self.site().read(&worktree.join(PLAN_FILE)).await? {
             Some(data) => Ok(String::from_utf8(data)
-                .map_err(|_| anyhow::anyhow!("{PLAN_FILE} is not valid UTF-8"))?),
+                .with_context(|| format!("{PLAN_FILE} is not valid UTF-8"))?),
             None => Ok(String::new()),
         }
     }

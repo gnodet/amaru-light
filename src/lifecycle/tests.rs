@@ -2383,6 +2383,66 @@ async fn with_wanaku_a_runtime_without_a_profile_gets_the_gateway_and_keeps_its_
 }
 
 #[tokio::test]
+async fn on_a_host_the_loopback_gateway_is_left_out() {
+    let fake = Fake::with_wanaku().await;
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(MemorySite::default());
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, Path::new("/host"));
+    let svc = std::sync::Arc::new(copy);
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+    let agent_settings = svc.settings.agent("claude").unwrap().clone();
+    let agent = crate::agent::Agent::new(agent_settings);
+    let choice = job.mcp_servers("claude", &agent, None).unwrap();
+    let set = choice.unwrap();
+    assert!(
+        set.launches.is_empty(),
+        "the gateway should not be in the launches: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_a_host_a_non_loopback_gateway_is_kept() {
+    let fake = Fake::with_daemon(
+        "",
+        "",
+        "wanaku: {enabled: true, api_url: \"http://192.168.1.100:8080\", mcp_url: \"http://192.168.1.100:18081\"}\n",
+    )
+    .await;
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(MemorySite::default());
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, Path::new("/host"));
+    let svc = std::sync::Arc::new(copy);
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+    let agent_settings = svc.settings.agent("claude").unwrap().clone();
+    let agent = crate::agent::Agent::new(agent_settings);
+    let choice = job.mcp_servers("claude", &agent, None).unwrap();
+    let set = choice.unwrap();
+    assert!(
+        set.launches.iter().any(|l| l.key == "wanaku"),
+        "the gateway should be kept: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_the_server_the_loopback_gateway_is_kept() {
+    let fake = Fake::with_wanaku().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let config: serde_json::Value = serde_json::from_str(&fake.mcp_config(0).unwrap()).unwrap();
+    assert!(
+        config["mcpServers"]["wanaku"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1"),
+        "the gateway should be kept on the server"
+    );
+}
+
+#[tokio::test]
 async fn an_account_for_another_project_never_runs_a_turn() {
     let fake = Fake::new("").await;
     let (_, profile) = work_profile(&fake);
@@ -4968,70 +5028,7 @@ async fn a_switch_to_the_fork_during_preparation_stands() {
     );
 }
 
-/// An in-memory Site double: files live in a HashMap, not on the server's
-/// disk. Missing reads return `Ok(None)`, removing a missing file succeeds.
-/// Process calls delegate to `LocalSite` (they are not used by the plan and
-/// handover tests).
-#[derive(Debug, Default)]
-struct MemorySite {
-    files: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>,
-}
-
-#[async_trait::async_trait]
-impl crate::site::Site for MemorySite {
-    fn run_watched<'a>(
-        &'a self,
-        spec: &'a crate::process::Spec,
-        cancel: Option<crate::process::Cancel>,
-        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<crate::process::Output>> + Send + 'a>,
-    > {
-        crate::site::LocalSite.run_watched(spec, cancel, on_line)
-    }
-
-    async fn exists(&self, path: &Path) -> anyhow::Result<bool> {
-        Ok(self.files.lock().unwrap().contains_key(path))
-    }
-
-    async fn read(&self, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(self.files.lock().unwrap().get(path).cloned())
-    }
-
-    async fn write(&self, path: &Path, data: &[u8], _mode: u32) -> anyhow::Result<()> {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), data.to_vec());
-        Ok(())
-    }
-
-    async fn remove(&self, path: &Path) -> anyhow::Result<()> {
-        self.files.lock().unwrap().remove(path);
-        Ok(())
-    }
-
-    async fn make_dir(&self, _path: &Path) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn replace_dir(&self, dir: &Path, files: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
-        let mut map = self.files.lock().unwrap();
-        map.retain(|k, _| !k.starts_with(dir));
-        for (name, data) in files {
-            map.insert(dir.join(name), data);
-        }
-        Ok(())
-    }
-
-    async fn subdirs(&self, _dir: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
-        Ok(Vec::new())
-    }
-
-    fn host(&self) -> Option<&str> {
-        Some("memory-host")
-    }
-}
+use crate::testing::MemorySite;
 
 /// Build a Services whose workspace routes through the given site at `root`.
 fn svc_on_site(

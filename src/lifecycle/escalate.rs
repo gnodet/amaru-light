@@ -16,7 +16,7 @@ use crate::{
     settings::Level,
     ticket::{EffortSource, State},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 
 /// The level above `from`, within the project's ceiling, or `None` when `from`
@@ -188,8 +188,9 @@ impl Job<'_> {
             .read(&worktree.join(".amaru/handover.md"))
             .await?
         {
-            Some(data) => String::from_utf8(data)
-                .map_err(|_| anyhow::anyhow!(".amaru/handover.md is not valid UTF-8"))?,
+            Some(data) => {
+                String::from_utf8(data).context(".amaru/handover.md is not valid UTF-8")?
+            }
             None => return Ok(String::new()),
         };
         if note.trim().is_empty() {
