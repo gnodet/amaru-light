@@ -5,6 +5,7 @@ import {
   changedSections,
   cleaned,
   defaultEffort,
+  forkWorkHint,
   isSpan,
   newProject,
   noAttribution,
@@ -152,6 +153,36 @@ describe('project settings', () => {
     expect(lines(`octocat\n${personText(doe)}\n`).map(person)).toEqual(['octocat', doe])
     expect(changedSections(base(), by(null))).toEqual([])
     expect(changedSections(base(), by('octocat'))).toEqual(['attribution'])
+  })
+
+  it('refuses promote and fork issues as the daemon does', () => {
+    const p = base()
+    const promote = { ...p, promote: 'on_ready' as const }
+    const forkIssues = { ...p, intake: { ...p.intake, fork_issues: true } }
+    expect(forkWorkHint(p)).toMatch(/Needs a fork/)
+    expect(settingsProblem(promote)).toBe('Promote needs a fork to work on first.')
+    expect(settingsProblem(forkIssues)).toBe('Fork issues needs a fork to work on first.')
+    const forked = { ...p, fork: 'bot/web-app' }
+    expect(forkWorkHint(forked)).toBeNull()
+    expect(settingsProblem({ ...promote, fork: 'bot/web-app' })).toBeNull()
+    expect(settingsProblem({ ...forkIssues, fork: 'bot/web-app' })).toBeNull()
+    const both = { ...promote, intake: forkIssues.intake, fork: 'bot/web-app' }
+    const jira = withSource(both, 'jira', { jira: null, tickets_from: null })
+    const filled = { ...jira, jira: { ...jira.jira!, url: 'https://x.io', project: 'WEB' } }
+    expect(forkWorkHint(filled)).toMatch(/GitHub issues/)
+    expect(settingsProblem(filled)).toMatch(/^Promote and Fork issues work on GitHub issues/)
+    const other = { ...both, tickets_from: 'acme/lib' }
+    expect(settingsProblem(other)).toMatch(/not with Jira or another repository/)
+    // Off, neither needs a fork.
+    expect(settingsProblem({ ...p, promote: undefined })).toBeNull()
+  })
+
+  it('counts promote as a change of the repository section', () => {
+    const p = base()
+    expect(changedSections(p, { ...p, promote: undefined })).toEqual([])
+    expect(changedSections(p, { ...p, promote: 'on_ready' })).toEqual(['repository'])
+    const intake = { ...p.intake, fork_issues: true }
+    expect(changedSections(p, { ...p, intake })).toEqual(['intake'])
   })
 
   it('names the sections that changed', () => {

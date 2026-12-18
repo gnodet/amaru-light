@@ -472,7 +472,8 @@ export function useClaim() {
   })
 }
 
-export type TicketAction = 'unblock' | 'publish' | 'skip-checks' | 'retry' | 'cancel' | 'resolve'
+export type TicketAction =
+  'unblock' | 'publish' | 'skip-checks' | 'promote' | 'retry' | 'cancel' | 'resolve'
 
 /** Start a discussion: a conversation with the agent, no forge issue. */
 export function useStartDiscussion() {
@@ -508,6 +509,16 @@ export function useSetEffort(id: number) {
     // plan: true/false sets it, null clears it back to automatic, omitted keeps it.
     mutationFn: (body: { level?: EffortLevel; plan?: boolean | null }) =>
       api.post<Ticket>(`/api/tickets/${id}/effort`, body),
+    onSuccess: (ticket) => refreshTicket(client, ticket),
+  })
+}
+
+/** `POST /api/tickets/{id}/fork-first`: work on the fork first, or upstream. */
+export function useForkFirst(id: number) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (forkFirst: boolean) =>
+      api.post<Ticket>(`/api/tickets/${id}/fork-first`, { fork_first: forkFirst }),
     onSuccess: (ticket) => refreshTicket(client, ticket),
   })
 }

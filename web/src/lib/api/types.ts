@@ -146,6 +146,20 @@ export interface ImplementationData {
   supersedes?: number | null
   /** What a ticket about a failed build works on. */
   build?: { name: string; issue: number | null }
+  /** Work on the fork first and be promoted upstream; fixed once the workflow starts. */
+  fork_first?: boolean
+  /** How far promoting the work upstream got, from the first Promote attempt. */
+  promotion?: Promotion | null
+}
+
+/** As `Promotion` in src/ticket.rs: each number is saved as soon as it exists. */
+export interface Promotion {
+  /** The pull request inside the fork that the upstream one replaces. */
+  fork_pr: number
+  /** The upstream issue created for a ticket from a fork issue. */
+  upstream_issue?: number | null
+  upstream_pr?: number | null
+  fork_pr_closed?: boolean
 }
 
 /** A `Goal::Analyze` ticket carries no extra fields. */
@@ -179,11 +193,16 @@ export interface Ticket {
   /** `Ticket::goal()`, which the view adds: the ticket stores it once, as
    * `data.goal`. */
   goal: Goal
+  /** What `number` names, as `Kind` in src/ticket.rs, such as
+   * `external:owner/name` or `fork:owner/name`. */
   kind: Kind
   state: TicketState
   reason: string | null
   branch: string | null
   base: string | null
+  /** The repository the branch is pushed to when not the project's fork; the
+   * pinned fork of a fork-first ticket. */
+  push_to?: string | null
   /** The issues this ticket is stacked on, in order; empty when it is not. */
   stacked_on: number[]
   worktree: string | null
@@ -224,6 +243,12 @@ export interface Ticket {
   waits_for_slot: SlotPlace | null
   /** `null` unless the ticket works on a pull request that is open. */
   review_decision: ReviewDecision | null
+  /** Works on the fork first and is promoted upstream (always, for a fork issue). */
+  fork_first: boolean
+  /** Why Promote cannot send the ticket on now; null when it can, or does not apply. */
+  promote_refusal: string | null
+  /** Why the ticket cannot switch between the fork and upstream now. */
+  fork_first_refusal: string | null
 }
 
 /** The rest a ticket takes after an error (src/scheduler/rest.rs). */
@@ -429,6 +454,8 @@ export interface ProjectSettings {
     analyze_label: string | null
     /** Watch the builds of the base branch; the workflow for broken builds says what comes of one that fails. */
     broken_builds: boolean
+    /** Also take tickets from the fork's issues. Needs `fork`. */
+    fork_issues?: boolean
   }
   agent: string
   step_timeout: string
