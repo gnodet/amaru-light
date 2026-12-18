@@ -105,6 +105,8 @@ impl Drop for Asked {
     }
 }
 
+type Reserve<'a> = &'a dyn Fn(&Ticket, Option<&str>) -> Option<Permit>;
+
 impl HostQueue {
     /// Queue `ticket` for a host at `rank` (see [`super::slots::step_rank`]):
     /// for `sticky`, its own, or for any.
@@ -131,7 +133,7 @@ impl HostQueue {
     /// Offer the free hosts to the waiting jobs, the highest rank first.
     /// `reserve` keeps a host for a ticket (its own when it has one), or
     /// says that it has to wait. A job that got a host leaves the queue.
-    pub fn offer(&self, reserve: &dyn Fn(&Ticket, Option<&str>) -> Option<Permit>) {
+    pub fn offer(&self, reserve: Reserve<'_>) {
         let mut inner = lock(&self.inner);
         let now = Instant::now();
         let mut waiting = std::mem::take(&mut inner.waiting);
@@ -165,6 +167,7 @@ impl HostQueue {
 
     /// The tickets that wait, in the order they were queued.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn waiting(&self) -> Vec<i64> {
         let inner = lock(&self.inner);
         inner.waiting.iter().map(|w| w.ticket.id).collect()
