@@ -162,6 +162,9 @@ export function ClaimDialog({
   }
 
   const options = info?.agent_options ?? []
+  // A fork whose issues a project takes, to show that its references are accepted.
+  const forkIssues = info?.projects.find((p) => p.settings.intake.fork_issues && p.settings.fork)
+    ?.settings.fork
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -171,6 +174,9 @@ export function ClaimDialog({
           <DialogDescription>
             Enter an issue or pull request reference. The daemon queues a ticket and starts when a
             worker slot is free.
+            {forkIssues
+              ? ` An issue of a project's fork, such as ${forkIssues}#12, works on the fork first and is promoted upstream once you approve it.`
+              : ''}
           </DialogDescription>
         </DialogHeader>
         <form

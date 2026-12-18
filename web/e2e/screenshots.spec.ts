@@ -9,6 +9,10 @@ import { ANSWERS, READS, NOW } from './fixtures'
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
   { name: 'ticket', path: '/#/tickets/1' },
+  { name: 'ticket-fork-review', path: '/#/tickets/6' },
+  { name: 'ticket-promotion-approval', path: '/#/tickets/7' },
+  { name: 'ticket-promoted', path: '/#/tickets/8' },
+  { name: 'ticket-fork-first-switch', path: '/#/tickets/4' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },

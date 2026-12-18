@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   changedSections,
   cleaned,
+  forkWorkHint,
   isSpan,
   newProject,
   settingsProblem,
@@ -65,6 +66,36 @@ describe('project settings', () => {
     const c = cleaned(p)
     expect(c.fork).toBeNull()
     expect(c.intake.assignee).toBeNull()
+  })
+
+  it('refuses promote and fork issues as the daemon does', () => {
+    const p = base()
+    const promote = { ...p, promote: 'on_ready' as const }
+    const forkIssues = { ...p, intake: { ...p.intake, fork_issues: true } }
+    expect(forkWorkHint(p)).toMatch(/Needs a fork/)
+    expect(settingsProblem(promote)).toBe('Promote needs a fork to work on first.')
+    expect(settingsProblem(forkIssues)).toBe('Fork issues needs a fork to work on first.')
+    const forked = { ...p, fork: 'bot/web-app' }
+    expect(forkWorkHint(forked)).toBeNull()
+    expect(settingsProblem({ ...promote, fork: 'bot/web-app' })).toBeNull()
+    expect(settingsProblem({ ...forkIssues, fork: 'bot/web-app' })).toBeNull()
+    const both = { ...promote, intake: forkIssues.intake, fork: 'bot/web-app' }
+    const jira = withSource(both, 'jira', { jira: null, tickets_from: null })
+    const filled = { ...jira, jira: { ...jira.jira!, url: 'https://x.io', project: 'WEB' } }
+    expect(forkWorkHint(filled)).toMatch(/GitHub issues/)
+    expect(settingsProblem(filled)).toMatch(/^Promote and Fork issues work on GitHub issues/)
+    const other = { ...both, tickets_from: 'acme/lib' }
+    expect(settingsProblem(other)).toMatch(/not with Jira or another repository/)
+    // Off, neither needs a fork.
+    expect(settingsProblem({ ...p, promote: null })).toBeNull()
+  })
+
+  it('counts promote as a change of the repository section', () => {
+    const p = base()
+    expect(changedSections(p, { ...p, promote: null })).toEqual([])
+    expect(changedSections(p, { ...p, promote: 'on_ready' })).toEqual(['repository'])
+    const intake = { ...p.intake, fork_issues: true }
+    expect(changedSections(p, { ...p, intake })).toEqual(['intake'])
   })
 
   it('names the sections that changed', () => {

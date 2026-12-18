@@ -741,33 +741,108 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
 
 /// End the review of a fork-first ticket's pull request inside the fork:
 /// its workflow goes on to draft the upstream texts and ask for their
-/// approval before anything is public. Refused, with the reason, for a
-/// ticket that is not fork-first or is promoted already, one not waiting
-/// for review, and one stacked on a parent that is not done.
+/// approval before anything is public. Refused with [`promote_refusal`]'s
+/// reason.
 pub fn promote(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    if let Some(reason) = promote_refusal(svc, &ticket)? {
+        bail!("{reason}");
+    }
+    crate::lifecycle::request_promotion(svc, &mut ticket, by)?;
+    svc.queue_wake(id);
+    Ok(ticket)
+}
+
+/// Why the ticket cannot be promoted now, or `None` when it can: it is not
+/// fork-first or is promoted already, it does not wait for review, or it is
+/// stacked on a parent that is not done. The page shows the reason on the
+/// disabled Promote button.
+pub fn promote_refusal(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
+    let id = ticket.id;
     let project = svc
         .settings
         .project(&ticket.repo)
         .with_context(|| format!("{} is not a configured project", ticket.repo))?;
     if !ticket.fork_first() {
-        bail!("ticket {id} does not work on the fork first: there is nothing to promote");
+        let reason =
+            format!("ticket {id} does not work on the fork first: there is nothing to promote");
+        return Ok(Some(reason));
     }
     if ticket.promoted() {
-        bail!("ticket {id} is promoted already");
+        return Ok(Some(format!("ticket {id} is promoted already")));
     }
     if ticket.state != State::AwaitingReview {
-        bail!(
-            "ticket {id} is {}: it can be promoted while it waits for review",
-            ticket.state
-        );
+        let state = ticket.state;
+        let reason =
+            format!("ticket {id} is {state}: it can be promoted while it waits for review");
+        return Ok(Some(reason));
     }
-    if let Some(reason) = crate::lifecycle::parent_not_done(svc, project, &ticket)? {
-        bail!("ticket {id} cannot be promoted yet: {reason}");
+    let parent = crate::lifecycle::parent_not_done(svc, project, ticket)?;
+    Ok(parent.map(|reason| format!("ticket {id} cannot be promoted yet: {reason}")))
+}
+
+/// Make a queued ticket work on the fork first and be promoted upstream
+/// (`on`), or work upstream. Refused with [`fork_first_refusal`]'s reason,
+/// and turning it on needs the project's fork, which the ticket pins.
+pub fn set_fork_first(svc: &Services, id: i64, on: bool, by: &str) -> Result<Ticket> {
+    let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    if let Some(reason) = fork_first_refusal(svc, &ticket)? {
+        bail!("ticket {id} cannot change where it works: {reason}");
     }
-    crate::lifecycle::request_promotion(svc, &mut ticket, by)?;
-    svc.queue_wake(id);
+    if ticket.fork_first() == on {
+        return Ok(ticket);
+    }
+    let fork = if on {
+        let project = svc.settings.project(&ticket.repo);
+        let fork = project.and_then(|p| p.fork.clone());
+        Some(fork.with_context(|| format!("{} has no fork to work on first", ticket.repo))?)
+    } else {
+        None
+    };
+    ticket.impl_data_mut_or_err()?.fork_first = on;
+    ticket.push_to = fork;
+    let details = serde_json::json!({ "fork_first": on, "fork": ticket.push_to, "by": by });
+    svc.store
+        .save_with_event(&mut ticket, None, "FORK_FIRST_CHANGED", &details)?;
     Ok(ticket)
+}
+
+/// Why the ticket cannot switch between working on the fork first and
+/// working upstream, or `None` when it can. Only a queued implementation of
+/// a GitHub issue of the project can: `fork_first` picks the workflow and
+/// the repository its pull request lives in, so it is fixed once the ticket
+/// starts.
+pub fn fork_first_refusal(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
+    if let Some(reason) = fork_first_fixed(ticket) {
+        return Ok(Some(reason));
+    }
+    let query = crate::db::RunQuery {
+        ticket: Some(ticket.id),
+        limit: 1,
+        ..crate::db::RunQuery::default()
+    };
+    let started = svc.store.runs(&query)?.1 > 0;
+    Ok(started.then(|| "its workflow started, and it picks where the pull request lives".into()))
+}
+
+/// [`fork_first_refusal`]'s reasons that the ticket alone tells.
+fn fork_first_fixed(ticket: &Ticket) -> Option<String> {
+    if let Kind::Fork(fork) = &ticket.kind {
+        return Some(format!("an issue of {fork} always works on the fork first"));
+    }
+    if ticket.goal() != Goal::Implement {
+        return Some("an analysis opens no pull request".into());
+    }
+    if ticket.kind != Kind::GitHub || ticket.origin == Origin::Adopted {
+        return Some("only a GitHub issue of the project works on the fork first".into());
+    }
+    if !matches!(ticket.state, State::Queued | State::Waiting) || ticket.pr().is_some() {
+        return Some(format!(
+            "it is {}: it changes only before it starts",
+            ticket.state
+        ));
+    }
+    None
 }
 
 /// `name` when the daemon file defines a runtime by that name, or it names
