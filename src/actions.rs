@@ -40,6 +40,12 @@ impl Ref<'_> {
         matches!(self.issues, Kind::External(_) | Kind::Fork(_))
     }
 
+    /// The source's pull requests are tickets too (`tickets_from`), so a
+    /// number that is a pull request there still makes an issue claim.
+    pub(crate) const fn prs_are_issues(&self) -> bool {
+        matches!(self.issues, Kind::External(_))
+    }
+
     /// The repository to read the issue from: the fork for a fork issue,
     /// else the project's, which the ticket source redirects to the tracker
     /// that holds its issues.
@@ -101,11 +107,7 @@ fn elsewhere_ref(svc: &Services, parsed: ParsedRef) -> Result<Ref<'_>> {
 /// request inside the fork is a fork-first ticket's own work, not a ticket.
 fn fork_ref(project: &ProjectSettings, parsed: ParsedRef) -> Result<Ref<'_>> {
     if parsed.hint == RefHint::PullRequest {
-        bail!(
-            "{}#{} is a pull request inside the fork: claim the issue, or the upstream pull request",
-            parsed.repo,
-            parsed.number
-        );
+        return Err(fork_pr_refused(&parsed.repo, parsed.number));
     }
     Ok(Ref {
         project,
@@ -114,6 +116,14 @@ fn fork_ref(project: &ProjectSettings, parsed: ParsedRef) -> Result<Ref<'_>> {
         // The fork as the settings name it, whatever the reference's case.
         issues: Kind::Fork(project.fork.clone().unwrap_or(parsed.repo)),
     })
+}
+
+/// Why a pull request inside a fork that gives its issues is not claimed:
+/// it is a fork-first ticket's own work. The preview and the claim share it.
+pub(crate) fn fork_pr_refused(fork: &str, number: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{fork}#{number} is a pull request inside the fork: claim the issue, or the upstream pull request"
+    )
 }
 
 /// Check a reference to the project's own repository: a pull request can only
@@ -256,7 +266,7 @@ async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<
     let result = match try_issue(svc, r, opts, agent).await {
         IssueResult::Claimed(c) => Ok(*c),
         IssueResult::Closed => bail!("{} is closed", r.issues.issue_name(r.project, r.number)),
-        IssueResult::NotFound(e) if matches!(r.issues, Kind::Fork(_)) => Err(e),
+        IssueResult::NotFound(e) if matches!(r.issues, Kind::Fork(_)) => Err(fork_error(r, e)),
         IssueResult::NotFound(_) if opts.promote == Some(true) => Err(promoted_pr()),
         IssueResult::NotFound(_) if r.hint != RefHint::PullRequest => {
             claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await
@@ -264,6 +274,16 @@ async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<
         IssueResult::NotFound(e) => Err(e),
     };
     wake_on_queued(svc, result)
+}
+
+/// A fork number that is a pull request, not an issue, gets the same
+/// refusal as a fork pull request URL.
+fn fork_error(r: &Ref<'_>, e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<crate::forge::NotAnIssue>().is_some() {
+        fork_pr_refused(r.read_from(), r.number)
+    } else {
+        e
+    }
 }
 
 /// The unfinished ticket for what the reference names: the pull request,
@@ -1251,6 +1271,25 @@ mod tests {
         assert!(claim(&fake.svc, "bot/app#7", no).await.is_err());
         let babysit = opts(None, Some(AdoptMode::Babysit));
         assert!(claim(&fake.svc, "bot/app#7", babysit).await.is_err());
+        assert!(fake.svc.store.unfinished().unwrap().is_empty());
+    }
+
+    /// `owner/fork#N` where N is a pull request inside the fork gets the
+    /// same refusal as its `/pull/` URL, not "is not an issue".
+    #[tokio::test]
+    async fn a_fork_shorthand_to_a_pull_request_is_refused_like_its_url() {
+        let fake = Fake::with_project("", FORK_ISSUES).await;
+        fake.forge
+            .add_repo_issue("bot/app", 7, "Fix the fork's docs");
+        fake.forge.add_repo_pr("bot/app", 8);
+        let err = claim(&fake.svc, "bot/app#8", opts(None, None))
+            .await
+            .unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("bot/app#8 is a pull request inside the fork"),
+            "{said}"
+        );
         assert!(fake.svc.store.unfinished().unwrap().is_empty());
     }
 

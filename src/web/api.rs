@@ -648,11 +648,15 @@ async fn resolve(State(web): State<Web>, Query(q): Query<ResolveQuery>) -> Respo
             // A reference to a `tickets_from` project's source repository is an
             // issue-kind (`External`) claim even when the source number is a
             // pull request, so preview it as an issue to match what the claim
-            // does (`resolve_ref`); so is a fork issue (`Fork`). A plain GitHub
+            // does (`resolve_ref`). A pull request inside a fork that gives its
+            // issues is refused, as the claim refuses it. A plain GitHub
             // `/issues/N` URL that turns out to be a pull request keeps its
             // pull-request kind.
-            if r.elsewhere() {
+            if r.prs_are_issues() {
                 resolved.kind = crate::forge::RefKind::Issue;
+            } else if r.elsewhere() && resolved.kind == crate::forge::RefKind::PullRequest {
+                let refused = actions::fork_pr_refused(r.read_from(), number);
+                return ApiError::bad(&format!("{refused:#}")).into_response();
             }
             resolved.repo = project.repo.clone();
             resolved.name = match resolved.kind {
