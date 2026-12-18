@@ -143,7 +143,7 @@ async fn a_silent_file_op_is_gone_after_the_timeout() {
 async fn a_quiet_process_is_not_gone_while_the_host_polls() {
     let hub = Hub::new();
     let session = hello(&hub);
-    let site = RemoteSite::new(Arc::clone(&hub), "mac", Duration::from_secs(30));
+    let site = RemoteSite::new(Arc::clone(&hub), "mac", Duration::from_secs(600));
     let hub2 = Arc::clone(&hub);
     let session2 = session.clone();
     let running = tokio::spawn(async move { run(&site, None).await });

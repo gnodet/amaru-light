@@ -27,11 +27,11 @@ pub const CANCEL_WAIT: Duration = Duration::from_secs(15);
 
 /// A host, as a place to run processes and keep files.
 ///
-/// `timeout` is how long the host may stay silent while a call is waited
-/// for: no output and no answer. Past it the call fails with [`HostGone`] and
-/// the host is told to stop it. The hub's own limit is ten minutes
-/// ([`LOST`](super::hub::LOST)); the scheduler's main loop uses a shorter one
-/// so that a sleeping laptop never holds up the other tickets.
+/// `timeout` limits how long file operations and, for the main loop's short
+/// wait, process calls may take. The hub's LOST rule (ten minutes without a
+/// poll) is the last resort for a job's long-running process calls; a site
+/// made with the short wait (30 s) limits those too, so that a sleeping
+/// laptop never holds up the other tickets.
 #[derive(Clone, Debug)]
 pub struct RemoteSite {
     hub: std::sync::Arc<Hub>,
@@ -85,26 +85,54 @@ impl RemoteSite {
     async fn run(
         &self,
         spec: &Spec,
+        cancel: Option<Cancel>,
+        on_line: &mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Result<Output> {
+        let call = self.hub.start(&self.host, run_op(spec))?;
+        if self.timeout <= crate::lifecycle::QUICK_WAIT {
+            self.run_short(call, cancel, on_line).await
+        } else {
+            self.run_long(call, cancel, on_line).await
+        }
+    }
+
+    async fn run_short(
+        &self,
+        mut call: CallHandle,
         mut cancel: Option<Cancel>,
         on_line: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<Output> {
-        let mut call = self.hub.start(&self.host, run_op(spec))?;
-        // A process may be quiet for a long time (the agent thinking, a
-        // build running): the hub's LOST rule decides when the host is
-        // gone, not a silence timeout. The idle limit, when set, is
-        // forwarded to the host in RunOp.idle_ms.
+        let deadline = Instant::now() + self.timeout;
         loop {
             tokio::select! {
                 event = call.next() => match event {
-                    CallEvent::Lines(lines) => {
-                        lines.iter().for_each(|line| _ = on_line(line));
-                    }
-                    CallEvent::Done(result) => return self.finished(result),
-                    CallEvent::Gone(why) => return Err(gone(&self.host, why)),
+                    CallEvent::Lines(l) => l.iter().for_each(|s| _ = on_line(s)),
+                    CallEvent::Done(r) => return self.finished(r),
+                    CallEvent::Gone(w) => return Err(gone(&self.host, w)),
                 },
-                () = cancelled(&mut cancel) => {
-                    return self.stop(call, on_line).await;
+                () = cancelled(&mut cancel) => return self.stop(call, on_line).await,
+                () = tokio::time::sleep_until(deadline) => {
+                    call.cancel();
+                    return Err(gone(&self.host, "no answer"));
                 }
+            }
+        }
+    }
+
+    async fn run_long(
+        &self,
+        mut call: CallHandle,
+        mut cancel: Option<Cancel>,
+        on_line: &mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Result<Output> {
+        loop {
+            tokio::select! {
+                event = call.next() => match event {
+                    CallEvent::Lines(l) => l.iter().for_each(|s| _ = on_line(s)),
+                    CallEvent::Done(r) => return self.finished(r),
+                    CallEvent::Gone(w) => return Err(gone(&self.host, w)),
+                },
+                () = cancelled(&mut cancel) => return self.stop(call, on_line).await,
             }
         }
     }

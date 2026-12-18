@@ -67,17 +67,9 @@ impl Scheduler {
         ));
         for name in names {
             let key = sign_in_key(Some(host), name);
-            let check = self.check_agent_at(&*site, &key, name);
-            match tokio::time::timeout(crate::lifecycle::QUICK_WAIT, check).await {
-                Ok(Err(e)) => {
-                    log(&format!("host {host}: cannot check {name}: {e:#}"));
-                    return;
-                }
-                Err(_) => {
-                    log(&format!("host {host}: timed out checking {name}"));
-                    return;
-                }
-                Ok(Ok(_)) => {}
+            if let Err(e) = self.check_agent_at(&*site, &key, name).await {
+                log(&format!("host {host}: cannot check {name}: {e:#}"));
+                return;
             }
         }
     }
@@ -185,11 +177,7 @@ impl Scheduler {
                         crate::lifecycle::QUICK_WAIT,
                     ));
                     let key = sign_in_key(Some(&host), &name);
-                    let check = self.check_agent_at(&*site, &key, &name);
-                    match tokio::time::timeout(crate::lifecycle::QUICK_WAIT, check).await {
-                        Ok(result) => result?,
-                        Err(_) => return Err(HostGone(format!("{host}: timed out")).into()),
-                    }
+                    self.check_agent_at(&*site, &key, &name).await?
                 }
                 _ => self.check_agent(&name).await,
             };
