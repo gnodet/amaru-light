@@ -385,7 +385,11 @@ agent is not asked whether to keep its author's work.
 A project with a `fork` and `promote: on_ready` works on its upstream GitHub
 issues inside the fork first (`ImplementationData::fork_first`, set when the
 ticket is claimed, or with `amaru claim --promote` / `--no-promote`, and fixed
-from then on; the fork itself is pinned in `Ticket::push_to` at claim, so a
+once the ticket starts; until then the ticket page's "Work on the fork first"
+switch changes it, `POST /api/tickets/{id}/fork-first` with
+`actions::set_fork_first`, which refuses it once the ticket left `QUEUED` or
+`WAITING`, ran a workflow or opened a pull request, and for anything but a
+GitHub issue of the project; the fork itself is pinned in `Ticket::push_to` at claim, so a
 later change of the project's `fork` does not move the ticket). Jira, `tickets_from` and adopted tickets refuse it, and an issue
 that already has an open pull request is adopted as usual and loses
 `fork_first`. Such a ticket always runs a workflow with a Promote step: the one
@@ -409,7 +413,12 @@ done: it keeps waiting for Promote. The Promote button (`POST
 `promote`; it is refused for a ticket that is not fork-first or is promoted
 already, one that is not waiting for review, one stacked on a parent that is
 not `DONE`, and one whose workflow has no Promote step or no branch for the
-`promote` review result (`Graph::branches_on`). The Promote step (`src/lifecycle/promote.rs`) pushes the branch
+`promote` review result (`Graph::branches_on`). The ticket view carries
+these reasons (`promote_refusal`, and `fork_first_refusal` for the switch), so
+the page disables the button and the switch and says why; it also shows the
+fork issue, fork pull request, upstream issue and upstream pull request, each
+a link once it exists, and the approval card shows the drafts (`shown`) as
+read-only text above Approve and Reject. The Promote step (`src/lifecycle/promote.rs`) pushes the branch
 from the worktree's `HEAD`, opens the upstream pull request from the same fork
 branch with the approved description, closes the fork one, comments on the
 issue and records `PROMOTED`. Each forge call is followed by a save of what it
