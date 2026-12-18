@@ -599,7 +599,7 @@ impl Scheduler {
 
 impl Slot {
     /// The host the ticket holds, if it holds one.
-    fn host(&self) -> Option<&str> {
+    pub(super) fn host(&self) -> Option<&str> {
         self.host.as_ref().map(Permit::host)
     }
 }
