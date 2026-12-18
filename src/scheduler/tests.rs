@@ -259,12 +259,14 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
     std::fs::write(fake.dir.path().join("agent/stall"), "").unwrap();
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
+    let stall = fake.dir.path().join("agent/stall");
     for _ in 0..200 {
-        if !fake.prompts().is_empty() {
+        if !stall.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(!stall.exists(), "the agent did not start stalling");
     let ticket = open(&fake, 1).unwrap();
     assert_eq!(ticket.state, State::Implementing);
     crate::actions::guide(&fake.svc, ticket.id, "Try the other way", "web")
