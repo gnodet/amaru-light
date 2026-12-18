@@ -3876,3 +3876,68 @@ async fn a_pr_merged_after_a_restart_without_the_host_ends_done() {
     // the error and moves on. The ticket still ends as DONE.
     check_invariants(&world);
 }
+
+/// A ticket that plans on a host: the plan turn runs on the host, the
+/// implement turn's prompt contains the plan text, and the PR body has the
+/// plan section.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_ticket_that_plans_carries_the_plan_through() {
+    let setup = Setup {
+        hosts: true,
+        project: "plan: on\neffort:\n  triage: claude\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let plan_text = "## Steps\n\n1. Read the code\n2. Add the feature\n3. Test it";
+    world.scenario(&json!({
+        "turns": [
+            { "when": "plan", "plan": plan_text },
+        ]
+    }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+    assert_work_on_host(&world, "mac1", &ticket);
+
+    // The plan was saved on the host.
+    let wt = ticket["worktree"].as_str().unwrap();
+    let plan_path = PathBuf::from(wt).join(".amaru/plan.md");
+    let plan_on_host = std::fs::read_to_string(&plan_path).unwrap_or_default();
+    assert!(
+        plan_on_host.contains("Read the code"),
+        "plan should be on the host: {plan_on_host}"
+    );
+
+    // The implement prompt carried the plan.
+    let turns = world.turns();
+    let implement_turn = turns
+        .iter()
+        .find(|t| t["kind"] == "implement")
+        .expect("should have an implement turn");
+    let prompt = implement_turn["prompt"].as_str().unwrap_or_default();
+    assert!(
+        prompt.contains("## The plan"),
+        "implement prompt should contain the plan section"
+    );
+    assert!(
+        prompt.contains("Read the code"),
+        "implement prompt should contain the plan text"
+    );
+
+    // The PR body has the plan section.
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    let pulls = world.hub.pulls("me/app");
+    let body = &pulls.iter().find(|p| p.number == pr).unwrap().body;
+    assert!(body.contains("Planned: yes"), "PR body: {body}");
+
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    check_invariants(&world);
+}

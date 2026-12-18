@@ -77,6 +77,8 @@ const KINDS: &[(&str, &str)] = &[
     ("reached its time limit", "timeout"),
     ("You are a second engineer", "second_opinion"),
     ("stepped in on your work", "guidance"),
+    ("You are triaging", "triage"),
+    ("implementation plan", "plan"),
     ("You are analyzing issue", "analyze"),
     ("You are writing tests", "tests"),
     ("You are working on issue", "implement"),
@@ -337,6 +339,13 @@ fn default_result(kind: &str, turn: &Value, prompt: &str) -> Value {
     match kind {
         "step" => {
             json!({ "contract": 2, "outcome": "completed", "summary": summary.unwrap_or("Did the step") })
+        }
+        "triage" => {
+            json!({ "contract": 2, "outcome": "completed", "summary": summary.unwrap_or("Triaged"), "level": "balanced", "plan_needed": true })
+        }
+        "plan" => {
+            let plan = turn["plan"].as_str().unwrap_or("## Scope\n\nImplement the feature as described in the issue.\n\n## Steps\n\n1. Read the existing code\n2. Add the feature\n3. Test it");
+            json!({ "contract": 2, "outcome": "completed", "summary": summary.unwrap_or("Planned"), "plan": plan })
         }
         "address_review" => {
             let replies: Vec<Value> = feedback_ids(prompt)
