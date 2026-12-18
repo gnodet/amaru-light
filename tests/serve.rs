@@ -2420,13 +2420,14 @@ async fn signal(child: &Child, sig: &str) {
         .unwrap();
 }
 
-/// Scenario 3: pause a host with SIGSTOP mid-turn for longer than a poll
-/// cycle (25 s), then resume with SIGCONT. The ticket finishes.
+/// Scenario 3: pause a host with SIGSTOP for 30 s (longer than a poll
+/// cycle) during the implement turn, then resume with SIGCONT. The same
+/// turn finishes: exactly one implement turn, no WAITING_FOR_HOST.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_paused_host_resumes_and_finishes() {
     let mut world = World::new(&HOST_SETUP).await;
-    world.scenario(&json!({ "turns": [{"stall": 60}] }));
+    world.scenario(&json!({ "turns": [{"when":"implement","stall": 60}] }));
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))
@@ -2434,27 +2435,27 @@ async fn a_paused_host_resumes_and_finishes() {
     world.start();
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
-    world
-        .until("the agent starts", |w| !w.turns().is_empty())
-        .await;
-    // Pause for 30 s: longer than one poll cycle (25 s).
+    world.wait_for(number, "IMPLEMENTING").await;
     signal(&world.hosts[0], "STOP").await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     signal(&world.hosts[0], "CONT").await;
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     assert_not_blocked(&ticket);
     opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement"]);
+    assert!(!world.log().contains("WAITING_FOR_HOST"));
     check_invariants(&world);
 }
 
-/// Scenario 4: kill the host mid-turn and start a new one. The .instance
-/// file makes the new host reuse the instance ID, so the daemon accepts
-/// it at once instead of waiting 60 s for a name conflict to expire.
+/// Scenario 4: stop the host with SIGTERM during the implement turn and
+/// start a new one. SIGTERM (not SIGKILL) is used so the host can kill
+/// the agent; a SIGKILL would leave the agent running in the worktree.
+/// The .instance file makes the new host take over at once.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
-async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
+async fn a_stopped_host_is_replaced_and_the_ticket_goes_on() {
     let mut world = World::new(&HOST_SETUP).await;
-    world.scenario(&json!({ "turns": [{"stall": 5}] }));
+    world.scenario(&json!({ "turns": [{"when":"implement","stall": 60}] }));
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))
@@ -2462,14 +2463,13 @@ async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
     world.start();
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
+    world.wait_for(number, "IMPLEMENTING").await;
     world
-        .until("the agent starts", |w| !w.turns().is_empty())
+        .until("the agent stalls", |w| !w.turns().is_empty())
         .await;
-    // Kill the host.
-    world.hosts[0].kill().await.ok();
+    // SIGTERM lets the host kill its agent cleanly.
+    signal(&world.hosts[0], "TERM").await;
     world.hosts.remove(0);
-    // The new host reads .instance from the root, so the daemon recognises
-    // it as the same instance and accepts it at once.
     let start = std::time::Instant::now();
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
@@ -2481,6 +2481,7 @@ async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     assert_not_blocked(&ticket);
     opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement", "implement"]);
     check_invariants(&world);
 }
 
@@ -2521,14 +2522,24 @@ async fn send_guidance(world: &World, id: &Value, text: &str) {
     assert!((200..300).contains(&status), "guide returned {status}");
 }
 
-/// Scenario 6: guidance arrives while an agent turn runs on the host. The
-/// stalled agent is interrupted and a new turn carries the guidance.
+/// Whether a process exists: `kill -0` succeeds for a live process.
+async fn pid_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// Scenario 6: guidance arrives while the implement turn stalls on the
+/// host. The first agent is killed and a new turn carries the guidance.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn guidance_during_a_host_turn_restarts_the_agent() {
     let mut world = World::new(&HOST_SETUP).await;
-    // The first implement turn stalls for 60 s so guidance can arrive.
-    world.scenario(&json!({ "turns": [{"stall": 60}] }));
+    let stall = json!({"when":"implement","stall": 60});
+    let guided = json!({"when":"guidance","files":{"feature.txt":"guided\n"}});
+    world.scenario(&json!({ "turns": [stall, guided] }));
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))
@@ -2539,25 +2550,19 @@ async fn guidance_during_a_host_turn_restarts_the_agent() {
     world
         .until("the agent starts", |w| !w.turns().is_empty())
         .await;
-    let first_pid = world.turns()[0]["pid"].as_u64();
     let ticket = world.wait_for(number, "IMPLEMENTING").await;
-    // Send guidance while the agent is stalled in its implement turn.
+    let first_pid = world.turns()[0]["pid"].as_u64().unwrap();
     send_guidance(&world, &ticket["id"], "Please use the new API").await;
-    // The ticket runs a new turn with the guidance.
+    world.until("two turns", |w| w.turns().len() >= 2).await;
+    assert!(!pid_alive(first_pid).await, "first agent still alive");
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     assert_not_blocked(&ticket);
     let turns = world.turns();
-    assert!(turns.len() >= 2, "need at least 2 turns: {turns:#?}");
-    let second = &turns[1];
-    let prompt = second["prompt"].as_str().unwrap_or("");
+    let prompt = turns[1]["prompt"].as_str().unwrap_or("");
     assert!(
         prompt.contains("Please use the new API"),
-        "guidance not in second prompt: {prompt}"
+        "guidance not in prompt"
     );
-    if let Some(pid) = first_pid {
-        let second_pid = second["pid"].as_u64().unwrap_or(0);
-        assert_ne!(pid, second_pid, "same PID: the first agent was not killed");
-    }
     check_invariants(&world);
 }
 
