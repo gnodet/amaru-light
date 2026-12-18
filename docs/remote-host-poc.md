@@ -35,7 +35,7 @@ the agent CLI and sends the results back.
    ```
    amaru.example.com {
        handle /host/* {
-           reverse_proxy 127.0.0.1:3000
+           reverse_proxy 127.0.0.1:8765
        }
        respond 404
    }
@@ -96,9 +96,8 @@ At startup the host logs which proxy it uses, or that none is set.
 
 ### Seeing which hosts are connected
 
-The daemon's web page shows the hosts. The API at `GET /api/hosts`
-returns a JSON array with each host's name, platform, online status and
-the ticket it holds.
+`GET /api/hosts` returns a JSON array with each host's name, platform,
+online status and the ticket it holds.
 
 ## How it works
 
