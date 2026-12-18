@@ -140,10 +140,8 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
     let web = svc.settings.daemon.github_url();
     let issue_url = issue_url(svc, t, &web);
-    let pr_url = svc
-        .settings
-        .project(&t.repo)
-        .and_then(|p| t.pr(p))
+    let pr_url = t
+        .pr()
         .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number));
     let branch_url = branch_url(svc, t, &web);
     let agent = svc

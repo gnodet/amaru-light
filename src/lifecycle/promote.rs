@@ -11,7 +11,7 @@
 use super::{ContributorMoved, Job, Services, blocked};
 use crate::{
     forge::{Feedback, FeedbackKind, NewPullRequest},
-    settings::ProjectSettings,
+    settings::{GuardInput, ProjectSettings},
     ticket::{ForgeItem, Kind, Promotion, Ticket},
 };
 use anyhow::{Context, Result};
@@ -27,18 +27,24 @@ pub struct Drafts {
     pub pr_body: String,
 }
 
-/// Whether feedback is what people said: not a failed check or a conflict.
-const fn said_by_people(f: &Feedback) -> bool {
-    matches!(
+/// Whether `f` is a review or comment by one of the project's reviewers,
+/// as the review path keeps them (`review.reviewers`, never the bot):
+/// on a public fork anyone can comment, and the conversation shapes the
+/// public upstream description.
+fn said_by_reviewers(project: &ProjectSettings, bot: Option<&str>, f: &Feedback) -> bool {
+    let said = matches!(
         f.kind,
         FeedbackKind::Review | FeedbackKind::LineComment | FeedbackKind::Comment
-    )
+    );
+    let reviewers = &project.review.reviewers;
+    said && bot.is_none_or(|b| !f.author.eq_ignore_ascii_case(b))
+        && reviewers.iter().any(|r| r.eq_ignore_ascii_case(&f.author))
 }
 
 /// The conversation of a pull request, as the agent reads it.
 fn conversation(feedback: &[Feedback]) -> String {
     if feedback.is_empty() {
-        return "Nobody commented on it.".into();
+        return "None of the project's reviewers commented on it.".into();
     }
     let items: Vec<String> = feedback
         .iter()
@@ -105,17 +111,24 @@ impl Job<'_> {
 
     /// The `promote` prompt, which the objective of the step that drafts the
     /// upstream texts holds as `{{promotion}}`: the issue, the ticket's
-    /// summary and the conversation on the fork pull request. That
-    /// conversation is third parties' text, so it goes through the guard.
+    /// summary and what the project's reviewers said on the fork pull
+    /// request. That is third parties' text, so it goes through the guard;
+    /// a rejected item is only left out here (no reply, not marked handled),
+    /// as the step runs again on every draft.
     pub(super) async fn promotion_brief(&mut self) -> Result<String> {
         let own = self
             .ticket
-            .pr(self.project)
+            .pr()
             .context("nothing to promote: the ticket has no pull request")?;
         let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let all = self.svc.forge.feedback(&own.repo, &pr).await?;
-        let said = all.into_iter().filter(said_by_people).collect();
-        let said = Box::pin(self.screen_feedback(&own, said)).await?;
+        let bot = self.svc.settings.daemon.bot_login.clone();
+        let said = all
+            .into_iter()
+            .filter(|f| said_by_reviewers(self.project, bot.as_deref(), f))
+            .collect();
+        let what = |f: &Feedback| format!("{:?} `{}` by {}", f.kind, f.id, f.author);
+        let said = Box::pin(self.keep_passed(GuardInput::Review, said, what, |f| &f.body)).await?;
         let vars = [
             ("issue", self.ticket.reference()),
             ("repo", self.project.repo.clone()),
@@ -150,19 +163,12 @@ impl Job<'_> {
             Some(p) => p.fork_pr,
             None => {
                 self.ticket
-                    .pr(self.project)
+                    .pr()
                     .context("nothing to promote: the ticket has no pull request")?
                     .number
             }
         };
-        // While the approval was open the fork pull request was not watched.
-        let fork = self.ticket.pr_repo(self.project).to_owned();
-        let pr = self.svc.forge.pr(&fork, fork_pr).await?;
-        if !pr.open && !pr.merged {
-            return Err(blocked(format!(
-                "the pull request {fork}#{fork_pr} was closed without merging: there is nothing to promote"
-            )));
-        }
+        self.fork_pr_not_closed(fork_pr).await?;
         let d = self.ticket.impl_data_mut_or_err()?;
         if d.promotion.is_none() {
             d.promotion = Some(Promotion {
@@ -172,6 +178,22 @@ impl Job<'_> {
             self.save()?;
         }
         Ok(fork_pr)
+    }
+
+    /// Refuse a fork pull request closed without merging: while the approval
+    /// was open it was not watched.
+    async fn fork_pr_not_closed(&self, fork_pr: u64) -> Result<()> {
+        let fork = self
+            .ticket
+            .fork()
+            .context("nothing to promote: the ticket has no fork")?;
+        let pr = self.svc.forge.pr(fork, fork_pr).await?;
+        if !pr.open && !pr.merged {
+            return Err(blocked(format!(
+                "the pull request {fork}#{fork_pr} was closed without merging: there is nothing to promote"
+            )));
+        }
+        Ok(())
     }
 
     /// Push the branch and open the upstream pull request, then close the
@@ -258,8 +280,11 @@ impl Job<'_> {
         }
         self.ticket.set_pr(pr.number);
         // Feedback being addressed was on the fork pull request, and a merge
-        // inside the fork no longer matters.
+        // inside the fork no longer matters. Review rounds count again on
+        // the upstream pull request: `review.max_rounds` is about upstream
+        // reviewers, not the ones inside the fork.
         self.ticket.addressing_feedback.clear();
+        self.ticket.review_rounds = 0;
         self.ticket.reason = None;
         self.save()?;
         Ok(pr.number)
@@ -303,35 +328,46 @@ pub struct Closing {
 /// Close the fork pull request a promoted ticket's upstream one replaces,
 /// unless it is closed already, and record it. A failure is logged, not
 /// fatal: the upstream pull request is what matters, and the next attempt
-/// (the step run again, or the next review poll) tries again.
+/// (the step run again, or the next review poll) tries again. Only the
+/// first failure is logged and recorded, so a fork that is gone does not
+/// add an event on every poll.
 pub async fn close_fork_pr(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &mut Ticket,
     closing: Closing,
 ) -> Result<()> {
-    let Some(fork) = project.fork.as_deref() else {
+    let Some(fork) = ticket.fork().map(str::to_owned) else {
         return Ok(());
     };
     let note = format!("Promoted to {}#{}.", project.repo, closing.upstream);
     let fork_pr = closing.fork_pr;
-    let closed = match svc.forge.pr(fork, fork_pr).await {
+    let closed = match svc.forge.pr(&fork, fork_pr).await {
         Ok(pr) if !pr.open => Ok(()),
-        Ok(_) => svc.forge.close_pr(fork, fork_pr, &note).await,
+        Ok(_) => svc.forge.close_pr(&fork, fork_pr, &note).await,
         Err(e) => Err(e),
     };
-    if let Err(e) = closed {
-        let error = format!("{e:#}");
-        crate::scheduler::log(&format!(
-            "{}: cannot close {fork}#{fork_pr}: {error}",
-            ticket.reference()
-        ));
-        let payload = json!({ "pr": fork_pr, "error": error });
-        return svc.store.event(ticket.id, "FORK_PR_NOT_CLOSED", &payload);
-    }
     let d = ticket.impl_data_mut_or_err()?;
-    if let Some(promotion) = d.promotion.as_mut() {
-        promotion.fork_pr_closed = true;
+    let Some(promotion) = d.promotion.as_mut() else {
+        return Ok(());
+    };
+    match closed {
+        Ok(()) => promotion.fork_pr_closed = true,
+        Err(_) if promotion.fork_close_error.is_some() => return Ok(()),
+        Err(e) => {
+            let error = format!("{e:#}");
+            promotion.fork_close_error = Some(error.clone());
+            svc.store.save(ticket)?;
+            return close_failed(svc, ticket, &format!("{fork}#{fork_pr}"), &error);
+        }
     }
     svc.store.save(ticket)
+}
+
+/// Say once that the fork pull request `pr` could not be closed.
+fn close_failed(svc: &Services, ticket: &Ticket, pr: &str, error: &str) -> Result<()> {
+    let reference = ticket.reference();
+    crate::scheduler::log(&format!("{reference}: cannot close {pr}: {error}"));
+    let payload = json!({ "pr": pr, "error": error });
+    svc.store.event(ticket.id, "FORK_PR_NOT_CLOSED", &payload)
 }

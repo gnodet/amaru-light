@@ -116,9 +116,10 @@ pub struct ClaimOpts<'a> {
 }
 
 impl ClaimOpts<'_> {
-    /// Whether a claimed issue works on the fork first.
-    fn fork_first(&self, project: &ProjectSettings) -> bool {
-        !self.analyze && self.promote.unwrap_or(project.promote.is_some())
+    /// The fork a claimed issue works on first, if it does.
+    fn fork_first(&self, project: &ProjectSettings) -> Option<String> {
+        let promote = !self.analyze && self.promote.unwrap_or(project.promote.is_some());
+        project.fork.clone().filter(|_| promote)
     }
 }
 
@@ -254,8 +255,7 @@ async fn claimed_again(
 /// never a pull request the daemon opened itself.
 async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode) -> Result<()> {
     let supersedes = ticket.impl_data_mut_or_err()?.supersedes;
-    let own = svc.settings.project(&ticket.repo).and_then(|p| ticket.pr(p));
-    let Some(original) = ticket.superseded_pr().or(own) else {
+    let Some(original) = ticket.superseded_pr().or_else(|| ticket.pr()) else {
         return Ok(());
     };
     match mode {

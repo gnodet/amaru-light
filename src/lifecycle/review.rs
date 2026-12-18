@@ -339,7 +339,7 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .project(&ticket.repo)
         .context("unknown project")?;
     retry_fork_close(svc, project, &mut ticket).await?;
-    let own = ticket.pr(project).context("ticket has no pull request")?;
+    let own = ticket.pr().context("ticket has no pull request")?;
     let pr = svc.forge.pr(&own.repo, own.number).await?;
     if pr.merged && ticket.fork_first_unpromoted() {
         merged_in_fork(svc, &mut ticket, &own)?;
@@ -558,10 +558,7 @@ impl Job<'_> {
     /// answered, so an interruption on the way (guidance, skipped checks, a
     /// restart) does not lose it.
     pub(super) async fn address_review(&mut self) -> Result<StepEnd> {
-        let own = self
-            .ticket
-            .pr(self.project)
-            .context("ticket has no pull request")?;
+        let own = self.ticket.pr().context("ticket has no pull request")?;
         let pr = self.svc.forge.pr(&own.repo, own.number).await?;
         let feedback = Box::pin(self.screened_feedback(&own, &pr)).await?;
         if feedback.is_empty() {

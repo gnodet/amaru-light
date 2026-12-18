@@ -63,9 +63,7 @@ impl Scheduler {
 
     async fn maintain_adopted(&self, ticket: Ticket) -> Result<()> {
         // A pull request adopted by its number is the ticket's item.
-        let project = self.svc().settings.project(&ticket.repo).cloned();
-        let own = project.as_ref().and_then(|p| ticket.pr(p));
-        let (repo, number) = match (own, ticket.forge_item()) {
+        let (repo, number) = match (ticket.pr(), ticket.forge_item()) {
             (Some(pr), _) => (pr.repo, pr.number),
             (None, Some(item)) if ticket.number_is_pr() => (item.repo, item.number),
             _ => anyhow::bail!("{}: adopted without a pull request", ticket.reference()),
@@ -208,8 +206,7 @@ impl Scheduler {
     /// "Closes #N" closes the issue too, often before the ticket sees the
     /// merge: the ticket is then done, not cancelled.
     async fn closed(&self, mut ticket: Ticket) -> Result<()> {
-        let project = self.svc().settings.project(&ticket.repo).cloned();
-        if let Some(pr) = project.as_ref().and_then(|p| ticket.pr(p))
+        if let Some(pr) = ticket.pr()
             && self.svc().forge.pr(&pr.repo, pr.number).await?.merged
             && !ticket.fork_first_unpromoted()
         {

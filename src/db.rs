@@ -192,8 +192,10 @@ pub struct NewIssue<'a> {
     pub issue: &'a crate::forge::Issue,
     pub goal: Goal,
     pub origin: Origin,
-    /// Work on the fork first and be promoted upstream (implementations only).
-    pub fork_first: bool,
+    /// Work on this fork first and be promoted upstream (implementations
+    /// only): the project's fork when claimed, pinned in `push_to` so that a
+    /// settings change never moves the ticket's pull request halfway.
+    pub fork_first: Option<String>,
 }
 
 /// The fields needed to adopt a pull request as a ticket.
@@ -495,11 +497,12 @@ impl Store {
         ticket.key.clone_from(&new.issue.key);
         if new.goal == Goal::Analyze {
             ticket.set_analyze();
-        } else if new.fork_first {
+        } else if let Some(fork) = &new.fork_first {
             ticket.impl_data_mut_or_err()?.fork_first = true;
+            ticket.push_to = Some(fork.clone());
         }
         let claimed = serde_json::json!({
-            "origin": new.origin, "goal": new.goal.as_str(), "fork_first": new.fork_first,
+            "origin": new.origin, "goal": new.goal.as_str(), "fork_first": new.fork_first.is_some(),
         });
         Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
@@ -1053,7 +1056,7 @@ mod tests {
             issue: &issue,
             goal: Goal::Analyze,
             origin: Origin::Manual,
-            fork_first: false,
+            fork_first: None,
         };
         store.claim_issue("me/app", &new).unwrap()
     }
@@ -1212,7 +1215,7 @@ mod tests {
                     issue: &issue,
                     goal: Goal::Implement,
                     origin: Origin::Manual,
-                    fork_first: false,
+                    fork_first: None,
                 },
             )
             .unwrap()
@@ -1254,7 +1257,7 @@ mod tests {
                 issue: &issue,
                 goal: Goal::Implement,
                 origin: Origin::Manual,
-                fork_first: false,
+                fork_first: None,
             },
         );
         let claimed = claimed.unwrap().unwrap();
@@ -1329,7 +1332,7 @@ mod tests {
                 issue: &issue,
                 goal: Goal::Implement,
                 origin: Origin::Manual,
-                fork_first: false,
+                fork_first: None,
             },
         );
         assert!(again.unwrap().is_none());
@@ -1364,7 +1367,7 @@ mod tests {
             issue: &issue,
             goal: Goal::Implement,
             origin: Origin::Manual,
-            fork_first: false,
+            fork_first: None,
         };
         let mut done = store.claim_issue("me/tests", &new).unwrap().unwrap();
         done.state = State::Done;

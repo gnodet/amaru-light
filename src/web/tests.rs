@@ -1591,3 +1591,46 @@ async fn resolves_a_tickets_from_source_reference() {
 }
 
 mod mcp;
+
+#[tokio::test]
+async fn promotes_a_fork_first_ticket_only_while_it_waits_for_review() {
+    let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let promote = format!("/api/tickets/{}/promote", ticket.id);
+    let (status, body) = call(&app, post(&promote, "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("while it waits for review"),
+        "{body}"
+    );
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, crate::ticket::State::AwaitingReview);
+    let (status, body) = call(&app, post(&promote, "")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "IMPLEMENTING");
+    let (status, body) = call(&app, post(&promote, "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _) = call(&app, post("/api/tickets/99/promote", "")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn refuses_to_promote_a_ticket_that_works_upstream() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    let promote = format!("/api/tickets/{}/promote", ticket.id);
+    let (status, body) = call(&app, post(&promote, "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("nothing to promote"),
+        "{body}"
+    );
+}
