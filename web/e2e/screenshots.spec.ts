@@ -15,6 +15,10 @@ const SCREENS: Screen[] = [
     setup: (page) => page.getByRole('button', { name: 'Plan', exact: true }).click(),
   },
   { name: 'ticket-escalated', path: '/#/tickets/6' },
+  { name: 'discussions', path: '/#/discussions' },
+  // The discussion fixture moved to 7: ticket 6 is the escalated one.
+  { name: 'discussion', path: '/#/tickets/7' },
+  { name: 'new-discussion', path: '/', setup: openDiscussionDialog },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
@@ -210,6 +214,12 @@ async function openConditionEdge(page: Page) {
   })
   // The CEL editor, which only this branch (not the default one) shows.
   await page.getByRole('textbox', { name: 'CEL expression' }).waitFor()
+}
+
+async function openDiscussionDialog(page: Page) {
+  await page.getByRole('button', { name: 'New discussion' }).click()
+  await page.getByLabel('Title').fill('How should we shape the plugin API?')
+  await page.waitForLoadState('networkidle')
 }
 
 for (const screen of SCREENS.filter((s) => !only || only.includes(s.name))) {

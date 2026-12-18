@@ -248,6 +248,7 @@ function ticket(
     body: '',
     origin: 'autonomous',
     goal: 'implement',
+    kind: 'github',
     state,
     reason: null,
     branch: `amaru/${number}`,
@@ -257,7 +258,7 @@ function ticket(
     session_id: null,
     session_agent: 'claude',
     pr_number: null,
-    adopt_mode: null,
+    data: { goal: 'implement' },
     fix_rounds: 0,
     review_rounds: 0,
     blocked_at: null,
@@ -341,12 +342,26 @@ const tickets: Ticket[] = [
     body: 'The HMAC check should be constant-time and cover the timestamp.',
     effort: escalated,
   }),
+  ticket(7, 'AWAITING_REVIEW', 'How should we shape the plugin API?', 8, {
+    kind: 'discussion',
+    number: 1,
+    reference: `${REPO} ~ 1`,
+    // The server sends the local, never-pushed checkout branch; the Details
+    // card hides it for a discussion. Realistic value so the screenshot proves
+    // the row stays hidden even when a branch is present.
+    branch: `amaru/discuss-1`,
+    base: 'main',
+    issue_url: '',
+    body: 'Weigh a trait-based API against a config-driven one.',
+    labels: [],
+    summary: 'Compared the two plugin-API shapes.',
+  }),
 ]
 
 const counts: TicketCounts = {
-  by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 1, BLOCKED: 1, QUEUED: 1, DONE: 1 },
+  by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 2, BLOCKED: 1, QUEUED: 1, DONE: 1 },
   total: tickets.length,
-  by_agent: { claude: 5 },
+  by_agent: { claude: 6 },
   waiting: 1,
 }
 
@@ -391,6 +406,54 @@ const eventList: TicketEvent[] = [
 ]
 
 const events: TicketEvents = { events: eventList, has_more: false }
+
+const discussionEventList: TicketEvent[] = [
+  {
+    id: 1,
+    at: at(14),
+    kind: 'CREATED',
+    payload: {
+      title: 'How should we shape the plugin API?',
+      topic: 'Weigh a trait-based API against a config-driven one.',
+    },
+  },
+  {
+    id: 2,
+    at: at(13),
+    kind: 'AGENT_TEXT',
+    payload: {
+      text: 'A **trait-based** API gives compile-time safety; a **config-driven** one is easier to extend at runtime. For this codebase I would lean trait-based.',
+    },
+  },
+  {
+    id: 3,
+    at: at(12),
+    kind: 'AGENT_TURN',
+    payload: { exit: 0, turns: 4, cost_usd: 0.08 },
+  },
+  {
+    id: 4,
+    at: at(6),
+    kind: 'GUIDANCE',
+    payload: { by: 'web', text: 'What about hot-reloading plugins?' },
+  },
+  {
+    id: 5,
+    at: at(5),
+    kind: 'AGENT_TEXT',
+    payload: {
+      text: 'Hot-reloading favours the config-driven shape — a trait object is baked in at build time.',
+    },
+  },
+  {
+    id: 6,
+    at: at(4),
+    kind: 'AGENT_TURN',
+    payload: { exit: 0, turns: 3, cost_usd: 0.06 },
+  },
+]
+
+const discussionEvents: TicketEvents = { events: discussionEventList, has_more: false }
 
 const pending: Pending = { guidance: [], check_skips: [] }
 
@@ -1190,4 +1253,9 @@ export const ANSWERS: Record<string, Answer> = {
       [`/api/tickets/${t.id}/runs`, t.id === run.ticket_id ? [run] : []],
     ]),
   ),
+  // The discussion (id 6) shows its conversation instead of the shared log.
+  '/api/tickets/6/events': (url: URL) => {
+    const noAfter = !url.searchParams.has('after')
+    return noAfter ? discussionEvents : { events: [], has_more: false }
+  },
 }

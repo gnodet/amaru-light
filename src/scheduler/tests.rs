@@ -711,7 +711,7 @@ async fn asks_how_to_adopt_the_pull_request_of_a_claimed_issue() {
     );
     let asked = fake.svc.store.unfinished().unwrap();
     let asked = asked.iter().find(|t| t.number == 1).unwrap();
-    assert_eq!(asked.awaiting_mode, Some(50));
+    assert_eq!(asked.impl_data().unwrap().awaiting_mode, Some(50));
     // It says how to choose, and only a choice lets it go on: more polls
     // neither unblock it nor ask again.
     settle(&scheduler).await;
@@ -1017,6 +1017,37 @@ async fn guidance_for_a_workflow_ticket_in_review_runs_a_turn_and_pushes() {
     // The plan step is first in the default workflow, shifting the round by one.
     assert_eq!(nodes[6..9], round);
     assert_eq!(nodes[9..], ["self_review", "publish", "await_review"]);
+}
+
+/// A discussion rests at `await_guidance`; a message settles that wait and the
+/// scheduler moves it onto a worker slot for another reply. Its synthetic
+/// number is never looked up as a forge issue (which would 404).
+#[tokio::test]
+async fn a_message_wakes_a_waiting_discussion() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    let get = |id: i64| fake.svc.store.get(id).unwrap().unwrap();
+    let discussion = crate::actions::start_discussion(&fake.svc, "me/app", "Topic", "seed", None)
+        .await
+        .unwrap();
+    let id = discussion.id;
+    // Drive the Discuss run until it replies once and rests at await_guidance.
+    crate::lifecycle::Job::new(&fake.svc, get(id), None)
+        .unwrap()
+        .drive()
+        .await
+        .unwrap();
+    assert_eq!(get(id).state, State::AwaitingReview);
+    // Nothing pending: maintaining it leaves it resting and never asks the
+    // forge about its synthetic number.
+    Box::pin(scheduler.maintain(get(id))).await.unwrap();
+    assert_eq!(get(id).state, State::AwaitingReview);
+    // A message settles the wait and moves it onto a worker slot.
+    crate::actions::guide(&fake.svc, id, "what next?", "op")
+        .await
+        .unwrap();
+    Box::pin(scheduler.maintain(get(id))).await.unwrap();
+    assert_eq!(get(id).state, State::Implementing);
 }
 
 #[tokio::test]

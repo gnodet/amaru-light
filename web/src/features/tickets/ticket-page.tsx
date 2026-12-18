@@ -17,7 +17,7 @@ import { Callout, EmptyState, ErrorState, PageHeader } from '@/components/app/pa
 import { StateBadge } from '@/components/app/state-badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { relative, stamp } from '@/lib/format'
-import { stateLabel } from '@/lib/tickets'
+import { isDiscussion, stateLabel } from '@/lib/tickets'
 import { TicketRunCard } from '@/features/workflows/ticket-run-card'
 import { EffortBlock } from './effort-block'
 import { FeedbackPanel } from './feedback-panel'
@@ -92,6 +92,7 @@ export function TicketPage({ id }: { id: number }) {
             <code className="font-mono text-code text-foreground">{t.reference}</code>
             <StateBadge state={t.state} />
             {t.goal === 'analyze' ? <span className="text-label">analyze only</span> : null}
+            {isDiscussion(t) ? <span className="text-label">discussion</span> : null}
             <span className="text-label" title={stamp(t.updated_at)}>
               updated {relative(t.updated_at)}
             </span>
@@ -100,21 +101,23 @@ export function TicketPage({ id }: { id: number }) {
         actions={<TicketActions ticket={t} />}
         stackActions
       >
-        <div className="flex flex-wrap gap-2">
-          <ExternalLinkButton href={t.issue_url}>Issue</ExternalLinkButton>
-          {t.pr_url ? (
-            <ExternalLinkButton href={t.pr_url}>
-              <GitPullRequest aria-hidden="true" />
-              Pull request #{t.pr_number}
-            </ExternalLinkButton>
-          ) : null}
-          {t.branch_url ? (
-            <ExternalLinkButton href={t.branch_url}>
-              <GitBranch aria-hidden="true" />
-              Branch
-            </ExternalLinkButton>
-          ) : null}
-        </div>
+        {t.issue_url || t.pr_url || t.branch_url ? (
+          <div className="flex flex-wrap gap-2">
+            {t.issue_url ? <ExternalLinkButton href={t.issue_url}>Issue</ExternalLinkButton> : null}
+            {t.pr_url ? (
+              <ExternalLinkButton href={t.pr_url}>
+                <GitPullRequest aria-hidden="true" />
+                Pull request #{t.pr_number}
+              </ExternalLinkButton>
+            ) : null}
+            {t.branch_url ? (
+              <ExternalLinkButton href={t.branch_url}>
+                <GitBranch aria-hidden="true" />
+                Branch
+              </ExternalLinkButton>
+            ) : null}
+          </div>
+        ) : null}
       </PageHeader>
 
       {query.isError ? <ErrorState error={query.error} /> : null}
@@ -149,7 +152,7 @@ export function TicketPage({ id }: { id: number }) {
         <div className="flex min-w-0 flex-col gap-6">
           <TicketRunCard ticket={t.id} />
           <PendingPanel id={t.id} />
-          <FeedbackPanel ticket={t} />
+          {isDiscussion(t) ? null : <FeedbackPanel ticket={t} />}
           <Timeline id={t.id} />
         </div>
         <div className="flex min-w-0 flex-col gap-6">

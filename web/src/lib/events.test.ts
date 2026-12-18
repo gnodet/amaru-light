@@ -88,6 +88,21 @@ it('marks agent text for markdown rendering', () => {
   expect(v.markdown).toBe(true)
 })
 
+it("shows a discussion's opening message, not only in verbose mode", () => {
+  const v = describe(
+    event('CREATED', { title: 'How should caching work?', topic: 'mind the TTLs' }),
+  )
+  // 'operator' (not 'quiet') so the timeline shows it without the verbose switch.
+  expect(v.tone).toBe('operator')
+  expect(v.text).toBe('Started the discussion: How should caching work?')
+  expect(v.detail).toBe('mind the TTLs')
+  expect(v.markdownDetail).toBe(true)
+  // A discussion with no extra detail still shows its opening message.
+  const bare = describe(event('CREATED', { title: 'Shape the plugin API' }))
+  expect(bare.tone).toBe('operator')
+  expect(bare.detail).toBeUndefined()
+})
+
 it('marks guidance detail for markdown rendering', () => {
   const v = describe(event('GUIDANCE', { text: 'Fix the **bug** in `main.rs`', by: 'operator' }))
   expect(v.tone).toBe('operator')

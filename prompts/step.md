@@ -1,4 +1,4 @@
-You are working on issue {{issue}} of {{repo}}, in a git worktree on branch `{{branch}}`. The project runs this issue through its workflow "{{workflow}}", and you own one step of it: **{{step}}**.
+You are working on {{subject}} of {{repo}}, in a git worktree on branch `{{branch}}`. The project runs it through its workflow "{{workflow}}", and you own one step of it: **{{step}}**.
 
 # {{title}}
 

@@ -233,6 +233,11 @@ pub enum SystemAction {
     AddressReview,
     /// Post the agent's analysis on the issue.
     PostAnalysis,
+    /// Wait for the user's next message, as a discussion does between turns:
+    /// the run rests until `/api/tickets/{id}/guide` delivers one, then takes
+    /// the edge back to the agent step. Outputs `result`: `message` or
+    /// `closed`.
+    AwaitGuidance,
 }
 
 impl SystemAction {
@@ -241,7 +246,7 @@ impl SystemAction {
         match self {
             Self::Plan => &["level", "plan_needed", "plan"],
             Self::RunChecks => &["passed"],
-            Self::AwaitReview => &["result"],
+            Self::AwaitReview | Self::AwaitGuidance => &["result"],
             _ => &[],
         }
     }

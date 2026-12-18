@@ -20,6 +20,9 @@ export const TICKET_STATES = [
 
 export type TicketState = (typeof TICKET_STATES)[number]
 export type Goal = 'implement' | 'analyze'
+/** What a ticket's number names, as `Kind` in src/ticket.rs. A discussion has
+ * its own `discussion` kind; `external:owner/name` names a foreign repo's item. */
+export type Kind = 'github' | 'jira' | 'pull_request' | 'discussion' | string
 export type Origin = 'manual' | 'milestone' | 'autonomous' | 'adopted'
 export type AdoptMode = 'babysit' | 'takeover'
 export type RefKind = 'issue' | 'pull_request'
@@ -86,6 +89,24 @@ export interface ReviewRound {
   replies: Reply[]
 }
 
+/** Fields only a `Goal::Implement` ticket carries, as `ImplementationData`
+ * in src/ticket.rs. */
+export interface ImplementationData {
+  goal: 'implement'
+  adopt_mode?: AdoptMode | null
+  awaiting_mode?: number | null
+  supersedes?: number | null
+}
+
+/** A `Goal::Analyze` ticket carries no extra fields. */
+export interface AnalyzeData {
+  goal: 'analyze'
+}
+
+/** The goal-specific payload, as `TicketData` in src/ticket.rs. A discussion is
+ * marked by its `kind`, not a goal, so it carries the default implement data. */
+export type TicketData = ImplementationData | AnalyzeData
+
 /** A ticket with links, as `TicketView` in src/web/api.rs. */
 export interface Ticket {
   id: number
@@ -96,6 +117,7 @@ export interface Ticket {
   body: string
   origin: Origin
   goal: Goal
+  kind: Kind
   state: TicketState
   reason: string | null
   branch: string | null
@@ -105,9 +127,7 @@ export interface Ticket {
   session_id: string | null
   session_agent: string | null
   pr_number: number | null
-  adopt_mode: AdoptMode | null
-  awaiting_mode?: number | null
-  supersedes?: number | null
+  data: TicketData
   fix_rounds: number
   review_rounds: number
   blocked_at: string | null

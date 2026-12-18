@@ -26,6 +26,8 @@ pub struct TicketQuery {
     pub origin: Option<String>,
     /// `implement` or `analyze`.
     pub goal: Option<String>,
+    /// The ticket kind column, e.g. `discussion` for the Discussions page.
+    pub kind: Option<String>,
     /// Text found in the reference, title, branch or reason; a number
     /// matches the ticket id or the issue number.
     pub q: Option<String>,
@@ -93,6 +95,11 @@ fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
         clauses.push(format!(
             "coalesce(json_extract(data, '$.goal'), 'implement') = {p}"
         ));
+    }
+    if let Some(kind) = &query.kind {
+        // The kind is its own column; a discussion has kind = 'discussion'.
+        let p = bind(args, Sql::Text(kind.clone()));
+        clauses.push(format!("kind = {p}"));
     }
 }
 
@@ -196,6 +203,7 @@ type EventRow = (
     i64,
     Option<String>,
     String,
+    Option<String>,
 );
 
 impl Store {
@@ -208,7 +216,8 @@ impl Store {
     ) -> Result<Vec<ProjectEvent>> {
         let sql = "SELECT e.id, e.at, e.kind, e.payload, t.id, t.repo, t.number,
                           json_extract(t.data, '$.key'),
-                          coalesce(json_extract(t.data, '$.title'), '')
+                          coalesce(json_extract(t.data, '$.title'), ''),
+                          t.kind
                    FROM events e JOIN tickets t ON t.id = e.ticket_id
                    WHERE t.repo = ?1 COLLATE NOCASE AND (?2 IS NULL OR e.id < ?2)
                    ORDER BY e.id DESC LIMIT ?3";
@@ -225,6 +234,7 @@ impl Store {
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -234,7 +244,14 @@ impl Store {
 }
 
 fn project_event(row: EventRow) -> Result<ProjectEvent> {
-    let (id, at, kind, payload, ticket_id, repo, number, key, title) = row;
+    let (id, at, kind, payload, ticket_id, repo, number, key, title, ticket_kind) = row;
+    // A discussion has no forge issue behind its number: name it with a tilde,
+    // as `Ticket::reference` does, so the two never look alike.
+    let reference = if ticket_kind.as_deref() == Some("discussion") {
+        format!("{repo} ~ {number}")
+    } else {
+        key.unwrap_or_else(|| format!("{repo}#{number}"))
+    };
     Ok(ProjectEvent {
         event: Event {
             id,
@@ -245,7 +262,7 @@ fn project_event(row: EventRow) -> Result<ProjectEvent> {
             step_id: None,
         },
         ticket_id,
-        reference: key.unwrap_or_else(|| format!("{repo}#{number}")),
+        reference,
         title,
     })
 }

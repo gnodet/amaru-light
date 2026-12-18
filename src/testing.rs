@@ -102,6 +102,7 @@ case "$prompt" in
     echo '{"status":"done","summary":"Followed the guidance"}' > .amaru/result.json ;;
   *"You are analyzing issue"*) if [ ! -f "$dir/no-analysis" ]; then printf 'Root cause: the parser.\n' > .amaru/analysis.md; fi
     echo '{"status":"done","summary":"Analyzed"}' > .amaru/result.json ;;
+  *"think a topic through"*) echo '{"status":"done","summary":"Shared some thoughts"}' > .amaru/result.json ;;
   *"You are writing tests"*) echo tested >> tests.txt; c add tests.txt; c commit -qm tests
     echo '{"status":"done","summary":"Added the tests","complete":true}' > .amaru/result.json ;;
   *"You are working on issue"*) d=$(which_diff)
@@ -992,11 +993,13 @@ impl Fake {
         let project = self.svc.settings.project("me/app").unwrap();
         let issue = self.forge.lookup(number);
         let kind = crate::ticket::Kind::issues_of(project);
-        self.svc
-            .store
-            .claim_issue("me/app", &kind, &issue, Origin::Manual)
-            .unwrap()
-            .unwrap()
+        let new = crate::db::NewIssue {
+            kind: &kind,
+            issue: &issue,
+            goal: crate::ticket::Goal::Implement,
+            origin: Origin::Manual,
+        };
+        self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }
 
     /// Run a ticket until it waits for review, a human, or is done.

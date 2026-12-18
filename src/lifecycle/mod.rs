@@ -42,7 +42,7 @@ use std::{
 use tokio::sync::Notify;
 
 pub use branch::delete_owed;
-pub use graph::{answer, run_graph, start as start_run, sync_run};
+pub use graph::{answer, deliver_guidance, run_graph, start as start_run, sync_run};
 pub use mcp::McpChoice;
 pub use plan::PLAN_FILE;
 pub use resolve::Resolved;
@@ -394,6 +394,22 @@ impl<'a> Job<'a> {
             timeout: None,
             context_files: Vec::new(),
         })
+    }
+
+    /// Post a comment on the ticket's forge issue, unless it is a discussion.
+    /// A discussion has no forge issue behind its number (see `Kind::Discussion`),
+    /// so routing every issue comment through this helper keeps a reply, a
+    /// block note or an analysis from landing on the issue that shares the
+    /// number. Questions the agent left stay in the run record and the
+    /// conversation either way.
+    async fn comment_on_issue(&self, body: &str) -> Result<()> {
+        if self.ticket.is_discussion() {
+            return Ok(());
+        }
+        self.svc
+            .source
+            .comment(&self.ticket.repo, self.ticket.number, body)
+            .await
     }
 
     /// Run as the scheduler does: with a worker slot or without one.
@@ -787,13 +803,18 @@ pub(crate) async fn block(
     ticket.state = State::Blocked;
     let payload = json!({ "from": from, "to": State::Blocked });
     svc.store.save_with_event(ticket, run, "STATE", &payload)?;
-    let body = block_comment(project, ticket, reason, labelled);
-    svc.source
-        .comment(&ticket.repo, ticket.number, body.trim_end())
-        .await?;
-    // The ticket is saved as blocked already: failing here would count an
-    // error and block it a second time, with a second comment.
-    try_unlabel(svc, ticket, WORKING_LABEL).await;
+    // A discussion has no forge issue to comment on; its number names none
+    // (see `Kind::Discussion`). It still blocks, with the reason in its
+    // timeline, but nothing is posted to the forge.
+    if !ticket.is_discussion() {
+        let body = block_comment(project, ticket, reason, labelled);
+        svc.source
+            .comment(&ticket.repo, ticket.number, body.trim_end())
+            .await?;
+        // The ticket is saved as blocked already: failing here would count an
+        // error and block it a second time, with a second comment.
+        try_unlabel(svc, ticket, WORKING_LABEL).await;
+    }
     Ok(())
 }
 
@@ -807,7 +828,7 @@ fn block_comment(
 ) -> String {
     // A ticket that waits for a choice of mode says how to choose in its
     // reason; unblocking it any other way would only ask again.
-    let choosing = ticket.awaiting_mode.is_some();
+    let choosing = ticket.awaiting_mode().is_some();
     let next = if choosing {
         String::new()
     } else if labelled {
@@ -830,6 +851,11 @@ fn block_comment(
 /// failing the job then would act on a ticket that has already moved on,
 /// and the label only tells people what Amaru is doing.
 pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
+    // A discussion has no forge issue; its number would address the issue that
+    // shares it (see `Kind::Discussion`), so the forge calls skip it.
+    if ticket.is_discussion() {
+        return;
+    }
     if let Err(e) = svc
         .source
         .remove_label(&ticket.repo, ticket.number, label)
@@ -849,6 +875,10 @@ pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
 /// contributes through a fork often lacks. Without it the ticket goes on and
 /// the failure is logged and recorded as an event.
 pub async fn try_label(svc: &Services, ticket: &mut Ticket, label: &str) -> bool {
+    // A discussion has no forge issue to label (see `Kind::Discussion`).
+    if ticket.is_discussion() {
+        return false;
+    }
     match svc
         .source
         .add_label(&ticket.repo, ticket.number, label)

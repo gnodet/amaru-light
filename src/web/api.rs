@@ -42,8 +42,10 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/publish", post(publish))
         .route("/api/tickets/{id}/retry", post(retry))
         .route("/api/tickets/{id}/cancel", post(cancel))
+        .route("/api/tickets/{id}/resolve", post(resolve_discussion))
         .route("/api/tickets/{id}/agent", post(choose_agent))
         .route("/api/tickets/{id}/effort", post(set_effort))
+        .route("/api/discussions", post(start_discussion))
         .route("/api/projects/agent", post(default_agent))
         .route("/api/resolve", get(resolve))
         .route("/api/prs/{owner}/{name}/{number}/adopt", delete(drop_pr))
@@ -119,15 +121,7 @@ pub(super) struct TicketView {
 
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
-    let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
-    let issue_url = t
-        .subject()
-        .link(&t.repo, jira)
-        .unwrap_or_else(|| format!("https://github.com/{}/issues/{}", t.repo, t.number));
-    let pr_url = t
-        .pr_number
-        .map(|n| format!("https://github.com/{}/pull/{n}", t.repo));
-    let branch_url = branch_url(svc, t);
+    let (issue_url, pr_url, branch_url) = links(svc, t);
     let agent = svc
         .settings
         .project(&t.repo)
@@ -140,6 +134,27 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         pr_url,
         branch_url,
     }
+}
+
+/// The issue, pull request and branch links of a ticket. A discussion has no
+/// forge issue, and its branch is a local checkout that is never pushed: it has
+/// none of them.
+fn links(svc: &Services, t: &crate::ticket::Ticket) -> (String, Option<String>, Option<String>) {
+    if t.is_discussion() {
+        return (String::new(), None, None);
+    }
+    let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
+    let issue_url = t
+        .subject()
+        .link(&t.repo, jira)
+        .unwrap_or_else(|| format!("https://github.com/{}/issues/{}", t.repo, t.number));
+    let pr_url = t
+        .pr_number
+        .map(|n| format!("https://github.com/{}/pull/{n}", t.repo));
+    // `branch_url` knows about babysat pull requests and `head_ref`; do not
+    // recompute the push repository here.
+    let branch_url = branch_url(svc, t);
+    (issue_url, pr_url, branch_url)
 }
 
 /// Where the daemon pushes the ticket's branch: for a babysit, the adopted
@@ -427,6 +442,48 @@ async fn cancel(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticket
     Ok(Json(load(&web, id)?))
 }
 
+#[allow(clippy::large_stack_frames)]
+async fn resolve_discussion(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::resolve_discussion(&web.svc, id, "web").map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscussionBody {
+    repo: String,
+    title: String,
+    #[serde(default)]
+    topic: String,
+    /// The agent to talk with instead of the project's default.
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+async fn start_discussion(State(web): State<Web>, Json(body): Json<DiscussionBody>) -> Response {
+    let agent = body.agent.as_deref().filter(|a| !a.is_empty());
+    let ticket = match actions::start_discussion(
+        &web.svc,
+        &body.repo,
+        &body.title,
+        &body.topic,
+        agent,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => return ApiError::rejected(&e).into_response(),
+    };
+    match load(&web, ticket.id) {
+        Ok(view) => (
+            StatusCode::CREATED,
+            Json(json!({ "outcome": "queued", "ticket": view })),
+        )
+            .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GuideBody {
     text: String,
@@ -553,7 +610,7 @@ async fn enrich(
             r.existing_ticket = Some(crate::forge::ExistingTicket {
                 id: t.id,
                 state: t.state.as_str().to_owned(),
-                awaiting_mode: t.awaiting_mode,
+                awaiting_mode: t.awaiting_mode(),
             });
         }
         Ok(None) => {}

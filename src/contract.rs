@@ -142,7 +142,7 @@ root (create the directory if needed; it is ignored by git) with exactly this JS
 - "needs_input": you have questions. Mark a question "essential" only when no reasonable
   assumption lets you go on: the step then waits for a person. Otherwise make the assumption,
   list it in "assumptions", finish the step and report "completed" with the question marked
-  not essential; it is posted on the issue for later.
+  not essential; it is kept with the step for later.
 - "blocked": only when a person has to act, with "blocker" saying why (see its kinds above).
   Pushing, pull requests, rebases, conflicts, failing checks and tools you can install are
   never a reason: Amaru handles them, or you do.
