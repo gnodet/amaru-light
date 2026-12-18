@@ -141,6 +141,8 @@ GitHub. The GitHub token never leaves the server.
 - **No capability routing.** Every new ticket goes to any free host.
   Moving tickets between hosts, multiple tickets per host, and
   capability-based host choice are left out.
-- **Wanaku gateway unreachable from hosts.** The gateway's MCP endpoint
-  defaults to `http://127.0.0.1:8081`, which only the server can reach.
-  An agent on a remote host cannot use it.
+- **Wanaku gateway on hosts requires a routable address.** When
+  `wanaku.mcp_url` is a loopback address (`127.0.0.1`, `localhost`), a
+  turn on a host skips the gateway and logs `MCP_SERVER_FAILED` with the
+  reason. Set `wanaku.mcp_url` to an address the hosts can reach — for
+  example, the same reverse proxy that serves the daemon's web page.
