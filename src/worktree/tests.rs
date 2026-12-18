@@ -895,6 +895,15 @@ async fn a_host_clone_uses_the_servers_identity() {
     on.handle.abort();
 }
 
+#[tokio::test]
+async fn server_identity_does_not_fail_without_a_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = dir.path().join("no-such-mirror");
+    let (name, email) = super::server_identity(Some(&mirror)).await;
+    assert!(!name.is_empty());
+    assert!(!email.is_empty());
+}
+
 #[test]
 fn git_never_prompts_on_a_host() {
     let on_host = git_spec(&Gone, Path::new("/"), &["status"]);

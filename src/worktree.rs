@@ -1145,7 +1145,11 @@ async fn read_git_config(
     } else {
         vec!["config", "--global", key]
     };
-    let cwd = mirror.unwrap_or(Path::new("/tmp"));
+    let cwd = if has_clone {
+        mirror.unwrap_or(Path::new("/tmp"))
+    } else {
+        Path::new("/tmp")
+    };
     match git_try(&LocalSite, cwd, &args).await {
         Ok(Some(s)) if !s.trim().is_empty() => s.trim().to_owned(),
         Ok(_) => fallback.to_owned(),
