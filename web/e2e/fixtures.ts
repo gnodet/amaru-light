@@ -37,6 +37,8 @@ export const NOW = new Date('2026-12-01T12:00:00Z')
 const at = (minutesAgo: number) => new Date(NOW.getTime() - minutesAgo * 60_000).toISOString()
 
 const REPO = 'acme/widgets'
+/** The project's fork: it works on upstream issues there first, and takes the fork's issues. */
+const FORK = 'octo-bot/widgets'
 
 const agent: AgentOption = {
   key: 'claude',
@@ -47,7 +49,7 @@ const agent: AgentOption = {
 
 const project: Project = {
   repo: REPO,
-  fork: null,
+  fork: FORK,
   jira: null,
   tickets_from: null,
   base_branch: 'main',
@@ -66,7 +68,8 @@ const project: Project = {
   settings: {
     repo: REPO,
     base_branch: 'main',
-    fork: null,
+    fork: FORK,
+    promote: 'on_ready',
     branch_prefix: 'amaru/',
     jira: null,
     tickets_from: null,
@@ -76,6 +79,7 @@ const project: Project = {
       skip_labels: [],
       priority_labels: [],
       analyze_label: null,
+      fork_issues: true,
     },
     agent: 'claude',
     step_timeout: '45m',
@@ -222,6 +226,7 @@ function ticket(
     id,
     repo: REPO,
     number,
+    kind: 'github',
     key: null,
     title,
     body: '',
@@ -257,6 +262,13 @@ function ticket(
     branch_url: null,
     agent: 'claude',
     answer_on_page: false,
+    fork_first: false,
+    promote_refusal: null,
+    // As `actions::fork_first_refusal`: only a ticket that did not start can switch.
+    fork_first_refusal:
+      state === 'QUEUED' || state === 'WAITING'
+        ? null
+        : `it is ${state}: it changes only before it starts`,
     ...extra,
   }
 }
@@ -280,6 +292,51 @@ const tickets: Ticket[] = [
   ticket(5, 'DONE', 'Fix the pagination of the search results', 600, {
     pr_number: 198,
     pr_url: `https://github.com/${REPO}/pull/198`,
+    complete: true,
+  }),
+]
+
+// Fork-first tickets, opened from their own pages only: one in review on the
+// fork with Promote, one whose upstream drafts wait for approval, one promoted.
+const forkTickets: Ticket[] = [
+  ticket(6, 'AWAITING_REVIEW', 'Cache the parsed widget manifests', 25, {
+    push_to: FORK,
+    pr_number: 14,
+    pr_url: `https://github.com/${FORK}/pull/14`,
+    data: { goal: 'implement', fork_first: true },
+    fork_first: true,
+    review_rounds: 1,
+    self_reviewed: true,
+    complete: true,
+  }),
+  ticket(7, 'BLOCKED', 'Explain the widget sizes in the README', 15, {
+    kind: `fork:${FORK}`,
+    reference: `${FORK}#107`,
+    issue_url: `https://github.com/${FORK}/issues/107`,
+    push_to: FORK,
+    pr_number: 15,
+    pr_url: `https://github.com/${FORK}/pull/15`,
+    reason: 'Approve upstream text: waiting for your approval',
+    blocked_from: 'IMPLEMENTING',
+    blocked_at: at(15),
+    answer_on_page: true,
+    data: { goal: 'implement', fork_first: true },
+    fork_first: true,
+    promote_refusal: 'ticket 7 is BLOCKED: it can be promoted while it waits for review',
+    fork_first_refusal: `an issue of ${FORK} always works on the fork first`,
+    complete: true,
+  }),
+  ticket(8, 'AWAITING_REVIEW', 'Keep the widget order after a reload', 300, {
+    push_to: FORK,
+    pr_number: 230,
+    pr_url: `https://github.com/${REPO}/pull/230`,
+    data: {
+      goal: 'implement',
+      fork_first: true,
+      promotion: { fork_pr: 12, upstream_pr: 230, fork_pr_closed: true },
+    },
+    fork_first: true,
+    review_rounds: 2,
     complete: true,
   }),
 ]
@@ -526,6 +583,90 @@ const runDetail: RunDetail = {
       responded_at: null,
     },
   ],
+}
+
+// Ticket 7 runs the Contributor workflow: its upstream drafts wait for approval.
+const promotionRun: Run = {
+  ...run,
+  id: 9,
+  ticket_id: 7,
+  number: 107,
+  title: 'Explain the widget sizes in the README',
+  workflow_id: 'contributor',
+  workflow_name: 'Contributor',
+  version: 1,
+  started_at: at(80),
+  updated_at: at(15),
+  current: 'approve_promotion',
+}
+
+const promotionStep = (
+  id: number,
+  node: string,
+  status: 'done' | 'waiting',
+  minutesAgo: number,
+) => ({
+  ...step(id, node, status, minutesAgo),
+  run_id: promotionRun.id,
+})
+
+const promotionDetail: RunDetail = {
+  run: promotionRun,
+  graph: {
+    start: 'prepare_upstream',
+    nodes: [
+      { id: 'prepare_upstream', name: 'Prepare upstream', kind: 'agent' },
+      {
+        id: 'approve_promotion',
+        name: 'Approve upstream text',
+        kind: 'human',
+        request: 'approval',
+        show: [
+          'prepare_upstream.pr_body',
+          'prepare_upstream.upstream_title',
+          'prepare_upstream.upstream_body',
+        ],
+      },
+    ],
+    edges: [{ id: 'e1', from: 'prepare_upstream', to: 'approve_promotion' }],
+  },
+  steps: [
+    promotionStep(21, 'prepare_upstream', 'done', 25),
+    promotionStep(22, 'approve_promotion', 'waiting', 15),
+  ],
+  interventions: [
+    {
+      id: 11,
+      run_id: promotionRun.id,
+      step_id: 22,
+      ticket_id: 7,
+      repo: REPO,
+      number: 107,
+      node: 'approve_promotion',
+      kind: 'approval',
+      request: {
+        prompt:
+          'Read the upstream drafts. Approve to open them upstream; reject with a comment to go back to the fork.',
+        shown: {
+          'prepare_upstream.pr_body':
+            'Adds a **Sizes** section to the README: what `small`, `medium` and `large` mean in pixels, and how a widget picks one.',
+          'prepare_upstream.upstream_body':
+            'The README names the widget sizes but never says what they are. People guess, and pick `large` to be safe.',
+          'prepare_upstream.upstream_title': 'Document what the widget sizes mean',
+        },
+      },
+      status: 'open',
+      response: null,
+      responded_by: null,
+      created_at: at(15),
+      responded_at: null,
+    },
+  ],
+}
+
+const runsOf: Record<number, Run[]> = {
+  [run.ticket_id]: [run],
+  [promotionRun.ticket_id]: [promotionRun],
 }
 
 const worktrees: Worktrees = {
@@ -1009,6 +1150,7 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/tickets/counts': counts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
+  [`/api/runs/${promotionRun.id}`]: promotionDetail,
   [`/api/runs/${run.id}/steps/1`]: {
     step: planStep,
     attempts: [planStep],
@@ -1055,7 +1197,7 @@ export const ANSWERS: Record<string, Answer> = {
   // Each ticket; its events only on the first fetch (limit without after),
   // polling fetches return an empty page.
   ...Object.fromEntries(
-    tickets.flatMap((t) => [
+    [...tickets, ...forkTickets].flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
       [
@@ -1066,7 +1208,7 @@ export const ANSWERS: Record<string, Answer> = {
         },
       ],
       [`/api/costs/tickets/${t.id}`, costs],
-      [`/api/tickets/${t.id}/runs`, t.id === run.ticket_id ? [run] : []],
+      [`/api/tickets/${t.id}/runs`, runsOf[t.id] ?? []],
     ]),
   ),
 }

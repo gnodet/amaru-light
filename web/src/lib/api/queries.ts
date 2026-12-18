@@ -330,7 +330,7 @@ export function useClaim() {
   })
 }
 
-export type TicketAction = 'unblock' | 'publish' | 'skip-checks' | 'retry' | 'cancel'
+export type TicketAction = 'unblock' | 'publish' | 'skip-checks' | 'promote' | 'retry' | 'cancel'
 
 /** Refresh everything a change to one ticket shows up in. */
 function refreshTicket(client: QueryClient, ticket: Ticket) {
@@ -345,6 +345,16 @@ export function useTicketAction(id: number) {
   const client = useQueryClient()
   return useMutation({
     mutationFn: (action: TicketAction) => api.post<Ticket>(`/api/tickets/${id}/${action}`),
+    onSuccess: (ticket) => refreshTicket(client, ticket),
+  })
+}
+
+/** `POST /api/tickets/{id}/fork-first`: work on the fork first, or upstream. */
+export function useForkFirst(id: number) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (forkFirst: boolean) =>
+      api.post<Ticket>(`/api/tickets/${id}/fork-first`, { fork_first: forkFirst }),
     onSuccess: (ticket) => refreshTicket(client, ticket),
   })
 }

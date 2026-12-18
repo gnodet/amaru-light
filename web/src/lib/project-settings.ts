@@ -79,6 +79,32 @@ export function withSource(
 /** A duration as the daemon reads it: `0`, or digits and one of s, m, h, d. */
 export const isSpan = (text: string) => /^(0|\d+[smhd])$/.test(text.trim())
 
+/**
+ * Why `promote` or `intake.fork_issues` cannot be set, or null when both
+ * can: they need a fork, and work on the project's GitHub issues only. The
+ * settings page disables them with this hint.
+ */
+export function forkWorkHint(p: Pick<ProjectSettings, 'fork' | 'jira' | 'tickets_from'>) {
+  if (!p.fork?.trim()) return 'Needs a fork: set one in Repository.'
+  if (p.jira || p.tickets_from !== null) return 'Only for GitHub issues of this repository.'
+  return null
+}
+
+/** Mirrors `validate_promote` and `validate_fork_issues` in src/settings.rs. */
+function promotionProblem(p: ProjectSettings): string | null {
+  const hint = forkWorkHint(p)
+  if (!hint) return null
+  const set = [p.promote ? 'Promote' : null, p.intake.fork_issues ? 'Fork issues' : null].filter(
+    Boolean,
+  )
+  if (set.length === 0) return null
+  const what = set.join(' and ')
+  const one = set.length === 1
+  return p.fork?.trim()
+    ? `${what} ${one ? 'works' : 'work'} on GitHub issues of this repository only, not with Jira or another repository.`
+    : `${what} ${one ? 'needs' : 'need'} a fork to work on first.`
+}
+
 /** Why the settings cannot be saved, or null. Mirrors the daemon's checks. */
 export function settingsProblem(p: ProjectSettings): string | null {
   if (!isRepo(p.repo)) return 'The repository is owner/name.'
@@ -86,6 +112,8 @@ export function settingsProblem(p: ProjectSettings): string | null {
   if (p.fork !== null && !isRepo(p.fork)) return 'The fork is owner/name, or empty.'
   if (p.fork !== null && p.fork.toLowerCase() === p.repo.trim().toLowerCase())
     return 'The fork is another repository than this one.'
+  const promotion = promotionProblem(p)
+  if (promotion) return promotion
   if (!p.agent) return 'Choose an agent.'
   if (p.tickets_from !== null) {
     if (!isRepo(p.tickets_from)) return 'The ticket repository is owner/name.'
@@ -153,7 +181,7 @@ export const SECTIONS = [
 export type SectionKey = (typeof SECTIONS)[number]
 
 const PICK: Record<SectionKey, (p: ProjectSettings) => unknown> = {
-  repository: (p) => [p.base_branch, p.branch_prefix, p.fork],
+  repository: (p) => [p.base_branch, p.branch_prefix, p.fork, p.promote ?? null],
   source: (p) => [p.jira, p.tickets_from, p.tickets_work ?? 'tests'],
   intake: (p) => p.intake,
   agent: (p) => [p.agent, p.step_timeout, p.idle_timeout],

@@ -1765,3 +1765,95 @@ async fn refuses_to_promote_a_ticket_that_works_upstream() {
         "{body}"
     );
 }
+
+/// Ask to work on the fork first (`on`) or upstream.
+async fn switch(app: &Router, id: i64, on: bool) -> (StatusCode, Value) {
+    let path = format!("/api/tickets/{id}/fork-first");
+    call(app, post(&path, &json!({ "fork_first": on }).to_string())).await
+}
+
+/// A queued ticket switches to the fork and back, and the fork it pins is
+/// the project's.
+#[tokio::test]
+async fn switches_a_queued_ticket_to_the_fork_first() {
+    let fake = Fake::with_project(
+        "",
+        "fork: bot/app
+",
+    )
+    .await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert_eq!(body["fork_first"], false, "{body}");
+    assert!(body["fork_first_refusal"].is_null(), "{body}");
+    assert!(body["promote_refusal"].is_null(), "{body}");
+
+    let (status, body) = switch(&app, ticket.id, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fork_first"], true, "{body}");
+    assert_eq!(body["push_to"], "bot/app", "{body}");
+    let said = body["promote_refusal"].as_str().unwrap_or_default();
+    assert!(said.contains("while it waits for review"), "{body}");
+    let (status, body) = switch(&app, ticket.id, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fork_first"], false, "{body}");
+    assert!(body.get("push_to").is_none(), "{body}");
+    let (status, _) = switch(&app, 99, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Switched on, the ticket opens its pull request inside the fork, and once
+/// it started the switch is refused.
+#[tokio::test]
+async fn a_switched_ticket_works_on_the_fork_and_stays_there() {
+    let fake = Fake::with_project(
+        "",
+        "fork: bot/app
+",
+    )
+    .await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let (status, _) = switch(&app, ticket.id, true).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    let ticket = fake.drive(stored).await;
+    assert_eq!(ticket.state, crate::ticket::State::AwaitingReview);
+    assert_eq!(ticket.pr().unwrap().repo, "bot/app");
+    let (status, body) = switch(&app, ticket.id, false).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(said.contains("changes only before it starts"), "{body}");
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert!(body["promote_refusal"].is_null(), "{body}");
+    assert!(body["fork_first_refusal"].is_string(), "{body}");
+}
+
+/// Without a fork there is nowhere to work first, and a fork issue always
+/// works there.
+#[tokio::test]
+async fn refuses_to_switch_where_the_fork_cannot_change() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let (status, body) = switch(&app, ticket.id, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("has no fork"),
+        "{body}"
+    );
+
+    let project = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+    let fake = Fake::with_project("", project).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim_fork(5).await;
+    let (status, body) = switch(&app, ticket.id, false).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(said.contains("always works on the fork first"), "{body}");
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert_eq!(body["fork_first"], true, "{body}");
+    assert!(body["fork_first_refusal"].is_string(), "{body}");
+}

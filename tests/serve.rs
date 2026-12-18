@@ -2950,6 +2950,41 @@ async fn promotes_an_upstream_issue_after_approval() {
     merged_upstream(&world, number, upstream).await;
 }
 
+/// "Work on the fork first" switched on from the page while the ticket waits
+/// for its dependency: once it starts, its pull request opens inside the
+/// fork, and from then on the switch is refused.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_ticket_switched_to_the_fork_before_it_starts_works_there() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&contributor_turns(&[]));
+    let blocker = issue("Lay the groundwork", &[]);
+    let blocker = world.hub.open_issue("me/app", blocker).unwrap();
+    // Claimed by hand: the intake leaves an issue whose dependency has no
+    // pull request alone.
+    let mut wanted = issue("Add a feature", &[]);
+    wanted.body = format!("Depends on #{blocker}");
+    let number = world.hub.open_issue("me/app", wanted).unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{number}"), "").await;
+    let ticket = world.wait_for(number, "WAITING").await;
+    assert_eq!(ticket["fork_first"], false, "{ticket}");
+    assert!(ticket["fork_first_refusal"].is_null(), "{ticket}");
+    let path = format!("/api/tickets/{}/fork-first", ticket["id"]);
+    let on = json!({ "fork_first": true });
+    let (status, answer) = call(&world, "POST", &path, &on).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["push_to"], "bot/app", "{answer}");
+    world.hub.close("me/app", blocker).unwrap();
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    opened_inside_the_fork(&world, number, &ticket);
+    assert!(ticket["promote_refusal"].is_null(), "{ticket}");
+    let off = json!({ "fork_first": false });
+    let (status, refused) = call(&world, "POST", &path, &off).await;
+    assert_eq!(status, 422, "{refused}");
+    check_invariants(&world);
+}
+
 /// Reject the drafts with a comment: the agent reads it, and its rework
 /// lands on the fork branch.
 async fn reject_to_the_fork(world: &World, number: u64, ticket: &Value, approval: &Value) {

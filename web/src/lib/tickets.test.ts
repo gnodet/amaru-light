@@ -20,6 +20,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     id: 1,
     repo: 'me/app',
     number: 4,
+    kind: 'github',
     key: null,
     title: 'Fix the login',
     body: '',
@@ -55,6 +56,9 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     branch_url: null,
     agent: 'claude',
     answer_on_page: false,
+    fork_first: false,
+    promote_refusal: null,
+    fork_first_refusal: null,
     ...over,
   }
 }
