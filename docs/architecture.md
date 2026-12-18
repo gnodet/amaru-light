@@ -385,12 +385,17 @@ agent is not asked whether to keep its author's work.
 A project with a `fork` and `promote: on_ready` works on its upstream GitHub
 issues inside the fork first (`ImplementationData::fork_first`, set when the
 ticket is claimed, or with `amaru claim --promote` / `--no-promote`, and fixed
-once the ticket starts; until then the ticket page's "Work on the fork first"
-switch changes it, `POST /api/tickets/{id}/fork-first` with
+once the ticket starts). Until then the ticket page's "Work on the fork first"
+switch changes it: `POST /api/tickets/{id}/fork-first` with
 `actions::set_fork_first`, which refuses it once the ticket left `QUEUED` or
-`WAITING`, ran a workflow or opened a pull request, and for anything but a
-GitHub issue of the project; the fork itself is pinned in `Ticket::push_to` at claim, so a
-later change of the project's `fork` does not move the ticket). Jira, `tickets_from` and adopted tickets refuse it, and an issue
+`WAITING`, ran a workflow or opened a pull request, for a ticket claimed to
+adopt a pull request, and for anything but a GitHub issue of the project. A job
+that read the ticket before the switch starts no run for the old choice: a run
+starts only while the ticket's row is at the version its job read
+(`Store::start_run_at`), so the job gives way and keeps the switch
+(`Job::give_way`), and the next job starts the workflow the switch calls for.
+The fork itself is pinned in `Ticket::push_to` at claim, so a
+later change of the project's `fork` does not move the ticket. Jira, `tickets_from` and adopted tickets refuse it, and an issue
 that already has an open pull request is adopted as usual and loses
 `fork_first`. Such a ticket always runs a workflow with a Promote step: the one
 its labels map to when it has one (else it blocks and says why), or the
@@ -414,7 +419,8 @@ done: it keeps waiting for Promote. The Promote button (`POST
 already, one that is not waiting for review, one stacked on a parent that is
 not `DONE`, and one whose workflow has no Promote step or no branch for the
 `promote` review result (`Graph::branches_on`). The ticket view carries
-these reasons (`promote_refusal`, and `fork_first_refusal` for the switch), so
+all these reasons (`actions::promote_refusal`, with
+`lifecycle::promotion_blocked` for the workflow's) (`promote_refusal`, and `fork_first_refusal` for the switch), so
 the page disables the button and the switch and says why; it also shows the
 fork issue, fork pull request, upstream issue and upstream pull request, each
 a link once it exists, and the approval card shows the drafts (`shown`) as
