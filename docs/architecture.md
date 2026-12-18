@@ -723,6 +723,7 @@ project's Workflows tab, and a live monitor for each run.
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
 | `settings/stored.rs`, `db/config.rs`, `configure.rs`, `live.rs` | Settings set on the web page: provenance, storage, validated changes and the live snapshot |
 | `diagnostics.rs` | The checks `amaru doctor` prints and the setup shows |
+| `access.rs` | A project's access check: reads the repository, pushes to the fork (or the repository), acts as `bot_login`, signs in to Jira with the client the daemon claims with. The page runs it after a project is saved and from "Test connection" (`POST /api/projects/{owner}/{name}/access`), never per turn; `live.rs` keeps the last report until a restart, only while the project's settings and the bot account are the ones checked, and drops it when the project is saved or removed or a secret changes |
 | `guard.rs` | Running the prompt guard on untrusted text |
 | `agents.rs`, `db/agents.rs`, `lifecycle/profile.rs` | Roles, versioned resources, agent profiles and accounts; what a profile adds to a turn |
 | `mcp.rs`, `mcp/`, `db/mcp.rs`, `agent/mcp.rs`, `lifecycle/mcp.rs`, `wanaku.rs` | MCP servers: the spec and secret references, the catalog, the test, the store, each CLI's configuration, the servers of a turn, and the Wanaku forwards and gateway |

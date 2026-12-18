@@ -3,7 +3,7 @@
 // answer fails the screenshot, so add one when a page needs new data.
 
 import { expect, test, type Page } from '@playwright/test'
-import { ANSWERS, READS, NOW } from './fixtures'
+import { ANSWERS, READS, NOW, Refused } from './fixtures'
 
 /** The screens to capture, as hash addresses. Add a screen a change adds or alters. */
 const SCREENS: Screen[] = [
@@ -40,6 +40,8 @@ const SCREENS: Screen[] = [
     setup: (page) => page.locator('#settings-review').scrollIntoViewIfNeeded(),
   },
   { name: 'project-settings-file', path: '/#/projects/acme/gadgets/settings' },
+  // Its Jira refuses the token: the Connection card says why.
+  { name: 'project-access-failed', path: '/#/projects/acme/gadgets' },
   {
     name: 'project-wizard',
     path: '/#/projects',
@@ -123,6 +125,11 @@ const SCREENS: Screen[] = [
     setup: (page) => openClaimDialog(page, 'acme/widgets#260'),
   },
   {
+    name: 'claim-resolve-error',
+    path: '/',
+    setup: (page) => openClaimDialog(page, 'acme/gadgets#7'),
+  },
+  {
     name: 'claim-external-edits',
     path: '/',
     setup: (page) => openClaimDialog(page, 'acme/widgets#261'),
@@ -171,7 +178,10 @@ async function mockApi(page: Page): Promise<Set<string>> {
       return route.fulfill({ status: 404, json: { error: 'No fixture.' } })
     }
     const answer = ANSWERS[url.pathname]
-    return route.fulfill({ json: typeof answer === 'function' ? answer(url) : answer })
+    const json: unknown = typeof answer === 'function' ? answer(url) : answer
+    if (json instanceof Refused)
+      return route.fulfill({ status: json.status, json: { error: json.error } })
+    return route.fulfill({ json })
   })
   return missing
 }

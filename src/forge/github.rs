@@ -744,13 +744,21 @@ impl TicketSource for GitHub {
 
 #[async_trait]
 impl Forge for GitHub {
-    async fn can_push(&self, repo: &str) -> Result<bool> {
-        // A repository the token cannot see (a private fork) is one it
-        // cannot push to.
+    // `can_push` keeps the trait's default, through `repo_access`: a
+    // repository the token cannot see (a private fork) is one it cannot
+    // push to.
+    async fn repo_access(&self, repo: &str) -> Result<Option<bool>> {
         Ok(self
             .repository(repo)
             .await?
-            .is_some_and(|v| v["permissions"]["push"].as_bool().unwrap_or(false)))
+            .map(|v| v["permissions"]["push"].as_bool().unwrap_or(false)))
+    }
+
+    async fn login(&self) -> Result<String> {
+        let me = self.api(&["user"]).await?;
+        let login = text(&me["login"]);
+        anyhow::ensure!(!login.is_empty(), "gh api user gave no login");
+        Ok(login)
     }
 
     async fn ensure_fork(&self, target: &Target) -> Result<()> {

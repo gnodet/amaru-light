@@ -312,3 +312,117 @@ async fn finishes_the_setup_once() {
     let (status, _) = call(&app, get("/api/setup/repo?name=bad")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+/// The access check runs on demand, answers with its checks, and the
+/// project card then shows them; before any check it shows none.
+#[tokio::test]
+async fn checks_a_projects_access_and_keeps_the_report() {
+    let fake = Fake::new("").await;
+    fake.forge.state().pushable_repos = vec!["else/app".into()];
+    let app = router(Arc::clone(&fake.svc), None);
+    let access = |info: &serde_json::Value| {
+        info["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["repo"] == "me/app")
+            .unwrap()["access"]
+            .clone()
+    };
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert!(access(&info).is_null(), "{info}");
+    let (status, report) = call(&app, post("/api/projects/me/app/access", "")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    let push = checks.iter().find(|c| c["id"] == "github:push").unwrap();
+    assert_eq!(push["status"], "fail", "{report}");
+    assert!(report["checked_at"].as_str().is_some());
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(access(&info), report);
+    // A repository that is not a project is not checked.
+    let (status, _) = call(&app, post("/api/projects/me/else/access", "")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // It is an action: it needs the header.
+    let request = axum::http::Request::post("/api/projects/me/app/access")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (status, _) = call(&app, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// The project card's access: what `/api/info` shows for `repo`.
+async fn shown_access(app: &axum::Router, repo: &str) -> serde_json::Value {
+    let (_, info) = call(app, get("/api/info")).await;
+    info["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["repo"] == repo)
+        .unwrap()["access"]
+        .clone()
+}
+
+fn web_project(labels: &[&str]) -> String {
+    json!({"repo": "me/web", "agent": "claude", "intake": {"labels": labels}}).to_string()
+}
+
+fn push_status(report: &serde_json::Value) -> String {
+    let checks = report["checks"].as_array().unwrap();
+    let push = checks.iter().find(|c| c["id"] == "github:push").unwrap();
+    push["status"].as_str().unwrap().to_owned()
+}
+
+/// A check of the old settings that ends after the project was saved again
+/// and checked anew does not replace the new report.
+#[tokio::test]
+async fn a_slow_check_of_old_settings_does_not_replace_a_newer_one() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = call(&app, post("/api/projects", &web_project(&["a"]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The first check waits at the gate, as a Jira that does not answer.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    fake.forge.state().access_gate = Some(Arc::clone(&gate));
+    let slow = tokio::spawn({
+        let app = app.clone();
+        async move { call(&app, post("/api/projects/me/web/access", "")).await }
+    });
+    while fake.forge.state().access_waits == 0 {
+        tokio::task::yield_now().await;
+    }
+    // The project changes and its new check passes.
+    fake.forge.state().access_gate = None;
+    let (status, _) = call(&app, put("/api/projects/me/web", &web_project(&["b"]))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, fresh) = call(&app, post("/api/projects/me/web/access", "")).await;
+    assert_eq!(push_status(&fresh), "ok", "{fresh}");
+    // Then the old check ends, and fails.
+    fake.forge.state().pushable_repos = vec!["else/app".into()];
+    gate.add_permits(1);
+    let (status, late) = slow.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(push_status(&late), "fail", "{late}");
+    assert_eq!(shown_access(&app, "me/web").await, fresh);
+}
+
+/// A report describes the settings it checked: a save, a removal or a new
+/// secret drops it, so the card never shows an old result as current.
+#[tokio::test]
+async fn a_report_goes_once_its_project_changes() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let check = || post("/api/projects/me/web/access", "");
+    call(&app, post("/api/projects", &web_project(&["a"]))).await;
+    call(&app, check()).await;
+    assert!(!shown_access(&app, "me/web").await.is_null());
+    call(&app, put("/api/projects/me/web", &web_project(&["b"]))).await;
+    assert!(shown_access(&app, "me/web").await.is_null(), "saved");
+    call(&app, check()).await;
+    let (status, _) = call(&app, put("/api/secrets/JIRA_TOKEN", r#"{"value":"t"}"#)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(shown_access(&app, "me/web").await.is_null(), "new secret");
+    call(&app, check()).await;
+    call(&app, delete("/api/projects/me/web")).await;
+    call(&app, post("/api/projects", &web_project(&["b"]))).await;
+    assert!(shown_access(&app, "me/web").await.is_null(), "added again");
+}

@@ -11,6 +11,8 @@ import { reactionLabel, spanLabel } from '@/lib/settings'
 import { effortAgents, levelLabel, planLabel, type Phase } from '@/lib/effort'
 import { countsToGroups, selfReviewLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
+import { AccessProblem } from './access-status'
+import { jiraBadge } from '@/lib/access'
 import { Mono, none, Section, Setting, Tags, YesNo } from '@/components/app/settings-list'
 
 /** A link to a project's page. */
@@ -136,6 +138,18 @@ function General({ project: p }: { project: Project }) {
   )
 }
 
+/** How the last access check's Jira sign-in went: a token can be set and
+ *  still fail. */
+function JiraAccess({ project: p }: { project: Project }) {
+  const badge = jiraBadge(p.access, p.jira_token_set)
+  if (!badge) return null
+  return (
+    <Badge tone={badge.tone} title={badge.title}>
+      {badge.label}
+    </Badge>
+  )
+}
+
 function Jira({ project: p }: { project: Project }) {
   const j = p.settings.jira
   if (!j) return null
@@ -155,6 +169,7 @@ function Jira({ project: p }: { project: Project }) {
           <Badge tone={p.jira_token_set ? 'success' : 'warning'}>
             {p.jira_token_set ? 'set' : 'not set'}
           </Badge>
+          <JiraAccess project={p} />
         </span>
       </Setting>
       <Setting name="User" yaml="jira.user">
@@ -387,6 +402,7 @@ export function ProjectRow({ project: p }: { project: Project }) {
         </span>
         <ProjectStatus repo={p.repo} />
         <SignInWarning project={p} />
+        <AccessProblem report={p.access} />
       </div>
       <Link
         to="/projects/$owner/$name"

@@ -278,6 +278,8 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
         ("GH_HOST", "github.localhost"),
         ("GH_TOKEN", BOT_TOKEN),
         ("JIRA_TOKEN", JIRA_TOKEN),
+        // A password, not a token simhub knows: Basic auth takes it.
+        ("JIRA_PASSWORD", "jira-password"),
         ("GH_CONFIG_DIR", gh_config.as_str()),
         ("GH_NO_UPDATE_NOTIFIER", "1"),
         ("GH_PROMPT_DISABLED", "1"),
@@ -1810,6 +1812,90 @@ async fn a_jira_issue_asks_how_to_adopt_a_pull_request_naming_its_key() {
     let reason = ticket["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("choose babysit or takeover"), "{reason}");
     nothing_done_to(&world, other, &alice_head).await;
+    check_invariants(&world);
+}
+
+/// Call the daemon's API as the page does; the status and the JSON answer.
+async fn api_json(world: &World, method: &str, path: &str) -> (u16, Value) {
+    let url = format!("http://127.0.0.1:{}{path}", world.port);
+    for _ in 0..40 {
+        let out = Command::new("curl")
+            .args(["-sS", "--noproxy", "*", "-w", "\n%{http_code}"])
+            .args(["-H", "x-amaru-action: page", "-X", method, &url])
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (body, status) = text.rsplit_once('\n').unwrap_or(("", &text));
+        let status: u16 = status.trim().parse().unwrap_or(0);
+        if status != 0 {
+            return (status, serde_json::from_str(body).unwrap_or(Value::Null));
+        }
+        // The daemon is still starting.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the daemon never answered {path}");
+}
+
+/// A personal access token sent as Basic auth, as `jira.user` makes it, is
+/// refused by the ASF's Jira (and simhub). Test connection says so, with
+/// what to change, and the Claim dialog gets Jira's error to show.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn test_connection_reports_a_jira_that_refuses_basic_auth() {
+    let setup = Setup {
+        project: "jira: {url: \"{jira}\", project: APP, user: jira-bot}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.hub.add_jira_issue(JiraIssue {
+        key: "APP-1".into(),
+        summary: "Add a feature".into(),
+        ..JiraIssue::default()
+    });
+    world.start();
+    let (status, report) = api_json(&world, "POST", "/api/projects/me/app/access").await;
+    assert_eq!(status, 200, "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    let check = |id: &str| checks.iter().find(|c| c["id"] == id).cloned();
+    let jira = check("jira").unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(jira["status"], "fail", "{report}");
+    let detail = jira["detail"].as_str().unwrap();
+    assert!(detail.contains("403"), "{detail}");
+    assert!(detail.contains("remove jira.user"), "{detail}");
+    // GitHub is fine: the bot reads me/app and pushes to its fork.
+    assert_eq!(check("github:repo").unwrap()["status"], "ok", "{report}");
+    assert_eq!(check("github:bot").unwrap()["status"], "ok", "{report}");
+    // The page shows the report on the project card.
+    let (_, info) = api_json(&world, "GET", "/api/info").await;
+    assert_eq!(info["projects"][0]["access"], report);
+    // The Claim dialog gets the reason instead of a silent failure.
+    let (status, resolved) = resolve(&world, "APP-1").await;
+    assert_eq!(status, 422, "{resolved}");
+    let error = resolved["error"].as_str().unwrap();
+    assert!(error.contains("403"), "{error}");
+    check_invariants(&world);
+}
+
+/// `jira.user` with a password, as a Jira Server with passwords or Jira
+/// Cloud with an API token take: Test connection signs in, with no hint to
+/// remove `jira.user`.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn test_connection_signs_in_to_a_jira_that_takes_basic_auth() {
+    let setup = Setup {
+        project: "jira: {url: \"{jira}\", project: APP, user: jira-bot, token_env: JIRA_PASSWORD}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.start();
+    let (status, report) = api_json(&world, "POST", "/api/projects/me/app/access").await;
+    assert_eq!(status, 200, "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    let jira = checks.iter().find(|c| c["id"] == "jira").unwrap();
+    assert_eq!(jira["status"], "ok", "{report}");
+    let detail = jira["detail"].as_str().unwrap();
+    assert!(detail.contains("signed in as jira-bot"), "{detail}");
     check_invariants(&world);
 }
 

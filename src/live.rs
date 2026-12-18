@@ -8,11 +8,16 @@
 //! turn never sees half of a change.
 
 use crate::{
-    forge::TicketSource, lifecycle::Services, process, scheduler::log, settings::Settings,
+    access::{AccessReport, Reports, Started},
+    forge::TicketSource,
+    lifecycle::Services,
+    process,
+    scheduler::log,
+    settings::{ProjectSettings, Settings},
     ticket::Kind,
 };
 use anyhow::{Result, anyhow};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Builds the ticket trackers for a set of settings.
 pub type MakeSource = Box<dyn Fn(&Settings) -> Arc<dyn TicketSource> + Send + Sync>;
@@ -23,6 +28,9 @@ pub struct Live {
     /// The settings read from the daemon file, before the stored ones.
     file: RwLock<Settings>,
     make_source: MakeSource,
+    /// The last access check of each project. Kept here, not in the
+    /// services, so it outlives a reload; lost on restart.
+    access: Mutex<Reports>,
 }
 
 impl std::fmt::Debug for Live {
@@ -46,6 +54,7 @@ impl Live {
             current: RwLock::new(Arc::new(svc)),
             file: RwLock::new(file),
             make_source,
+            access: Mutex::default(),
         })
     }
 
@@ -126,6 +135,43 @@ impl Live {
             .write()
             .map_err(|_| anyhow!("services lock poisoned"))? = next;
         Ok(())
+    }
+
+    /// The fingerprint of `repo`'s settings as they are now, or `None` when
+    /// it is not a project.
+    fn access_key(&self, repo: &str) -> Option<String> {
+        let svc = self.current();
+        let project = svc.settings.project(repo)?;
+        Some(crate::access::fingerprint(&svc, project))
+    }
+
+    /// Number a check of `project` as `svc` has it, as it starts.
+    pub fn start_access(&self, svc: &Services, project: &ProjectSettings) -> Started {
+        let of = crate::access::fingerprint(svc, project);
+        crate::scheduler::lock(&self.access).start(of)
+    }
+
+    /// Keep the report of a check, unless a newer check or a change came
+    /// since it started. Says whether it was kept.
+    pub fn finish_access(&self, repo: &str, started: Started, report: AccessReport) -> bool {
+        let now = self.access_key(repo);
+        crate::scheduler::lock(&self.access).finish(repo, started, now.as_deref(), report)
+    }
+
+    /// The last access check of `repo`, while it describes its settings.
+    pub fn access(&self, svc: &Services, project: &ProjectSettings) -> Option<AccessReport> {
+        let now = crate::access::fingerprint(svc, project);
+        crate::scheduler::lock(&self.access).get(&project.repo, &now)
+    }
+
+    /// Drop the access report of `repo`, saved or removed just now.
+    pub fn forget_access(&self, repo: &str) {
+        crate::scheduler::lock(&self.access).forget(repo);
+    }
+
+    /// Drop every access report: a secret changed.
+    pub fn forget_all_access(&self) {
+        crate::scheduler::lock(&self.access).forget_all();
     }
 
     /// The settings read from the daemon file alone.

@@ -161,7 +161,8 @@ async fn health() -> Json<Value> {
 
 /// A project, with the agents it waits for: no work is claimed or started
 /// for it while one of them is not signed in.
-fn project(svc: &Services, p: &ProjectSettings) -> Value {
+pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
+    let svc = &web.svc;
     let agent = svc.default_agent(p).unwrap_or_else(|_| p.agent.clone());
     let agents = svc.project_agents(p).unwrap_or_default();
     let waiting: Vec<&String> = agents.iter().filter(|a| !svc.sign_ins.ready(a)).collect();
@@ -186,6 +187,7 @@ fn project(svc: &Services, p: &ProjectSettings) -> Value {
         "waiting_for_sign_in": waiting,
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
         "source": if svc.settings.sources.file_project(&p.repo) { "file" } else { "web" },
+        "access": web.live.access(svc, p),
         "settings": p,
     })
 }
@@ -234,11 +236,7 @@ fn states() -> Vec<Value> {
 
 async fn info(State(web): State<Web>) -> Json<Value> {
     let settings = &web.svc.settings;
-    let projects: Vec<Value> = settings
-        .projects
-        .iter()
-        .map(|p| project(&web.svc, p))
-        .collect();
+    let projects: Vec<Value> = settings.projects.iter().map(|p| project(&web, p)).collect();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "poll_interval_seconds": settings.daemon.poll_interval.0.as_secs(),
@@ -703,7 +701,7 @@ async fn default_agent(
         .svc
         .settings
         .project(&body.repo)
-        .map(|p| project(&web.svc, p));
+        .map(|p| project(&web, p));
     Ok(Json(json!({ "agent": now, "project": project })))
 }
 

@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { toast } from '@/components/ui/toast'
 import { Field } from '@/features/agents/field'
 import { useRepoLookup, useSaveProject } from '@/lib/api/config-queries'
+import { useAccessCheck } from './access-status'
 import { firstAllowed } from '@/lib/agents'
 import type { AgentOption, ProjectSettings } from '@/lib/api/types'
 import { cleaned, newProject, settingsProblem, sourceOf } from '@/lib/project-settings'
@@ -136,6 +137,7 @@ export function ProjectWizard({
   bot?: string | null
 }) {
   const save = useSaveProject()
+  const access = useAccessCheck()
   const navigate = useNavigate()
   const [step, setStep] = useState(0)
   // A new project is in no account's list yet: start with an agent whose
@@ -169,6 +171,8 @@ export function ProjectWizard({
     save.mutate(project, {
       onSuccess: (saved) => {
         toast.success(`Added ${saved.repo}`)
+        // Warn, never refuse: the project card shows the report.
+        access.run(saved.repo)
         onOpenChange(false)
         const [owner = '', name = ''] = saved.repo.split('/')
         void navigate({ to: '/projects/$owner/$name', params: { owner, name } })

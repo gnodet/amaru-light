@@ -205,6 +205,7 @@ case "$*" in
   "api repos/org-bot/app") [ -f "$dir/created-org" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }; printf "$fork" org-bot/app ;;
   "api repos/bot/other") echo '{"full_name":"bot/other","fork":true,"parent":{"full_name":"else/app"}}' ;;
   "api repos/bot/plain") echo '{"full_name":"bot/plain","fork":false}' ;;
+  "api repos/org/writable") echo '{"full_name":"org/writable","permissions":{"push":true}}' ;;
   "api repos/bot/taken") echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   "api repos/bot/down") echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1 ;;
   "api -X DELETE repos/org/app/issues/1/labels/gone") echo 'gh: Label does not exist (HTTP 404)' >&2; exit 1 ;;
@@ -235,6 +236,19 @@ async fn reports_api_errors_but_not_a_missing_label() {
         !gh.can_push("bot/taken").await.unwrap(),
         "a 404 is no access"
     );
+}
+
+#[tokio::test]
+async fn tells_what_the_token_may_do_with_a_repository_and_who_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = forks(dir.path());
+    assert_eq!(gh.repo_access("bot/taken").await.unwrap(), None);
+    assert_eq!(gh.repo_access("bot/plain").await.unwrap(), Some(false));
+    assert_eq!(gh.repo_access("org/writable").await.unwrap(), Some(true));
+    assert!(gh.can_push("org/writable").await.unwrap());
+    let error = gh.repo_access("bot/down").await.unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP 502"), "{error:#}");
+    assert_eq!(gh.login().await.unwrap(), "bot");
 }
 
 fn forked(fork: &str) -> Target {

@@ -7,6 +7,7 @@ import { GroupCounters } from '@/features/tickets/group-counters'
 import { ticketCountsQuery } from '@/lib/api/queries'
 import type { Project } from '@/lib/api/types'
 import { countsToGroups } from '@/lib/tickets'
+import { AccessCard } from './access-status'
 import { ActivityList } from './project-activity'
 import { useProject } from './project-context'
 import { ProjectWorktrees } from './project-worktrees'
@@ -124,6 +125,7 @@ export function ProjectOverview() {
         <div className="flex flex-col gap-4">
           <AgentsInUse byAgent={counts.data?.by_agent} />
           <AtAGlance />
+          <AccessCard project={project} />
           <ProjectWorktrees />
         </div>
         <Section

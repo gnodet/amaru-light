@@ -469,6 +469,10 @@ impl TicketSource for Jira {
     async fn remove_label(&self, _: &str, _: u64, _: &str) -> Result<()> {
         Ok(())
     }
+
+    async fn check_access(&self, _: &str) -> Result<Option<String>> {
+        self.check().await.map(Some)
+    }
 }
 
 #[cfg(test)]

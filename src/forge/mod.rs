@@ -286,6 +286,12 @@ pub trait TicketSource: Send + Sync {
             ..Default::default()
         })
     }
+    /// Sign in to the tracker of `repo` and describe the account, or `None`
+    /// when it has nothing to check (GitHub, checked through the forge).
+    /// Used by the access check on the web page, never per turn.
+    async fn check_access(&self, _repo: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// A comment on an issue.
@@ -326,8 +332,18 @@ impl std::error::Error for NotAnIssue {}
 #[async_trait]
 pub trait Forge: Send + Sync {
     /// Whether the authenticated user can push to `repo`.
-    async fn can_push(&self, _repo: &str) -> Result<bool> {
-        Ok(true)
+    async fn can_push(&self, repo: &str) -> Result<bool> {
+        Ok(self.repo_access(repo).await? == Some(true))
+    }
+    /// What the authenticated user may do with `repo`: `None` when it cannot
+    /// see it (it does not exist, or is private to it), else whether it can
+    /// push to it. The default sees every repository and pushes to all.
+    async fn repo_access(&self, _repo: &str) -> Result<Option<bool>> {
+        Ok(Some(true))
+    }
+    /// The login the forge acts as.
+    async fn login(&self) -> Result<String> {
+        anyhow::bail!("this forge cannot tell which account it acts as")
     }
     /// Make sure the target's fork exists and is a fork of its upstream
     /// repository, creating it when it is missing. Does nothing without a
@@ -495,6 +511,10 @@ impl TicketSource for Trackers {
     async fn resolve(&self, repo: &str, number: u64) -> Result<ResolvedRef> {
         let (source, repo) = self.of(repo);
         source.resolve(repo, number).await
+    }
+    async fn check_access(&self, repo: &str) -> Result<Option<String>> {
+        let (source, repo) = self.of(repo);
+        source.check_access(repo).await
     }
 }
 
@@ -818,6 +838,42 @@ mod tests {
         async fn remove_label(&self, repo: &str, _: u64, _: &str) -> Result<()> {
             self.saw(repo)
         }
+    }
+
+    /// A tracker that signs in as `bot`.
+    struct SignsIn;
+
+    #[async_trait]
+    impl TicketSource for SignsIn {
+        async fn eligible(&self, _: &str, _: &Selector) -> Result<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+        async fn milestone(&self, _: &str, _: &str) -> Result<Vec<Issue>> {
+            Ok(Vec::new())
+        }
+        async fn issue(&self, _: &str, _: u64) -> Result<Issue> {
+            anyhow::bail!("not needed")
+        }
+        async fn comment(&self, _: &str, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn add_label(&self, _: &str, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn remove_label(&self, _: &str, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn check_access(&self, _: &str) -> Result<Option<String>> {
+            Ok(Some("signed in as bot".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_access_only_on_the_tracker_of_the_repository() {
+        let trackers = Trackers::new(Arc::new(Seen::default())).with("org/Jira", Arc::new(SignsIn));
+        let found = trackers.check_access("org/jira").await.unwrap();
+        assert_eq!(found.as_deref(), Some("signed in as bot"));
+        assert_eq!(trackers.check_access("org/app").await.unwrap(), None);
     }
 
     #[tokio::test]

@@ -116,15 +116,53 @@ const project: Project = {
     workspace: { keep_blocked: '7d' },
   },
   source: 'web',
+  access: {
+    checked_at: '2026-12-01T11:40:00Z',
+    checks: [
+      { id: 'github:repo', label: 'GitHub repository', status: 'ok', detail: REPO },
+      { id: 'github:push', label: 'Push access', status: 'ok', detail: `can push to ${REPO}` },
+      { id: 'github:bot', label: 'Bot account', status: 'ok', detail: 'amaru-bot' },
+    ],
+  },
 }
 
 /** A project the daemon file declares: its settings are read-only here. */
 const FILE_REPO = 'acme/gadgets'
+const gadgetsJira = {
+  url: 'https://issues.example.org/jira',
+  project: 'GADGET',
+  token_env: 'JIRA_TOKEN',
+  user: 'amaru-bot',
+  jql: null,
+  comment: true,
+}
+/** Its Jira refuses the token sent with `jira.user` as Basic auth. */
 const fileProject: Project = {
   ...project,
   repo: FILE_REPO,
-  settings: { ...project.settings, repo: FILE_REPO },
+  jira: `GADGET (${gadgetsJira.url})`,
+  jira_token_set: true,
+  settings: { ...project.settings, repo: FILE_REPO, jira: gadgetsJira },
   source: 'file',
+  access: {
+    checked_at: '2026-12-01T09:15:00Z',
+    checks: [
+      { id: 'github:repo', label: 'GitHub repository', status: 'ok', detail: FILE_REPO },
+      {
+        id: 'github:push',
+        label: 'Push access',
+        status: 'ok',
+        detail: `can push to ${FILE_REPO}`,
+      },
+      {
+        id: 'jira',
+        label: 'Jira GADGET',
+        status: 'fail',
+        detail:
+          'https://issues.example.org/jira/rest/api/2/myself: curl: (22) The requested URL returned error: 403 (if the token is a personal access token, remove jira.user: Jira Server and Data Center take it as a bearer token)',
+      },
+    ],
+  },
 }
 
 const TERMINAL: TicketState[] = ['DONE', 'CANCELLED']
@@ -505,6 +543,14 @@ const worktrees: Worktrees = {
     },
   ],
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },
+}
+
+/** An error answer: the status and the message the daemon sends. */
+export class Refused {
+  constructor(
+    readonly status: number,
+    readonly error: string,
+  ) {}
 }
 
 // Resolve responses for the claim dialog, keyed by the `ref` query param.
@@ -1035,6 +1081,11 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/worktrees/size': (url: URL) => ({ path: url.searchParams.get('path'), bytes: 184_000_000 }),
   '/api/resolve': (url: URL) => {
     const ref = url.searchParams.get('ref') ?? ''
+    if (ref === `${FILE_REPO}#7`)
+      return new Refused(
+        422,
+        'https://issues.example.org/jira/rest/api/2/issue/GADGET-7: curl: (22) The requested URL returned error: 403',
+      )
     return resolveResponses[ref] ?? { kind: 'issue', title: ref, author: '', open: true }
   },
   '/api/workflows': workflows,

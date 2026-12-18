@@ -5,6 +5,7 @@ import { queryOptions, useMutation, useQueryClient, type QueryClient } from '@ta
 import { api } from './client'
 import { keys } from './queries'
 import type {
+  AccessReport,
   Deleted,
   Policy,
   PolicyView,
@@ -88,6 +89,17 @@ export function useSaveProject(repo?: string) {
         ? api.put<ProjectSettings>(projectPath(repo), project)
         : api.post<ProjectSettings>('/api/projects', project),
     onSuccess: () => refreshConfig(client),
+  })
+}
+
+/** Check a project's access to GitHub and Jira now. The daemon keeps the
+ *  report for the project card, so `/api/info` is refetched. Pass the repo
+ *  to `mutate`: the wizard only knows it once the project is saved. */
+export function useTestAccess() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (repo: string) => api.post<AccessReport>(`${projectPath(repo)}/access`),
+    onSuccess: () => client.invalidateQueries({ queryKey: keys.info }),
   })
 }
 

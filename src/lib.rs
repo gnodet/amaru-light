@@ -5,6 +5,7 @@
 //! Amaru Light: a personal daemon that turns GitHub issues into pull requests
 //! by driving agent CLIs, then follows up on reviews.
 
+pub mod access;
 pub mod actions;
 pub mod agent;
 pub mod agents;

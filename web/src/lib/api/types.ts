@@ -357,6 +357,16 @@ export interface Project {
   settings: ProjectSettings
   /** `file`: the daemon file declares it; `web`: set on this page. */
   source: 'file' | 'web'
+  /** The last access check since the daemon started, or `null`. */
+  access: AccessReport | null
+}
+
+/** `POST /api/projects/{owner}/{name}/access` (src/access.rs): whether the
+ *  daemon can read the repository, push, act as the bot and sign in to Jira.
+ *  Ids: `github:repo`, `github:push`, `github:bot`, `jira`. */
+export interface AccessReport {
+  checked_at: string
+  checks: SetupCheck[]
 }
 
 export interface Readiness {

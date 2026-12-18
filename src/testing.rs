@@ -14,7 +14,7 @@ use crate::{
     ticket::{IssueRef, Origin, Ticket},
     worktree::Workspace,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::{
     path::{Path, PathBuf},
@@ -262,6 +262,18 @@ pub struct ForgeState {
     pub pushable_repos: Vec<String>,
     /// The error `can_push` fails with, as when GitHub cannot be reached.
     pub can_push_error: Option<String>,
+    /// Repos the bot cannot see, as GitHub answers 404: `repo_access` gives
+    /// `None` for them.
+    pub unreadable_repos: Vec<String>,
+    /// The login the forge acts as; `login` fails without one.
+    pub login: Option<String>,
+    /// Calls to `login`.
+    pub login_calls: usize,
+    /// When set, `repo_access` waits for a permit before it answers, so a
+    /// test can hold one access check while another runs.
+    pub access_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// Calls to `repo_access` waiting at the gate, or past it.
+    pub access_waits: usize,
     /// The error `remove_label` fails with, as for a bot without triage
     /// rights.
     pub remove_label_error: Option<String>,
@@ -568,18 +580,31 @@ fn refuse_bad_fork(target: &Target, fork_unusable: bool) -> Result<()> {
 
 #[async_trait]
 impl Forge for FakeForge {
-    async fn can_push(&self, repo: &str) -> Result<bool> {
+    async fn repo_access(&self, repo: &str) -> Result<Option<bool>> {
+        let gate = {
+            let mut state = self.state();
+            state.access_waits += 1;
+            state.access_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.acquire().await?.forget();
+        }
         let state = self.state();
         if let Some(error) = &state.can_push_error {
             bail!("{error}");
         }
-        if state.pushable_repos.is_empty() {
-            return Ok(true);
+        let has = |list: &[String]| list.iter().any(|r| r.eq_ignore_ascii_case(repo));
+        if has(&state.unreadable_repos) {
+            return Ok(None);
         }
-        Ok(state
-            .pushable_repos
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(repo)))
+        Ok(Some(
+            state.pushable_repos.is_empty() || has(&state.pushable_repos),
+        ))
+    }
+    async fn login(&self) -> Result<String> {
+        let mut state = self.state();
+        state.login_calls += 1;
+        state.login.clone().context("no login set")
     }
     async fn find_pr(&self, _: &Target, branch: &str) -> Result<Option<PullRequest>> {
         let index = self.state().prs.iter().position(|p| p.branch == branch);

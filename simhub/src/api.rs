@@ -67,18 +67,16 @@ async fn handle(
     );
     hub.lock().requests.push(line.clone());
     let jira = uri.path().starts_with("/jira/");
-    // Wanaku's management API has no authentication.
-    let wanaku = uri.path().starts_with("/wanaku/");
-    let login = caller(&hub, &headers);
-    if login.is_none() && !wanaku && (!jira || headers.contains_key("authorization")) {
-        return json_response(fail(StatusCode::UNAUTHORIZED, "Bad credentials"));
-    }
+    let login = match sign_in(&hub, uri.path(), &headers) {
+        Ok(login) => login,
+        Err(refused) => return json_response(refused),
+    };
     let fault = hub.lock().fault(method.as_str(), uri.path());
     if let Some(fault) = fault.as_ref().filter(|f| !f.after) {
         return json_response(faulted(fault));
     }
     let req = read(method, &uri, &body, login.unwrap_or_default());
-    if wanaku {
+    if uri.path().starts_with("/wanaku/") {
         let answer = crate::wanaku::dispatch(&hub, &req).unwrap_or_else(|| {
             hub.lock().unknown.push(line.clone());
             not_found()
@@ -149,6 +147,59 @@ async fn route(hub: &Hub, req: &Req, jira: bool, line: String) -> Answer {
 fn faulted(fault: &model::Fault) -> Answer {
     let status = StatusCode::from_u16(fault.status).unwrap_or(StatusCode::BAD_GATEWAY);
     fail(status, status.canonical_reason().unwrap_or("Server Error"))
+}
+
+/// Who the request signs in as, or the answer that refuses it.
+///
+/// Jira also takes Basic auth, as a Jira Server with passwords or Jira Cloud
+/// with API tokens do: any password signs in as the user named. A password
+/// that is a token simhub knows is a personal access token, which the ASF's
+/// Jira refuses that way (403 `AUTHENTICATION_DENIED`): it only takes one as
+/// a bearer token.
+fn sign_in(hub: &Hub, path: &str, headers: &HeaderMap) -> Result<Option<String>, Answer> {
+    let jira = path.starts_with("/jira/");
+    // Wanaku's management API has no authentication.
+    let wanaku = path.starts_with("/wanaku/");
+    if jira && let Some((user, password)) = basic(headers) {
+        if hub.lock().tokens.contains_key(&password) {
+            return Err(fail(StatusCode::FORBIDDEN, "AUTHENTICATION_DENIED"));
+        }
+        return Ok(Some(user));
+    }
+    let login = caller(hub, headers);
+    if login.is_none() && !wanaku && (!jira || headers.contains_key("authorization")) {
+        return Err(fail(StatusCode::UNAUTHORIZED, "Bad credentials"));
+    }
+    Ok(login)
+}
+
+/// The user and password of a Basic auth header.
+fn basic(headers: &HeaderMap) -> Option<(String, String)> {
+    let encoded = headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Basic ")?;
+    let decoded = String::from_utf8(base64(encoded.trim())?).ok()?;
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_owned(), password.to_owned()))
+}
+
+/// Decode standard base64, as Basic auth uses; `None` when it is not.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let (mut bits, mut count) = (0u32, 0u32);
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = ALPHABET.iter().position(|&c| c == byte)?;
+        bits = (bits << 6) | u32::try_from(value).ok()?;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xff).ok()?);
+        }
+    }
+    Some(out)
 }
 
 /// The login of the token in `Authorization`, when simhub knows it.
@@ -1064,4 +1115,25 @@ pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
         pr.merged = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn reads_basic_auth() {
+        assert_eq!(base64("Ym90OnMzY3JldA=="), Some(b"bot:s3cret".to_vec()));
+        assert_eq!(base64("YQ"), Some(b"a".to_vec()));
+        assert!(base64("not base64!").is_none());
+        let with = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", HeaderValue::from_static(value));
+            basic(&headers)
+        };
+        let bot = Some(("bot".to_owned(), "s3cret".to_owned()));
+        assert_eq!(with("Basic Ym90OnMzY3JldA=="), bot);
+        assert_eq!(with("Bearer x"), None);
+    }
 }

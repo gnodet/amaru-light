@@ -9,6 +9,7 @@ use super::{
     api::{ApiError, ApiResult},
 };
 use crate::{
+    access::AccessReport,
     configure::{self, RuntimeSpec},
     settings::{Policy, ProjectSettings, span_text},
 };
@@ -28,6 +29,7 @@ pub(super) fn routes() -> Router<Web> {
             "/api/projects/{owner}/{name}",
             put(update_project).delete(delete_project),
         )
+        .route("/api/projects/{owner}/{name}/access", post(check_access))
         .route("/api/settings/policy", get(policy).put(save_policy))
         .route("/api/secrets", get(secrets))
         .route("/api/secrets/{name}", put(set_secret).delete(delete_secret))
@@ -121,7 +123,8 @@ async fn create_project(
 ) -> ApiResult<ProjectSettings> {
     check_accounts(&web, &project)?;
     configure::save_project(&web.svc, &project, true).map_err(|e| ApiError::rejected(&e))?;
-    applied(web)?;
+    let web = applied(web)?;
+    web.live.forget_access(&project.repo);
     Ok(Json(project))
 }
 
@@ -139,8 +142,32 @@ async fn update_project(
     }
     check_accounts(&web, &project)?;
     configure::save_project(&web.svc, &project, false).map_err(|e| ApiError::rejected(&e))?;
-    applied(web)?;
+    let web = applied(web)?;
+    web.live.forget_access(&project.repo);
     Ok(Json(project))
+}
+
+/// Check a project's access to GitHub and Jira now, and keep the report for
+/// the project card. Run after a save and on demand, never per turn. A
+/// failed check is a report, not an error: the answer is 200 either way.
+async fn check_access(
+    State(web): State<Web>,
+    Path((owner, name)): Path<(String, String)>,
+) -> ApiResult<AccessReport> {
+    let repo = format!("{owner}/{name}");
+    let Some(project) = web.svc.settings.project(&repo) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("{repo} is not a project"),
+        ));
+    };
+    let started = web.live.start_access(&web.svc, project);
+    let report = crate::access::check(&web.svc, project).await;
+    // A check that started before a newer one, or before the project
+    // changed, still answers, but its report is not kept.
+    web.live
+        .finish_access(&project.repo, started, report.clone());
+    Ok(Json(report))
 }
 
 /// Refuse a fallback or reviewer agent whose account may not run on the
@@ -171,7 +198,8 @@ async fn delete_project(
 ) -> ApiResult<Value> {
     let repo = format!("{owner}/{name}");
     configure::delete_project(&web.svc, &repo).map_err(|e| ApiError::rejected(&e))?;
-    applied(web)?;
+    let web = applied(web)?;
+    web.live.forget_access(&repo);
     Ok(Json(json!({ "deleted": repo })))
 }
 
@@ -247,13 +275,18 @@ async fn set_secret(
     Json(body): Json<SecretValue>,
 ) -> ApiResult<Value> {
     configure::set_secret(&web.svc, &name, &body.value).map_err(|e| ApiError::rejected(&e))?;
-    applied(web)?;
+    // After the reload: a check that took the old services (and the old
+    // token) before it started below the floor this sets, and is dropped.
+    let web = applied(web)?;
+    web.live.forget_all_access();
     Ok(Json(json!({ "name": name, "set": true })))
 }
 
 async fn delete_secret(State(web): State<Web>, Path(name): Path<String>) -> ApiResult<Value> {
     configure::delete_secret(&web.svc, &name)
         .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    applied(web)?;
+    // After the reload, as in `set_secret`.
+    let web = applied(web)?;
+    web.live.forget_all_access();
     Ok(Json(json!({ "deleted": name })))
 }
