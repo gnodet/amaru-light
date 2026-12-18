@@ -12,6 +12,10 @@ const SCREENS: Screen[] = [
   { name: 'ticket', path: '/#/tickets/1' },
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },
+  { name: 'ticket-fork-review', path: '/#/tickets/7' },
+  { name: 'ticket-promotion-approval', path: '/#/tickets/8' },
+  { name: 'ticket-promoted', path: '/#/tickets/9' },
+  { name: 'ticket-fork-first-switch', path: '/#/tickets/4' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },

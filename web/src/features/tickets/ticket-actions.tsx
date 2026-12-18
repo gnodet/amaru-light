@@ -1,14 +1,31 @@
 import { useQuery } from '@tanstack/react-query'
-import { Ban, FastForward, LoaderCircle, Play, RotateCcw, Upload } from 'lucide-react'
+import {
+  ArrowUpFromLine,
+  Ban,
+  FastForward,
+  LoaderCircle,
+  Play,
+  RotateCcw,
+  Upload,
+} from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Confirm } from '@/components/app/confirm-button'
 import { errorText } from '@/components/app/page'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/toast'
 import { Tooltip } from '@/components/ui/tooltip'
-import { infoQuery, useChooseAgent, useTicketAction, type TicketAction } from '@/lib/api/queries'
+import {
+  infoQuery,
+  useChooseAgent,
+  useForkFirst,
+  useTicketAction,
+  type TicketAction,
+} from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
 import { optionLabel } from '@/lib/agents'
+import { offersForkFirst, offersPromote, workFork } from '@/lib/promotion'
 import { canPublish, canRetry, canSkipChecks, canUnblock, isOpen, projectOf } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
 
@@ -16,6 +33,7 @@ const DONE: Record<TicketAction, string> = {
   unblock: 'Unblocked: the ticket continues at the next poll.',
   publish: 'Publishing: checks, then the branch and the pull request.',
   'skip-checks': 'The checks are skipped this time.',
+  promote: 'Promoting: the agent drafts the upstream text, then waits for your approval.',
   retry: 'Retrying: the ticket is picked up at the next poll.',
   cancel: 'Cancelled.',
 }
@@ -63,6 +81,102 @@ function AgentSwitch({ ticket }: { ticket: Ticket }) {
   )
 }
 
+/** "Work on the fork first": changes only until the ticket's workflow starts. */
+function ForkFirstSwitch({ ticket }: { ticket: Ticket }) {
+  const { data: info } = useQuery(infoQuery)
+  const project = projectOf(info?.projects, ticket.repo)
+  const change = useForkFirst(ticket.id)
+  if (!offersForkFirst(ticket, project)) return null
+  const fork = workFork(ticket) ?? project?.fork
+  const refusal = ticket.fork_first_refusal
+  const id = `fork-first-${ticket.id}`
+  return (
+    <Tooltip
+      content={
+        refusal ??
+        `The pull request opens inside ${fork ?? 'the fork'} first, and upstream only once you promote it and approve its text.`
+      }
+    >
+      {/* A disabled switch gets no pointer events: the wrapper shows the reason on hover. */}
+      <span className="flex items-center gap-2">
+        <Switch
+          id={id}
+          checked={ticket.fork_first}
+          disabled={Boolean(refusal) || change.isPending}
+          onCheckedChange={(on) =>
+            change.mutate(on, {
+              onSuccess: () =>
+                toast.success(
+                  on ? 'The ticket works on the fork first' : 'The ticket works upstream',
+                ),
+              onError: (e) => toast.error('The daemon refused', errorText(e)),
+            })
+          }
+        />
+        <Label htmlFor={id} className="font-normal">
+          Work on the fork first
+        </Label>
+        {refusal ? <span className="sr-only">{refusal}</span> : null}
+      </span>
+    </Tooltip>
+  )
+}
+
+/** Ends the review on the fork: the agent drafts the upstream text for your approval. */
+function PromoteButton({
+  ticket,
+  disabled,
+  pending,
+  onPromote,
+}: {
+  ticket: Ticket
+  /** Another action of the ticket runs. */
+  disabled: boolean
+  pending: boolean
+  onPromote: () => void
+}) {
+  if (!offersPromote(ticket)) return null
+  const refusal = ticket.promote_refusal
+  const button = (
+    <Button variant="primary" disabled={disabled || Boolean(refusal)}>
+      {pending ? <LoaderCircle className="animate-spin" /> : <ArrowUpFromLine />}
+      Promote
+    </Button>
+  )
+  if (refusal) {
+    return (
+      <Tooltip content={refusal}>
+        {/* A disabled button gets no pointer events: the wrapper shows the reason on hover. */}
+        <span>
+          {button}
+          <span className="sr-only">{refusal}</span>
+        </span>
+      </Tooltip>
+    )
+  }
+  return (
+    <Confirm
+      title={`Promote ticket ${ticket.id} upstream?`}
+      description={
+        <div className="flex flex-col gap-2">
+          <p>
+            The review on {workFork(ticket) ?? 'the fork'} ends. The agent drafts the upstream pull
+            request{ticket.kind.startsWith('fork:') ? ' and issue' : ''} from the work and its
+            review.
+          </p>
+          <p>
+            Nothing is public until you approve the drafts on this page. Rejecting them, with a
+            comment, sends the work back to the fork.
+          </p>
+        </div>
+      }
+      confirm="Draft the upstream text"
+      onConfirm={onPromote}
+      trigger={button}
+    />
+  )
+}
+
 /** What the operator can do with the ticket now. */
 export function TicketActions({ ticket }: { ticket: Ticket }) {
   const action = useTicketAction(ticket.id)
@@ -80,6 +194,13 @@ export function TicketActions({ ticket }: { ticket: Ticket }) {
   return (
     <>
       <AgentSwitch ticket={ticket} />
+      <ForkFirstSwitch ticket={ticket} />
+      <PromoteButton
+        ticket={ticket}
+        disabled={action.isPending}
+        pending={busy('promote')}
+        onPromote={() => run('promote')}
+      />
       {canUnblock(ticket) ? (
         <Tooltip content="The ticket continues from where it stopped.">
           <Button variant="primary" disabled={action.isPending} onClick={() => run('unblock')}>

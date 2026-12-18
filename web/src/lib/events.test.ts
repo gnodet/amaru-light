@@ -292,3 +292,18 @@ it('describes how a ticket on several dependencies follows them', () => {
   )
   expect(moved.text).toBe('Moved the pull request from `amaru/3-base` to `main`: #1 and #2 merged')
 })
+
+it('reads the switch to the fork and the promotion', () => {
+  const on = describe(event('FORK_FIRST_CHANGED', { fork_first: true, fork: 'bot/app', by: 'web' }))
+  expect(on.text).toBe('Set to work on bot/app first (from the web)')
+  const off = describe(event('FORK_FIRST_CHANGED', { fork_first: false, fork: null, by: 'web' }))
+  expect(off.text).toBe('Set to work upstream (from the web)')
+  const promoted = describe(event('PROMOTED', { fork_pr: 12, upstream_issue: 7, upstream_pr: 30 }))
+  expect(promoted.text).toBe(
+    "Promoted upstream: pull request #30 replaces the fork's #12, for issue #7",
+  )
+  const upstream = describe(
+    event('PROMOTED', { fork_pr: 12, upstream_issue: null, upstream_pr: 30 }),
+  )
+  expect(upstream.text).toBe("Promoted upstream: pull request #30 replaces the fork's #12")
+})
