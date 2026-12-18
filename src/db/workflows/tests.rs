@@ -25,18 +25,54 @@ fn spec(name: &str) -> WorkflowSpec {
 fn seeds_the_builtin_workflows_once() {
     let (dir, store) = store();
     let all = store.workflows(None).unwrap();
-    assert_eq!(all.len(), 2);
+    assert_eq!(all.len(), 3);
     assert!(all.iter().all(|w| w.builtin));
     let default = all.iter().find(|w| w.id == builtin::DEFAULT_ID).unwrap();
     assert_eq!(default.published, Some(1));
     assert_eq!(default.draft, None);
     let adopt = all.iter().find(|w| w.id == builtin::ADOPT_ID).unwrap();
     assert_eq!(adopt.published, Some(1));
+    let contributor = all
+        .iter()
+        .find(|w| w.id == builtin::CONTRIBUTOR_ID)
+        .unwrap();
+    assert_eq!(contributor.published, Some(1));
     drop(store);
     let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
-    assert_eq!(again.workflows(None).unwrap().len(), 2);
+    assert_eq!(again.workflows(None).unwrap().len(), 3);
     assert!(again.archive_workflow(builtin::DEFAULT_ID).is_err());
     assert!(again.archive_workflow(builtin::ADOPT_ID).is_err());
+}
+
+/// A database made before the Contributor workflow existed gets it the next
+/// time it opens, and keeps its other workflows as they were.
+#[test]
+fn seeds_a_builtin_workflow_added_later_into_an_existing_database() {
+    let (dir, store) = store();
+    store
+        .with(|c| {
+            c.execute(
+                "DELETE FROM workflow_versions WHERE workflow_id = ?1",
+                [builtin::CONTRIBUTOR_ID],
+            )?;
+            c.execute(
+                "DELETE FROM workflows WHERE id = ?1",
+                [builtin::CONTRIBUTOR_ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.workflows(None).unwrap().len(), 2);
+    drop(store);
+    let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+    let contributor = again.workflow(builtin::CONTRIBUTOR_ID).unwrap().unwrap();
+    assert_eq!(contributor.published, Some(1));
+    let graph = again
+        .version(builtin::CONTRIBUTOR_ID, 1)
+        .unwrap()
+        .unwrap()
+        .graph;
+    assert_eq!(graph, builtin::contributor_graph());
 }
 
 #[test]
@@ -115,7 +151,7 @@ fn lists_a_projects_own_and_shared_workflows() {
         .into_iter()
         .map(|w| w.name)
         .collect();
-    assert_eq!(names, ["Adopt", "Default", "Mine"]);
+    assert_eq!(names, ["Adopt", "Contributor", "Default", "Mine"]);
 }
 
 #[test]

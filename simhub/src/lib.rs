@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 //! simhub: a small, stateful stand-in for the GitHub API, for Amaru Light's
 //! integration tests.
 //!
@@ -5,8 +6,9 @@
 //! where they matter: issues and pull requests share one number sequence,
 //! `/issues/{n}` also returns pull requests, a pull request needs its head
 //! branch, a merge lands on the base branch of a real Git repository and
-//! closes the issues the body names, and a login without write access is
-//! refused what GitHub refuses it.
+//! closes the issues the body names, a fork has no issues until they are
+//! turned on, and a login without write access is refused what GitHub
+//! refuses it.
 //!
 //! The real `gh` reaches it with `GH_HOST=github.localhost` (plain HTTP to
 //! `api.github.localhost`) and `HTTP_PROXY` set to [`Simhub::proxy`]. Git
@@ -128,6 +130,15 @@ impl Simhub {
         let mut state = self.hub.lock();
         let repo = state.repo_mut(repo).context("no such repository")?;
         repo.writers.push(login.into());
+        Ok(())
+    }
+
+    /// Turn the issues of `repo` on, as its owner does for a fork in its
+    /// settings.
+    pub fn enable_issues(&self, repo: &str) -> Result<()> {
+        let mut state = self.hub.lock();
+        let repo = state.repo_mut(repo).context("no such repository")?;
+        repo.has_issues = true;
         Ok(())
     }
 
@@ -329,6 +340,11 @@ impl Simhub {
     /// Make requests fail as `fault` says.
     pub fn fail(&self, fault: Fault) {
         self.hub.lock().faults.push(fault);
+    }
+
+    /// Drop the faults still waiting, so every request gets its route again.
+    pub fn clear_faults(&self) {
+        self.hub.lock().faults.clear();
     }
 
     /// The reactions added so far: (node id, content).

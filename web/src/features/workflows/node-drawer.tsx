@@ -201,6 +201,13 @@ function HumanFields({ node, onChange, readOnly }: Props<HumanNode>) {
         disabled={readOnly}
         hint="Shown on the run page and posted on the issue."
       />
+      <LinesField
+        label="Shows"
+        value={node.show}
+        onChange={(show) => onChange({ ...node, show })}
+        disabled={readOnly}
+        hint="Earlier outputs the person reads before answering, one node.output path per line, such as prepare_upstream.pr_body."
+      />
       {node.request === 'input' ? (
         <FieldList
           what="field"

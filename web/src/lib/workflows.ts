@@ -61,6 +61,7 @@ export const SYSTEM_LABEL: Record<SystemAction, string> = {
   await_review: 'Await review',
   address_review: 'Address review',
   post_analysis: 'Post analysis',
+  promote: 'Promote upstream',
 }
 
 export const EDGE_LABEL: Record<EdgeOn, string> = {
@@ -382,6 +383,7 @@ export function conditionPaths(graph: Pick<Graph, 'nodes'>): string[] {
     }
     if (n.kind === 'system' && n.action === 'run_checks') paths.push(`${n.id}.passed`)
     if (n.kind === 'system' && n.action === 'await_review') paths.push(`${n.id}.result`)
+    if (n.kind === 'system' && n.action === 'promote') paths.push(`${n.id}.pull_request`)
   }
   return paths
 }
@@ -399,4 +401,45 @@ export function valueText(value: unknown): string {
   if (Array.isArray(value)) return value.map(valueText).join(', ')
   if (value === null || value === undefined) return ''
   return String(value)
+}
+
+/** One earlier output an approval shows, read-only. */
+export interface ShownItem {
+  path: string
+  label: string
+  text: string
+}
+
+/** How the Contributor workflow's drafts read, in the order a reviewer reads them. */
+const SHOWN_LABEL: [field: string, label: string][] = [
+  ['upstream_title', 'Upstream issue title'],
+  ['upstream_body', 'Upstream issue'],
+  ['pr_body', 'Upstream pull request'],
+]
+
+/** The output of a `node.output` path. */
+const outputOf = (path: string) => path.slice(path.indexOf('.') + 1)
+
+/** Where a shown output comes in the reading order: the known drafts first. */
+function shownRank(path: string): number {
+  const at = SHOWN_LABEL.findIndex(([f]) => f === outputOf(path))
+  return at === -1 ? SHOWN_LABEL.length : at
+}
+
+/**
+ * The `shown` outputs of a request (`HumanStep.show`), as text: the known
+ * drafts first and named, the rest by their `node.output` path. A value that
+ * is not text reads as JSON.
+ */
+export function shownItems(request: Record<string, unknown>): ShownItem[] {
+  const shown = request.shown
+  if (!shown || typeof shown !== 'object' || Array.isArray(shown)) return []
+  return Object.entries(shown as Record<string, unknown>)
+    .filter(([, value]) => value !== null && value !== undefined)
+    .map(([path, value]) => ({
+      path,
+      label: SHOWN_LABEL.find(([f]) => f === outputOf(path))?.[1] ?? path,
+      text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+    }))
+    .toSorted((a, b) => shownRank(a.path) - shownRank(b.path))
 }

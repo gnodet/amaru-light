@@ -40,6 +40,8 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/guide", post(guide))
         .route("/api/tickets/{id}/skip-checks", post(skip_checks))
         .route("/api/tickets/{id}/publish", post(publish))
+        .route("/api/tickets/{id}/promote", post(promote))
+        .route("/api/tickets/{id}/fork-first", post(fork_first))
         .route("/api/tickets/{id}/retry", post(retry))
         .route("/api/tickets/{id}/cancel", post(cancel))
         .route("/api/tickets/{id}/agent", post(choose_agent))
@@ -108,6 +110,9 @@ pub(super) type ApiResult<T> = Result<Json<T>, ApiError>;
 pub(super) struct TicketView {
     #[serde(flatten)]
     listed: Box<Listed>,
+    /// What the ticket does with its issue (`Ticket::goal`), which the
+    /// ticket itself stores only as the tag of its payload.
+    goal: crate::ticket::Goal,
     /// `owner/name#42` or the Jira key.
     reference: String,
     issue_url: String,
@@ -115,26 +120,57 @@ pub(super) struct TicketView {
     branch_url: Option<String>,
     /// The agent that works on the ticket now.
     agent: Option<String>,
+    /// The ticket is blocked for a workflow request that only an answer on
+    /// the web page settles (an approval, a required form): unblocking,
+    /// publishing and guidance do not let it go on.
+    answer_on_page: bool,
+    /// The ticket works on the fork first and is promoted upstream
+    /// (`Ticket::fork_first`, also true for every fork issue).
+    fork_first: bool,
+    /// Why the Promote button cannot send the ticket on now, for a fork-first
+    /// ticket not promoted yet: `actions::promote_refusal`.
+    promote_refusal: Option<String>,
+    /// Why the ticket cannot switch between the fork and upstream now:
+    /// `actions::fork_first_refusal`. Not said for a ticket that ended.
+    fork_first_refusal: Option<String>,
+}
+
+/// The page of what the ticket works on; for a Jira issue without the
+/// project's Jira settings, the GitHub page of its forge item.
+fn issue_url(svc: &Services, t: &crate::ticket::Ticket) -> String {
+    let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
+    t.subject()
+        .link(&t.repo, jira)
+        .or_else(|| {
+            let item = t.forge_item()?;
+            Some(format!(
+                "https://github.com/{}/issues/{}",
+                item.repo, item.number
+            ))
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
-    let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
-    let issue_url = t
-        .subject()
-        .link(&t.repo, jira)
-        .unwrap_or_else(|| format!("https://github.com/{}/issues/{}", t.repo, t.number));
+    let issue_url = issue_url(svc, t);
     let pr_url = t
-        .pr_number
-        .map(|n| format!("https://github.com/{}/pull/{n}", t.repo));
+        .pr()
+        .map(|pr| format!("https://github.com/{}/pull/{}", pr.repo, pr.number));
     let branch_url = branch_url(svc, t);
+    let (promote_refusal, fork_first_refusal) = fork_refusals(svc, t);
     let agent = svc
         .settings
         .project(&t.repo)
         .and_then(|p| svc.ticket_agent(p, t).ok());
     TicketView {
+        goal: t.goal(),
         reference: listed.ticket.reference(),
         agent,
+        answer_on_page: answer_on_page(svc, t),
+        fork_first: t.fork_first(),
+        promote_refusal,
+        fork_first_refusal,
         listed: Box::new(listed),
         issue_url,
         pr_url,
@@ -155,6 +191,51 @@ fn branch_url(svc: &Services, t: &crate::ticket::Ticket) -> Option<String> {
     Some(format!("https://github.com/{push_repo}/tree/{branch}"))
 }
 
+/// What keeps the page's Promote button and fork-first switch from
+/// acting now; nothing for a ticket that ended, where neither shows.
+fn fork_refusals(svc: &Services, t: &crate::ticket::Ticket) -> (Option<String>, Option<String>) {
+    if t.state.is_terminal() {
+        return (None, None);
+    }
+    // A reason that cannot be read is logged and left out: the action
+    // itself checks again and refuses with it.
+    let said = |what: &str, reason: anyhow::Result<Option<String>>| {
+        reason.unwrap_or_else(|e| {
+            let reference = t.reference();
+            crate::scheduler::log(&format!("{reference}: cannot tell whether {what}: {e:#}"));
+            None
+        })
+    };
+    let promote = t
+        .fork_first_unpromoted()
+        .then(|| said("it can be promoted", actions::promote_refusal(svc, t)))
+        .flatten();
+    let fork_first = said(
+        "it can change where it works",
+        actions::fork_first_refusal(svc, t),
+    );
+    (promote, fork_first)
+}
+
+/// Whether the blocked ticket waits for an answer on the web page. Only a
+/// hint for the page's buttons: a store error is logged and the page shows
+/// the usual ones, which the daemon refuses with a clear error if needed.
+fn answer_on_page(svc: &Services, t: &crate::ticket::Ticket) -> bool {
+    if t.state != crate::ticket::State::Blocked {
+        return false;
+    }
+    match crate::lifecycle::waits_on_page(svc, t.id) {
+        Ok(waiting) => waiting.is_some(),
+        Err(e) => {
+            crate::scheduler::log(&format!(
+                "{}: cannot read its requests: {e:#}",
+                t.reference()
+            ));
+            false
+        }
+    }
+}
+
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
@@ -169,6 +250,7 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     json!({
         "repo": p.repo,
         "fork": p.fork,
+        "promote": p.promote,
         "jira": p.jira.as_ref().map(|j| format!("{} ({})", j.project, j.url)),
         "tickets_from": p.tickets_from,
         "base_branch": p.base_branch,
@@ -367,6 +449,10 @@ struct ClaimBody {
     /// Whether the ticket plans before implementing (used from #29).
     #[serde(default)]
     plan: Option<bool>,
+    /// Work on the fork first and be promoted upstream, or not; the
+    /// project's `promote` when absent.
+    #[serde(default)]
+    promote: Option<bool>,
 }
 
 async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response {
@@ -376,6 +462,7 @@ async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response 
         adopt_mode: body.adopt_mode,
         effort: body.effort,
         plan: body.plan,
+        promote: body.promote,
     };
     let (status, outcome, ticket) = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => (StatusCode::CREATED, "queued", t),
@@ -411,6 +498,28 @@ async fn publish(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticke
     load(&web, id)?;
     actions::publish(&web.svc, id, "web")
         .await
+        .map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+async fn promote(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::promote(&web.svc, id, "web").map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+#[derive(Deserialize)]
+struct ForkFirstBody {
+    fork_first: bool,
+}
+
+async fn fork_first(
+    State(web): State<Web>,
+    Path(id): Path<i64>,
+    Json(body): Json<ForkFirstBody>,
+) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::set_fork_first(&web.svc, id, body.fork_first, "web")
         .map_err(|e| ApiError::rejected(&e))?;
     Ok(Json(load(&web, id)?))
 }
@@ -530,30 +639,28 @@ async fn gh_login(web: &Web) -> Option<String> {
         .cloned()
 }
 
-async fn enrich(
-    web: &Web,
-    project: &ProjectSettings,
-    number: u64,
-    r: &mut crate::forge::ResolvedRef,
-) {
+async fn enrich(web: &Web, reference: &actions::Ref<'_>, r: &mut crate::forge::ResolvedRef) {
     use crate::forge::RefKind;
+    let (project, number) = (reference.project, reference.number);
     let repo = &project.repo;
     if r.kind == RefKind::PullRequest && !r.author.is_empty() {
         enrich_pr(web, repo, number, r).await;
     }
-    if r.kind == RefKind::Issue {
+    // A fork issue's ticket never adopts a pull request: nothing to offer.
+    let fork = matches!(reference.issues, crate::ticket::Kind::Fork(_));
+    if r.kind == RefKind::Issue && !fork {
         enrich_issue(web, project, number, r).await;
     }
     let kind = match r.kind {
         RefKind::PullRequest => crate::ticket::Kind::PullRequest,
-        RefKind::Issue => crate::ticket::Kind::issues_of(project),
+        RefKind::Issue => reference.issues.clone(),
     };
     match web.svc.store.open_ticket(repo, &kind, number) {
         Ok(Some(t)) => {
             r.existing_ticket = Some(crate::forge::ExistingTicket {
                 id: t.id,
                 state: t.state.as_str().to_owned(),
-                awaiting_mode: t.awaiting_mode,
+                awaiting_mode: t.awaiting_mode(),
             });
         }
         Ok(None) => {}
@@ -656,23 +763,28 @@ async fn resolve(State(web): State<Web>, Query(q): Query<ResolveQuery>) -> Respo
         Ok(r) => r,
         Err(e) => return ApiError::bad(&format!("{e:#}")).into_response(),
     };
-    let (project, number, from_source) = (r.project, r.number, r.from_source);
-    match web.svc.source.resolve(&project.repo, number).await {
+    let (project, number) = (r.project, r.number);
+    match web.svc.source.resolve(r.read_from(), number).await {
         Ok(mut resolved) => {
             // A reference to a `tickets_from` project's source repository is an
             // issue-kind (`External`) claim even when the source number is a
             // pull request, so preview it as an issue to match what the claim
-            // does (`resolve_ref`). A plain GitHub `/issues/N` URL that turns
-            // out to be a pull request keeps its pull-request kind.
-            if from_source {
+            // does (`resolve_ref`). A pull request inside a fork that gives its
+            // issues is refused, as the claim refuses it. A plain GitHub
+            // `/issues/N` URL that turns out to be a pull request keeps its
+            // pull-request kind.
+            if r.prs_are_issues() {
                 resolved.kind = crate::forge::RefKind::Issue;
+            } else if r.elsewhere() && resolved.kind == crate::forge::RefKind::PullRequest {
+                let refused = actions::fork_pr_refused(r.read_from(), number);
+                return ApiError::bad(&format!("{refused:#}")).into_response();
             }
             resolved.repo = project.repo.clone();
             resolved.name = match resolved.kind {
                 crate::forge::RefKind::PullRequest => format!("{}#{number}", project.repo),
-                crate::forge::RefKind::Issue => project.issue_name(number),
+                crate::forge::RefKind::Issue => r.issues.issue_name(project, number),
             };
-            enrich(&web, project, number, &mut resolved).await;
+            enrich(&web, &r, &mut resolved).await;
             Json(resolved).into_response()
         }
         Err(e) => ApiError::rejected(&e).into_response(),

@@ -25,10 +25,36 @@ pub(crate) struct Ref<'a> {
     pub project: &'a ProjectSettings,
     pub number: u64,
     pub hint: RefHint,
-    /// The reference named the source repository of a `tickets_from` project,
-    /// so its number is one of that repository's issues or pull requests, which
-    /// are all issue-kind tickets of the project.
-    pub from_source: bool,
+    /// The kind of ticket the number makes when it is an issue: the project's
+    /// (`Kind::issues_of`); `External` when the reference named the source
+    /// repository of a `tickets_from` project, whose issues and pull requests
+    /// are all issue-kind tickets of the project; `Fork` when it named the
+    /// project's fork and the project takes the fork's issues.
+    pub issues: Kind,
+}
+
+impl Ref<'_> {
+    /// Whether the reference named another repository than the project's:
+    /// its number is always an issue-kind ticket.
+    pub(crate) const fn elsewhere(&self) -> bool {
+        matches!(self.issues, Kind::External(_) | Kind::Fork(_))
+    }
+
+    /// The source's pull requests are tickets too (`tickets_from`), so a
+    /// number that is a pull request there still makes an issue claim.
+    pub(crate) const fn prs_are_issues(&self) -> bool {
+        matches!(self.issues, Kind::External(_))
+    }
+
+    /// The repository to read the issue from: the fork for a fork issue,
+    /// else the project's, which the ticket source redirects to the tracker
+    /// that holds its issues.
+    pub(crate) fn read_from(&self) -> &str {
+        match &self.issues {
+            Kind::Fork(fork) => fork,
+            _ => &self.project.repo,
+        }
+    }
 }
 
 /// Find the project and number of `owner/name#42`, a GitHub issue/PR URL,
@@ -41,7 +67,7 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             project,
             number,
             hint: RefHint::Issue,
-            from_source: false,
+            issues: Kind::Jira,
         });
     }
     let parsed = parse_reference(reference)
@@ -52,9 +78,14 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             project,
             number: parsed.number,
             hint: parsed.hint,
-            from_source: false,
+            issues: Kind::issues_of(project),
         });
     }
+    elsewhere_ref(svc, parsed)
+}
+
+/// A reference to another repository than a project's own.
+fn elsewhere_ref(svc: &Services, parsed: ParsedRef) -> Result<Ref<'_>> {
     // The reference names the source repository of a `tickets_from` project.
     // Both its issues and its pull requests are tickets of the project, so a
     // pull request URL makes an issue-kind claim, not an adoption.
@@ -63,10 +94,36 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             project,
             number: parsed.number,
             hint: RefHint::Issue,
-            from_source: true,
+            issues: Kind::issues_of(project),
         });
     }
+    if let Some(project) = svc.settings.fork_of(&parsed.repo) {
+        return fork_ref(project, parsed);
+    }
     bail!("{} is not a configured project", parsed.repo)
+}
+
+/// A reference to the fork of a project that takes its issues. A pull
+/// request inside the fork is a fork-first ticket's own work, not a ticket.
+fn fork_ref(project: &ProjectSettings, parsed: ParsedRef) -> Result<Ref<'_>> {
+    if parsed.hint == RefHint::PullRequest {
+        return Err(fork_pr_refused(&parsed.repo, parsed.number));
+    }
+    Ok(Ref {
+        project,
+        number: parsed.number,
+        hint: RefHint::Issue,
+        // The fork as the settings name it, whatever the reference's case.
+        issues: Kind::Fork(project.fork.clone().unwrap_or(parsed.repo)),
+    })
+}
+
+/// Why a pull request inside a fork that gives its issues is not claimed:
+/// it is a fork-first ticket's own work. The preview and the claim share it.
+pub(crate) fn fork_pr_refused(fork: &str, number: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{fork}#{number} is a pull request inside the fork: claim the issue, or the upstream pull request"
+    )
 }
 
 /// Check a reference to the project's own repository: a pull request can only
@@ -115,6 +172,54 @@ pub struct ClaimOpts<'a> {
     pub effort: Option<Level>,
     /// Whether the ticket plans before implementing (used from #29).
     pub plan: Option<bool>,
+    /// Work on the fork first and be promoted upstream (`Some(true)`), or
+    /// not (`Some(false)`); `None` follows the project's `promote`.
+    pub promote: Option<bool>,
+}
+
+impl ClaimOpts<'_> {
+    /// The fork a claimed issue works on first, if it does.
+    fn fork_first(&self, project: &ProjectSettings) -> Option<String> {
+        let promote = !self.analyze && self.promote.unwrap_or(project.promote.is_some());
+        project.fork.clone().filter(|_| promote)
+    }
+}
+
+/// Refuse `--promote` where nothing can be promoted: promotion opens an
+/// upstream pull request for a GitHub issue of the project, from its fork.
+fn check_promote(r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<()> {
+    if let Kind::Fork(fork) = &r.issues {
+        return check_fork_issue(fork, opts);
+    }
+    let project = r.project;
+    if opts.promote != Some(true) {
+        return Ok(());
+    }
+    let repo = &project.repo;
+    if project.fork.is_none() {
+        bail!("{repo} has no fork to work on first: --promote needs `fork`");
+    }
+    if project.jira.is_some() || project.tickets_from.is_some() {
+        bail!("--promote works on GitHub issues of {repo} only, not with jira or tickets_from");
+    }
+    if opts.analyze || opts.adopt_mode.is_some() {
+        bail!("--promote cannot be combined with --analyze, --babysit or --takeover");
+    }
+    Ok(())
+}
+
+/// A fork issue always works on the fork first, and has no pull request to
+/// adopt: refuse the options that say otherwise.
+fn check_fork_issue(fork: &str, opts: &ClaimOpts<'_>) -> Result<()> {
+    if opts.promote == Some(false) {
+        bail!("an issue of {fork} always works on the fork first: --no-promote does not apply");
+    }
+    if opts.adopt_mode.is_some() {
+        bail!(
+            "an issue of {fork} cannot adopt a pull request: --babysit and --takeover do not apply"
+        );
+    }
+    Ok(())
 }
 
 /// Queue an issue or adopt a PR. Accepts `owner/name#42`, a GitHub issue
@@ -126,7 +231,14 @@ pub struct ClaimOpts<'a> {
 /// caller must ask the user to choose. Claiming a ticket that waits for
 /// that choice (`Ticket::awaiting_mode`) with a mode settles it.
 pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Result<Claimed> {
+    // An analysis is not an implementation, so it has no adoption mode: the
+    // two options together would drop the mode when the ticket becomes an
+    // analysis (its payload has no `adopt_mode`).
+    if opts.analyze && opts.adopt_mode.is_some() {
+        bail!("--analyze cannot be combined with --babysit or --takeover");
+    }
     let r = resolve_ref(svc, reference)?;
+    check_promote(&r, &opts)?;
     if let Some(agent) = opts.agent {
         let agent = known_agent(svc, agent)?;
         svc.check_agent_account(r.project, agent)?;
@@ -140,15 +252,27 @@ pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Resu
 /// Claim what nothing claimed yet: the pull request, or the issue.
 async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<Claimed> {
     let agent = opts.agent.map(|a| known_agent(svc, a)).transpose()?;
+    let promoted_pr = || {
+        anyhow::anyhow!(
+            "{}#{} is a pull request: only an issue can be worked on the fork and promoted",
+            r.project.repo,
+            r.number
+        )
+    };
     if r.hint == RefHint::PullRequest {
+        if opts.promote == Some(true) {
+            return Err(promoted_pr());
+        }
         let pr_result = claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await;
         if !is_not_found(&pr_result) {
             return wake_on_queued(svc, pr_result);
         }
     }
-    let result = match try_issue(svc, r.project, r.number, opts, agent).await {
+    let result = match try_issue(svc, r, opts, agent).await {
         IssueResult::Claimed(c) => Ok(*c),
-        IssueResult::Closed => bail!("{} is closed", r.project.issue_name(r.number)),
+        IssueResult::Closed => bail!("{} is closed", r.issues.issue_name(r.project, r.number)),
+        IssueResult::NotFound(e) if matches!(r.issues, Kind::Fork(_)) => Err(fork_error(r, e)),
+        IssueResult::NotFound(_) if opts.promote == Some(true) => Err(promoted_pr()),
         IssueResult::NotFound(_) if r.hint != RefHint::PullRequest => {
             claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await
         }
@@ -157,10 +281,20 @@ async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<
     wake_on_queued(svc, result)
 }
 
+/// A fork number that is a pull request, not an issue, gets the same
+/// refusal as a fork pull request URL.
+fn fork_error(r: &Ref<'_>, e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<crate::forge::NotAnIssue>().is_some() {
+        fork_pr_refused(r.read_from(), r.number)
+    } else {
+        e
+    }
+}
+
 /// The unfinished ticket for what the reference names: the pull request,
 /// the issue, or either when the reference does not tell.
 fn claimed_already(svc: &Services, r: &Ref<'_>) -> Result<Option<Ticket>> {
-    let issue = Kind::issues_of(r.project);
+    let issue = r.issues.clone();
     let kinds = match r.hint {
         RefHint::PullRequest => vec![Kind::PullRequest],
         RefHint::Issue => vec![issue],
@@ -183,7 +317,8 @@ async fn claimed_again(
     mut ticket: Ticket,
     mode: Option<AdoptMode>,
 ) -> Result<Claimed> {
-    let Some(mode) = mode.filter(|_| ticket.awaiting_mode.is_some()) else {
+    let awaiting = ticket.awaiting_mode().is_some();
+    let Some(mode) = mode.filter(|_| awaiting) else {
         return Ok(Claimed::Exists(Box::new(ticket)));
     };
     if ticket.state != State::Blocked {
@@ -196,8 +331,9 @@ async fn claimed_again(
     if ticket.origin == Origin::Adopted {
         settle_adopt_mode(svc, &mut ticket, mode).await?;
     }
-    ticket.adopt_mode = Some(mode);
-    ticket.awaiting_mode = None;
+    let d = ticket.impl_data_mut_or_err()?;
+    d.adopt_mode = Some(mode);
+    d.awaiting_mode = None;
     let ticket = reopen(svc, ticket).await?;
     Ok(Claimed::Queued(Box::new(ticket)))
 }
@@ -209,7 +345,8 @@ async fn claimed_again(
 /// took over (`supersedes`), or its own `pr_number` when it never opened one —
 /// never a pull request the daemon opened itself.
 async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode) -> Result<()> {
-    let Some(original) = ticket.supersedes.or(ticket.pr_number) else {
+    let superseded = ticket.superseded_pr().map(|pr| pr.number);
+    let Some(original) = superseded.or_else(|| ticket.pr().map(|pr| pr.number)) else {
         return Ok(());
     };
     match mode {
@@ -217,8 +354,8 @@ async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode)
         // original it supersedes; one that has not records the original now.
         // `prs_for_issue` finds only pull requests that close the issue: the
         // taken-over work claims to, until an agent turn says otherwise.
-        AdoptMode::Takeover if ticket.supersedes.is_none() => {
-            ticket.supersedes = Some(original);
+        AdoptMode::Takeover if superseded.is_none() => {
+            ticket.impl_data_mut_or_err()?.supersedes = Some(original);
             ticket.complete = true;
         }
         AdoptMode::Takeover => {}
@@ -248,9 +385,9 @@ async fn settle_babysit(svc: &Services, ticket: &mut Ticket, original: u64) -> R
     };
     ticket.head_ref = Some(pr.head_ref.clone()).filter(|r| !r.is_empty());
     ticket.push_to = push_to;
-    if ticket.supersedes.is_some() {
-        ticket.pr_number = Some(original);
-        ticket.supersedes = None;
+    if ticket.superseded_pr().is_some() {
+        ticket.set_pr(original);
+        ticket.impl_data_mut_or_err()?.supersedes = None;
         ticket.complete = false;
     }
     Ok(())
@@ -271,15 +408,13 @@ enum IssueResult {
 
 async fn try_issue(
     svc: &Services,
-    project: &ProjectSettings,
-    number: u64,
+    r: &Ref<'_>,
     opts: &ClaimOpts<'_>,
     agent: Option<&str>,
 ) -> IssueResult {
-    let repo = &project.repo;
-    match svc.source.issue(repo, number).await {
+    match svc.source.issue(r.read_from(), r.number).await {
         Ok(issue) if !issue.open => IssueResult::Closed,
-        Ok(issue) => match enqueue(svc, project, &issue, opts, agent) {
+        Ok(issue) => match enqueue(svc, r, &issue, opts, agent) {
             Ok(c) => IssueResult::Claimed(Box::new(c)),
             Err(e) => IssueResult::NotFound(e),
         },
@@ -422,7 +557,7 @@ fn enqueue_adopted(
     let repo = &adopt.repo;
     let number = adopt.number;
     match svc.store.claim_pr(adopt)? {
-        Some(t) => Ok(Claimed::Queued(setup(svc, t, false, agent)?)),
+        Some(t) => Ok(Claimed::Queued(setup(svc, t, agent)?)),
         None => Ok(Claimed::Exists(Box::new(
             svc.store
                 .open_ticket(repo, &Kind::PullRequest, number)?
@@ -431,28 +566,52 @@ fn enqueue_adopted(
     }
 }
 
+/// Set up a freshly claimed ticket and queue it: its adoption mode, its
+/// worktree and agent, then the effort and plan a person asked for.
+fn queue_claimed(
+    svc: &Services,
+    mut ticket: Ticket,
+    opts: &ClaimOpts<'_>,
+    agent: Option<&str>,
+) -> Result<Claimed> {
+    if let Some(mode) = opts.adopt_mode {
+        ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
+        svc.store.save(&mut ticket)?;
+    }
+    let mut ticket = setup(svc, ticket, agent)?;
+    // claim's `--plan`/`--no-plan` only ever sets; it never clears.
+    set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
+    Ok(Claimed::Queued(ticket))
+}
+
 /// Queue the fetched issue, unless a ticket for it appeared meanwhile.
 fn enqueue(
     svc: &Services,
-    project: &ProjectSettings,
+    r: &Ref<'_>,
     issue: &Issue,
     opts: &ClaimOpts<'_>,
     agent: Option<&str>,
 ) -> Result<Claimed> {
-    let (repo, kind) = (&project.repo, Kind::issues_of(project));
-    match svc.store.claim_issue(repo, &kind, issue, Origin::Manual)? {
-        Some(mut ticket) => {
-            if let Some(mode) = opts.adopt_mode {
-                ticket.adopt_mode = Some(mode);
-                svc.store.save(&mut ticket)?;
-            }
-            let mut ticket = setup(svc, ticket, opts.analyze, agent)?;
-            // claim's `--plan`/`--no-plan` only ever sets; it never clears.
-            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
-            Ok(Claimed::Queued(ticket))
-        }
+    let (project, kind) = (r.project, &r.issues);
+    let repo = &project.repo;
+    // The ticket is created with its goal, instead of being saved again
+    // as an analysis once claimed.
+    let goal = if opts.analyze {
+        Goal::Analyze
+    } else {
+        Goal::Implement
+    };
+    let new = crate::db::NewIssue {
+        kind,
+        issue,
+        goal,
+        origin: Origin::Manual,
+        fork_first: opts.fork_first(project),
+    };
+    match svc.store.claim_issue(repo, &new)? {
+        Some(ticket) => queue_claimed(svc, ticket, opts, agent),
         None => {
-            let existing = svc.store.open_ticket(repo, &kind, issue.number)?;
+            let existing = svc.store.open_ticket(repo, kind, issue.number)?;
             Ok(Claimed::Exists(Box::new(
                 existing.context("ticket vanished")?,
             )))
@@ -460,19 +619,11 @@ fn enqueue(
     }
 }
 
-/// Give a newly claimed ticket its goal and the agent chosen for it. Returns
-/// the ticket boxed, so the claim paths that build a `Claimed` keep their
-/// stack frames under the `large_stack_frames` threshold.
-fn setup(
-    svc: &Services,
-    mut ticket: Ticket,
-    analyze: bool,
-    agent: Option<&str>,
-) -> Result<Box<Ticket>> {
-    if analyze {
-        ticket.goal = Goal::Analyze;
-        svc.store.save(&mut ticket)?;
-    }
+/// Give a newly claimed ticket the agent chosen for it. Returns the ticket
+/// boxed, so the claim paths that build a `Claimed` keep their stack frames
+/// under the `large_stack_frames` threshold. The goal is already set at claim
+/// time (`Store::claim_issue`).
+fn setup(svc: &Services, ticket: Ticket, agent: Option<&str>) -> Result<Box<Ticket>> {
     if let Some(agent) = agent {
         svc.store
             .choose_agent(&AgentScope::Ticket(ticket.id), Some(agent))?;
@@ -551,11 +702,36 @@ pub fn set_effort(
 
 /// Let a blocked ticket continue from the step where it stopped.
 pub async fn resume(svc: &Services, id: i64) -> Result<Ticket> {
+    let ticket = resumable(svc, id)?;
+    reopen(svc, ticket).await
+}
+
+/// The blocked ticket `id`, when unblocking it lets it go on. Unblocking
+/// does not answer an approval or a required form: the run would only stop
+/// again with the same request.
+fn resumable(svc: &Services, id: i64) -> Result<Ticket> {
     let ticket = svc.store.get(id)?.context("no such ticket")?;
     if ticket.state != State::Blocked {
         bail!("ticket {id} is {}, not blocked", ticket.state);
     }
-    reopen(svc, ticket).await
+    refuse_page_wait(svc, id)?;
+    Ok(ticket)
+}
+
+/// Fail when the ticket's workflow waits for an answer only the web page
+/// gives: letting the ticket go on would only block it again.
+fn refuse_page_wait(svc: &Services, id: i64) -> Result<()> {
+    if let Some(waiting) = crate::lifecycle::waits_on_page(svc, id)? {
+        let what = match waiting.kind {
+            crate::workflow::records::InterventionKind::Approval => "an approval",
+            _ => "input",
+        };
+        bail!(
+            "the workflow waits for {what} at step {}: answer it on the web page",
+            waiting.node
+        );
+    }
+    Ok(())
 }
 
 async fn reopen(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
@@ -576,7 +752,7 @@ pub const MAX_GUIDANCE: usize = 20_000;
 
 /// Reopen a terminal ticket so the agent can act on new guidance.
 fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
-    if ticket.state == State::Done && ticket.pr_number.is_some() {
+    if ticket.state == State::Done && ticket.has_pr() {
         bail!("the pull request has merged; open a new issue for follow-up work");
     }
     if svc
@@ -586,7 +762,7 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
     {
         bail!("another ticket is already open for this issue");
     }
-    let next = if ticket.pr_number.is_some() {
+    let next = if ticket.has_pr() {
         State::AddressingReview
     } else if ticket.worktree.is_some() {
         State::Implementing
@@ -605,7 +781,8 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
 }
 
 /// Give the ticket's agent directions in its own session. A blocked ticket
-/// continues at once; a running agent is stopped and resumed with the
+/// continues at once, unless its workflow waits for an approval or a
+/// required form; a running agent is stopped and resumed with the
 /// guidance; a ticket waiting for review runs a turn for it and pushes.
 /// The daemon acts on it at its next poll.
 pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Ticket> {
@@ -630,12 +807,23 @@ pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Tick
         &serde_json::json!({ "by": by, "text": text, "state": ticket.state }),
     )?;
     if ticket.state == State::Blocked {
-        // `reopen` -> `unblock` clears the guard on this path.
-        return reopen(svc, ticket).await;
+        return Box::pin(guide_blocked(svc, ticket)).await;
     }
     clear_review_guard(svc, &mut ticket)?;
     svc.queue_wake(id);
     Ok(ticket)
+}
+
+/// A blocked ticket continues with the guidance, unless its workflow waits
+/// for an answer on the web page (an approval, a required form): guidance
+/// does not answer it, so the ticket stays blocked and the guidance waits
+/// for the next agent step.
+async fn guide_blocked(svc: &Services, ticket: Ticket) -> Result<Ticket> {
+    if crate::lifecycle::waits_on_page(svc, ticket.id)?.is_some() {
+        return Ok(ticket);
+    }
+    // `reopen` -> `unblock` clears the guard on this path.
+    reopen(svc, ticket).await
 }
 
 /// Clear the addressing guard on a ticket waiting for review, so the guidance
@@ -690,7 +878,7 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     if ticket.state != State::Blocked {
         bail!("ticket {id} is {}, not blocked", ticket.state);
     }
-    if ticket.goal != Goal::Implement {
+    if ticket.goal() != Goal::Implement {
         bail!("ticket {id} analyzes its issue: it has no branch to publish");
     }
     let from = ticket.blocked_from;
@@ -701,6 +889,7 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     if !publishable || ticket.branch.is_none() {
         bail!("ticket {id} stopped before its work was committed: it has nothing to publish");
     }
+    refuse_page_wait(svc, id)?;
     unblock(&mut ticket);
     ticket.state = State::Checking;
     ticket.self_reviewed = true;
@@ -711,6 +900,123 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     crate::lifecycle::try_unlabel(svc, &ticket, BLOCKED_LABEL).await;
     svc.wake.notify_one();
     Ok(ticket)
+}
+
+/// End the review of a fork-first ticket's pull request inside the fork:
+/// its workflow goes on to draft the upstream texts and ask for their
+/// approval before anything is public. Refused with [`promote_refusal`]'s
+/// reason.
+pub fn promote(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
+    let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    if let Some(reason) = promote_refusal(svc, &ticket)? {
+        bail!("{reason}");
+    }
+    crate::lifecycle::request_promotion(svc, &mut ticket, by)?;
+    svc.queue_wake(id);
+    Ok(ticket)
+}
+
+/// Why the ticket cannot be promoted now, or `None` when it can: it is not
+/// fork-first or is promoted already, it does not wait for review, it is
+/// stacked on a parent that is not done, or its workflow cannot take Promote
+/// (`lifecycle::promotion_blocked`). The page shows the reason on the
+/// disabled Promote button.
+pub fn promote_refusal(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
+    let id = ticket.id;
+    // A reason, not an error: the page asks on every view of the ticket.
+    let Some(project) = svc.settings.project(&ticket.repo) else {
+        return Ok(Some(format!("{} is not a configured project", ticket.repo)));
+    };
+    if !ticket.fork_first() {
+        let reason =
+            format!("ticket {id} does not work on the fork first: there is nothing to promote");
+        return Ok(Some(reason));
+    }
+    if ticket.promoted() {
+        return Ok(Some(format!("ticket {id} is promoted already")));
+    }
+    if ticket.state != State::AwaitingReview {
+        let state = ticket.state;
+        let reason =
+            format!("ticket {id} is {state}: it can be promoted while it waits for review");
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = crate::lifecycle::parent_not_done(svc, project, ticket)? {
+        return Ok(Some(format!(
+            "ticket {id} cannot be promoted yet: {reason}"
+        )));
+    }
+    crate::lifecycle::promotion_blocked(svc, ticket)
+}
+
+/// Make a queued ticket work on the fork first and be promoted upstream
+/// (`on`), or work upstream. Refused with [`fork_first_refusal`]'s reason,
+/// and turning it on needs the project's fork, which the ticket pins.
+pub fn set_fork_first(svc: &Services, id: i64, on: bool, by: &str) -> Result<Ticket> {
+    let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    if let Some(reason) = fork_first_refusal(svc, &ticket)? {
+        bail!("ticket {id} cannot change where it works: {reason}");
+    }
+    if ticket.fork_first() == on {
+        return Ok(ticket);
+    }
+    let fork = if on {
+        let project = svc.settings.project(&ticket.repo);
+        let fork = project.and_then(|p| p.fork.clone());
+        Some(fork.with_context(|| format!("{} has no fork to work on first", ticket.repo))?)
+    } else {
+        None
+    };
+    ticket.impl_data_mut_or_err()?.fork_first = on;
+    ticket.push_to = fork;
+    let details = serde_json::json!({ "fork_first": on, "fork": ticket.push_to, "by": by });
+    svc.store
+        .save_with_event(&mut ticket, None, "FORK_FIRST_CHANGED", &details)?;
+    Ok(ticket)
+}
+
+/// Why the ticket cannot switch between working on the fork first and
+/// working upstream, or `None` when it can. Only a queued implementation of
+/// a GitHub issue of the project can: `fork_first` picks the workflow and
+/// the repository its pull request lives in, so it is fixed once the ticket
+/// starts.
+pub fn fork_first_refusal(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
+    if let Some(reason) = fork_first_fixed(ticket) {
+        return Ok(Some(reason));
+    }
+    let query = crate::db::RunQuery {
+        ticket: Some(ticket.id),
+        limit: 1,
+        ..crate::db::RunQuery::default()
+    };
+    let started = svc.store.runs(&query)?.1 > 0;
+    Ok(started.then(|| "its workflow started, and it picks where the pull request lives".into()))
+}
+
+/// [`fork_first_refusal`]'s reasons that the ticket alone tells.
+fn fork_first_fixed(ticket: &Ticket) -> Option<String> {
+    if let Kind::Fork(fork) = &ticket.kind {
+        return Some(format!("an issue of {fork} always works on the fork first"));
+    }
+    if ticket.goal() != Goal::Implement {
+        return Some("an analysis opens no pull request".into());
+    }
+    if ticket.kind != Kind::GitHub || ticket.origin == Origin::Adopted {
+        return Some("only a GitHub issue of the project works on the fork first".into());
+    }
+    // `claim --promote` refuses an adoption mode too: an adopted pull
+    // request is upstream, and the ticket would look for it in the fork.
+    let data = ticket.impl_data();
+    if data.is_some_and(|d| d.adopt_mode.is_some() || d.awaiting_mode.is_some()) {
+        return Some("it was claimed to adopt a pull request, which is upstream".into());
+    }
+    if !matches!(ticket.state, State::Queued | State::Waiting) || ticket.pr().is_some() {
+        return Some(format!(
+            "it is {}: it changes only before it starts",
+            ticket.state
+        ));
+    }
+    None
 }
 
 /// `name` when the daemon file defines a runtime by that name, or it names
@@ -840,6 +1146,7 @@ mod tests {
             adopt_mode,
             effort: None,
             plan: None,
+            promote: None,
         }
     }
 
@@ -853,6 +1160,66 @@ mod tests {
         assert!(on_push_repo("", "me/app"));
         // A fork: an external contribution.
         assert!(!on_push_repo("contributor/app", "me/app"));
+    }
+
+    fn promoting(promote: Option<bool>) -> ClaimOpts<'static> {
+        ClaimOpts {
+            promote,
+            ..opts(None, None)
+        }
+    }
+
+    async fn claimed(fake: &Fake, reference: &str, promote: Option<bool>) -> Ticket {
+        match claim(&fake.svc, reference, promoting(promote))
+            .await
+            .unwrap()
+        {
+            Claimed::Queued(t) => *t,
+            Claimed::Exists(_) => unreachable!("a new issue is queued"),
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_fork_first_as_the_project_or_the_person_says() {
+        let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+        assert!(claimed(&fake, "me/app#7", None).await.fork_first());
+        assert!(!claimed(&fake, "me/app#8", Some(false)).await.fork_first());
+        let fake = Fake::with_project("", "fork: bot/app\n").await;
+        assert!(!claimed(&fake, "me/app#7", None).await.fork_first());
+        assert!(claimed(&fake, "me/app#8", Some(true)).await.fork_first());
+    }
+
+    #[tokio::test]
+    async fn refuses_promote_where_nothing_can_be_promoted() {
+        let refused = |fake: &Fake, reference: &'static str, opts: ClaimOpts<'static>| {
+            let svc = fake.svc.clone();
+            async move {
+                claim(&svc, reference, opts)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let fake = Fake::new("").await;
+        let error = refused(&fake, "me/app#7", promoting(Some(true))).await;
+        assert!(error.contains("--promote needs `fork`"), "{error}");
+        let fake = Fake::with_project("", "fork: bot/app\n").await;
+        let analyze = ClaimOpts {
+            analyze: true,
+            ..promoting(Some(true))
+        };
+        let error = refused(&fake, "me/app#7", analyze).await;
+        assert!(error.contains("cannot be combined"), "{error}");
+        let url = "https://github.com/me/app/pull/7";
+        let error = refused(&fake, url, promoting(Some(true))).await;
+        assert!(
+            error.contains("only an issue can be worked on the fork"),
+            "{error}"
+        );
+        let fake = Fake::with_project("", "fork: bot/app\ntickets_from: org/lib\n").await;
+        let error = refused(&fake, "org/lib#7", promoting(Some(true))).await;
+        assert!(error.contains("not with jira or tickets_from"), "{error}");
     }
 
     #[tokio::test]
@@ -887,15 +1254,42 @@ mod tests {
                 adopt_mode: None,
                 effort: None,
                 plan: None,
+                promote: None,
             },
         )
         .await
         .unwrap() else {
             unreachable!("a new issue is queued")
         };
-        assert_eq!(ticket.goal, Goal::Analyze);
+        assert_eq!(ticket.goal(), Goal::Analyze);
         let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
-        assert_eq!(stored.goal, Goal::Analyze);
+        assert_eq!(stored.goal(), Goal::Analyze);
+    }
+
+    /// An analysis has no adoption mode, so the two cannot be asked for
+    /// together: the mode would be dropped when the ticket became an analysis.
+    #[tokio::test]
+    async fn analyze_with_a_mode_is_refused() {
+        let fake = Fake::new("").await;
+        let result = claim(
+            &fake.svc,
+            "me/app#6",
+            ClaimOpts {
+                analyze: true,
+                agent: None,
+                adopt_mode: Some(AdoptMode::Takeover),
+                effort: None,
+                plan: None,
+                promote: None,
+            },
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("--analyze cannot be combined"), "{error}");
+        assert!(
+            fake.svc.store.get(1).unwrap().is_none(),
+            "no ticket created"
+        );
     }
 
     #[tokio::test]
@@ -1008,6 +1402,73 @@ mod tests {
         assert_eq!(ticket.number, 7);
     }
 
+    const FORK_ISSUES: &str = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+
+    /// A reference to the fork of a project that takes its issues claims a
+    /// fork-kind ticket, apart from the upstream issue with the same number.
+    #[tokio::test]
+    async fn a_fork_reference_claims_the_fork_issue() {
+        let fake = Fake::with_project("", FORK_ISSUES).await;
+        fake.forge
+            .add_repo_issue("bot/app", 7, "Fix the fork's docs");
+        let claimed = claim(&fake.svc, "Bot/App#7", opts(None, None)).await;
+        let Claimed::Queued(ticket) = claimed.unwrap() else {
+            unreachable!("a fork issue is a new ticket")
+        };
+        assert_eq!(ticket.kind, Kind::Fork("bot/app".into()));
+        assert_eq!(ticket.push_to.as_deref(), Some("bot/app"));
+        assert_eq!(ticket.title, "Fix the fork's docs");
+        assert!(ticket.fork_first());
+        let again = claim(&fake.svc, "bot/app#7", opts(None, None)).await;
+        assert!(matches!(again, Ok(Claimed::Exists(_))), "{again:?}");
+        let upstream = claim(&fake.svc, "me/app#7", opts(None, None)).await;
+        let Claimed::Queued(upstream) = upstream.unwrap() else {
+            unreachable!("upstream #7 is another ticket")
+        };
+        assert_eq!(upstream.kind, Kind::GitHub);
+    }
+
+    /// What a fork reference refuses: a pull request inside the fork,
+    /// `--no-promote` and an adoption mode.
+    #[tokio::test]
+    async fn a_fork_reference_refuses_what_a_fork_issue_cannot_be() {
+        let fake = Fake::with_project("", FORK_ISSUES).await;
+        fake.forge
+            .add_repo_issue("bot/app", 7, "Fix the fork's docs");
+        let pull = "https://github.com/bot/app/pull/7";
+        let err = claim(&fake.svc, pull, opts(None, None)).await.unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("claim the issue, or the upstream pull request"),
+            "{said}"
+        );
+        let mut no = opts(None, None);
+        no.promote = Some(false);
+        assert!(claim(&fake.svc, "bot/app#7", no).await.is_err());
+        let babysit = opts(None, Some(AdoptMode::Babysit));
+        assert!(claim(&fake.svc, "bot/app#7", babysit).await.is_err());
+        assert!(fake.svc.store.unfinished().unwrap().is_empty());
+    }
+
+    /// `owner/fork#N` where N is a pull request inside the fork gets the
+    /// same refusal as its `/pull/` URL, not "is not an issue".
+    #[tokio::test]
+    async fn a_fork_shorthand_to_a_pull_request_is_refused_like_its_url() {
+        let fake = Fake::with_project("", FORK_ISSUES).await;
+        fake.forge
+            .add_repo_issue("bot/app", 7, "Fix the fork's docs");
+        fake.forge.add_repo_pr("bot/app", 8);
+        let err = claim(&fake.svc, "bot/app#8", opts(None, None))
+            .await
+            .unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("bot/app#8 is a pull request inside the fork"),
+            "{said}"
+        );
+        assert!(fake.svc.store.unfinished().unwrap().is_empty());
+    }
+
     /// Adopting a pull request stays unsupported for a Jira project; the claim
     /// refuses it, as the web preview now does too.
     #[tokio::test]
@@ -1102,8 +1563,11 @@ mod tests {
             unreachable!("a new PR is adopted")
         };
         assert_eq!(ticket.origin, Origin::Adopted);
-        assert_eq!(ticket.pr_number, Some(100));
-        assert_eq!(ticket.adopt_mode, Some(AdoptMode::Takeover));
+        assert_eq!(ticket.pr_number(), Some(100));
+        assert_eq!(
+            ticket.impl_data().unwrap().adopt_mode,
+            Some(AdoptMode::Takeover)
+        );
         assert_eq!(ticket.branch.as_deref(), Some("amaru/adopt-100"));
         assert!(matches!(
             claim(&fake.svc, pr_url, opts(None, mode)).await.unwrap(),
@@ -1206,6 +1670,29 @@ mod tests {
         retry(&fake.svc, ticket.id).unwrap();
         let ids = drain_wake_ids(&fake.svc);
         assert!(ids.is_empty(), "retry uses bare notify, not queue_wake");
+    }
+
+    /// The loser of a claim race reads the winner's ticket as already
+    /// claimed: the winner's row is complete as soon as it is visible, so the
+    /// loser's lookup never meets a half-written row.
+    #[tokio::test]
+    async fn a_claim_that_loses_the_race_is_already_claimed() {
+        let fake = Fake::new("").await;
+        let mut winner = Ticket::new(0, "me/app".into(), 6, "t".into(), Origin::Manual);
+        assert!(fake.svc.store.insert_unchecked(&mut winner).unwrap());
+        let mut loser = Ticket::new(0, "me/app".into(), 6, "t".into(), Origin::Manual);
+        assert!(!fake.svc.store.insert_unchecked(&mut loser).unwrap());
+        let claimed = claim(&fake.svc, "me/app#6", opts(None, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&claimed, Claimed::Exists(t) if t.id == winner.id),
+            "a second claim queued another ticket"
+        );
+        assert_eq!(
+            fake.svc.store.events(winner.id, 0).unwrap()[0].kind,
+            "CLAIMED"
+        );
     }
 
     #[tokio::test]
@@ -1317,7 +1804,7 @@ mod tests {
         let ticket = fake.claim(5).await;
         let mut cancelled = ticket.clone();
         cancelled.state = State::Cancelled;
-        cancelled.pr_number = Some(100);
+        cancelled.set_pr(100);
         cancelled.addressing_feedback = vec!["line-7".into()];
         fake.svc.store.save(&mut cancelled).unwrap();
         let t = guide(&fake.svc, ticket.id, "take another look", "op")

@@ -34,7 +34,7 @@ import type {
 } from '@/lib/api/types'
 import { accountRefusal, scopeLabel, type ProjectScope } from '@/lib/agents'
 import { LEVELS, levelLabel, phaseLabel, planLabel, triageRuns, type Phase } from '@/lib/effort'
-import { withEffortDefaults, withSource, type Source } from '@/lib/project-settings'
+import { forkWorkHint, withEffortDefaults, withSource, type Source } from '@/lib/project-settings'
 import { optionLabel } from '@/lib/agents'
 import { items } from '@/lib/setup'
 
@@ -194,7 +194,42 @@ export function RepositoryFields({
         disabled={disabled}
         onChange={(delete_merged_branches) => onChange({ ...p, delete_merged_branches })}
       />
+      <PromoteField value={p} onChange={onChange} disabled={disabled} />
     </div>
+  )
+}
+
+const PROMOTE_OFF = 'off'
+
+/**
+ * `promote`: work on upstream issues inside the fork first. Disabled with the
+ * reason without a fork, except to turn it off.
+ */
+function PromoteField({ value: p, onChange, disabled }: FieldsProps) {
+  const hint = forkWorkHint(p)
+  return (
+    <Field
+      id="settings-promote"
+      label="Promote from the fork"
+      hint={
+        hint ??
+        'On ready: open the pull request inside the fork first, and upstream once you press Promote and approve its text.'
+      }
+    >
+      <Select
+        value={p.promote ?? PROMOTE_OFF}
+        disabled={disabled || (Boolean(hint) && !p.promote)}
+        onValueChange={(v) => onChange({ ...p, promote: v === PROMOTE_OFF ? null : 'on_ready' })}
+      >
+        <SelectTrigger id="settings-promote" aria-label="Promote from the fork">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={PROMOTE_OFF}>Off: open pull requests upstream</SelectItem>
+          <SelectItem value="on_ready">On ready: work on the fork first</SelectItem>
+        </SelectContent>
+      </Select>
+    </Field>
   )
 }
 
@@ -450,6 +485,36 @@ export function IntakeFields({ value: p, onChange, disabled }: FieldsProps) {
           onChange={(e) => set({ analyze_label: opt(e.target.value) })}
         />
       </Field>
+      <ForkIssuesField value={p} onChange={onChange} disabled={disabled} />
+    </div>
+  )
+}
+
+/**
+ * `intake.fork_issues`: also take the fork's issues. Disabled with the reason
+ * without a fork, except to turn it off.
+ */
+function ForkIssuesField({ value: p, onChange, disabled }: FieldsProps) {
+  const hint = forkWorkHint(p)
+  const on = Boolean(p.intake.fork_issues)
+  return (
+    <div className="flex items-start gap-2">
+      <Checkbox
+        id="settings-fork-issues"
+        className="mt-0.5"
+        checked={on}
+        disabled={disabled || (Boolean(hint) && !on)}
+        onCheckedChange={(v) =>
+          onChange({ ...p, intake: { ...p.intake, fork_issues: v === true } })
+        }
+      />
+      <div className="flex flex-col gap-0.5">
+        <Label htmlFor="settings-fork-issues">Take issues from the fork too</Label>
+        <p className="text-label font-normal text-muted-foreground">
+          {hint ??
+            `Issues of ${p.fork} with the same labels or assignee become tickets. They work on the fork, and promoting one opens the upstream issue too.`}
+        </p>
+      </div>
     </div>
   )
 }

@@ -120,6 +120,7 @@ async fn never_deletes_the_branch_of_an_adopted_pull_request() {
         adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
         effort: None,
         plan: None,
+        promote: None,
     };
     let url = "https://github.com/me/app/pull/100";
     let crate::actions::Claimed::Queued(ticket) =
@@ -240,7 +241,7 @@ async fn keeps_the_branch_while_the_forge_refuses_the_retarget() {
     fake.forge.state().retarget_error = None;
     let second = Box::pin(poll_review(&fake.svc, second)).await.unwrap();
     assert_eq!(second.retarget_pending, None);
-    let pr = second.pr_number.unwrap();
+    let pr = second.pr_number().unwrap();
     assert_eq!(fake.forge.state().retargets, [(pr, "main".to_owned())]);
     delete_owed(&fake.svc, &[]).await.unwrap();
     assert_eq!(deleted(&fake), pair("me/app", BRANCH));

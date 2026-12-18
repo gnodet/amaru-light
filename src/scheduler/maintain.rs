@@ -3,7 +3,10 @@
 use super::{Scheduler, has_label, lock, log};
 use crate::{
     forge::IssueComment,
-    lifecycle::{BLOCKED_LABEL, finish, poll_review, sync_run, unblock, waiting_for},
+    lifecycle::{
+        BLOCKED_LABEL, finish, poll_review, sync_run, try_label, unblock, waiting_for,
+        waits_on_page,
+    },
     settings::Retention,
     ticket::{State, Ticket},
 };
@@ -19,9 +22,10 @@ impl Scheduler {
         if ticket.origin == crate::ticket::Origin::Adopted {
             return Box::pin(self.maintain_adopted(ticket)).await;
         }
-        let issue = self.svc().source.issue(&ticket.repo, ticket.number).await?;
+        let item = ticket.forge_item().context("the ticket has no issue")?;
+        let issue = self.svc().source.issue(&item.repo, item.number).await?;
         if !issue.open && !Self::tests_elsewhere(&ticket) {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         Box::pin(self.maintain_states(&mut ticket, &issue)).await
     }
@@ -34,15 +38,15 @@ impl Scheduler {
         match ticket.state {
             // Only a choice of mode lets it go on (`actions::claim`): going
             // on without one would only ask again.
-            State::Blocked if ticket.awaiting_mode.is_some() => self.clean_up(ticket.clone()).await,
+            State::Blocked if ticket.awaiting_mode().is_some() => {
+                self.clean_up(ticket.clone()).await
+            }
             State::Blocked if self.answered(ticket).await? => Ok(()),
             State::Blocked
                 if ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
                     && !has_label(issue, BLOCKED_LABEL) =>
             {
-                unblock(ticket);
-                log(&format!("{} unblocked", ticket.reference()));
-                self.svc().store.save(ticket)
+                self.label_removed(ticket.clone()).await
             }
             State::Blocked => self.clean_up(ticket.clone()).await,
             State::Waiting => self.wake(ticket.clone(), &issue.blocked_by).await,
@@ -57,26 +61,23 @@ impl Scheduler {
         }
     }
 
-    async fn maintain_adopted(&self, mut ticket: Ticket) -> Result<()> {
-        let pr_number = match ticket.pr_number {
-            Some(n) => n,
-            None if ticket.number_is_pr() => ticket.number,
-            None => anyhow::bail!("{}: adopted without a pull request", ticket.reference()),
+    async fn maintain_adopted(&self, ticket: Ticket) -> Result<()> {
+        // A pull request adopted by its number is the ticket's item.
+        let (repo, number) = match (ticket.pr(), ticket.forge_item()) {
+            (Some(pr), _) => (pr.repo, pr.number),
+            (None, Some(item)) if ticket.number_is_pr() => (item.repo, item.number),
+            _ => anyhow::bail!("{}: adopted without a pull request", ticket.reference()),
         };
-        let pr = self.svc().forge.pr(&ticket.repo, pr_number).await?;
+        let pr = self.svc().forge.pr(&repo, number).await?;
         if !pr.open {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         let label_removed = ticket.state == State::Blocked
             && ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
             && !self.still_labelled(&ticket, BLOCKED_LABEL).await?;
         match ticket.state {
             State::Blocked if self.answered(&ticket).await? => Ok(()),
-            State::Blocked if label_removed => {
-                unblock(&mut ticket);
-                log(&format!("{} unblocked", ticket.reference()));
-                self.svc().store.save(&mut ticket)
-            }
+            State::Blocked if label_removed => self.label_removed(ticket).await,
             State::Blocked => self.clean_up(ticket).await,
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
             State::AwaitingReview => {
@@ -87,16 +88,40 @@ impl Scheduler {
         }
     }
 
-    /// Whether `label` is still on the item the ticket labels: its own
-    /// number, as `try_label` writes it, whichever pull request the ticket
-    /// tracks now. A pull request's labels come from the forge, since the
-    /// ticket source only reads issues.
+    /// A person took the blocked label off: the ticket goes on, unless its
+    /// workflow waits for an answer on the web page (an approval, a
+    /// required form), which removing the label does not give. The label
+    /// then goes back, and the comment that blocked it already says how to
+    /// answer.
+    async fn label_removed(&self, mut ticket: Ticket) -> Result<()> {
+        let svc = self.svc();
+        if waits_on_page(&svc, ticket.id)?.is_some() {
+            try_label(&svc, &mut ticket, BLOCKED_LABEL).await;
+            log(&format!(
+                "{}: the workflow waits for an answer on the web page; blocked label put back",
+                ticket.reference()
+            ));
+            return Ok(());
+        }
+        unblock(&mut ticket);
+        log(&format!("{} unblocked", ticket.reference()));
+        svc.store.save(&mut ticket)
+    }
+
+    /// Whether `label` is still on the item the ticket labels: its
+    /// [`Ticket::forge_item`], as `try_label` writes it, whichever pull
+    /// request the ticket tracks now. A pull request's labels come from the
+    /// forge, since the ticket source only reads issues. A ticket without an
+    /// item has no label to look for.
     async fn still_labelled(&self, ticket: &Ticket, label: &str) -> Result<bool> {
         let svc = self.svc();
+        let Some(item) = ticket.forge_item() else {
+            return Ok(false);
+        };
         let labels = if ticket.number_is_pr() {
-            svc.forge.pr_labels(&ticket.repo, ticket.number).await?
+            svc.forge.pr_labels(&item.repo, item.number).await?
         } else {
-            svc.source.issue(&ticket.repo, ticket.number).await?.labels
+            svc.source.issue(&item.repo, item.number).await?.labels
         };
         Ok(labels.iter().any(|l| l.eq_ignore_ascii_case(label)))
     }
@@ -108,7 +133,8 @@ impl Scheduler {
             .settings
             .project(&ticket.repo)
             .context("unknown project")?;
-        let reason = waiting_for(&svc, project, blocked_by).await?;
+        let siblings = ticket.kind.siblings(project);
+        let reason = waiting_for(&svc, project, &siblings, blocked_by).await?;
         if reason.is_some() {
             if reason != ticket.reason {
                 ticket.reason = reason;
@@ -130,10 +156,12 @@ impl Scheduler {
 
     /// Resume a blocked ticket that one of the project's reviewers answered
     /// on its issue: their comments since it stopped become guidance for the
-    /// agent. Comments by anyone else, by the bot, and the daemon's own
-    /// comments (which start with "Amaru"), are ignored. True when it resumed.
+    /// agent (`actions::guide`, which keeps a ticket whose workflow waits
+    /// for an answer on the web page blocked). Comments by anyone else, by
+    /// the bot, and the daemon's own comments (which start with "Amaru"),
+    /// are ignored. True when it took comments.
     async fn answered(&self, ticket: &Ticket) -> Result<bool> {
-        let Some(since) = ticket.blocked_at.as_deref() else {
+        let (Some(since), Some(item)) = (ticket.blocked_at.as_deref(), ticket.forge_item()) else {
             return Ok(false);
         };
         let svc = self.svc();
@@ -148,7 +176,7 @@ impl Scheduler {
         let bot = svc.settings.daemon.bot_login.as_deref();
         let comments = svc
             .source
-            .comments_since(&ticket.repo, ticket.number, since)
+            .comments_since(&item.repo, item.number, since)
             .await?;
         let replies = answers(comments, reviewers, bot, since.parse()?);
         let Some(first) = replies.first() else {
@@ -157,17 +185,31 @@ impl Scheduler {
         let by = format!("{} on the issue", first.author);
         let text: Vec<&str> = replies.iter().map(|c| c.body.trim()).collect();
         let text = cut(&text.join("\n\n"), crate::actions::MAX_GUIDANCE);
-        crate::actions::guide(&self.svc(), ticket.id, &text, &by).await?;
-        log(&format!("{}: resumed by {by}", ticket.reference()));
+        let guided = crate::actions::guide(&self.svc(), ticket.id, &text, &by).await?;
+        log(&format!("{}: guidance from {by}", ticket.reference()));
+        self.taken(guided, &replies)?;
         Ok(true)
+    }
+
+    /// A ticket still blocked after its reviewers' comments became guidance
+    /// (its workflow waits for an answer on the web page) reads comments
+    /// after the newest one taken at the next poll, so that it does not take
+    /// these again.
+    fn taken(&self, mut guided: Ticket, replies: &[IssueComment]) -> Result<()> {
+        if guided.state != State::Blocked {
+            return Ok(());
+        }
+        guided.blocked_at = replies.iter().map(|c| c.created_at.clone()).max();
+        self.svc().store.save(&mut guided)
     }
 
     /// A closed issue ends its ticket. Merging a pull request that says
     /// "Closes #N" closes the issue too, often before the ticket sees the
     /// merge: the ticket is then done, not cancelled.
     async fn closed(&self, mut ticket: Ticket) -> Result<()> {
-        if let Some(number) = ticket.pr_number
-            && self.svc().forge.pr(&ticket.repo, number).await?.merged
+        if let Some(pr) = ticket.pr()
+            && self.svc().forge.pr(&pr.repo, pr.number).await?.merged
+            && !ticket.fork_first_unpromoted()
         {
             finish(&self.svc(), &mut ticket).await?;
             log(&format!(

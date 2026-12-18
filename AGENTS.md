@@ -79,7 +79,8 @@ cd web && npm run format      # fix web formatting (Prettier)
   `CODEX_HOME` first so the tests cannot touch the session's agent settings.
 - A ticket's `number` is not always a GitHub issue number. In Jira
   projects it is the number part of the key, in `tickets_from` projects it
-  is an issue in another repository, and in a ticket that adopted a pull
+  is an issue in another repository, in fork tickets (`Kind::Fork`) it is
+  an issue on the fork, and in a ticket that adopted a pull
   request it is the pull request (an issue ticket that took over an
   existing pull request keeps the issue's number). `Ticket::kind` says
   which, and `Ticket::subject()` names and links it: ask them instead of
@@ -87,8 +88,12 @@ cd web && npm run format      # fix web formatting (Prettier)
   ticket works on an existing pull request, whatever its number names),
   and look a ticket up with its kind (`Store::open_ticket(repo, kind,
   number)`).
-  Never compare `number` with `pr_number`, and never pass it to a call
-  that only accepts one kind.
+  Never compare `number` with the pull request's number, and never pass
+  it to a call that only accepts one kind. Reach the ticket's own issue or
+  pull request through `Ticket::forge_item()` (comments and labels go
+  through `lifecycle::comment_on`, `try_label` and `try_unlabel`) and its
+  pull request through `Ticket::pr()`: both carry the repository, so do
+  not pair `ticket.repo` with a number by hand.
 - A change to the lifecycle must work on every path that reaches the same
   code. Check each of these and say in the pull request which ones apply:
   - workflow-driven tickets (`src/lifecycle/graph/`), not only the classic

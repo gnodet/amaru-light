@@ -81,6 +81,8 @@ impl Live {
         for problem in &settings.sources.problems {
             log(&format!("settings: {problem}"));
         }
+        // Only rows claimed before kinds have none to settle: a fork issue's
+        // ticket (`Kind::Fork`) was always claimed with its kind.
         for project in &settings.projects {
             let kind = Kind::issues_of(project);
             now.store.settle_kinds(&project.repo, &kind)?;

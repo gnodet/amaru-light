@@ -1,4 +1,4 @@
-import { useForm } from '@tanstack/react-form'
+import { useForm, useStore } from '@tanstack/react-form'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { LoaderCircle, TriangleAlert } from 'lucide-react'
@@ -27,7 +27,7 @@ import { toast } from '@/components/ui/toast'
 import { errorText } from '@/components/app/page'
 import { infoQuery, resolveRef, useClaim } from '@/lib/api/queries'
 import type { AdoptMode, Level, ResolvedRef } from '@/lib/api/types'
-import { adoptChoice } from '@/lib/claim'
+import { canAnalyze, claimChoice, claimModes } from '@/lib/claim'
 import { stateLabel } from '@/lib/tickets'
 import { AgentSelect } from '../agent-select'
 
@@ -79,14 +79,17 @@ export function ClaimDialog({
   const isPr = resolved?.kind === 'pull_request'
   const isExternal = isPr && resolved.external
   const hasExistingPr = !isPr && (resolved?.existing_prs?.length ?? 0) > 0
-  // Own work offers no choice: hide the selector and babysit implicitly. When
-  // ownership is unknown, `own` is false, so the selector stays as an escape.
-  const adopt = adoptChoice({ isPr, hasExistingPr, own: !!resolved?.own })
-  const showAdoptMode = adopt.show
   // Babysit pushes to the pull request's own branch, so it needs access there.
   const canBabysit = isPr ? resolved.maintainer_can_modify || !isExternal : !!resolved?.can_adopt
   // A ticket that waits for a person to choose a mode takes the choice here.
   const awaitingMode = resolved?.existing_ticket?.awaiting_mode
+  const claimContext = {
+    isPr,
+    hasExistingPr,
+    own: !!resolved?.own,
+    awaitingMode: awaitingMode != null,
+  }
+  const analyzable = canAnalyze(claimContext)
   // Whether the resolved reference's project tracks GitHub issues. For a Jira
   // or tickets_from project, a `me/app#N` reference is refused, so existing-PR
   // numbers link to the pull request on GitHub instead of re-resolving.
@@ -109,8 +112,8 @@ export function ClaimDialog({
         const result = await claim.mutateAsync({
           issue: value.issue.trim(),
           agent: value.agent,
-          analyze: value.analyze,
-          adopt_mode: value.adopt_mode || (adopt.implicitBabysit ? 'babysit' : undefined),
+          // An analysis adopts nothing, and a pull request is never analyzed.
+          ...claimModes(claimContext, value),
           effort: value.effort === 'auto' ? undefined : (value.effort as Level),
           plan: value.plan === 'auto' ? undefined : value.plan === 'yes',
         })
@@ -129,6 +132,12 @@ export function ClaimDialog({
       }
     },
   })
+
+  // Own work offers no choice: hide the selector and babysit implicitly. When
+  // ownership is unknown, `own` is false, so the selector stays as an escape.
+  // An analysis of an issue adopts nothing, so it asks for no mode.
+  const analyze = useStore(form.store, (s) => s.values.analyze)
+  const showAdoptMode = claimChoice(claimContext, analyze).show
 
   const prevOpenRef = useRef(false)
   useEffect(() => {
@@ -177,6 +186,9 @@ export function ClaimDialog({
   }
 
   const options = info?.agent_options ?? []
+  // A fork whose issues a project takes, to show that its references are accepted.
+  const forkIssues = info?.projects.find((p) => p.settings.intake.fork_issues && p.settings.fork)
+    ?.settings.fork
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -186,6 +198,9 @@ export function ClaimDialog({
           <DialogDescription>
             Enter an issue or pull request reference. The daemon queues a ticket and starts when a
             worker slot is free.
+            {forkIssues
+              ? ` An issue of a project's fork, such as ${forkIssues}#12, works on the fork first and is promoted upstream once you approve it.`
+              : ''}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -315,9 +330,11 @@ export function ClaimDialog({
                   </span>
                 ))}
                 .{' '}
-                {showAdoptMode
-                  ? 'Choose how to adopt it below.'
-                  : `Amaru will continue ${resolved.existing_prs.length === 1 ? 'it' : 'one of them'}.`}
+                {analyze && analyzable
+                  ? 'An analysis leaves it alone.'
+                  : showAdoptMode
+                    ? 'Choose how to adopt it below.'
+                    : `Amaru will continue ${resolved.existing_prs.length === 1 ? 'it' : 'one of them'}.`}
               </p>
             </div>
           ) : null}
@@ -455,7 +472,7 @@ export function ClaimDialog({
               <div
                 className={
                   'flex items-start justify-between gap-4 rounded-md border border-border p-3' +
-                  (isPr ? ' opacity-50' : '')
+                  (analyzable ? '' : ' opacity-50')
                 }
               >
                 <div className="flex flex-col gap-0.5">
@@ -467,9 +484,9 @@ export function ClaimDialog({
                 </div>
                 <Switch
                   id="claim-analyze"
-                  checked={field.state.value}
+                  checked={field.state.value && analyzable}
                   onCheckedChange={field.handleChange}
-                  disabled={isPr}
+                  disabled={!analyzable}
                 />
               </div>
             )}

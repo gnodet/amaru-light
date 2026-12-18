@@ -8,10 +8,12 @@ mod escalate;
 mod graph;
 mod guide;
 mod history;
+mod item;
 mod mcp;
 mod opinion;
 mod plan;
 mod profile;
+mod promote;
 mod resolve;
 mod review;
 mod risk;
@@ -42,9 +44,15 @@ use std::{
 use tokio::sync::Notify;
 
 pub use branch::delete_owed;
-pub use graph::{answer, run_graph, start as start_run, sync_run};
+pub use graph::{
+    answer, promotion_blocked, request_promotion, run_graph, start as start_run, sync_run,
+    waits_on_page,
+};
+pub use item::comment_on;
+use item::{add_label_on, remove_label_on};
 pub use mcp::McpChoice;
 pub use plan::PLAN_FILE;
+pub use promote::parent_not_done;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
@@ -455,6 +463,25 @@ impl<'a> Job<'a> {
         Target { upstream, fork }
     }
 
+    /// Where the ticket's pull request is opened: inside the fork, from a
+    /// branch of the fork, for a fork-first ticket not promoted yet;
+    /// otherwise [`Job::target`]. `target` itself stays the real upstream:
+    /// the remotes and `freshen` rebase on upstream's base either way.
+    fn pr_target(&self) -> Target {
+        match self.ticket.fork() {
+            Some(fork) if self.ticket.fork_first_unpromoted() => Target {
+                upstream: fork.to_owned(),
+                fork: None,
+            },
+            _ => self.target(),
+        }
+    }
+
+    /// Whether the ticket's pull request is the one inside the fork.
+    fn pr_in_fork(&self) -> bool {
+        self.pr_target() != self.target()
+    }
+
     /// Make sure the project's fork exists, creating it when it is missing.
     /// The daemon decides this, never the agent: a fork it cannot use stops
     /// the ticket with the reason.
@@ -566,10 +593,11 @@ impl<'a> Job<'a> {
 
     /// Someone else saved the ticket while the job held it. Only an operator
     /// changes a ticket a job holds: they cancelled it, and maybe retried it
-    /// since. Their state stands, but the job's copy keeps what the job did
-    /// that the stored one lacks, such as a pull request it opened or an
-    /// agent session. The job then ends; the scheduler starts it again if
-    /// the ticket still needs work.
+    /// since, or switched a ticket that had not started between the fork and
+    /// upstream (`actions::set_fork_first`). Their change stands, but the
+    /// job's copy keeps what the job did that the stored one lacks, such as
+    /// a pull request it opened or an agent session. The job then ends; the
+    /// scheduler starts it again if the ticket still needs work.
     async fn give_way(&mut self, conflict: &anyhow::Error) -> Result<()> {
         self.log(&format!("{conflict:#}; stopping to let that change stand"));
         let stored = self
@@ -580,12 +608,29 @@ impl<'a> Job<'a> {
         if stored.state == State::Cancelled {
             return Box::pin(self.end_cancelled()).await;
         }
+        self.keep_fork_switch(&stored);
         // Retrying a cancelled ticket sets these three; nothing else does.
         self.ticket.version = stored.version;
         self.ticket.state = stored.state;
         self.ticket.reason = stored.reason;
         self.ticket.blocked_from = stored.blocked_from;
         self.save()
+    }
+
+    /// Take the stored ticket's choice of working on the fork first, and the
+    /// fork it pins, unless the job adopted a pull request meanwhile: the
+    /// adopted pull request says where the work lives, whatever the switch.
+    fn keep_fork_switch(&mut self, stored: &Ticket) {
+        if self.ticket.origin == crate::ticket::Origin::Adopted {
+            return;
+        }
+        let Some(fork_first) = stored.impl_data().map(|d| d.fork_first) else {
+            return;
+        };
+        if let Some(d) = self.ticket.impl_data_mut() {
+            d.fork_first = fork_first;
+            self.ticket.push_to.clone_from(&stored.push_to);
+        }
     }
 
     /// End the job on a cancelled ticket. When the operator cancelled it,
@@ -756,9 +801,30 @@ impl<'a> Job<'a> {
     }
 
     async fn block(&mut self, reason: &str) -> Result<()> {
-        let run = self.step.map(|(run, step)| (run, Some(step)));
-        block(self.svc, self.project, &mut self.ticket, reason, run).await
+        self.block_for(reason, Answer::Anywhere).await
     }
+
+    async fn block_for(&mut self, reason: &str, answer: Answer) -> Result<()> {
+        let run = self.step.map(|(run, step)| (run, Some(step)));
+        let why = Why { reason, answer };
+        block(self.svc, self.project, &mut self.ticket, &why, run).await
+    }
+}
+
+/// Why a ticket stops, and where a person can answer it.
+pub(crate) struct Why<'a> {
+    pub reason: &'a str,
+    pub answer: Answer,
+}
+
+/// Where a person can answer a blocked ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// Unblocking it, guidance or a reviewer's comment lets it go on.
+    Anywhere,
+    /// Only an answer on the web page does: a workflow approval, or a form
+    /// with required fields. The reason says so.
+    OnPage,
 }
 
 /// Stop a ticket with a reason for the human: record where it stopped, label
@@ -769,9 +835,10 @@ pub(crate) async fn block(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &mut Ticket,
-    reason: &str,
+    why: &Why<'_>,
     run: Option<(i64, Option<i64>)>,
 ) -> Result<()> {
+    let reason = why.reason;
     let from = ticket.state;
     ticket.blocked_from = Some(from);
     ticket.blocked_at = Some(now());
@@ -787,10 +854,8 @@ pub(crate) async fn block(
     ticket.state = State::Blocked;
     let payload = json!({ "from": from, "to": State::Blocked });
     svc.store.save_with_event(ticket, run, "STATE", &payload)?;
-    let body = block_comment(project, ticket, reason, labelled);
-    svc.source
-        .comment(&ticket.repo, ticket.number, body.trim_end())
-        .await?;
+    let body = block_comment(project, ticket, reason, labelled, why.answer);
+    comment_on(svc, ticket.forge_item().as_ref(), body.trim_end()).await?;
     // The ticket is saved as blocked already: failing here would count an
     // error and block it a second time, with a second comment.
     try_unlabel(svc, ticket, WORKING_LABEL).await;
@@ -804,10 +869,12 @@ fn block_comment(
     ticket: &Ticket,
     reason: &str,
     labelled: bool,
+    answer: Answer,
 ) -> String {
-    // A ticket that waits for a choice of mode says how to choose in its
-    // reason; unblocking it any other way would only ask again.
-    let choosing = ticket.awaiting_mode.is_some();
+    // A ticket that waits for a choice of mode, or for an answer on the web
+    // page, says how to answer in its reason; unblocking it any other way
+    // would only ask again.
+    let choosing = ticket.awaiting_mode().is_some() || answer == Answer::OnPage;
     let next = if choosing {
         String::new()
     } else if labelled {
@@ -830,11 +897,7 @@ fn block_comment(
 /// failing the job then would act on a ticket that has already moved on,
 /// and the label only tells people what Amaru is doing.
 pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
-    if let Err(e) = svc
-        .source
-        .remove_label(&ticket.repo, ticket.number, label)
-        .await
-    {
+    if let Err(e) = remove_label_on(svc, ticket.forge_item().as_ref(), label).await {
         crate::scheduler::log(&format!(
             "{}: cannot remove the {label} label: {e:#}",
             ticket.reference()
@@ -849,12 +912,9 @@ pub async fn try_unlabel(svc: &Services, ticket: &Ticket, label: &str) {
 /// contributes through a fork often lacks. Without it the ticket goes on and
 /// the failure is logged and recorded as an event.
 pub async fn try_label(svc: &Services, ticket: &mut Ticket, label: &str) -> bool {
-    match svc
-        .source
-        .add_label(&ticket.repo, ticket.number, label)
-        .await
-    {
-        Ok(()) => {
+    match add_label_on(svc, ticket.forge_item().as_ref(), label).await {
+        Ok(false) => false,
+        Ok(true) => {
             if !ticket.labels.iter().any(|l| l == label) {
                 ticket.labels.push(label.to_owned());
             }

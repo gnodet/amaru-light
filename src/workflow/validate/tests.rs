@@ -400,3 +400,24 @@ fn refuses_unknown_node_fields() {
     let back: Node = serde_json::from_value(serde_json::to_value(&roundtrip).unwrap()).unwrap();
     assert_eq!(back, roundtrip);
 }
+
+#[test]
+fn a_human_step_shows_only_outputs_that_exist() {
+    let mut drafting = agent("a");
+    drafting["outputs"] = json!([{ "name": "pr_body" }]);
+    let approve = |show: Value| json!({"id": "ok", "name": "ok", "kind": "human", "prompt": "Approve?", "show": show});
+    let shape = |show: Value| {
+        graph(json!({
+            "start": "a",
+            "nodes": [drafting.clone(), approve(show), end("done")],
+            "edges": [edge("a", "ok"), edge("ok", "done")]
+        }))
+    };
+    assert_eq!(messages(&shape(json!(["a.pr_body"]))), Vec::<String>::new());
+    assert!(has(&shape(json!(["a.title"])), "Nothing reports a.title"));
+    assert!(has(
+        &shape(json!(["missing.pr_body"])),
+        "Nothing reports missing.pr_body"
+    ));
+    assert!(has(&shape(json!(["pr_body"])), "Nothing reports pr_body"));
+}

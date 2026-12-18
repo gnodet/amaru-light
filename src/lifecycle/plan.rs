@@ -41,7 +41,7 @@ impl Job<'_> {
         // Analysis goals and terminal tickets have no plan phase. Discussions
         // and adopted tickets run workflows without a plan step, so they never
         // reach here.
-        if self.ticket.goal != Goal::Implement || self.ticket.state.is_terminal() {
+        if self.ticket.goal() != Goal::Implement || self.ticket.state.is_terminal() {
             return Ok(PlanEnd::Skipped);
         }
         let assessed = self.ticket.effort.as_ref().and_then(|e| e.plan_needed);
@@ -60,7 +60,7 @@ impl Job<'_> {
     /// classic path enters `Planning` instead of going straight to
     /// `Implementing`. A project that does not opt in never sees it.
     pub(super) fn needs_plan_phase(&self) -> bool {
-        self.ticket.goal == Goal::Implement && (self.triage_needed() || self.should_plan())
+        self.ticket.goal() == Goal::Implement && (self.triage_needed() || self.should_plan())
     }
 
     /// Whether a triage turn should judge the ticket's effort: the level was

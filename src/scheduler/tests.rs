@@ -659,6 +659,91 @@ async fn a_reviewer_reply_on_the_issue_resumes_a_blocked_ticket() {
     assert!(!guided.contains("Delete the repository"));
 }
 
+/// Make a workflow of agent `a`, an approval and agent `b` the default of
+/// `me/app`; its id.
+fn approval_workflow(fake: &Fake) -> String {
+    let step = |id: &str| {
+        serde_json::json!({"id": id, "name": id, "kind": "agent",
+                           "contract": {"objective": format!("Do {id}")}})
+    };
+    let graph = serde_json::json!({
+        "start": "a",
+        "nodes": [step("a"),
+                  {"id": "approve", "name": "approve", "kind": "human",
+                   "request": "approval", "prompt": "Ship it?"},
+                  step("b"),
+                  {"id": "done", "name": "done", "kind": "terminal", "result": "success"}],
+        "edges": [{"id": "e1", "from": "a", "to": "approve"},
+                  {"id": "e2", "from": "approve", "to": "b"},
+                  {"id": "e3", "from": "b", "to": "done"}]
+    });
+    let graph = serde_json::from_value(graph).unwrap();
+    let spec = crate::workflow::records::WorkflowSpec {
+        name: "Gate".into(),
+        description: String::new(),
+    };
+    let store = &fake.svc.store;
+    let flow = store.create_workflow("me/app", &spec, &graph).unwrap();
+    store.publish(&flow.id, 1).unwrap();
+    let mapping = crate::workflow::records::Mapping {
+        label: String::new(),
+        workflow_id: flow.id.clone(),
+    };
+    store.set_mappings("me/app", &[mapping]).unwrap();
+    flow.id
+}
+
+#[tokio::test]
+async fn removing_the_blocked_label_does_not_approve_a_workflow_step() {
+    let fake = Fake::new("").await;
+    approval_workflow(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let label = (1, BLOCKED_LABEL.to_owned());
+    fake.forge.state().labels.retain(|l| *l != label);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    assert!(fake.forge.state().labels.contains(&label), "label put back");
+    assert_eq!(fake.prompts().len(), 1, "b never ran");
+    let blocks = fake
+        .forge
+        .state()
+        .comments
+        .iter()
+        .filter(|(_, c)| c.starts_with("Amaru stopped"))
+        .count();
+    assert_eq!(blocks, 1, "no second block comment");
+}
+
+#[tokio::test]
+async fn a_reviewer_reply_does_not_approve_a_workflow_step() {
+    let fake = Fake::new("").await;
+    approval_workflow(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let mut reply = comment("1", "me", "Not yet: rename this first");
+    reply.1.created_at = chrono::Utc::now().to_rfc3339();
+    let created_at = reply.1.created_at.clone();
+    fake.forge.state().issue_comments.push(reply);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    assert_eq!(fake.prompts().len(), 1, "b never ran");
+    let ticket = open(&fake, 1).unwrap();
+    assert_eq!(
+        ticket.blocked_at,
+        Some(created_at),
+        "the comment is taken once"
+    );
+    let pending = fake.svc.store.pending_guidance(ticket.id).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
 #[tokio::test]
 async fn closing_the_pull_request_ends_the_ticket() {
     let fake = Fake::new("").await;
@@ -711,7 +796,7 @@ async fn asks_how_to_adopt_the_pull_request_of_a_claimed_issue() {
     );
     let asked = fake.svc.store.unfinished().unwrap();
     let asked = asked.iter().find(|t| t.number == 1).unwrap();
-    assert_eq!(asked.awaiting_mode, Some(50));
+    assert_eq!(asked.impl_data().unwrap().awaiting_mode, Some(50));
     // It says how to choose, and only a choice lets it go on: more polls
     // neither unblock it nor ask again.
     settle(&scheduler).await;
@@ -788,6 +873,7 @@ async fn claiming_a_ticket_wakes_the_scheduler() {
         adopt_mode: None,
         effort: None,
         plan: None,
+        promote: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -1164,6 +1250,7 @@ async fn taken_over(fake: &Fake, scheduler: &Arc<Scheduler>) -> crate::ticket::T
         adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
         effort: None,
         plan: None,
+        promote: None,
     };
     let crate::actions::Claimed::Queued(ticket) =
         crate::actions::claim(&fake.svc, "me/app#100", opts)
@@ -1202,6 +1289,39 @@ async fn a_stalled_adopted_pull_request_resumes_when_its_label_is_removed() {
     let ticket = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert!(ticket.addressing_feedback.is_empty());
+}
+
+/// An adopted pull request waiting for a workflow approval (a run started
+/// on it from the web page): removing its blocked label puts the label back
+/// and approves nothing.
+#[tokio::test]
+async fn removing_the_label_of_an_adopted_pull_request_does_not_approve() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let ticket = taken_over(&fake, &scheduler).await;
+    let id = ticket.id;
+    leave_feedback_open(&fake, ticket);
+    settle(&scheduler).await;
+    // The takeover runs the built-in Adopt workflow; end it so that a run
+    // of the approval workflow can start, as from the web page.
+    let adopt = fake.svc.store.active_run(id).unwrap().unwrap();
+    let cancelled = crate::workflow::plan::RunStatus::Cancelled;
+    fake.svc.store.end_run(adopt.id, cancelled, None).unwrap();
+    let flow = approval_workflow(&fake);
+    let run = crate::lifecycle::start_run(&fake.svc, id, &flow, 1).unwrap();
+    crate::actions::resume(&fake.svc, id).await.unwrap();
+    settle(&scheduler).await;
+    let reason = fake.svc.store.get(id).unwrap().unwrap().reason;
+    assert!(reason.unwrap_or_default().contains("Approve or reject"));
+    remove_blocked_label(&fake, 100);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    let label = (100, BLOCKED_LABEL.to_owned());
+    assert!(fake.forge.state().labels.contains(&label), "label put back");
+    let ticket = fake.svc.store.get(id).unwrap().unwrap();
+    assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
+    let steps = fake.svc.store.steps(run.id).unwrap();
+    assert!(steps.iter().all(|s| s.node != "b"), "b never ran");
 }
 
 /// A failed read of the adopted pull request's labels is an error, not a
@@ -1425,4 +1545,70 @@ async fn a_job_gives_its_slot_to_a_review_round_at_its_next_step() {
     let events = kinds(&fake, implementing.id);
     // X asked again at its new step, behind the review round.
     assert!(events.iter().any(|k| k == "WAITING_FOR_SLOT"), "{events:?}");
+}
+
+const FORK_ISSUES: &str = "fork: bot/app\nintake: {labels: [amaru], fork_issues: true}\n";
+
+/// The fork's #1 and upstream #1 are two tickets, each of its own kind.
+#[tokio::test]
+async fn claims_fork_and_upstream_issues_with_the_same_number() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge.update_issue(1, |_| {});
+    fake.forge
+        .add_repo_issue("bot/app", 1, "Fix the fork's docs");
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    let upstream = open(&fake, 1).unwrap();
+    assert!(!upstream.fork_first());
+    let fork = Kind::Fork("bot/app".into());
+    let store = &fake.svc.store;
+    let from_fork = store.open_ticket("me/app", &fork, 1).unwrap().unwrap();
+    assert_eq!(from_fork.title, "Fix the fork's docs");
+    assert!(from_fork.fork_first() && from_fork.fork() == Some("bot/app"));
+    assert_ne!(upstream.id, from_fork.id);
+    // Claimed once each, whatever the number.
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(store.unfinished().unwrap().len(), 2);
+}
+
+/// A fork issue's dependency is a fork issue: an upstream ticket with the same
+/// number and a pull request does not let it start, the fork's one does.
+#[tokio::test]
+async fn a_fork_issue_waits_for_the_fork_issue_it_depends_on() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge
+        .add_repo_issue("bot/app", 2, "Extend the feature");
+    fake.forge.state().repo_issues[0].1.blocked_by = vec![1];
+    let mut upstream = fake.claim(1).await;
+    upstream.set_pr(100);
+    fake.svc.store.save(&mut upstream).unwrap();
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    let fork = Kind::Fork("bot/app".into());
+    let store = &fake.svc.store;
+    assert!(store.open_ticket("me/app", &fork, 2).unwrap().is_none());
+    fake.forge.add_repo_issue("bot/app", 1, "Add the feature");
+    let mut parent = fake.claim_fork(1).await;
+    parent.set_pr(101);
+    store.save(&mut parent).unwrap();
+    scheduler.claim_new().await.unwrap();
+    assert!(store.open_ticket("me/app", &fork, 2).unwrap().is_some());
+}
+
+/// Milestone intake takes upstream issues only.
+#[tokio::test]
+async fn a_milestone_drain_leaves_the_fork_issues() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge
+        .update_issue(1, |i| i.milestone = Some("v1".into()));
+    fake.forge
+        .add_repo_issue("bot/app", 1, "Fix the fork's docs");
+    let milestone = Intake::Milestone {
+        repo: "me/app".into(),
+        milestone: "v1".into(),
+    };
+    scheduler(&fake, milestone).claim_new().await.unwrap();
+    let unfinished = fake.svc.store.unfinished().unwrap();
+    let kinds: Vec<_> = unfinished.iter().map(|t| t.kind.clone()).collect();
+    assert_eq!(kinds, [Kind::GitHub]);
 }

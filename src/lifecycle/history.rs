@@ -168,9 +168,13 @@ impl Job<'_> {
         self.ticket.fork_point = Some(fork);
         // Saved with the new base, so the parent's branch is never seen as
         // free while the pull request still targets it on the forge.
+        // A fork project's pull requests already target the base branch, so
+        // nothing is pending for them, except one inside the fork, which
+        // targets its parent's branch and must be moved like an upstream one.
+        let retargets = self.project.fork.is_none() || self.pr_in_fork();
         self.ticket.retarget_pending = old
             .clone()
-            .filter(|_| self.ticket.pr_number.is_some() && self.project.fork.is_none())
+            .filter(|_| self.ticket.pr().is_some() && retargets)
             .map(crate::ticket::BranchName::boxed);
         self.log(&format!(
             "#{parent} merged: retargeted from {} to {base}",
@@ -188,22 +192,22 @@ impl Job<'_> {
     /// A forge that refuses must not stop the ticket: `retarget_pending`
     /// stays, which keeps the parent's branch on the remote, and
     /// `poll_review` tries again. Skipped for fork projects, whose pull
-    /// requests already target the base branch.
+    /// requests already target the base branch, except a pull request inside
+    /// the fork, which targets its parent's branch.
     async fn retarget_pr(&mut self, base: &str) -> Result<()> {
+        let retargets = self.project.fork.is_none() || self.pr_in_fork();
         let Some(pr) = self
             .ticket
-            .pr_number
-            .filter(|_| self.ticket.retarget_pending.is_some())
+            .pr()
+            .filter(|_| retargets && self.ticket.retarget_pending.is_some())
         else {
             return Ok(());
         };
-        if let Err(e) = self
-            .svc
-            .forge
-            .retarget_pr(&self.ticket.repo, pr, base)
-            .await
-        {
-            self.log(&format!("cannot retarget PR #{pr} to {base}: {e:#}"));
+        if let Err(e) = self.svc.forge.retarget_pr(&pr.repo, pr.number, base).await {
+            self.log(&format!(
+                "cannot retarget PR #{} to {base}: {e:#}",
+                pr.number
+            ));
             return Ok(());
         }
         self.ticket.retarget_pending = None;

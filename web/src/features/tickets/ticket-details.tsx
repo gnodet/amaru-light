@@ -5,6 +5,7 @@ import { Card } from '@/components/ui/card'
 import { infoQuery, ticketCostsQuery } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
 import { duration, stamp, tokens, usd } from '@/lib/format'
+import { forkFlow } from '@/lib/promotion'
 import { projectOf, roundsText, stateLabel } from '@/lib/tickets'
 
 function Fact({ name, children }: { name: string; children: ReactNode }) {
@@ -29,12 +30,48 @@ const ORIGIN = {
   adopted: 'Adopted pull request',
 } as const
 
+/** Where fork-first work is: each place a link once it exists, else what makes it. */
+function ForkFlow({ ticket }: { ticket: Ticket }) {
+  const flow = forkFlow(ticket)
+  if (!flow) return null
+  return (
+    <>
+      <h2 id="fork-flow-title" className="text-subheading">
+        Fork → upstream
+      </h2>
+      <Card className="px-5 py-2">
+        <dl aria-labelledby="fork-flow-title" className="divide-y divide-border">
+          {flow.map((item) => (
+            <Fact key={item.name} name={item.name}>
+              {item.url ? (
+                <a
+                  href={item.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono text-code break-all text-primary hover:underline"
+                >
+                  {item.label}
+                </a>
+              ) : item.label ? (
+                <code className="font-mono text-code break-all">{item.label}</code>
+              ) : (
+                <span className="text-muted-foreground">{item.pending}</span>
+              )}
+            </Fact>
+          ))}
+        </dl>
+      </Card>
+    </>
+  )
+}
+
 export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
   const { data: info } = useQuery(infoQuery)
   const project = projectOf(info?.projects, t.repo)
   return (
     <section aria-labelledby="details-title" className="flex flex-col gap-3">
-      <h2 id="details-title" className="text-subheading">
+      <ForkFlow ticket={t} />
+      <h2 id="details-title" className={forkFlow(t) ? 'mt-3 text-subheading' : 'text-subheading'}>
         Details
       </h2>
       <Card className="px-5 py-2">

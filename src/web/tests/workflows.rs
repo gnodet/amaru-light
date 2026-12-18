@@ -75,7 +75,7 @@ async fn checks_graphs_and_keeps_the_built_in_workflow() {
     let (_, list) = call(&app, get("/api/workflows?repo=me/app")).await;
     let list = list.as_array().unwrap();
     let ids: Vec<&str> = list.iter().filter_map(|w| w["id"].as_str()).collect();
-    assert_eq!(ids, ["adopt", "default", "review-flow"]);
+    assert_eq!(ids, ["adopt", "contributor", "default", "review-flow"]);
 }
 
 #[tokio::test]
@@ -194,6 +194,32 @@ async fn answers_what_a_run_asks_of_people() {
         run.unwrap().status,
         crate::workflow::plan::RunStatus::Succeeded
     );
+}
+
+#[tokio::test]
+async fn starts_a_workflow_that_asks_first_on_a_blocked_ticket() {
+    let (fake, app) = app().await;
+    call(&app, post("/api/workflows", &gate())).await;
+    call(&app, post("/api/workflows/gate/versions/1/publish", "")).await;
+    let mut ticket = fake.claim(1).await;
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let why = crate::lifecycle::Why {
+        reason: "stuck",
+        answer: crate::lifecycle::Answer::Anywhere,
+    };
+    crate::lifecycle::block(&fake.svc, project, &mut ticket, &why, None)
+        .await
+        .unwrap();
+    let (_, view) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert_eq!(view["answer_on_page"], false, "blocked for another reason");
+    let path = format!("/api/tickets/{}/runs", ticket.id);
+    let (status, run) = call(&app, post(&path, r#"{"workflow":"gate"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let ticket = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_ne!(ticket.state, crate::ticket::State::Blocked);
+    let (_, open) = call(&app, get("/api/interventions?repo=me/app")).await;
+    assert_eq!(open[0]["kind"], "approval");
+    assert!(open[0]["response"].is_null());
 }
 
 #[tokio::test]
