@@ -966,15 +966,16 @@ pub fn promote(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
 }
 
 /// Why the ticket cannot be promoted now, or `None` when it can: it is not
-/// fork-first or is promoted already, it does not wait for review, or it is
-/// stacked on a parent that is not done. The page shows the reason on the
+/// fork-first or is promoted already, it does not wait for review, it is
+/// stacked on a parent that is not done, or its workflow cannot take Promote
+/// (`lifecycle::promotion_blocked`). The page shows the reason on the
 /// disabled Promote button.
 pub fn promote_refusal(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
     let id = ticket.id;
-    let project = svc
-        .settings
-        .project(&ticket.repo)
-        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
+    // A reason, not an error: the page asks on every view of the ticket.
+    let Some(project) = svc.settings.project(&ticket.repo) else {
+        return Ok(Some(format!("{} is not a configured project", ticket.repo)));
+    };
     if !ticket.fork_first() {
         let reason =
             format!("ticket {id} does not work on the fork first: there is nothing to promote");
@@ -989,8 +990,12 @@ pub fn promote_refusal(svc: &Services, ticket: &Ticket) -> Result<Option<String>
             format!("ticket {id} is {state}: it can be promoted while it waits for review");
         return Ok(Some(reason));
     }
-    let parent = crate::lifecycle::parent_not_done(svc, project, ticket)?;
-    Ok(parent.map(|reason| format!("ticket {id} cannot be promoted yet: {reason}")))
+    if let Some(reason) = crate::lifecycle::parent_not_done(svc, project, ticket)? {
+        return Ok(Some(format!(
+            "ticket {id} cannot be promoted yet: {reason}"
+        )));
+    }
+    crate::lifecycle::promotion_blocked(svc, ticket)
 }
 
 /// Make a queued ticket work on the fork first and be promoted upstream
@@ -1047,6 +1052,12 @@ fn fork_first_fixed(ticket: &Ticket) -> Option<String> {
     }
     if ticket.kind != Kind::GitHub || ticket.origin == Origin::Adopted {
         return Some("only a GitHub issue of the project works on the fork first".into());
+    }
+    // `claim --promote` refuses an adoption mode too: an adopted pull
+    // request is upstream, and the ticket would look for it in the fork.
+    let data = ticket.impl_data();
+    if data.is_some_and(|d| d.adopt_mode.is_some() || d.awaiting_mode.is_some()) {
+        return Some("it was claimed to adopt a pull request, which is upstream".into());
     }
     if !matches!(ticket.state, State::Queued | State::Waiting) || ticket.pr().is_some() {
         return Some(format!(

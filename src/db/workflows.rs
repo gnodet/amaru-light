@@ -527,6 +527,44 @@ pub struct RunQuery {
     pub offset: i64,
 }
 
+/// A run to start, and the version the ticket's row must still be at.
+struct NewRun<'a> {
+    ticket: i64,
+    at_version: Option<i64>,
+    workflow: &'a str,
+    version: i64,
+}
+
+/// Refuse a run for a ticket that has an active one, or whose row moved
+/// past `at_version`.
+fn can_start_run(tx: &Connection, new: &NewRun<'_>) -> Result<()> {
+    let active: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM workflow_runs WHERE ticket_id = ?1
+             AND status IN ('running', 'suspended')",
+            [new.ticket],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(active) = active {
+        bail!(InUse(format!("the ticket is already in run {active}")));
+    }
+    let Some(expected) = new.at_version else {
+        return Ok(());
+    };
+    let stored: Option<i64> = tx
+        .query_row(
+            "SELECT version FROM tickets WHERE id = ?1",
+            [new.ticket],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if stored != Some(expected) {
+        return Err(super::Conflict { id: new.ticket }.into());
+    }
+    Ok(())
+}
+
 // Runs.
 impl Store {
     /// Start a run of a published version on a ticket, with its first
@@ -538,23 +576,43 @@ impl Store {
         version: i64,
         first: &Advance,
     ) -> Result<Run> {
+        let new = NewRun {
+            ticket,
+            at_version: None,
+            workflow,
+            version,
+        };
+        self.insert_run(&new, first)
+    }
+
+    /// Start a run as [`Store::start_run`] does, only while the ticket's row
+    /// is still at the version `ticket` was read at: a ticket someone saved
+    /// since (the page switched where it works) fails with
+    /// [`super::Conflict`] before any run exists, so its job gives way and
+    /// the next one starts the workflow the saved ticket calls for.
+    pub fn start_run_at(
+        &self,
+        ticket: &crate::ticket::Ticket,
+        workflow: &str,
+        version: i64,
+        first: &Advance,
+    ) -> Result<Run> {
+        let new = NewRun {
+            ticket: ticket.id,
+            at_version: Some(ticket.version),
+            workflow,
+            version,
+        };
+        self.insert_run(&new, first)
+    }
+
+    fn insert_run(&self, new: &NewRun<'_>, first: &Advance) -> Result<Run> {
         let id = self.write(|tx| {
-            let active: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM workflow_runs WHERE ticket_id = ?1
-                     AND status IN ('running', 'suspended')",
-                    [ticket],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(active) = active {
-                bail!(InUse(format!("the ticket is already in run {active}")));
-            }
-            let at = now();
+            can_start_run(tx, new)?;
             tx.execute(
                 "INSERT INTO workflow_runs (ticket_id, workflow_id, version, status, started_at,
                  updated_at) VALUES (?1, ?2, ?3, 'running', ?4, ?4)",
-                params![ticket, workflow, version, at],
+                params![new.ticket, new.workflow, new.version, now()],
             )?;
             let id = tx.last_insert_rowid();
             apply(tx, id, first)?;

@@ -1905,3 +1905,51 @@ async fn refuses_to_switch_where_the_fork_cannot_change() {
     assert_eq!(body["fork_first"], true, "{body}");
     assert!(body["fork_first_refusal"].is_string(), "{body}");
 }
+
+/// A ticket claimed to adopt a pull request stays upstream, as
+/// `claim --promote` with an adoption mode is refused.
+#[tokio::test]
+async fn refuses_to_switch_a_ticket_claimed_to_adopt() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let claim = r#"{"issue":"me/app#1","adopt_mode":"takeover"}"#;
+    let (status, body) = call(&app, post("/api/tickets", claim)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    let said = body["ticket"]["fork_first_refusal"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(said.contains("adopt a pull request"), "{body}");
+    let (status, body) = switch(&app, id, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(said.contains("adopt a pull request"), "{body}");
+}
+
+/// A fork-first ticket waiting for review whose run no longer waits in a
+/// review step: the view says so, as Promote would refuse it.
+#[tokio::test]
+async fn the_view_says_when_the_workflow_cannot_take_promote() {
+    let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    let view = format!("/api/tickets/{}", ticket.id);
+    let (_, body) = call(&app, get(&view)).await;
+    assert!(body["promote_refusal"].is_null(), "{body}");
+    let run = fake.svc.store.active_run(ticket.id).unwrap().unwrap();
+    let cancelled = crate::workflow::plan::RunStatus::Cancelled;
+    fake.svc
+        .store
+        .set_run_status(run.id, cancelled, None)
+        .unwrap();
+    let (_, body) = call(&app, get(&view)).await;
+    let said = body["promote_refusal"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("not waiting in a workflow's review step"),
+        "{body}"
+    );
+    let promote = format!("/api/tickets/{}/promote", ticket.id);
+    let (status, refused) = call(&app, post(&promote, "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"], body["promote_refusal"], "{refused}");
+}
