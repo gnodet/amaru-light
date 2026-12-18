@@ -14,6 +14,22 @@ use crate::{
 };
 use std::{collections::BTreeSet, pin::pin, time::Duration};
 
+fn review_feedback(id: &str, body: &str) -> crate::forge::Feedback {
+    crate::forge::Feedback {
+        id: id.into(),
+        kind: crate::forge::FeedbackKind::Review,
+        author: "me".into(),
+        author_is_bot: false,
+        body: body.into(),
+        path: None,
+        line: None,
+        node_id: None,
+        thread_node_id: None,
+        thread_resolved: false,
+        on_pr: None,
+    }
+}
+
 /// A scheduler of `fake`'s services with a hub.
 fn hosted(fake: &Fake) -> (Arc<Hub>, Arc<Scheduler>) {
     let hub = Hub::new();
@@ -383,6 +399,22 @@ async fn a_closed_issue_cancels_the_ticket_even_when_the_host_is_offline() {
     scheduler.tick().await.unwrap();
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
     assert_eq!(stored.state, State::Cancelled);
+}
+
+#[tokio::test]
+async fn new_feedback_moves_the_ticket_on_even_when_the_host_is_offline() {
+    let fake = Fake::new("").await;
+    let mut ticket = awaiting(&fake).await;
+    let (hub, scheduler) = hosted_with_host(&fake, &mut ticket, "a", true);
+    fake.forge.add_feedback(review_feedback("r1", "Fix this"));
+    tokio::time::pause();
+    tokio::time::advance(crate::host::hub::ONLINE).await;
+    assert!(!hub.online("a"));
+    scheduler.tick().await.unwrap();
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::AddressingReview);
+    assert_ne!(stored.state, State::Blocked);
+    assert_eq!(events(&fake, ticket.id, "ERROR"), 0);
 }
 
 #[tokio::test]
