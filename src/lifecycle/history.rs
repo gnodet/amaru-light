@@ -186,7 +186,7 @@ impl Job<'_> {
     /// a pull request inside the fork, which targets its parent's branch.
     async fn retarget_pr(&self, base: &str) {
         let retargets = self.project.fork.is_none() || self.pr_in_fork();
-        let Some(pr) = self.ticket.pr(self.project).filter(|_| retargets) else {
+        let Some(pr) = self.ticket.pr().filter(|_| retargets) else {
             return;
         };
         if let Err(e) = self.svc.forge.retarget_pr(&pr.repo, pr.number, base).await {

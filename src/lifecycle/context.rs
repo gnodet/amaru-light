@@ -171,7 +171,7 @@ impl Job<'_> {
 
     /// The ticket's pull request, when it has one that can be fetched.
     async fn context_pr(&self) -> Result<Option<PullRequest>> {
-        let Some(pr) = self.ticket.pr(self.project) else {
+        let Some(pr) = self.ticket.pr() else {
             return Ok(None);
         };
         match self.svc.forge.pr(&pr.repo, pr.number).await {

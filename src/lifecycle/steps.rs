@@ -184,7 +184,7 @@ impl Job<'_> {
     async fn prepare_adopted(&mut self) -> Result<State> {
         let adopted = self
             .ticket
-            .pr(self.project)
+            .pr()
             .context("adopted ticket has no pull request")?;
         let pr = self.svc.forge.pr(&adopted.repo, adopted.number).await?;
         if !pr.open {
@@ -220,7 +220,7 @@ impl Job<'_> {
         {
             return Ok(());
         }
-        let pr_number = self.ticket.pr(self.project).map(|p| p.number);
+        let pr_number = self.ticket.pr().map(|p| p.number);
         let d = self.ticket.impl_data_mut_or_err()?;
         d.awaiting_mode = d.supersedes.or(pr_number);
         let reference = self.ticket.reference();
@@ -282,9 +282,9 @@ impl Job<'_> {
     /// labels map to when that has a Promote step, else the built-in
     /// Contributor workflow. Never the classic lifecycle, which cannot.
     fn start_fork_first(&self, mapped: Option<&str>) -> Result<()> {
-        if self.project.fork.is_none() {
+        if self.ticket.fork().is_none() {
             return Err(blocked(
-                "this ticket works on the fork first, but the project has no fork",
+                "this ticket works on the fork first, but it was claimed without a fork",
             ));
         }
         let Some(id) = mapped else {
@@ -387,7 +387,7 @@ impl Job<'_> {
     ) -> Result<std::path::PathBuf> {
         let adopted = self
             .ticket
-            .pr(self.project)
+            .pr()
             .context("adopted ticket has no pull request")?;
         let worktree = self
             .svc
@@ -725,21 +725,18 @@ impl Job<'_> {
         self.ticket.scope.turns = 0;
         let is_babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
             == Some(crate::ticket::AdoptMode::Babysit);
-        let (pr, known) = if is_babysit && let Some(adopted) = self.ticket.pr(self.project) {
+        let (pr, known) = if is_babysit && let Some(adopted) = self.ticket.pr() {
             let pr = self.svc.forge.pr(&adopted.repo, adopted.number).await?;
             (pr, true)
         } else {
             let pr = self.own_pr(&branch).await?;
-            let known = self
-                .ticket
-                .pr(self.project)
-                .is_some_and(|p| p.number == pr.number);
+            let known = self.ticket.pr().is_some_and(|p| p.number == pr.number);
             self.ticket.set_pr(pr.number);
             (pr, known)
         };
         let own = self
             .ticket
-            .pr(self.project)
+            .pr()
             .context("the published ticket has no pull request")?;
         self.event(
             "BRANCH_PUSHED",
@@ -780,7 +777,7 @@ impl Job<'_> {
     async fn lost_push_access(&self) -> Result<Option<anyhow::Error>> {
         let babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
             == Some(crate::ticket::AdoptMode::Babysit);
-        let Some(adopted) = self.ticket.pr(self.project).filter(|_| babysit) else {
+        let Some(adopted) = self.ticket.pr().filter(|_| babysit) else {
             return Ok(None);
         };
         let pr_number = adopted.number;

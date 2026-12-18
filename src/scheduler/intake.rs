@@ -132,7 +132,7 @@ impl Scheduler {
             issue,
             goal: crate::ticket::Goal::Implement,
             origin,
-            fork_first: project.promote.is_some(),
+            fork_first: project.fork.clone().filter(|_| project.promote.is_some()),
         };
         if let Some(ticket) = self.svc().store.claim_issue(&project.repo, &new)? {
             log(&format!("claimed {}", ticket.reference()));

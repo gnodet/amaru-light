@@ -35,6 +35,20 @@ impl Graph {
             .any(|n| matches!(&n.kind, NodeKind::System(s) if s.action == SystemAction::Promote))
     }
 
+    /// Whether some condition edge is taken when `node` reports `field` as
+    /// `value`, and only then: a branch for that value, not a default or a
+    /// test any value passes.
+    pub fn branches_on(&self, node: &str, field: &str, value: &serde_json::Value) -> bool {
+        let with = |v: serde_json::Value| {
+            move |n: &str, f: &str| (n == node && f == field).then(|| v.clone())
+        };
+        let (this, other) = (with(value.clone()), with(serde_json::json!({})));
+        self.edges
+            .iter()
+            .filter_map(|e| e.when.as_ref())
+            .any(|p| p.holds(&this) && !p.holds(&other))
+    }
+
     /// The edges that enter a node.
     pub fn incoming<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> + 'a {
         self.edges.iter().filter(move |e| e.to == id)

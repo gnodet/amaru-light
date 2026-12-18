@@ -333,6 +333,21 @@ mod tests {
     }
 
     #[test]
+    fn only_the_contributor_workflow_branches_on_promote() {
+        let promote = json!("promote");
+        let graph = contributor_graph();
+        assert!(graph.branches_on("await_review", "result", &promote));
+        assert!(graph.branches_on("await_review", "result", &json!("changes")));
+        assert!(!graph.branches_on("await_review", "result", &json!("other")));
+        assert!(!default_graph().branches_on("await_review", "result", &promote));
+        // A Promote step alone is not enough: the review result must lead to it.
+        let mut cut = contributor_graph();
+        cut.edges.retain(|e| e.to != "prepare_upstream");
+        assert!(cut.promotes());
+        assert!(!cut.branches_on("await_review", "result", &promote));
+    }
+
+    #[test]
     fn the_adopt_workflow_is_valid() {
         assert_eq!(validate(&adopt_graph(), &|_| true), vec![]);
     }
