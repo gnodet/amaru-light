@@ -1678,6 +1678,27 @@ async fn resolves_a_tickets_from_source_reference() {
     assert_eq!(body["name"], "org/lib#100", "{body}");
 }
 
+#[tokio::test]
+async fn resolves_a_fork_issue_reference() {
+    let project = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+    let fake = Fake::with_project("", project).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = resolve(&app, "bot/app#5").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "issue");
+    assert_eq!(body["repo"], "me/app");
+    assert_eq!(body["name"], "bot/app#5");
+    assert!(body["existing_ticket"].is_null(), "{body}");
+    let claimed = fake.claim_fork(5).await;
+    let (_, body) = resolve(&app, "bot/app#5").await;
+    assert_eq!(body["existing_ticket"]["id"], claimed.id, "{body}");
+    // Upstream #5 is another item, with no ticket yet.
+    let (_, body) = resolve(&app, "me/app#5").await;
+    assert!(body["existing_ticket"].is_null(), "{body}");
+    let (status, _) = resolve(&app, "https://github.com/bot/app/pull/5").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
 mod mcp;
 
 #[tokio::test]

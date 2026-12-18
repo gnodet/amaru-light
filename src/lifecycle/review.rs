@@ -4,7 +4,7 @@ use super::{Job, Phase, Services, StepEnd, WORKING_LABEL, blocked, turn::Session
 use crate::{
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
-    ticket::{PrRef, ReviewRound, State, Ticket},
+    ticket::{Kind, PrRef, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -285,7 +285,10 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
 /// regular pass. Best-effort: a store error is logged, not propagated, so it
 /// never skips the caller's own `release`.
 fn wake_dependents(svc: &Services, ticket: &Ticket) {
-    match svc.store.dependents(&ticket.repo, ticket.number) {
+    match svc
+        .store
+        .dependents(&ticket.repo, &ticket.kind, ticket.number)
+    {
         Ok(deps) => {
             for dep in deps {
                 svc.queue_wake(dep.id);
@@ -303,6 +306,9 @@ fn wake_dependents(svc: &Services, ticket: &Ticket) {
 pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     // The ticket's end is saved already; the worktree goes either way.
     super::try_unlabel(svc, ticket, WORKING_LABEL).await;
+    if ticket.state == State::Done {
+        close_fork_issue(svc, ticket).await;
+    }
     if let Some(worktree) = ticket.worktree.take() {
         // The ticket is let go either way: the sweep deletes a worktree
         // no unfinished ticket uses.
@@ -405,7 +411,47 @@ async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         "STATE",
         &json!({ "from": State::AwaitingReview, "to": State::Cancelled, "why": "pull request closed" }),
     )?;
+    tell_fork_issue_closed(svc, ticket).await;
     release(svc, ticket).await
+}
+
+/// A promoted fork issue's upstream pull request was closed without merging:
+/// say so on the fork issue, which stays open for the person to decide.
+/// The ticket's end is saved already, so a failure is only logged.
+async fn tell_fork_issue_closed(svc: &Services, ticket: &Ticket) {
+    let Some(pr) = ticket.pr().filter(|_| ticket.promoted()) else {
+        return;
+    };
+    if !matches!(ticket.kind, Kind::Fork(_)) {
+        return;
+    }
+    let note = format!(
+        "The upstream pull request {}#{} was closed without merging. This issue stays open.",
+        pr.repo, pr.number
+    );
+    crate::scheduler::log_err(
+        super::comment_on(svc, ticket.forge_item().as_ref(), &note).await,
+        &format!("{}: cannot comment on the fork issue", ticket.reference()),
+    );
+}
+
+/// A fork issue's work merged upstream: close the fork issue, which no pull
+/// request closes (`Kind::stays_open`), with a link to the upstream pull
+/// request. Only a promoted ticket: an analysis of a fork issue is done too,
+/// and leaves it open. The ticket is done already, so a failure is only
+/// logged.
+async fn close_fork_issue(svc: &Services, ticket: &Ticket) {
+    let Kind::Fork(fork) = &ticket.kind else {
+        return;
+    };
+    let Some(pr) = ticket.pr().filter(|_| ticket.promoted()) else {
+        return;
+    };
+    let note = format!("Merged upstream in {}#{}.", pr.repo, pr.number);
+    crate::scheduler::log_err(
+        svc.source.close_issue(fork, ticket.number, &note).await,
+        &format!("{}: cannot close the fork issue", ticket.reference()),
+    );
 }
 
 /// Block a ticket stuck on the same review feedback, naming the stuck ids in

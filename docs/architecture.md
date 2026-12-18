@@ -435,6 +435,36 @@ once (`FORK_PR_NOT_CLOSED`). Review rounds count afresh on the upstream pull
 request, and the drafting step's summary does not replace the work's. A human step the run reaches again says
 which round its request is in the issue notice.
 
+### Contributor flow: tickets from the fork's issues
+
+A contributor who keeps notes and experiments in their own fork sets two
+things on the project: `promote: on_ready` (above) for upstream issues, and
+`intake.fork_issues: true` to take tickets from the fork's issues too (both
+need `fork`; neither works with `jira` or `tickets_from`). The autonomous
+intake then runs its selector against the fork as well (one more `eligible`
+call per poll) and claims those issues as `Kind::Fork` tickets; a person can
+claim one with `owner/fork#N` on the command line or the web page, but not a
+pull request inside the fork. Milestone intake stays upstream only. Such a
+ticket is always fork-first, whatever `promote` says, and nothing clears it:
+an open pull request inside the fork that already closes the fork issue
+blocks it instead of being adopted. Its comments and labels go on the fork
+issue (`Ticket::forge_item`), its branch is `amaru/fork-N-…` so that it
+never meets upstream `#N`'s, and its `Depends on #M` names fork issue `#M`:
+dependencies and stacking look the parent up with the child's kind
+(`Kind::siblings`, `Store::dependents`).
+
+Promoting a fork ticket also opens the upstream issue, from the drafts'
+`upstream_title` and `upstream_body`, which it then requires. The issue's
+body carries a marker, `<!-- amaru:promoted-from owner/fork#N -->`; the
+marker is saved before the issue is asked for, so an attempt after a crash
+looks for it (`find_issue`, the search API) instead of opening a second one,
+and only such an attempt searches. The upstream pull request fixes the new
+issue, and the fork issue is told where the work went. When the upstream pull
+request merges, the ticket closes the fork issue with a link to it
+(`Kind::stays_open`: no pull request closes it); when it is closed without
+merging, the fork issue is told and stays open. `amaru doctor` warns when a
+fork whose issues are taken has them turned off, as GitHub does on a new fork.
+
 ### Ticket origins
 
 A ticket enters the queue through one of four origins (`Origin` in
@@ -444,7 +474,7 @@ A ticket enters the queue through one of four origins (`Origin` in
 | --- | --- |
 | `Manual` | Claimed by a person from the CLI or the web page |
 | `Milestone` | Picked up from a GitHub milestone |
-| `Autonomous` | Picked up by label (`intake.label`) |
+| `Autonomous` | Picked up by label (`intake.labels`), from the fork's issues too with `intake.fork_issues` |
 | `Adopted` | An existing pull request the daemon takes over |
 
 When an issue already has an open PR that addresses it, its ticket adopts
@@ -456,9 +486,12 @@ silence. Analysis tickets change no code and ignore the pull request.
 The search for that PR (`Forge::prs_for_issue`, matched by `pr_addresses` in
 `src/forge/mod.rs`) respects the issue's kind: a GitHub issue is found by a
 closing keyword and `#N` of its own repository, a `tickets_from` issue by
-`Tests for owner/name#N` or a closing keyword and `owner/name#N`, and a Jira issue by its key in the pull request's
-title or after a closing keyword — never by a bare `#N`, which would be an
-unrelated GitHub issue. Adopting a pull request directly (a PR reference in
+`Tests for owner/name#N` or a closing keyword and `owner/name#N`, a fork issue
+by a closing keyword in a pull request inside the fork (`IssueRef::pr_repo`),
+and a Jira issue by its key in the pull request's title or after a closing
+keyword — never by a bare `#N`, which would be an unrelated GitHub issue. A
+fork issue's ticket blocks instead of adopting what it finds (see the
+contributor flow above). Adopting a pull request directly (a PR reference in
 the claim dialog or on the CLI) stays a GitHub-only feature: for a Jira or
 `tickets_from` project the preview and the claim both refuse it.
 
@@ -466,8 +499,9 @@ the claim dialog or on the CLI) stays a GitHub-only feature: for a Jira or
 
 A ticket's `number` names what its `kind` says (`Kind` in
 `src/ticket.rs`): a GitHub issue of the project, a Jira issue (with its key
-in `key`), an issue or pull request of the `tickets_from` repository, or an
-adopted pull request. `Ticket::subject()` turns the two into a `Subject`,
+in `key`), an issue or pull request of the `tickets_from` repository, an
+issue of the project's fork (`fork:owner/name`, with `intake.fork_issues`),
+or an adopted pull request. `Ticket::subject()` turns the two into a `Subject`,
 which names the item in logs and prompts, links it, and says how the pull
 request refers to it (`Closes`, `Fixes`, `Tests for` or `Part of`).
 

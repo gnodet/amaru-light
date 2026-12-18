@@ -690,6 +690,10 @@ pub(crate) fn pr_addresses(
         IssueRef::External { repo: from, number } => {
             tests_external(&body, &from.to_lowercase(), *number, &web)
         }
+        // A pull request inside the fork that closes the fork's issue.
+        IssueRef::Fork { repo: fork, number } => {
+            closes_github(&body, &fork.to_lowercase(), *number, &web)
+        }
         IssueRef::Jira(key) => mentions_jira(&title.to_lowercase(), &body, &key.to_lowercase()),
     }
 }
@@ -797,6 +801,20 @@ mod tests {
         let tests = "Tests for https://github.example.com/org/lib/pull/5";
         assert!(pr_addresses("", tests, "org/lib-tests", &external, ghes));
         assert!(!on_dotcom("", tests, "org/lib-tests", &external));
+    }
+
+    #[test]
+    fn fork_prs_close_the_fork_issue() {
+        let issue = IssueRef::Fork {
+            repo: "bot/app".into(),
+            number: 5,
+        };
+        assert_eq!(issue.pr_repo("me/app"), "bot/app");
+        assert!(on_dotcom("", "Fixes #5", "bot/app", &issue));
+        assert!(on_dotcom("", "Closes Bot/App#5", "bot/app", &issue));
+        // The upstream issue with the same number is another issue.
+        assert!(!on_dotcom("", "Fixes me/app#5", "bot/app", &issue));
+        assert!(!on_dotcom("", "Refs #5", "bot/app", &issue));
     }
 
     #[test]

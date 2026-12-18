@@ -168,11 +168,14 @@ impl Scheduler {
     /// One rank more than its step when other tickets are stacked on the
     /// ticket, since each of them waits on it; none otherwise.
     fn stack_bonus(&self, ticket: &Ticket) -> u32 {
-        // `stacked_on` holds the parent's number in the same repository, and
-        // `dependents` does not tell kinds apart: a ticket of another kind
-        // with the same number may get the extra rank. That only changes the
-        // order, as does a failed read, which ranks the ticket by its step.
-        let parent = match self.svc().store.dependents(&ticket.repo, ticket.number) {
+        // `stacked_on` holds the parent's number among the tickets of its
+        // kind (`Kind::siblings`). A failed read only changes the order: the
+        // ticket is ranked by its step.
+        let parent = match self
+            .svc()
+            .store
+            .dependents(&ticket.repo, &ticket.kind, ticket.number)
+        {
             Ok(dependents) => !dependents.is_empty(),
             Err(e) => {
                 log(&format!(
