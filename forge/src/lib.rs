@@ -1342,6 +1342,20 @@ mod tests {
     }
 
     #[test]
+    fn fork_prs_close_the_fork_issue() {
+        let issue = IssueRef::Fork {
+            repo: "bot/app".into(),
+            number: 5,
+        };
+        assert_eq!(issue.pr_repo("me/app"), "bot/app");
+        assert!(on_dotcom("", "Fixes #5", "bot/app", &issue));
+        assert!(on_dotcom("", "Closes Bot/App#5", "bot/app", &issue));
+        // The upstream issue with the same number is another issue.
+        assert!(!on_dotcom("", "Fixes me/app#5", "bot/app", &issue));
+        assert!(!on_dotcom("", "Refs #5", "bot/app", &issue));
+    }
+
+    #[test]
     fn external_prs_match_tests_for_the_source_repository() {
         let issue = IssueRef::External {
             repo: "org/lib".into(),

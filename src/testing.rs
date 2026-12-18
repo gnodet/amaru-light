@@ -495,12 +495,20 @@ pub struct ForgeState {
     /// GitHub does. `ensure_fork` adds
     /// the forks it makes, which GitHub creates without issues.
     pub issues_disabled: Vec<String>,
+    /// Issues of another repository than the project's, such as its fork,
+    /// with their repository. `eligible`, `issue` and `close_issue` for a
+    /// repository that has any read only these there, so that its `#1` is
+    /// not the project's `#1` in `issues`.
+    pub repo_issues: Vec<(String, Issue)>,
+    /// Every comment on an issue or pull request, with its repository.
+    pub commented: Vec<(String, u64, String)>,
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
     pub synced_forks: Vec<(String, String)>,
     /// Calls that fail once, as a daemon that stops at that point sees it:
-    /// `open_pr`, `close_pr` and `comment` fail before they act,
-    /// `open_pr:after`, `close_pr:after` and `comment:after` after (the
-    /// answer was lost). The comment `close_pr` posts fails with `close_pr`.
+    /// `open_pr`, `close_pr`, `comment` and `open_issue` fail before they
+    /// act, `open_pr:after`, `close_pr:after`, `comment:after` and
+    /// `open_issue:after` after (the answer was lost). The comment `close_pr`
+    /// posts fails with `close_pr`.
     pub fail_once: Vec<&'static str>,
 }
 
@@ -642,6 +650,38 @@ impl FakeForge {
         let mut state = self.state();
         state.issues.retain(|i| i.number != number);
         state.issues.push(issue);
+    }
+    /// Open an issue on another repository than the project's: see
+    /// `ForgeState::repo_issues`.
+    pub fn add_repo_issue(&self, repo: &str, number: u64, title: &str) {
+        let issue = Issue {
+            number,
+            title: title.into(),
+            body: "Please add it".into(),
+            open: true,
+            ..Issue::default()
+        };
+        self.state().repo_issues.push((repo.to_owned(), issue));
+    }
+    /// The issues of `repo` when it is another repository than the
+    /// project's: see `ForgeState::repo_issues`.
+    fn other_repo(&self, repo: &str) -> Option<Vec<Issue>> {
+        let state = self.state();
+        let mut found = state.repo_issues.iter();
+        let mine: Vec<Issue> = found
+            .by_ref()
+            .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+            .map(|(_, i)| i.clone())
+            .collect();
+        (!mine.is_empty()).then_some(mine)
+    }
+    /// The comments on `repo`'s issue or pull request `number`.
+    pub fn comments_on(&self, repo: &str, number: u64) -> Vec<String> {
+        let state = self.state();
+        let on = state.commented.iter();
+        on.filter(|(r, n, _)| r.eq_ignore_ascii_case(repo) && *n == number)
+            .map(|(_, _, c)| c.clone())
+            .collect()
     }
     pub fn lookup(&self, number: u64) -> Issue {
         let known = self
@@ -853,7 +893,10 @@ fn merged_refusal(repo: &str, number: u64) -> anyhow::Error {
 
 #[async_trait]
 impl TicketSource for FakeForge {
-    async fn eligible(&self, _: &str, _: &Selector) -> Result<Vec<Issue>> {
+    async fn eligible(&self, repo: &str, _: &Selector) -> Result<Vec<Issue>> {
+        if let Some(issues) = self.other_repo(repo) {
+            return Ok(issues.into_iter().filter(|i| i.open).collect());
+        }
         let state = self.state();
         Ok(state
             .issues
@@ -882,6 +925,10 @@ impl TicketSource for FakeForge {
         if self.state().missing.contains(&number) {
             return Err(not_found());
         }
+        if let Some(issues) = self.other_repo(repo) {
+            let issue = issues.into_iter().find(|i| i.number == number);
+            return issue.with_context(|| format!("{repo}#{number}: Not Found (HTTP 404)"));
+        }
         if !self.state().pull_requests && self.is_pr(number) {
             return Err(NotAnIssue(format!("{repo}#{number}")).into());
         }
@@ -895,12 +942,13 @@ impl TicketSource for FakeForge {
         );
         Ok(issue)
     }
-    async fn comment(&self, _: &str, number: u64, body: &str) -> Result<()> {
+    async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.fault("comment")?;
         {
             let mut state = self.state();
             state.connected()?;
             state.comments.push((number, body.into()));
+            state.commented.push((repo.to_owned(), number, body.into()));
         }
         self.fault("comment:after")
     }
@@ -1280,29 +1328,47 @@ impl Forge for FakeForge {
     }
     async fn open_issue(&self, repo: &str, text: (&str, &str), mark: &str) -> Result<u64> {
         self.take_issues(repo)?;
+        self.fault("open_issue")?;
         let (title, body) = text;
-        let mut state = self.state();
-        let same = state
-            .issues
-            .iter()
-            .find(|i| i.open && i.body.contains(mark));
-        if let Some(issue) = same {
-            return Ok(issue.number);
-        }
-        let number = 50 + state.issues_opened.len() as u64;
-        state.issues_opened.push(number);
-        state.issues.push(Issue {
-            number,
-            title: title.into(),
-            body: body.into(),
-            open: true,
-            ..Issue::default()
-        });
-        // Without a label, the intake does not list it.
-        state.unlisted.push(number);
+        let number = {
+            let mut state = self.state();
+            let same = state
+                .issues
+                .iter()
+                .find(|i| i.open && i.body.contains(mark));
+            if let Some(issue) = same {
+                return Ok(issue.number);
+            }
+            let number = 50 + state.issues_opened.len() as u64;
+            state.issues_opened.push(number);
+            state.issues.push(Issue {
+                number,
+                title: title.into(),
+                body: body.into(),
+                open: true,
+                ..Issue::default()
+            });
+            // Without a label, the intake does not list it.
+            state.unlisted.push(number);
+            number
+        };
+        self.fault("open_issue:after")?;
         Ok(number)
     }
-    async fn close_issue(&self, _: &str, number: u64) -> Result<()> {
+    /// Like GitHub, on `repo`: an issue of another repository than the
+    /// project's (see `ForgeState::repo_issues`) is closed there, never the
+    /// project's issue with the same number.
+    async fn close_issue(&self, repo: &str, number: u64) -> Result<()> {
+        let mut state = self.state();
+        let other = state
+            .repo_issues
+            .iter_mut()
+            .find(|(r, i)| r.eq_ignore_ascii_case(repo) && i.number == number);
+        if let Some((_, issue)) = other {
+            issue.open = false;
+            return Ok(());
+        }
+        drop(state);
         self.update_issue(number, |i| i.open = false);
         Ok(())
     }
@@ -1836,6 +1902,21 @@ impl Fake {
             goal: crate::ticket::Goal::Implement,
             origin: Origin::Manual,
             fork_first: project.fork.clone().filter(|_| project.promote.is_some()),
+        };
+        self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
+    }
+
+    /// Claim issue `number` of the project's fork `bot/app`, as the intake
+    /// does with `intake.fork_issues`.
+    pub async fn claim_fork(&self, number: u64) -> Ticket {
+        let issue = self.forge.issue("bot/app", number).await.unwrap();
+        let kind = crate::ticket::Kind::Fork("bot/app".into());
+        let new = crate::db::NewIssue {
+            kind: &kind,
+            issue: &issue,
+            goal: crate::ticket::Goal::Implement,
+            origin: Origin::Manual,
+            fork_first: None,
         };
         self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }

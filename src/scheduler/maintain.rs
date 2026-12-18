@@ -1,6 +1,7 @@
 //! Keeping unfinished tickets in step with GitHub and with the operator.
 
 use super::{Scheduler, has_label, lock, log};
+use crate::ticket::KindIn;
 use crate::{
     changes::Notice,
     db::{CommentCursor, Note},
@@ -287,7 +288,8 @@ impl Scheduler {
             .settings
             .project(&ticket.repo)
             .context("unknown project")?;
-        let reason = waiting_for(&svc, project, blocked_by).await?;
+        let siblings = ticket.kind.siblings(project);
+        let reason = waiting_for(&svc, project, &siblings, blocked_by).await?;
         if reason.is_some() {
             if reason != ticket.reason {
                 ticket.reason = reason;

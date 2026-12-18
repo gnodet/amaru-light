@@ -33,6 +33,7 @@ intake.skip_labels            project: intake.skipLabels
 intake.priority_labels        project: intake.priorityLabels
 intake.analyze_label          project: intake.analyzeLabel
 intake.broken_builds          project: intake.brokenBuilds
+intake.fork_issues            dropped: the contract has no tickets from the issues of a fork yet
 agent                         project: defaultProfileId
 step_timeout                  project: stepTimeout
 idle_timeout                  project: idleTimeout

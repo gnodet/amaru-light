@@ -3,12 +3,14 @@
 //! A fork-first ticket's pull request is inside the project's fork until a
 //! person presses Promote and approves the drafts. Promoting then opens the
 //! upstream pull request from the same fork branch and closes the one inside
-//! the fork. Each forge call is followed by a save of what it made, so a
-//! daemon that stops halfway resumes at the first missing piece: `find_pr`
-//! finds the upstream pull request again by its head, and a closed fork pull
-//! request is not closed twice.
+//! the fork; a ticket from a fork issue gets its upstream issue first. Each
+//! forge call is followed by a save of what it made, so a daemon that stops
+//! halfway resumes at the first missing piece: `find_pr` finds the upstream
+//! pull request again by its head, `Forge::open_issue` the upstream issue
+//! by its mark, and a closed fork pull request is not closed twice.
 
 use super::{ContributorMoved, Job, Services, blocked};
+use crate::ticket::{Kind, KindIn};
 use crate::{
     forge::{Feedback, FeedbackKind, NewPullRequest},
     settings::{GuardInput, ProjectSettings},
@@ -68,7 +70,7 @@ pub fn parent_not_done(
     project: &ProjectSettings,
     ticket: &Ticket,
 ) -> Result<Option<String>> {
-    let kind = project.provider().kind();
+    let kind = ticket.kind.siblings(project);
     let mut open = None;
     for &parent in &ticket.stacked_on {
         open = svc.store.open_ticket(&ticket.repo, &kind, parent)?;
@@ -198,6 +200,67 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Find or open the upstream issue of a ticket from a fork issue, from the
+    /// approved title and body, and save its number before anything else
+    /// happens. The body carries a mark naming the fork issue, by which
+    /// `Forge::open_issue` finds the issue an attempt cut off by a crash
+    /// opened, instead of opening a second one. Nothing to do for any other
+    /// ticket, whose upstream issue is its own.
+    pub(super) async fn ensure_upstream_issue(&mut self, drafts: &Drafts) -> Result<()> {
+        let Kind::Fork(fork) = self.ticket.kind.clone() else {
+            return Ok(());
+        };
+        let Some(promotion) = self.ticket.promotion() else {
+            return Ok(());
+        };
+        if promotion.upstream_issue.is_some() {
+            return Ok(());
+        }
+        let (title, body) = issue_drafts(drafts)?;
+        // The title and body are the agent's drafts: screened like any post.
+        let redact = |what, text: &str| self.svc.redact_outgoing(&self.ticket, what, text.trim());
+        let (title, body) = (redact("issue title", title)?, redact("issue", body)?);
+        let mark = format!("<!-- amaru:promoted-from {fork}#{} -->", self.ticket.number);
+        let body = format!("{body}\n\n_Opened by Amaru Light._\n\n{mark}");
+        let repo = self.project.repo.clone();
+        let text = (title.as_str(), body.as_str());
+        let number = self.svc.forge.open_issue(&repo, text, &mark).await?;
+        self.promotion_mut()?.upstream_issue = Some(number);
+        self.save()?;
+        self.log(&format!("upstream issue {repo}#{number}"));
+        Ok(())
+    }
+
+    /// The promotion under way, to change.
+    fn promotion_mut(&mut self) -> Result<&mut Promotion> {
+        let d = self.ticket.impl_data_mut_or_err()?;
+        d.promotion
+            .as_deref_mut()
+            .context("the promotion has not started")
+    }
+
+    /// Tell the fork issue where its work went: the upstream issue and pull
+    /// request. Only for a ticket from a fork issue. The fork issue only
+    /// learns where the work went: a failure is logged, so that the next
+    /// attempt does not post the upstream note again.
+    async fn tell_fork_issue(&self, upstream: u64) {
+        if !matches!(self.ticket.kind, Kind::Fork(_)) {
+            return;
+        }
+        let repo = &self.project.repo;
+        let issue = self
+            .ticket
+            .upstream_issue()
+            .map_or_else(String::new, |n| format!("{repo}#{n} and "));
+        let note = format!("Amaru promoted this work upstream: {issue}{repo}#{upstream}.");
+        let told = super::comment_on(self.svc, &self.ticket, &note).await;
+        let what = format!(
+            "{}: cannot comment on the fork issue",
+            self.ticket.reference()
+        );
+        crate::scheduler::log_err(told, &what);
+    }
+
     /// Push the branch and open the upstream pull request, then close the
     /// fork one and say so. `None` when the branch changed on the way: it
     /// goes through the checks before another attempt.
@@ -212,6 +275,22 @@ impl Job<'_> {
         });
         self.finish_promotion(&promotion, (number, false)).await?;
         Ok(Some(number))
+    }
+
+    /// Tell the upstream issue about the upstream pull request: not `again`
+    /// when an earlier attempt did (see [`Self::finish_promotion`]).
+    async fn tell_upstream_issue(&self, upstream: u64, again: bool) -> Result<()> {
+        let item = self.ticket.upstream_issue().map(|number| ForgeItem {
+            repo: self.project.repo.clone(),
+            number,
+            pull: false,
+        });
+        let repo = &self.project.repo;
+        let note = format!("Amaru opened {repo}#{upstream} for this issue.");
+        if !(again && said_before(self.svc, item.as_ref(), &note).await?) {
+            announce(self.svc, &self.ticket, item.as_ref(), &note).await?;
+        }
+        Ok(())
     }
 
     /// Close the fork pull request and tell the upstream issue, each once
@@ -231,19 +310,12 @@ impl Job<'_> {
         if promotion.announced {
             return Ok(());
         }
+        self.tell_upstream_issue(upstream, again).await?;
+        self.tell_fork_issue(upstream).await;
         let issue = self.ticket.upstream_issue();
-        let item = issue.map(|number| ForgeItem {
-            repo: self.project.repo.clone(),
-            number,
-            pull: false,
-        });
         let repo = &self.project.repo;
-        let note = format!("Amaru opened {repo}#{upstream} for this issue.");
-        if !(again && said_before(self.svc, item.as_ref(), &note).await?) {
-            announce(self.svc, &self.ticket, item.as_ref(), &note).await?;
-        }
         let d = self.ticket.impl_data_mut_or_err()?;
-        if let Some(p) = d.promotion.as_mut() {
+        if let Some(p) = d.promotion.as_deref_mut() {
             p.announced = true;
         }
         self.save()?;
@@ -288,7 +360,7 @@ impl Job<'_> {
             }
         };
         let d = self.ticket.impl_data_mut_or_err()?;
-        if let Some(promotion) = d.promotion.as_mut() {
+        if let Some(promotion) = d.promotion.as_deref_mut() {
             promotion.upstream_pr = Some(pr.number);
         }
         // What the fork pull request's reviewers decided, and its round, were
@@ -369,6 +441,17 @@ async fn announce(
         .await
 }
 
+/// The upstream issue's title and body, which a ticket from a fork issue
+/// needs: without them there is no upstream issue for the pull request to fix.
+pub(crate) fn issue_drafts(drafts: &Drafts) -> Result<(&str, &str)> {
+    match (&drafts.upstream_title, &drafts.upstream_body) {
+        (Some(title), Some(body)) => Ok((title, body)),
+        _ => Err(blocked(
+            "no step wrote the upstream issue's title and body (\"upstream_title\", \"upstream_body\"): a fork issue needs them to be promoted",
+        )),
+    }
+}
+
 /// The fork pull request to close, and the upstream one that replaces it.
 #[derive(Clone, Copy, Debug)]
 pub struct Closing {
@@ -404,7 +487,7 @@ pub async fn close_fork_pr(
         Err(e) => Err(e),
     };
     let d = ticket.impl_data_mut_or_err()?;
-    let Some(promotion) = d.promotion.as_mut() else {
+    let Some(promotion) = d.promotion.as_deref_mut() else {
         return Ok(());
     };
     match closed {
