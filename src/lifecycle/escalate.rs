@@ -59,7 +59,7 @@ impl Job<'_> {
             effort.escalations.push(from);
         }
         self.start_fresh_session();
-        self.write_handover(signal, &reason)?;
+        self.write_handover(signal, &reason).await?;
         // Save before the next turn, so a daemon restarted right after this
         // resumes at the new level and does not escalate twice.
         self.save()?;
@@ -130,9 +130,8 @@ impl Job<'_> {
     /// failing, and the plan if there is one. Kept in `.amaru/handover.md`,
     /// outside the branch like the plan, so later turns read it but it never
     /// ships. The failure output was already screened by the guard.
-    fn write_handover(&self, signal: &str, reason: &str) -> Result<()> {
-        let dir = self.worktree()?.join(".amaru");
-        std::fs::create_dir_all(&dir)?;
+    async fn write_handover(&self, signal: &str, reason: &str) -> Result<()> {
+        let path = self.worktree()?.join(".amaru/handover.md");
         let note = format!(
             "# Handover to a stronger agent\n\nThe implementation at a lower effort level did not \
              succeed ({signal}). Amaru raised the level and started this fresh session. The branch \
@@ -140,8 +139,7 @@ impl Job<'_> {
              ## Why it was escalated\n\n- {reason}\n{}",
             self.attempt_details()
         );
-        std::fs::write(dir.join("handover.md"), note)?;
-        Ok(())
+        self.site().write(&path, note.as_bytes(), 0o644).await
     }
 
     /// What the earlier attempt reported and decided, the check that kept

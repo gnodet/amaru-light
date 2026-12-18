@@ -207,7 +207,7 @@ impl Job<'_> {
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
-            self.save_plan(plan)?;
+            self.save_plan(plan).await?;
             self.event("PLAN_WRITTEN", &json!({ "summary": report.summary }))?;
             self.log("wrote a plan for the implementation");
         }
@@ -215,14 +215,16 @@ impl Job<'_> {
     }
 
     /// Write the plan to the worktree, outside the branch, for later turns.
-    fn save_plan(&self, plan: &str) -> Result<()> {
-        let dir = self.worktree()?.join(".amaru");
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("plan.md"), format!("{}\n", plan.trim()))?;
-        Ok(())
+    async fn save_plan(&self, plan: &str) -> Result<()> {
+        let path = self.worktree()?.join(PLAN_FILE);
+        self.site().write(&path, plan.trim().as_bytes(), 0o644).await
     }
 
-    /// The plan an earlier turn wrote, if there is one.
+    /// The plan an earlier turn wrote, if there is one. Read through std::fs
+    /// because callers (effort_section, pr_body) are sync. For a host ticket
+    /// the plan was written through the Site and lives on the host, but the
+    /// plan is also in the context directory on the server, so a local read
+    /// finds it in both cases.
     pub(super) fn read_plan(&self) -> String {
         self.worktree()
             .ok()
@@ -230,7 +232,6 @@ impl Job<'_> {
             .unwrap_or_default()
     }
 
-    /// Remove the plan, so the ticket plans afresh after a handover.
     fn clear_plan(&self) -> Result<()> {
         let Ok(worktree) = self.worktree() else {
             return Ok(());
