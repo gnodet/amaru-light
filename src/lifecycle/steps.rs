@@ -446,8 +446,8 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
-        vars.push(("plan".into(), self.plan_section()));
-        vars.push(("handover".into(), self.handover_section()));
+        vars.push(("plan".into(), self.plan_section().await));
+        vars.push(("handover".into(), self.handover_section().await));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         let prompt = self.with_guidance(prompt)?;
         self.assess_default_effort()?;
@@ -468,7 +468,7 @@ impl Job<'_> {
     /// Go back to plan, or escalate a struggling level, after an implement
     /// turn (#31); `None` to accept the report and run the checks.
     async fn after_implement_turn(&mut self, report: &Report) -> Result<Option<State>> {
-        match self.handover_to_plan(report)? {
+        match self.handover_to_plan(report).await? {
             Replan::Yes => Ok(Some(State::Planning)),
             // A second handover after the re-plan means this level is out of
             // its depth: redo the implementation at a stronger one.
@@ -698,7 +698,7 @@ impl Job<'_> {
         }
         let what = format!("the output of `{}`", failure.name);
         Box::pin(self.screen_or_block(GuardInput::Checks, &what, &failure.output)).await?;
-        let handover = self.handover_section();
+        let handover = self.handover_section().await;
         let vars = [
             ("check", failure.command.as_str()),
             ("output", failure.output.as_str()),
@@ -1157,7 +1157,7 @@ impl Job<'_> {
             branch: branch.to_owned(),
             base: base.unwrap_or_else(|| self.project.base_branch.clone()),
             title: self.pr_title(),
-            body: self.pr_body(&log),
+            body: self.pr_body(&log).await,
         })
     }
 
@@ -1216,7 +1216,7 @@ impl Job<'_> {
         format!("{word} {}", subject.markdown(self.project.jira.as_ref()))
     }
 
-    fn pr_body(&self, log: &str) -> String {
+    async fn pr_body(&self, log: &str) -> String {
         let t = &self.ticket;
         let link = self.pr_link();
         let supersedes = t
@@ -1238,7 +1238,7 @@ impl Job<'_> {
         let decisions = decisions(&t.assumptions);
         format!(
             "{link}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
-            self.effort_section(),
+            self.effort_section().await,
             self.verification(),
         )
     }
@@ -1246,13 +1246,13 @@ impl Job<'_> {
     /// The effort the ticket ran at and whether it was planned, for the pull
     /// request. Shown only when a project opted into the effort or plan phase,
     /// so a project that did not keeps today's pull request body.
-    fn effort_section(&self) -> String {
+    async fn effort_section(&self) -> String {
         let opted_in = self.project.plan != crate::settings::Adaptive::Off
             || self.project.effort != crate::settings::EffortSettings::default();
         if !opted_in {
             return String::new();
         }
-        let planned = !self.read_plan().trim().is_empty();
+        let planned = !self.read_plan().await.trim().is_empty();
         let Some(effort) = self.ticket.effort.as_deref() else {
             return String::new();
         };

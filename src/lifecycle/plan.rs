@@ -215,39 +215,40 @@ impl Job<'_> {
     }
 
     /// Write the plan to the worktree, outside the branch, for later turns.
-    async fn save_plan(&self, plan: &str) -> Result<()> {
+    pub(super) async fn save_plan(&self, plan: &str) -> Result<()> {
         let path = self.worktree()?.join(PLAN_FILE);
         self.site()
-            .write(&path, plan.trim().as_bytes(), 0o644)
+            .write(&path, format!("{}\n", plan.trim()).as_bytes(), 0o644)
             .await
     }
 
-    /// The plan an earlier turn wrote, if there is one. Read through std::fs
-    /// because callers (effort_section, pr_body) are sync. For a host ticket
-    /// the plan was written through the Site and lives on the host, but the
-    /// plan is also in the context directory on the server, so a local read
-    /// finds it in both cases.
-    pub(super) fn read_plan(&self) -> String {
-        self.worktree()
+    /// The plan an earlier turn wrote, if there is one. Read through the
+    /// Site so that a plan on a remote host is fetched from the host.
+    pub(super) async fn read_plan(&self) -> String {
+        let Ok(worktree) = self.worktree() else {
+            return String::new();
+        };
+        self.site()
+            .read(&worktree.join(PLAN_FILE))
+            .await
             .ok()
-            .and_then(|w| std::fs::read_to_string(w.join(PLAN_FILE)).ok())
+            .flatten()
+            .and_then(|data| String::from_utf8(data).ok())
             .unwrap_or_default()
     }
 
-    fn clear_plan(&self) -> Result<()> {
+    /// Remove the plan, so the ticket plans afresh after a handover.
+    pub(super) async fn clear_plan(&self) -> Result<()> {
         let Ok(worktree) = self.worktree() else {
             return Ok(());
         };
-        match std::fs::remove_file(worktree.join(PLAN_FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
+        self.site().remove(&worktree.join(PLAN_FILE)).await
     }
 
     /// The `## The plan` section for an implement or step prompt, empty when
     /// there is no plan.
-    pub(super) fn plan_section(&self) -> String {
-        let plan = self.read_plan();
+    pub(super) async fn plan_section(&self) -> String {
+        let plan = self.read_plan().await;
         if plan.trim().is_empty() {
             return String::new();
         }
@@ -282,7 +283,7 @@ impl Job<'_> {
     /// When an implement turn hands its work back to plan, go back to the plan
     /// phase once: mark a plan needed, drop the stale plan, and remember it so
     /// the ticket does not loop.
-    pub(super) fn handover_to_plan(&mut self, report: &Report) -> Result<Replan> {
+    pub(super) async fn handover_to_plan(&mut self, report: &Report) -> Result<Replan> {
         let Some(handover) = report
             .handover
             .as_ref()
@@ -298,7 +299,7 @@ impl Job<'_> {
         };
         effort.plan_needed = Some(true);
         effort.replanned = true;
-        self.clear_plan()?;
+        self.clear_plan().await?;
         self.save()?;
         self.event(
             "HANDOVER",

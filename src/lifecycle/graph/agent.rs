@@ -259,7 +259,7 @@ impl Job<'_> {
         } else {
             String::new()
         };
-        let prompt = self.step_prompt(t, &promotion)?;
+        let prompt = self.step_prompt(t, &promotion).await?;
         let prompt = self.with_guidance(prompt)?;
         let report = self.step_turn(&agent, &prompt, mode).await?;
         let (report, invalid) = Box::pin(self.challenge(t, &agent, report)).await?;
@@ -364,7 +364,7 @@ impl Job<'_> {
     /// The step's prompt. `promotion` fills the objective's `{{promotion}}`,
     /// which only the objective may hold: it follows the contract's own
     /// variables and comes before the earlier steps' outputs.
-    fn step_prompt(&self, t: &Task<'_>, promotion: &str) -> Result<String> {
+    async fn step_prompt(&self, t: &Task<'_>, promotion: &str) -> Result<String> {
         let mut vars = self.issue_vars();
         vars.push(("workflow".into(), t.run.workflow_name.clone()));
         vars.push(("step".into(), t.node.name.clone()));
@@ -375,10 +375,10 @@ impl Job<'_> {
         // note the stronger agent reads (#31).
         vars.push((
             "handover".into(),
-            format!("{}{}", self.handed_over(t)?, self.handover_section()),
+            format!("{}{}", self.handed_over(t)?, self.handover_section().await),
         ));
         vars.push(("answers".into(), self.answers(t)?));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), self.plan_section().await));
         // Last, so a prior output that happens to contain a `{{...}}` of its
         // own is never expanded by a var that follows it.
         vars.extend(self.prior_outputs(t)?);

@@ -130,21 +130,21 @@ impl Job<'_> {
     /// failing, and the plan if there is one. Kept in `.amaru/handover.md`,
     /// outside the branch like the plan, so later turns read it but it never
     /// ships. The failure output was already screened by the guard.
-    async fn write_handover(&self, signal: &str, reason: &str) -> Result<()> {
+    pub(super) async fn write_handover(&self, signal: &str, reason: &str) -> Result<()> {
         let path = self.worktree()?.join(".amaru/handover.md");
         let note = format!(
             "# Handover to a stronger agent\n\nThe implementation at a lower effort level did not \
              succeed ({signal}). Amaru raised the level and started this fresh session. The branch \
              is kept as it is, with its commits: build on it, or reset it, as you judge best.\n\n\
              ## Why it was escalated\n\n- {reason}\n{}",
-            self.attempt_details()
+            self.attempt_details().await
         );
         self.site().write(&path, note.as_bytes(), 0o644).await
     }
 
     /// What the earlier attempt reported and decided, the check that kept
     /// failing, and the plan if there is one, for the handover note.
-    fn attempt_details(&self) -> String {
+    async fn attempt_details(&self) -> String {
         let mut note = String::new();
         let summary = self.ticket.summary.as_deref().unwrap_or_default().trim();
         if !summary.is_empty() {
@@ -168,7 +168,7 @@ impl Job<'_> {
                 f.command
             ));
         }
-        let plan = self.read_plan();
+        let plan = self.read_plan().await;
         if !plan.trim().is_empty() {
             note.push_str(&format!("\n## The plan\n\n{}\n", plan.trim()));
         }
@@ -177,11 +177,17 @@ impl Job<'_> {
 
     /// The `## Earlier attempt` section for an implement, fix or step prompt
     /// after an escalation, empty when there is no handover note.
-    pub(super) fn handover_section(&self) -> String {
+    pub(super) async fn handover_section(&self) -> String {
+        let Ok(worktree) = self.worktree() else {
+            return String::new();
+        };
         let note = self
-            .worktree()
+            .site()
+            .read(&worktree.join(".amaru/handover.md"))
+            .await
             .ok()
-            .and_then(|w| std::fs::read_to_string(w.join(".amaru/handover.md")).ok())
+            .flatten()
+            .and_then(|data| String::from_utf8(data).ok())
             .unwrap_or_default();
         if note.trim().is_empty() {
             return String::new();

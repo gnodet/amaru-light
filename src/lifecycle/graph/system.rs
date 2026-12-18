@@ -73,7 +73,7 @@ impl Job<'_> {
                 Ok(ended(&[
                     ("level", json!(level)),
                     ("plan_needed", json!(plan_needed)),
-                    ("plan", json!(self.read_plan())),
+                    ("plan", json!(self.read_plan().await)),
                 ]))
             }
         }

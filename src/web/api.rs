@@ -426,21 +426,30 @@ async fn pending(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Pendi
     }))
 }
 
-/// The plan the plan phase wrote for the ticket, read from its worktree. It
-/// lives outside the branch, so it is here only while the worktree still is.
+/// The plan the plan phase wrote for the ticket, read through the Site so
+/// that a plan on a remote host is fetched from the host.
 async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
     let ticket = web
         .svc
         .store
         .get(id)?
         .ok_or_else(|| ApiError::not_found(id))?;
-    let text = match ticket.worktree.as_ref() {
-        // tokio::fs so the read never blocks a worker thread.
-        Some(w) => tokio::fs::read_to_string(w.join(crate::lifecycle::PLAN_FILE))
-            .await
+    let worktree = match ticket.worktree.as_ref() {
+        Some(w) => w.clone(),
+        None => return Ok(Json(json!({ "plan": null }))),
+    };
+    let svc = web.svc.for_ticket_maintain(&ticket);
+    let text = match svc.workspace.site().read(&worktree.join(crate::lifecycle::PLAN_FILE)).await {
+        Ok(Some(data)) => String::from_utf8(data)
             .ok()
             .filter(|p| !p.trim().is_empty()),
-        None => None,
+        Ok(None) => None,
+        Err(e) if e.is::<crate::site::HostGone>() => {
+            return Ok(Json(
+                json!({ "plan": null, "unavailable": "the host is away" }),
+            ));
+        }
+        Err(e) => return Err(e.into()),
     };
     Ok(Json(json!({ "plan": text })))
 }

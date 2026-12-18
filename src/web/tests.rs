@@ -1981,3 +1981,40 @@ async fn the_view_says_when_the_workflow_cannot_take_promote() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["error"], body["promote_refusal"], "{refused}");
 }
+
+#[tokio::test]
+async fn plan_api_reads_through_the_host_site() {
+    let fake = Fake::with_project("", "plan: adaptive\neffort:\n  triage: claude\n").await;
+    let host_root = tempfile::tempdir().unwrap();
+    let site: std::sync::Arc<dyn crate::site::Site> =
+        std::sync::Arc::new(crate::site::LocalSite);
+    let mut svc_copy = (*fake.svc).clone();
+    svc_copy.workspace = fake.svc.workspace.on_host(site, host_root.path());
+    let svc = std::sync::Arc::new(svc_copy);
+    let app = router(std::sync::Arc::clone(&svc), None);
+
+    let mut ticket = fake.claim(1).await;
+    let worktree = host_root
+        .path()
+        .join("repos/me/app/worktrees/amaru-1-add-a-feature");
+    std::fs::create_dir_all(worktree.join(".amaru")).unwrap();
+    ticket.worktree = Some(worktree.clone());
+    svc.store.save(&mut ticket).unwrap();
+
+    // Write the plan through the site, then read it back via the API.
+    svc.workspace
+        .site()
+        .write(
+            &worktree.join(crate::lifecycle::PLAN_FILE),
+            b"## Scope\nDo the thing\n",
+            0o644,
+        )
+        .await
+        .unwrap();
+
+    let path = format!("/api/tickets/{}/plan", ticket.id);
+    let (status, body) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    let plan_text = body["plan"].as_str().unwrap();
+    assert!(plan_text.contains("Scope"), "got: {plan_text}");
+}

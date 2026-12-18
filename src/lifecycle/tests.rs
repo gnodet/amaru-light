@@ -4967,3 +4967,66 @@ async fn a_switch_to_the_fork_during_preparation_stands() {
         crate::workflow::builtin::CONTRIBUTOR_ID
     );
 }
+
+/// Build a Services whose workspace routes through a host site at `root`.
+fn host_svc(fake: &Fake, root: &std::path::Path) -> std::sync::Arc<Services> {
+    let site: std::sync::Arc<dyn crate::site::Site> =
+        std::sync::Arc::new(crate::site::LocalSite);
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, root);
+    std::sync::Arc::new(copy)
+}
+
+#[tokio::test]
+async fn plan_saved_through_a_host_site_is_read_back() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let host_root = tempfile::tempdir().unwrap();
+    let svc = host_svc(&fake, host_root.path());
+    let mut ticket = fake.claim(1).await;
+    let worktree = host_root.path().join("repos/me/app/worktrees/amaru-1-add-a-feature");
+    std::fs::create_dir_all(worktree.join(".amaru")).unwrap();
+    ticket.worktree = Some(worktree.clone());
+    let job = Job::new(&svc, ticket, None).unwrap();
+
+    job.save_plan("## Scope\nDo the thing").await.unwrap();
+    let plan = job.read_plan().await;
+    assert!(plan.contains("Do the thing"), "got: {plan}");
+    assert!(plan.ends_with('\n'), "plan must end with a newline");
+
+    let section = job.plan_section().await;
+    assert!(section.contains("## The plan"), "got: {section}");
+    assert!(section.contains("Do the thing"), "got: {section}");
+
+    job.clear_plan().await.unwrap();
+    let plan = job.read_plan().await;
+    assert!(plan.is_empty(), "plan should be empty after clear, got: {plan}");
+
+    let section = job.plan_section().await;
+    assert!(section.is_empty(), "section should be empty after clear");
+}
+
+#[tokio::test]
+async fn handover_saved_through_a_host_site_is_read_back() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let host_root = tempfile::tempdir().unwrap();
+    let svc = host_svc(&fake, host_root.path());
+    let mut ticket = fake.claim(1).await;
+    let worktree = host_root.path().join("repos/me/app/worktrees/amaru-1-add-a-feature");
+    std::fs::create_dir_all(worktree.join(".amaru")).unwrap();
+    ticket.worktree = Some(worktree.clone());
+    let job = Job::new(&svc, ticket, None).unwrap();
+
+    job.write_handover("the fix rounds ran out", "escalated: the fix rounds ran out at balanced")
+        .await
+        .unwrap();
+    let section = job.handover_section().await;
+    assert!(
+        section.contains("Earlier attempt"),
+        "section should contain the handover, got: {section}"
+    );
+    assert!(
+        section.contains("fix rounds ran out"),
+        "section should contain the reason, got: {section}"
+    );
+}
+
