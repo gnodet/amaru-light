@@ -184,7 +184,7 @@ mod tests {
         Ticket::new(
             id,
             "me/app".into(),
-            id as u64,
+            id.cast_unsigned(),
             format!("t{id}"),
             Origin::Manual,
         )
