@@ -741,3 +741,6 @@ mod tests;
 
 #[cfg(test)]
 mod promote_tests;
+
+#[cfg(test)]
+mod fork_issue_tests;

@@ -16,6 +16,10 @@ pub enum Kind {
     /// An issue or pull request of another repository, the project's
     /// `tickets_from`, that the project tests or implements.
     External(String),
+    /// An issue of the project's fork, `owner/name` (`intake.fork_issues`):
+    /// worked on the fork first, and promoted upstream with an upstream
+    /// issue of its own.
+    Fork(String),
     /// A pull request of the project's repository, adopted.
     PullRequest,
     /// A merged pull request of the project's repository, to put on this branch
@@ -28,13 +32,15 @@ pub enum Kind {
 impl Kind {
     /// How the store names it: `github`, `jira`, `pull_request`, `build`,
     /// `backport:<branch>`, whose case counts as it does in Git, or
-    /// `external:owner/name` in lower case, so that the issues of another
-    /// `tickets_from` repository are other items.
+    /// `external:owner/name` and `fork:owner/name` in lower case, so that the
+    /// issues of another repository are other items: fork `#12` and upstream
+    /// `#12` are two tickets.
     pub fn name(&self) -> String {
         match self {
             Self::GitHub => "github".into(),
             Self::Jira => "jira".into(),
             Self::External(repo) => format!("external:{}", repo.to_lowercase()),
+            Self::Fork(repo) => format!("fork:{}", repo.to_lowercase()),
             Self::PullRequest => "pull_request".into(),
             Self::Backport(branch) => format!("backport:{branch}"),
             Self::Build => "build".into(),
@@ -43,10 +49,14 @@ impl Kind {
 
     /// Whether the item stays open after the ticket's pull request merges,
     /// so that only a finished ticket tells it was done: the pull request
-    /// closes only a GitHub issue of its own repository. The pull request that is
-    /// backported stays merged.
+    /// closes only a GitHub issue of its own repository, and a fork issue's
+    /// upstream pull request fixes the upstream issue, not the fork's. The pull
+    /// request that is backported stays merged.
     pub const fn stays_open(&self) -> bool {
-        matches!(self, Self::Jira | Self::External(_) | Self::Backport(_))
+        matches!(
+            self,
+            Self::Jira | Self::External(_) | Self::Fork(_) | Self::Backport(_)
+        )
     }
 }
 
@@ -67,6 +77,7 @@ impl TryFrom<String> for Kind {
             "build" => Ok(Self::Build),
             _ => match name.split_once(':') {
                 Some(("external", repo)) if !repo.is_empty() => Ok(Self::External(repo.to_owned())),
+                Some(("fork", repo)) if !repo.is_empty() => Ok(Self::Fork(repo.to_owned())),
                 Some(("backport", branch)) if !branch.is_empty() => {
                     Ok(Self::Backport(branch.to_owned()))
                 }
@@ -85,4 +96,17 @@ pub enum IssueRef {
     Jira(String),
     /// An issue or pull request of another GitHub repository.
     External { repo: String, number: u64 },
+    /// An issue of the project's fork.
+    Fork { repo: String, number: u64 },
+}
+
+impl IssueRef {
+    /// The repository whose pull requests address the issue: the fork's own
+    /// for a fork issue, else `repo`, the project's.
+    pub fn pr_repo<'a>(&'a self, repo: &'a str) -> &'a str {
+        match self {
+            Self::Fork { repo, .. } => repo,
+            _ => repo,
+        }
+    }
 }

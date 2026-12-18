@@ -4,6 +4,7 @@ use super::{
     Blocked, Brief, Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, ended_pull,
     escalate::Struggle, plan::LEVELS, risk, try_label, turn::Session, turn::as_refs,
 };
+use crate::ticket::KindIn;
 use crate::workflow::{
     builtin,
     model::Graph,
@@ -63,7 +64,7 @@ impl Job<'_> {
         self.ticket.body = issue.body;
         self.ticket.key = issue.key;
         self.ticket.branch = Some(self.branch_name().await?);
-        self.ticket.reason = waiting_for(self.svc, self.project, &issue.blocked_by).await?;
+        self.ticket.reason = self.dependencies_without_pr(&issue.blocked_by).await?;
         if let Some(state) = self.waits() {
             return Ok(state);
         }
@@ -81,6 +82,13 @@ impl Job<'_> {
         try_label(self.svc, &mut self.ticket, WORKING_LABEL).await;
         self.announce_issue().await?;
         Ok(State::Preparing)
+    }
+
+    /// Why the ticket waits for its dependencies, issues of its own kind's
+    /// siblings (`Kind::siblings`): none when each has a pull request.
+    async fn dependencies_without_pr(&self, blocked_by: &[u64]) -> Result<Option<String>> {
+        let siblings = self.ticket.kind.siblings(self.project);
+        waiting_for(self.svc, self.project, &siblings, blocked_by).await
     }
 
     /// WAITING, noted, when the ticket has a reason to wait.
@@ -108,20 +116,48 @@ impl Job<'_> {
         // What the ticket works on, as its kind names it. A Jira ticket that
         // somehow has no key yet falls back to the project, which derives the
         // key from the number. (An adopted pull-request ticket never reaches
-        // `prepare_issue`.)
+        // `prepare_issue`.) A fork issue's pull requests are in the fork.
         let issue = self
             .ticket
             .issue()
             .unwrap_or_else(|| self.project.issue_ref(number));
-        let mut prs = self
-            .svc
-            .forge
-            .prs_for_issue(&self.ticket.repo, &issue)
-            .await?;
+        let in_repo = issue.pr_repo(&self.ticket.repo);
+        let mut prs = self.svc.forge.prs_for_issue(in_repo, &issue).await?;
         // Not the one a retried ticket opened itself.
         let own = self.ticket.pr().map(|p| p.number);
         prs.retain(|pr| pr.open && Some(pr.number) != own);
         Ok(prs)
+    }
+
+    /// The open pull request that addresses the issue, with the mode a person
+    /// chose for it, if any. A fork issue's ticket refuses one.
+    async fn existing_pr(
+        &mut self,
+        number: u64,
+    ) -> Result<Option<(PullRequest, Option<crate::ticket::AdoptMode>)>> {
+        let found = match self.chosen_pr().await? {
+            Some((pr, mode)) => Some((pr, Some(mode))),
+            None => {
+                let first = self.prs_for_issue(number).await?.into_iter().next();
+                first.map(|pr| (pr, self.mode_for_any()))
+            }
+        };
+        if let Some((pr, _)) = &found {
+            self.refuse_fork_adoption(pr)?;
+        }
+        Ok(found)
+    }
+
+    /// A fork issue's ticket always works on the fork first: adopting `pr`
+    /// would turn it into upstream work it cannot promote.
+    fn refuse_fork_adoption(&self, pr: &PullRequest) -> Result<()> {
+        let Kind::Fork(fork) = &self.ticket.kind else {
+            return Ok(());
+        };
+        Err(blocked(format!(
+            "{fork}#{n} already addresses this fork issue, and a fork issue's ticket cannot adopt a pull request: close it and unblock the ticket, or claim the issue's upstream pull request instead",
+            n = pr.number,
+        )))
     }
 
     /// Adopt an open pull request that already addresses the issue, the way
@@ -129,12 +165,8 @@ impl Job<'_> {
     /// or when babysitting needs a push access the daemon lacks, the ticket
     /// stops and asks.
     async fn try_adopt_existing(&mut self, number: u64) -> Result<Option<State>> {
-        let (pr, mode) = match self.chosen_pr().await? {
-            Some((pr, mode)) => (pr, Some(mode)),
-            None => match self.prs_for_issue(number).await?.into_iter().next() {
-                Some(pr) => (pr, self.mode_for_any()),
-                None => return Ok(None),
-            },
+        let Some((pr, mode)) = self.existing_pr(number).await? else {
+            return Ok(None);
         };
         let reference = self.ticket.reference();
         let Some(mode) = mode else {
@@ -488,7 +520,9 @@ impl Job<'_> {
     async fn choose_base(&mut self, blocked_by: &[u64]) -> Result<Option<String>> {
         self.ticket.base = Some(self.project.base_branch.clone());
         self.ticket.unstack();
-        let parents = super::stack::stackable_parents(self.svc, self.project, blocked_by)?;
+        let siblings = self.ticket.kind.siblings(self.project);
+        let parents =
+            super::stack::stackable_parents(self.svc, self.project, &siblings, blocked_by)?;
         if parents.is_empty() {
             return Ok(None);
         }
@@ -1392,7 +1426,7 @@ impl Job<'_> {
         match self
             .svc
             .store
-            .dependents(&self.ticket.repo, self.ticket.number)
+            .dependents(&self.ticket.repo, &self.ticket.kind, self.ticket.number)
         {
             Ok(deps) if !deps.is_empty() => {
                 self.log(&format!(
@@ -1525,8 +1559,16 @@ impl Job<'_> {
     /// the one it stacks on: `#42`, `owner/name#42` in the repository the
     /// tickets come from, or a link to Jira.
     /// Inside the fork, `#42` would name the fork's own issue: the link
-    /// names the upstream repository.
+    /// names the upstream repository. A fork issue's parent is another fork
+    /// issue: `#42` inside the fork, `owner/fork#42` upstream.
     fn issue_link(&self, number: u64) -> String {
+        if let Kind::Fork(fork) = &self.ticket.kind {
+            return if self.pr_in_fork() {
+                format!("#{number}")
+            } else {
+                format!("{fork}#{number}")
+            };
+        }
         let provider = self.project.provider();
         let subject = Subject::Issue(provider.issue(number));
         match subject {
@@ -1765,9 +1807,12 @@ pub(super) fn decisions(assumptions: &[String]) -> String {
 pub async fn is_pull(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<bool> {
-    if project.provider().kind() == crate::ticket::Kind::Jira {
+    // A Jira key names no pull request, and a fork issue's dependency is a
+    // fork issue, never an upstream pull request.
+    if matches!(kind, Kind::Jira | Kind::Fork(_)) {
         return Ok(false);
     }
     match svc.source.resolve(&project.repo, dependency).await {
@@ -1785,13 +1830,17 @@ pub async fn is_pull(
 /// has no unfinished ticket for an issue, the forge is queried for open pull
 /// requests that address it the way its kind is referenced (see
 /// `pr_addresses`).
+///
+/// `kind` is the kind of the dependencies (`Kind::siblings`): a fork issue
+/// depends on other fork issues, whose pull requests are inside the fork.
 pub async fn waiting_for(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     blocked_by: &[u64],
 ) -> Result<Option<String>> {
     for &dependency in blocked_by {
-        let reason = Box::pin(waiting_for_one(svc, project, dependency)).await?;
+        let reason = Box::pin(waiting_for_one(svc, project, kind, dependency)).await?;
         if reason.is_some() {
             return Ok(reason);
         }
@@ -1802,14 +1851,10 @@ pub async fn waiting_for(
 /// The pull request of `parent`, the ticket of `dependency`, that has to be
 /// merged before work on what depends on it starts, as its branch cannot be
 /// stacked on. None while `parent` still opens its own.
-fn pull_to_merge(
-    project: &crate::settings::ProjectSettings,
-    dependency: u64,
-    parent: &crate::ticket::Ticket,
-) -> Option<String> {
+fn pull_to_merge(kind: &Kind, dependency: u64, parent: &crate::ticket::Ticket) -> Option<String> {
     // Named by its own item, and not as the pull request it takes over. Only
     // numbers of the same tracker compare.
-    let own = parent.kind == project.provider().kind() && parent.number == dependency;
+    let own = parent.kind == *kind && parent.number == dependency;
     let opens = own && super::stack::is_taking_over(parent);
     let pull = parent.pr().filter(|_| !opens)?;
     Some(format!("{}#{}", pull.repo, pull.number))
@@ -1829,10 +1874,10 @@ enum Landed {
 async fn landed(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<Landed>> {
-    let kind = project.provider().kind();
-    let done = svc.store.done_with_pr(&project.repo, &kind, dependency)?;
+    let done = svc.store.done_with_pr(&project.repo, kind, dependency)?;
     let Some((ticket, own)) = done.and_then(|t| Some((t.id, t.pr()?))) else {
         return Ok(None);
     };
@@ -1843,23 +1888,12 @@ async fn landed(
     if pr.base_ref == project.base_branch {
         return Ok(Some(Landed::OnBase));
     }
-    let name = project.issue_name(dependency);
+    let name = kind.issue_name(project, dependency);
     Ok(Some(Landed::Elsewhere(format!(
         "waiting for [{name}](#/tickets/{ticket}), which this issue depends on, to be closed: \
          its pull request {}#{} merged into {}, not into {}",
         own.repo, own.number, pr.base_ref, project.base_branch
     ))))
-}
-
-/// Whether an open pull request that is no ticket's addresses `dependency`.
-async fn has_external_pr(
-    svc: &super::Services,
-    project: &crate::settings::ProjectSettings,
-    dependency: u64,
-) -> Result<bool> {
-    let issue = project.issue_ref(dependency);
-    let external = svc.forge.prs_for_issue(&project.repo, &issue).await?;
-    Ok(external.iter().any(|pr| pr.open))
 }
 
 fn until_merged(pull: &str) -> String {
@@ -1870,22 +1904,38 @@ fn until_pull(name: &str) -> String {
     format!("waiting for {name}, which this issue depends on, to have a pull request")
 }
 
+/// Whether a pull request that is no ticket's addresses `dependency`, an
+/// issue of `kind`: inside the fork for a fork issue.
+async fn has_open_pr(
+    svc: &super::Services,
+    project: &crate::settings::ProjectSettings,
+    kind: &Kind,
+    dependency: u64,
+) -> Result<bool> {
+    let issue = kind.issue_ref(project, dependency);
+    let in_repo = issue.pr_repo(&project.repo);
+    let external = svc.forge.prs_for_issue(in_repo, &issue).await?;
+    Ok(external.iter().any(|pr| pr.open))
+}
+
 async fn waiting_for_one(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<String>> {
-    match super::stack::parent_ticket(svc, project, dependency)? {
-        Some(parent) => waiting_for_ticket(svc, project, dependency, &parent).await,
-        None => waiting_for_item(svc, project, dependency).await,
+    match super::stack::parent_ticket(svc, project, kind, dependency)? {
+        Some(parent) => waiting_for_ticket(svc, project, kind, dependency, &parent).await,
+        None => waiting_for_item(svc, project, kind, dependency).await,
     }
 }
 
-/// What a ticket waits for that depends on `dependency`, which has the
-/// unfinished ticket `parent`.
+/// What a ticket waits for that depends on `dependency`, an issue of `kind`
+/// which has the unfinished ticket `parent`.
 async fn waiting_for_ticket(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
     parent: &crate::ticket::Ticket,
 ) -> Result<Option<String>> {
@@ -1893,32 +1943,35 @@ async fn waiting_for_ticket(
         return Ok(None);
     }
     let link = |name: &str| format!("[{name}](#/tickets/{})", parent.id);
-    if let Some(pull) = pull_to_merge(project, dependency, parent) {
+    if let Some(pull) = pull_to_merge(kind, dependency, parent) {
         return Ok(Some(until_merged(&link(&pull))));
     }
     // One that is taken over is open, and is not the one to wait for.
-    if !super::stack::is_taking_over(parent) && has_external_pr(svc, project, dependency).await? {
+    if !super::stack::is_taking_over(parent) && has_open_pr(svc, project, kind, dependency).await? {
         return Ok(None);
     }
-    Ok(Some(until_pull(&link(&project.issue_name(dependency)))))
+    Ok(Some(until_pull(&link(
+        &kind.issue_name(project, dependency),
+    ))))
 }
 
-/// What a ticket waits for that depends on `dependency`, which has no
-/// unfinished ticket.
+/// What a ticket waits for that depends on `dependency`, an issue of `kind`
+/// which has no unfinished ticket.
 async fn waiting_for_item(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<String>> {
-    let landed = landed(svc, project, dependency).await?;
+    let landed = landed(svc, project, kind, dependency).await?;
     if matches!(landed, Some(Landed::OnBase)) {
         return Ok(None);
     }
-    let name = project.issue_name(dependency);
-    if is_pull(svc, project, dependency).await? {
+    let name = kind.issue_name(project, dependency);
+    if is_pull(svc, project, kind, dependency).await? {
         return Ok(Some(until_merged(&name)));
     }
-    if has_external_pr(svc, project, dependency).await? {
+    if has_open_pr(svc, project, kind, dependency).await? {
         return Ok(None);
     }
     Ok(Some(match landed {

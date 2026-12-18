@@ -831,7 +831,8 @@ async fn waits_for_a_ticket_whose_branch_cannot_be_stacked_on() {
     taken.impl_data_mut_or_err().unwrap().supersedes = Some(50);
     fake.svc.store.save(&mut taken).unwrap();
     let project = fake.svc.settings.project("me/app").unwrap();
-    let reason = super::steps::waiting_for(&fake.svc, project, &[1]).await;
+    let reason =
+        super::steps::waiting_for(&fake.svc, project, &crate::ticket::Kind::GitHub, &[1]).await;
     let expected = format!(
         "waiting for {}, which this issue depends on, to have a pull request",
         link("me/app#1")
@@ -850,7 +851,8 @@ async fn a_jira_number_is_not_the_number_of_a_pull_request() {
     parent.work_on_pull(50);
     parent.impl_data_mut_or_err().unwrap().supersedes = Some(50);
     fake.svc.store.save(&mut parent).unwrap();
-    let reason = super::steps::waiting_for(&fake.svc, project, &[50]).await;
+    let reason =
+        super::steps::waiting_for(&fake.svc, project, &crate::ticket::Kind::Jira, &[50]).await;
     let expected = format!(
         "waiting for [APP-50](#/tickets/{}), which this issue depends on, to have a pull request",
         parent.id
@@ -908,7 +910,9 @@ async fn does_not_stack_on_a_backport() {
     let mut other = fake.claim(1).await;
     other.work_on_pull(60);
     fake.svc.store.save(&mut other).unwrap();
-    let parent = || super::stack::parent_ticket(&fake.svc, project, 60).unwrap();
+    let parent = || {
+        super::stack::parent_ticket(&fake.svc, project, &crate::ticket::Kind::GitHub, 60).unwrap()
+    };
     assert!(parent().is_some());
     let mut backport = other.clone();
     backport.data = crate::ticket::TicketData::Backport;
@@ -7663,7 +7667,8 @@ async fn does_not_stack_on_a_stack_that_sits_on_a_release_branch() {
     let parent = poll_review(&fake.svc, parent).await.unwrap();
     assert_eq!(parent.state, State::Done);
     let project = fake.svc.settings.project("me/app").unwrap();
-    let reason = super::steps::waiting_for(&fake.svc, project, &[above]).await;
+    let reason =
+        super::steps::waiting_for(&fake.svc, project, &crate::ticket::Kind::GitHub, &[above]).await;
     assert_eq!(reason.unwrap(), Some(expected));
 }
 
@@ -9144,7 +9149,11 @@ async fn a_dependency_added_after_publication_joins_the_branch() {
     );
     assert!(has_event(&fake, &third, "INTEGRATION_REBUILT"));
     // #5's publish wakes the ticket, and the next poll stacks it on #5 too.
-    let waiting = fake.svc.store.dependents("me/app", 5).unwrap();
+    let waiting = fake
+        .svc
+        .store
+        .dependents("me/app", &crate::ticket::Kind::GitHub, 5)
+        .unwrap();
     let waiting: Vec<u64> = waiting.iter().map(|t| t.number).collect();
     assert_eq!(waiting, [3]);
     parent_with(&fake, 5, "five.txt").await;
@@ -9341,7 +9350,11 @@ async fn dependencies_without_a_pull_request_alone_keep_the_parents_until_one_ha
         "it stays on its integration branch"
     );
     assert_eq!(third.dependencies(), Some(&[5][..]));
-    let woken = fake.svc.store.dependents("me/app", 5).unwrap();
+    let woken = fake
+        .svc
+        .store
+        .dependents("me/app", &crate::ticket::Kind::GitHub, 5)
+        .unwrap();
     assert_eq!(woken.iter().map(|t| t.number).collect::<Vec<_>>(), [3]);
     parent_with(&fake, 5, "five.txt").await;
     let third = Box::pin(republished(&fake, third)).await;

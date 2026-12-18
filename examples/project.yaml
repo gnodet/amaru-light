@@ -35,6 +35,7 @@ intake:
   priority_labels: [priority:high, priority:medium]
   # analyze_label: amaru:analyze  # pick up issues with this label too, and only post an analysis
   broken_builds: false     # true: work on the GitHub Actions workflows that fail on the base branch; the assigned workflow says how
+  # fork_issues: true      # with a fork: also take the fork's issues; promoting one opens the upstream issue too
 
 # A profile. A runtime's name (`claude`) stands for that runtime's plain
 # profile, which is made when it is missing. So for review.reviewer_agent.
