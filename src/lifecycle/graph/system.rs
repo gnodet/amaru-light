@@ -170,8 +170,9 @@ impl Job<'_> {
             upstream_body: text_output(&outcome, "upstream_body"),
             pr_body: text_output(&outcome, "pr_body").ok_or_else(missing)?,
         };
-        // A fork issue has no upstream issue yet: its texts are required.
-        if matches!(self.ticket.kind, Kind::Fork(_)) {
+        // A fork issue needs the texts of the upstream issue it opens, until
+        // that issue exists: then the prompt tells the agent to leave them out.
+        if matches!(self.ticket.kind, Kind::Fork(_)) && self.ticket.upstream_issue().is_none() {
             crate::lifecycle::promote::issue_drafts(&drafts)?;
         }
         Ok(drafts)
