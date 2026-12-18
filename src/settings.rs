@@ -1714,10 +1714,32 @@ impl Settings {
         Ok(())
     }
 
-    /// Check a project: itself, and that the runtimes it names are there.
+    /// Check a project: itself, that its fork is not a project too when it
+    /// takes the fork's issues, and that the runtimes it names are there.
     pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         validate_project_itself(project)?;
+        self.validate_fork_project(project)?;
         project.check_runtimes(&self.daemon.agents)
+    }
+
+    /// A fork that gives its issues (`intake.fork_issues`) is not a project
+    /// too: its issues would be tickets of both, claimed twice.
+    fn validate_fork_project(&self, project: &ProjectSettings) -> Result<()> {
+        let repo = &project.repo;
+        let fork = project
+            .fork
+            .as_deref()
+            .filter(|_| project.intake.fork_issues);
+        if let Some(fork) = fork.filter(|f| self.project(f).is_some()) {
+            bail!("{repo}: intake.fork_issues takes the issues of {fork}, which is a project too");
+        }
+        if let Some(upstream) = self.fork_of(repo) {
+            let upstream = &upstream.repo;
+            bail!(
+                "{repo}: {upstream} takes this repository's issues as its fork (intake.fork_issues)"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -2265,6 +2287,39 @@ mod tests {
             "{fork}promote: on_ready\njira:\n  url: https://issues.example.org/\n  project: APP\n"
         );
         assert!(load(DAEMON, &jira).is_err());
+    }
+
+    /// The fork whose issues a project takes cannot be a project as well,
+    /// whichever of the two comes first: the second is left out.
+    #[test]
+    fn refuses_a_fork_that_gives_its_issues_and_is_a_project_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::empty(dir.path());
+        let project = |yaml: &str| -> ProjectSettings { serde_yaml::from_str(yaml).unwrap() };
+        let upstream = "repo: me/app\nagent: claude\nfork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+        let fork = project("repo: bot/app\nagent: claude\nintake: {labels: [a]}\n");
+        let compose = |projects: Vec<ProjectSettings>| {
+            let claude = AgentSettings::bare(DriverKind::Claude, "claude");
+            let stored = Stored {
+                runtimes: std::collections::BTreeMap::from([("claude".into(), claude)]),
+                projects,
+                policy: Policy::default(),
+            };
+            settings.compose(&stored)
+        };
+        for pair in [
+            [project(upstream), fork.clone()],
+            [fork.clone(), project(upstream)],
+        ] {
+            let all = compose(pair.to_vec());
+            assert_eq!(all.projects.len(), 1, "{:?}", all.sources.problems);
+            let problem = all.sources.problems.join("\n");
+            assert!(problem.contains("fork_issues"), "{problem}");
+        }
+        // Without fork_issues, the fork may be a project of its own.
+        let plain = project(&upstream.replace(", fork_issues: true", ""));
+        let all = compose(vec![plain, fork]);
+        assert_eq!(all.projects.len(), 2, "{:?}", all.sources.problems);
     }
 
     #[test]

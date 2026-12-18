@@ -158,14 +158,17 @@ impl Job<'_> {
     }
 
     /// Check that the work can go upstream, and record the fork pull request
-    /// the upstream one replaces on the first attempt.
+    /// the upstream one replaces. Until the upstream pull request is open
+    /// that is the ticket's own: a ticket retried after its fork pull request
+    /// was closed opened another one, and keeps the upstream issue an earlier
+    /// attempt opened.
     pub(super) async fn start_promotion(&mut self) -> Result<u64> {
         if let Some(reason) = parent_not_done(self.svc, self.project, &self.ticket)? {
             return Err(blocked(reason));
         }
         let fork_pr = match self.ticket.promotion() {
-            Some(p) => p.fork_pr,
-            None => {
+            Some(p) if p.upstream_pr.is_some() => p.fork_pr,
+            _ => {
                 self.ticket
                     .pr()
                     .context("nothing to promote: the ticket has no pull request")?
@@ -174,11 +177,9 @@ impl Job<'_> {
         };
         self.fork_pr_not_closed(fork_pr).await?;
         let d = self.ticket.impl_data_mut_or_err()?;
-        if d.promotion.is_none() {
-            d.promotion = Some(Box::new(Promotion {
-                fork_pr,
-                ..Promotion::default()
-            }));
+        let promotion = d.promotion.get_or_insert_with(Box::default);
+        if promotion.fork_pr != fork_pr {
+            promotion.fork_pr = fork_pr;
             self.save()?;
         }
         Ok(fork_pr)
