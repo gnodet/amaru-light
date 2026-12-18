@@ -441,7 +441,7 @@ const fn review_result(state: State) -> Option<&'static str> {
 }
 
 /// The review wait of a ticket's run, when it waits in one.
-fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Run, Graph, StepRun)>> {
+fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<ReviewWait>> {
     let Some(run) = svc.store.active_run(ticket.id)? else {
         return Ok(None);
     };
@@ -454,25 +454,45 @@ fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Run, Graph, St
     Ok(step.map(|step| (run, graph, step)))
 }
 
+/// A run waiting in a review step, with its graph and the waiting step.
+type ReviewWait = (Run, Graph, StepRun);
+
+/// The review wait Promote would end, or why the ticket's workflow cannot
+/// promote it: it does not wait in a review step, or has no Promote step or
+/// no branch for the `promote` review result after that step.
+fn promotable_wait(svc: &Services, ticket: &Ticket) -> Result<Result<ReviewWait, String>> {
+    let Some((run, graph, step)) = review_wait(svc, ticket)? else {
+        let reference = ticket.reference();
+        return Ok(Err(format!(
+            "{reference} is not waiting in a workflow's review step"
+        )));
+    };
+    let promote = json!("promote");
+    if !graph.promotes() || !graph.branches_on(&step.node, "result", &promote) {
+        return Ok(Err(format!(
+            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
+            ticket.reference(),
+            step.node
+        )));
+    }
+    Ok(Ok((run, graph, step)))
+}
+
+/// Why the ticket's workflow cannot take Promote now, or `None` when it can
+/// (`actions::promote_refusal` shows it on the page).
+pub fn promotion_blocked(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
+    Ok(promotable_wait(svc, ticket)?.err())
+}
+
 /// A person pressed Promote on a fork-first ticket waiting for review: the
 /// review wait ends with `promote`, and the run goes on with the steps that
 /// follow it. The ticket is saved first: a daemon that stops in between
 /// leaves the wait as it was, and the ticket goes back to waiting for review.
 pub fn request_promotion(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
-    let Some((run, graph, step)) = review_wait(svc, ticket)? else {
-        bail!(
-            "{} is not waiting in a workflow's review step",
-            ticket.reference()
-        );
+    let (run, graph, step) = match promotable_wait(svc, ticket)? {
+        Ok(wait) => wait,
+        Err(reason) => bail!("{reason}"),
     };
-    let promote = json!("promote");
-    if !graph.promotes() || !graph.branches_on(&step.node, "result", &promote) {
-        bail!(
-            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
-            ticket.reference(),
-            step.node
-        );
-    }
     ticket.state = State::Implementing;
     let payload = json!({ "by": by, "from": State::AwaitingReview, "to": ticket.state });
     svc.store
