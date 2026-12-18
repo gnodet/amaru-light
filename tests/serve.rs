@@ -3893,8 +3893,14 @@ fn assert_plan_carried(world: &World, ticket: &Value) {
         .expect("should have an implement turn")["prompt"]
         .as_str()
         .unwrap_or_default();
-    assert!(prompt.contains("## The plan"), "prompt lacks the plan section");
-    assert!(prompt.contains("Read the code"), "prompt lacks the plan text");
+    assert!(
+        prompt.contains("## The plan"),
+        "prompt lacks the plan section"
+    );
+    assert!(
+        prompt.contains("Read the code"),
+        "prompt lacks the plan text"
+    );
 }
 
 /// A ticket that plans on a host: the plan turn runs on the host, the
