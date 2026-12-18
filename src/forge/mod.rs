@@ -658,6 +658,10 @@ pub(crate) fn pr_addresses(title: &str, body: &str, repo: &str, issue: &IssueRef
         IssueRef::External { repo: from, number } => {
             tests_external(&body, &from.to_lowercase(), *number)
         }
+        // A pull request inside the fork that closes the fork's issue.
+        IssueRef::Fork { repo: fork, number } => {
+            closes_github(&body, &fork.to_lowercase(), *number)
+        }
         IssueRef::Jira(key) => mentions_jira(&title.to_lowercase(), &body, &key.to_lowercase()),
     }
 }
@@ -740,6 +744,20 @@ mod tests {
         // A keyword inside a word is not a closing keyword.
         assert!(!pr_addresses("", "hotfix #5", "me/app", &issue));
         assert!(!pr_addresses("", "hot-fix #5", "me/app", &issue));
+    }
+
+    #[test]
+    fn fork_prs_close_the_fork_issue() {
+        let issue = IssueRef::Fork {
+            repo: "bot/app".into(),
+            number: 5,
+        };
+        assert_eq!(issue.pr_repo("me/app"), "bot/app");
+        assert!(pr_addresses("", "Fixes #5", "bot/app", &issue));
+        assert!(pr_addresses("", "Closes Bot/App#5", "bot/app", &issue));
+        // The upstream issue with the same number is another issue.
+        assert!(!pr_addresses("", "Fixes me/app#5", "bot/app", &issue));
+        assert!(!pr_addresses("", "Refs #5", "bot/app", &issue));
     }
 
     #[test]

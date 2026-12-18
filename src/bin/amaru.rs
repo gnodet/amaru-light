@@ -461,7 +461,7 @@ async fn doctor(config: Option<&std::path::Path>) -> Result<()> {
     let file = svc.settings.sources.file.as_ref();
     let from = file.map_or_else(|| "no daemon file".to_owned(), |f| f.display().to_string());
     println!("ok    settings: {from}");
-    let checks = diagnostics::run(&svc.settings).await;
+    let checks = diagnostics::run(&svc.settings, svc.forge.as_ref()).await;
     for check in &checks {
         let mark = match check.status {
             Status::Ok => "ok  ",

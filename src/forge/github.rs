@@ -1003,7 +1003,7 @@ impl Forge for GitHub {
 fn search_query(repo: &str, issue: &IssueRef) -> String {
     match issue {
         IssueRef::GitHub(n) => format!("q=repo:{repo} type:pr is:open {n} in:body"),
-        IssueRef::External { number, .. } => {
+        IssueRef::External { number, .. } | IssueRef::Fork { number, .. } => {
             format!("q=repo:{repo} type:pr is:open {number} in:body")
         }
         IssueRef::Jira(key) => format!("q=repo:{repo} type:pr is:open {key} in:title,body"),

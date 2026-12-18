@@ -4,7 +4,10 @@
 //! `amaru doctor` prints these checks; the web page's setup shows them.
 
 use crate::{
-    forge::jira::{Curl, Jira},
+    forge::{
+        Forge,
+        jira::{Curl, Jira},
+    },
     login, process,
     settings::Settings,
 };
@@ -28,7 +31,7 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Check {
     /// `git`, `github`, `bot`, `runtime:<name>`, `runtimes`, `projects`,
-    /// `jira:<key>`, `guard` or `settings`.
+    /// `jira:<key>`, `fork_issues:<repo>`, `guard` or `settings`.
     pub id: String,
     pub label: String,
     pub status: Status,
@@ -68,12 +71,13 @@ fn outcome(id: &str, label: &str, result: Result<String, String>) -> Check {
 }
 
 /// Every check, in the order a person sets things up.
-pub async fn run(settings: &Settings) -> Vec<Check> {
+pub async fn run(settings: &Settings, forge: &dyn Forge) -> Vec<Check> {
     let mut checks = vec![outcome("git", "Git", probe("git", &["--version"]).await)];
     checks.extend(github(settings).await);
     checks.extend(runtimes(settings).await);
     checks.push(projects(settings));
     checks.extend(jira(settings).await);
+    checks.extend(fork_issues(settings, forge).await);
     checks.push(guard(settings).await);
     for problem in &settings.sources.problems {
         checks.push(Check::new(
@@ -159,6 +163,31 @@ async fn jira(settings: &Settings) -> Vec<Check> {
     checks
 }
 
+/// Whether the fork of each project that takes its issues
+/// (`intake.fork_issues`) has issues turned on: GitHub turns them off on a
+/// new fork, and then the fork has none to take.
+async fn fork_issues(settings: &Settings, forge: &dyn Forge) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for project in settings.projects.iter().filter(|p| p.intake.fork_issues) {
+        let Some(fork) = project.fork.as_deref() else {
+            continue;
+        };
+        let id = format!("fork_issues:{fork}");
+        let label = format!("Issues of {fork}");
+        checks.push(match forge.issues_enabled(fork).await {
+            Ok(true) => Check::new(id, label, Status::Ok, "on"),
+            Ok(false) => {
+                let detail = format!(
+                    "issues are off on {fork}: turn them on in its settings, or fork_issues finds nothing"
+                );
+                Check::new(id, label, Status::Warn, &detail)
+            }
+            Err(e) => Check::new(id, label, Status::Warn, &format!("{e:#}")),
+        });
+    }
+    checks
+}
+
 async fn guard(settings: &Settings) -> Check {
     let guard = &settings.daemon.guard;
     if !guard.enabled {
@@ -182,7 +211,8 @@ mod tests {
         let mut settings = Settings::empty(home.path());
         settings.daemon.guard.enabled = false;
         settings.daemon.gh = "/nonexistent/gh".into();
-        let checks = run(&settings).await;
+        let forge = crate::testing::FakeForge::default();
+        let checks = run(&settings, &forge).await;
         let status = |id: &str| checks.iter().find(|c| c.id == id).map(|c| c.status);
         assert_eq!(status("github"), Some(Status::Fail));
         assert_eq!(status("bot"), None);
@@ -190,5 +220,28 @@ mod tests {
         assert_eq!(status("projects"), Some(Status::Fail));
         assert_eq!(status("guard"), Some(Status::Off));
         assert!(!ready(&checks));
+    }
+
+    #[tokio::test]
+    async fn says_when_a_fork_with_issues_to_take_has_them_off() {
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = Settings::empty(home.path());
+        let project = "repo: me/app\nagent: claude\nfork: bot/app\nintake: {fork_issues: true}\n";
+        settings
+            .projects
+            .push(serde_yaml::from_str(project).unwrap());
+        let forge = crate::testing::FakeForge::default();
+        forge.state().issues_disabled.push("bot/app".into());
+        let checks = fork_issues(&settings, &forge).await;
+        let check = &checks[0];
+        assert_eq!(check.id, "fork_issues:bot/app");
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.detail,
+            "issues are off on bot/app: turn them on in its settings, or fork_issues finds nothing"
+        );
+        forge.state().issues_disabled.clear();
+        let checks = fork_issues(&settings, &forge).await;
+        assert_eq!(checks[0].status, Status::Ok);
     }
 }
