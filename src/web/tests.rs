@@ -1986,8 +1986,7 @@ async fn the_view_says_when_the_workflow_cannot_take_promote() {
 async fn plan_api_reads_through_the_host_site() {
     let fake = Fake::with_project("", "plan: adaptive\neffort:\n  triage: claude\n").await;
     let host_root = tempfile::tempdir().unwrap();
-    let site: std::sync::Arc<dyn crate::site::Site> =
-        std::sync::Arc::new(crate::site::LocalSite);
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(crate::site::LocalSite);
     let mut svc_copy = (*fake.svc).clone();
     svc_copy.workspace = fake.svc.workspace.on_host(site, host_root.path());
     let svc = std::sync::Arc::new(svc_copy);

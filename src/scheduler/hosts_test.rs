@@ -446,11 +446,7 @@ async fn drain_and_claim_now_are_refused_when_hosts_are_enabled() {
 
 #[tokio::test]
 async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
-    let fake = Fake::with_project(
-        "",
-        "checks:\n  - {name: ci, run: gh, remote: true}\n",
-    )
-    .await;
+    let fake = Fake::with_project("", "checks:\n  - {name: ci, run: gh, remote: true}\n").await;
     let mut ticket = claimed(&fake, 1).await.remove(0);
     ticket.state = State::Checking;
     fake.svc.store.save(&mut ticket).unwrap();

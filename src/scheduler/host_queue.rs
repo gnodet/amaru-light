@@ -181,7 +181,13 @@ mod tests {
     use crate::ticket::{Origin, State, Ticket};
 
     fn ticket(id: i64) -> Ticket {
-        Ticket::new(id, "me/app".into(), id as u64, format!("t{id}"), Origin::Manual)
+        Ticket::new(
+            id,
+            "me/app".into(),
+            id as u64,
+            format!("t{id}"),
+            Origin::Manual,
+        )
     }
 
     fn ticket_at(id: i64, state: State) -> Ticket {

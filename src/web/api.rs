@@ -439,7 +439,12 @@ async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
         None => return Ok(Json(json!({ "plan": null }))),
     };
     let svc = web.svc.for_ticket_maintain(&ticket);
-    let text = match svc.workspace.site().read(&worktree.join(crate::lifecycle::PLAN_FILE)).await {
+    let text = match svc
+        .workspace
+        .site()
+        .read(&worktree.join(crate::lifecycle::PLAN_FILE))
+        .await
+    {
         Ok(Some(data)) => String::from_utf8(data)
             .ok()
             .filter(|p| !p.trim().is_empty()),
