@@ -29,6 +29,7 @@ import {
   quickIssues,
   rowsPredicate,
   toAssignment,
+  shownItems,
   toFlow,
   valueText,
   withAction,
@@ -379,5 +380,33 @@ describe('leaving the designer', () => {
     expect(leavesGraph(at({ v: 3 }), at({ v: 4 }))).toBe(true)
     expect(leavesGraph(at({ node: 'plan' }), at({ v: 3 }))).toBe(true)
     expect(leavesGraph(at({}), at({}, '/agents'))).toBe(true)
+  })
+})
+
+describe('shownItems', () => {
+  it('names the promotion drafts and puts them in reading order', () => {
+    const items = shownItems({
+      prompt: 'Approve the upstream text',
+      shown: {
+        'prepare_upstream.pr_body': 'Fixes the login',
+        'prepare_upstream.upstream_body': 'The login fails',
+        'prepare_upstream.upstream_title': 'Login fails',
+      },
+    })
+    expect(items.map((i) => [i.label, i.text])).toEqual([
+      ['Upstream issue title', 'Login fails'],
+      ['Upstream issue', 'The login fails'],
+      ['Upstream pull request', 'Fixes the login'],
+    ])
+  })
+
+  it('keeps other outputs by their path, as text', () => {
+    const items = shownItems({ shown: { 'plan.risk': { level: 2 }, 'plan.note': null } })
+    expect(items).toEqual([{ path: 'plan.risk', label: 'plan.risk', text: '{\n  "level": 2\n}' }])
+  })
+
+  it('shows nothing for a request without shown outputs', () => {
+    expect(shownItems({ prompt: 'Approve?' })).toEqual([])
+    expect(shownItems({ shown: ['x'] })).toEqual([])
   })
 })
