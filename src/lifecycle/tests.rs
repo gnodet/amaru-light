@@ -4968,9 +4968,77 @@ async fn a_switch_to_the_fork_during_preparation_stands() {
     );
 }
 
-/// Build a Services whose workspace routes through a host site at `root`.
-fn host_svc(fake: &Fake, root: &std::path::Path) -> std::sync::Arc<Services> {
-    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(crate::site::LocalSite);
+/// An in-memory Site double: files live in a HashMap, not on the server's
+/// disk. Missing reads return `Ok(None)`, removing a missing file succeeds.
+/// Process calls delegate to `LocalSite` (they are not used by the plan and
+/// handover tests).
+#[derive(Debug, Default)]
+struct MemorySite {
+    files: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::site::Site for MemorySite {
+    fn run_watched<'a>(
+        &'a self,
+        spec: &'a crate::process::Spec,
+        cancel: Option<crate::process::Cancel>,
+        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<crate::process::Output>> + Send + 'a>,
+    > {
+        crate::site::LocalSite.run_watched(spec, cancel, on_line)
+    }
+
+    async fn exists(&self, path: &Path) -> anyhow::Result<bool> {
+        Ok(self.files.lock().unwrap().contains_key(path))
+    }
+
+    async fn read(&self, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.files.lock().unwrap().get(path).cloned())
+    }
+
+    async fn write(&self, path: &Path, data: &[u8], _mode: u32) -> anyhow::Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), data.to_vec());
+        Ok(())
+    }
+
+    async fn remove(&self, path: &Path) -> anyhow::Result<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    async fn make_dir(&self, _path: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn replace_dir(&self, dir: &Path, files: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+        let mut map = self.files.lock().unwrap();
+        map.retain(|k, _| !k.starts_with(dir));
+        for (name, data) in files {
+            map.insert(dir.join(name), data);
+        }
+        Ok(())
+    }
+
+    async fn subdirs(&self, _dir: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    fn host(&self) -> Option<&str> {
+        Some("memory-host")
+    }
+}
+
+/// Build a Services whose workspace routes through the given site at `root`.
+fn svc_on_site(
+    fake: &Fake,
+    site: std::sync::Arc<dyn crate::site::Site>,
+    root: &std::path::Path,
+) -> std::sync::Arc<Services> {
     let mut copy = (*fake.svc).clone();
     copy.workspace = fake.svc.workspace.on_host(site, root);
     std::sync::Arc::new(copy)
@@ -4979,46 +5047,40 @@ fn host_svc(fake: &Fake, root: &std::path::Path) -> std::sync::Arc<Services> {
 #[tokio::test]
 async fn plan_saved_through_a_host_site_is_read_back() {
     let fake = Fake::with_project("", ADAPTIVE).await;
-    let host_root = tempfile::tempdir().unwrap();
-    let svc = host_svc(&fake, host_root.path());
+    let site = std::sync::Arc::new(MemorySite::default());
+    let svc = svc_on_site(&fake, site, Path::new("/virtual/host"));
     let mut ticket = fake.claim(1).await;
-    let worktree = host_root
-        .path()
-        .join("repos/me/app/worktrees/amaru-1-add-a-feature");
-    std::fs::create_dir_all(worktree.join(".amaru")).unwrap();
+    let worktree = std::path::PathBuf::from("/virtual/host/repos/me/app/worktrees/amaru-1");
     ticket.worktree = Some(worktree.clone());
     let job = Job::new(&svc, ticket, None).unwrap();
 
     job.save_plan("## Scope\nDo the thing").await.unwrap();
-    let plan = job.read_plan().await;
+    let plan = job.read_plan().await.unwrap();
     assert!(plan.contains("Do the thing"), "got: {plan}");
     assert!(plan.ends_with('\n'), "plan must end with a newline");
 
-    let section = job.plan_section().await;
+    let section = job.plan_section().await.unwrap();
     assert!(section.contains("## The plan"), "got: {section}");
     assert!(section.contains("Do the thing"), "got: {section}");
 
     job.clear_plan().await.unwrap();
-    let plan = job.read_plan().await;
+    let plan = job.read_plan().await.unwrap();
     assert!(
         plan.is_empty(),
         "plan should be empty after clear, got: {plan}"
     );
 
-    let section = job.plan_section().await;
+    let section = job.plan_section().await.unwrap();
     assert!(section.is_empty(), "section should be empty after clear");
 }
 
 #[tokio::test]
 async fn handover_saved_through_a_host_site_is_read_back() {
     let fake = Fake::with_project("", ADAPTIVE).await;
-    let host_root = tempfile::tempdir().unwrap();
-    let svc = host_svc(&fake, host_root.path());
+    let site = std::sync::Arc::new(MemorySite::default());
+    let svc = svc_on_site(&fake, site, Path::new("/virtual/host"));
     let mut ticket = fake.claim(1).await;
-    let worktree = host_root
-        .path()
-        .join("repos/me/app/worktrees/amaru-1-add-a-feature");
-    std::fs::create_dir_all(worktree.join(".amaru")).unwrap();
+    let worktree = std::path::PathBuf::from("/virtual/host/repos/me/app/worktrees/amaru-1");
     ticket.worktree = Some(worktree.clone());
     let job = Job::new(&svc, ticket, None).unwrap();
 
@@ -5028,7 +5090,7 @@ async fn handover_saved_through_a_host_site_is_read_back() {
     )
     .await
     .unwrap();
-    let section = job.handover_section().await;
+    let section = job.handover_section().await.unwrap();
     assert!(
         section.contains("Earlier attempt"),
         "section should contain the handover, got: {section}"
@@ -5036,5 +5098,49 @@ async fn handover_saved_through_a_host_site_is_read_back() {
     assert!(
         section.contains("fix rounds ran out"),
         "section should contain the reason, got: {section}"
+    );
+}
+
+#[tokio::test]
+async fn read_plan_returns_empty_for_a_missing_file() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let site = std::sync::Arc::new(MemorySite::default());
+    let svc = svc_on_site(&fake, site, Path::new("/virtual/host"));
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/virtual/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+
+    let plan = job.read_plan().await.unwrap();
+    assert!(plan.is_empty(), "missing file should be empty, got: {plan}");
+    let section = job.plan_section().await.unwrap();
+    assert!(section.is_empty(), "missing plan → empty section");
+    let handover = job.handover_section().await.unwrap();
+    assert!(handover.is_empty(), "missing handover → empty section");
+}
+
+#[tokio::test]
+async fn read_plan_propagates_host_gone() {
+    let fake = Fake::with_project("", ADAPTIVE).await;
+    let site: std::sync::Arc<dyn crate::site::Site> =
+        std::sync::Arc::new(crate::site::GoneSite("gone-host".into()));
+    let svc = svc_on_site(&fake, site, Path::new("/virtual/host"));
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/virtual/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+
+    let err = job.read_plan().await.unwrap_err();
+    assert!(
+        err.is::<crate::site::HostGone>(),
+        "read_plan should propagate HostGone, got: {err:#}"
+    );
+    let err = job.plan_section().await.unwrap_err();
+    assert!(
+        err.is::<crate::site::HostGone>(),
+        "plan_section should propagate HostGone, got: {err:#}"
+    );
+    let err = job.handover_section().await.unwrap_err();
+    assert!(
+        err.is::<crate::site::HostGone>(),
+        "handover_section should propagate HostGone, got: {err:#}"
     );
 }

@@ -1982,25 +1982,76 @@ async fn the_view_says_when_the_workflow_cannot_take_promote() {
     assert_eq!(refused["error"], body["promote_refusal"], "{refused}");
 }
 
+/// An in-memory Site double for the plan API test: files in a HashMap, not
+/// on the server's disk. Same contract as the one in `lifecycle::tests`.
+#[derive(Debug, Default)]
+struct MemorySite(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>);
+
+#[async_trait::async_trait]
+impl crate::site::Site for MemorySite {
+    fn run_watched<'a>(
+        &'a self,
+        spec: &'a crate::process::Spec,
+        cancel: Option<crate::process::Cancel>,
+        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<crate::process::Output>> + Send + 'a>,
+    > {
+        crate::site::LocalSite.run_watched(spec, cancel, on_line)
+    }
+    async fn exists(&self, p: &std::path::Path) -> anyhow::Result<bool> {
+        Ok(self.0.lock().unwrap().contains_key(p))
+    }
+    async fn read(&self, p: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().get(p).cloned())
+    }
+    async fn write(&self, p: &std::path::Path, data: &[u8], _mode: u32) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(p.to_path_buf(), data.to_vec());
+        Ok(())
+    }
+    async fn remove(&self, p: &std::path::Path) -> anyhow::Result<()> {
+        self.0.lock().unwrap().remove(p);
+        Ok(())
+    }
+    async fn make_dir(&self, _: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn replace_dir(
+        &self,
+        _: &std::path::Path,
+        _: Vec<(String, Vec<u8>)>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn subdirs(&self, _: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+    fn host(&self) -> Option<&str> {
+        Some("memory-host")
+    }
+}
+
 #[tokio::test]
 async fn plan_api_reads_through_the_host_site() {
     let fake = Fake::with_project("", "plan: adaptive\neffort:\n  triage: claude\n").await;
-    let host_root = tempfile::tempdir().unwrap();
-    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(crate::site::LocalSite);
+    let site = std::sync::Arc::new(MemorySite::default());
     let mut svc_copy = (*fake.svc).clone();
-    svc_copy.workspace = fake.svc.workspace.on_host(site, host_root.path());
+    svc_copy.workspace = fake
+        .svc
+        .workspace
+        .on_host(site.clone(), std::path::Path::new("/virtual/host"));
     let svc = std::sync::Arc::new(svc_copy);
     let app = router(std::sync::Arc::clone(&svc), None);
 
     let mut ticket = fake.claim(1).await;
-    let worktree = host_root
-        .path()
-        .join("repos/me/app/worktrees/amaru-1-add-a-feature");
-    std::fs::create_dir_all(worktree.join(".amaru")).unwrap();
+    let worktree = std::path::PathBuf::from("/virtual/host/repos/me/app/worktrees/amaru-1");
     ticket.worktree = Some(worktree.clone());
     svc.store.save(&mut ticket).unwrap();
 
-    // Write the plan through the site, then read it back via the API.
+    // Write the plan through the in-memory site.
     svc.workspace
         .site()
         .write(
@@ -2016,4 +2067,28 @@ async fn plan_api_reads_through_the_host_site() {
     assert_eq!(status, StatusCode::OK);
     let plan_text = body["plan"].as_str().unwrap();
     assert!(plan_text.contains("Scope"), "got: {plan_text}");
+}
+
+#[tokio::test]
+async fn plan_api_returns_unavailable_when_the_host_is_away() {
+    let fake = Fake::new("").await;
+    let hub = crate::host::Hub::new();
+    let mut svc_copy = (*fake.svc).clone();
+    svc_copy.hub = Some(hub);
+    let svc = std::sync::Arc::new(svc_copy);
+    let app = router(std::sync::Arc::clone(&svc), None);
+
+    let mut ticket = fake.claim(1).await;
+    ticket.host = Some("gone-host".into());
+    ticket.worktree = Some("/somewhere/on/that/host".into());
+    svc.store.save(&mut ticket).unwrap();
+
+    let path = format!("/api/tickets/{}/plan", ticket.id);
+    let (status, body) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["plan"], Value::Null);
+    assert!(
+        body["unavailable"].as_str().is_some(),
+        "should include unavailable text: {body}"
+    );
 }
