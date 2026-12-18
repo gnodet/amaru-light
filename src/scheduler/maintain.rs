@@ -59,7 +59,7 @@ impl Scheduler {
 
     /// Poll the review of a ticket, with a host given a short time to answer.
     async fn reviewed(&self, ticket: &Ticket) -> Result<Ticket> {
-        let svc = self.svc_for(ticket)?;
+        let svc = self.svc_for(ticket);
         let poll = Box::pin(poll_review(&svc, ticket.clone()));
         self.quick(ticket, poll).await
     }
@@ -176,7 +176,7 @@ impl Scheduler {
         if let Some(number) = ticket.pr_number
             && self.svc().forge.pr(&ticket.repo, number).await?.merged
         {
-            let svc = self.svc_for(&ticket)?;
+            let svc = self.svc_for(&ticket);
             let stale = ticket.clone();
             let finishing = Box::pin(finish(&svc, &mut ticket));
             self.quick(&stale, finishing).await?;

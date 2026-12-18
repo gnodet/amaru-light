@@ -86,8 +86,10 @@ impl Scheduler {
 
     /// Services for `ticket` on the maintain path: a host gets the short
     /// wait (30 s), so a sleeping laptop never holds up the other tickets.
-    pub(super) fn svc_for(&self, ticket: &Ticket) -> Result<Arc<Services>> {
-        self.svc().for_ticket(ticket, crate::lifecycle::QUICK_WAIT)
+    /// An offline or unknown host gets a site that fails each call with
+    /// `HostGone`, so the main loop can still look after the ticket.
+    pub(super) fn svc_for(&self, ticket: &Ticket) -> Arc<Services> {
+        self.svc().for_ticket_maintain(ticket)
     }
 
     /// The workspace where the ticket's worktree is, or none when its host is

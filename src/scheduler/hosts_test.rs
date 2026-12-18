@@ -311,6 +311,80 @@ async fn an_offline_host_gives_host_gone_not_the_server() {
     assert_ne!(stored.state, State::Blocked);
 }
 
+/// A non-hosted scheduler that runs a ticket to AwaitingReview.
+async fn awaiting(fake: &Fake) -> Ticket {
+    fake.forge.update_issue(1, |_| {});
+    let plain = Arc::new(Scheduler::new(Arc::clone(&fake.svc), Intake::Autonomous));
+    plain.tick().await.unwrap();
+    for _ in 0..200 {
+        if lock(&plain.running).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let t = fake.svc.store.recent(1).unwrap().remove(0);
+    assert_eq!(t.state, State::AwaitingReview);
+    t
+}
+
+/// Assign a host to the ticket and build a hosted scheduler.
+fn hosted_with_host(
+    fake: &Fake,
+    ticket: &mut Ticket,
+    host: &str,
+    seen: bool,
+) -> (Arc<Hub>, Arc<Scheduler>) {
+    ticket.host = Some(host.to_owned());
+    fake.svc.store.save(ticket).unwrap();
+    let (hub, scheduler) = hosted(fake);
+    if seen {
+        hello(&hub, host);
+    }
+    (hub, scheduler)
+}
+
+#[tokio::test]
+async fn a_merged_pr_ends_the_ticket_even_when_the_host_is_offline() {
+    let fake = Fake::new("").await;
+    let mut ticket = awaiting(&fake).await;
+    let (hub, scheduler) = hosted_with_host(&fake, &mut ticket, "a", true);
+    fake.forge.merge().await;
+    fake.forge.update_issue(1, |i| i.open = false);
+    // Let the host go offline.
+    tokio::time::pause();
+    tokio::time::advance(crate::host::hub::ONLINE).await;
+    assert!(!hub.online("a"));
+    scheduler.tick().await.unwrap();
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::Done);
+}
+
+#[tokio::test]
+async fn a_merged_pr_ends_the_ticket_even_when_the_host_is_unknown() {
+    let fake = Fake::new("").await;
+    let mut ticket = awaiting(&fake).await;
+    let (_hub, scheduler) = hosted_with_host(&fake, &mut ticket, "a", false);
+    fake.forge.merge().await;
+    fake.forge.update_issue(1, |i| i.open = false);
+    scheduler.tick().await.unwrap();
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::Done);
+}
+
+#[tokio::test]
+async fn a_closed_issue_cancels_the_ticket_even_when_the_host_is_offline() {
+    let fake = Fake::new("").await;
+    let mut ticket = awaiting(&fake).await;
+    let (hub, scheduler) = hosted_with_host(&fake, &mut ticket, "a", true);
+    fake.forge.update_issue(1, |i| i.open = false);
+    tokio::time::pause();
+    tokio::time::advance(crate::host::hub::ONLINE).await;
+    assert!(!hub.online("a"));
+    scheduler.tick().await.unwrap();
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::Cancelled);
+}
+
 #[tokio::test]
 async fn drain_and_claim_now_are_refused_when_hosts_are_enabled() {
     let fake = Fake::new("").await;

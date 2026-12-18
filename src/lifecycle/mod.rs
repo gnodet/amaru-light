@@ -25,7 +25,7 @@ use crate::{
     process::Cancel,
     prompts::Prompts,
     settings::{ProjectSettings, SelfReview, Settings},
-    site::{HostGone, Site},
+    site::{GoneSite, HostGone, Site},
     ticket::{State, Ticket},
     worktree::Workspace,
 };
@@ -117,6 +117,31 @@ impl Services {
         let mut copy = (**self).clone();
         copy.workspace = self.workspace.on_host(site, &root);
         Ok(Arc::new(copy))
+    }
+
+    /// Like [`for_ticket`](Self::for_ticket) but for the main loop, which
+    /// must look after a ticket even when its host is away: a merged pull
+    /// request must still end the ticket, and a closed issue must cancel it.
+    /// The returned services have a site that fails each call with
+    /// `HostGone`, so `present_worktree` and `release` handle it gracefully.
+    pub fn for_ticket_maintain(self: &Arc<Self>, ticket: &Ticket) -> Arc<Self> {
+        let Some(hub) = &self.hub else {
+            return Arc::clone(self);
+        };
+        let Some(host) = ticket.host.as_deref() else {
+            return Arc::clone(self);
+        };
+        if let Some(root) = hub.root(host).filter(|_| hub.online(host)) {
+            let site: Arc<dyn Site> = Arc::new(RemoteSite::new(Arc::clone(hub), host, QUICK_WAIT));
+            let mut copy = (**self).clone();
+            copy.workspace = self.workspace.on_host(site, &root);
+            return Arc::new(copy);
+        }
+        let site: Arc<dyn Site> = Arc::new(GoneSite(host.to_owned()));
+        let root = hub.root(host).unwrap_or_default();
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Arc::new(copy)
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web

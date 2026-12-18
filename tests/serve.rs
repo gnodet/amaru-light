@@ -2516,11 +2516,11 @@ async fn guidance_during_a_host_turn_restarts_the_agent() {
     check_invariants(&world);
 }
 
-/// Scenario 7: a PR is merged while its host is stopped. The ticket ends
-/// as DONE on the next maintain pass.
+/// Scenario 7: the host is killed, the daemon restarts, and the PR is merged.
+/// The daemon does not know the host, but the ticket still ends as DONE.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
-async fn a_pr_merged_while_the_host_is_stopped_ends_done() {
+async fn a_pr_merged_after_a_restart_without_the_host_ends_done() {
     let mut world = World::new(&HOST_SETUP).await;
     let number = world
         .hub
@@ -2531,12 +2531,15 @@ async fn a_pr_merged_while_the_host_is_stopped_ends_done() {
     wait_host_online(&world, "mac1").await;
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     let pr = opened_from_the_fork(&world, number, &ticket).await;
-    // Stop the host.
+    // Kill the host, then restart the daemon without it.
     world.hosts[0].kill().await.ok();
     world.hosts.remove(0);
-    // Merge the PR while the host is away.
+    world.kill().await;
+    world.start();
+    // Merge the PR: the daemon does not know mac1, but finishes the ticket.
     world.hub.merge("me/app", pr).await.unwrap();
     let done = world.wait_for(number, "DONE").await;
     assert_not_blocked(&done);
+    assert_worktree_gone(&world);
     check_invariants(&world);
 }

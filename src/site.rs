@@ -133,6 +133,57 @@ impl Site for LocalSite {
     }
 }
 
+/// A site whose host is gone: every call fails with [`HostGone`]. Used by the
+/// maintain path so it can still read the pull request from GitHub (through the
+/// forge) while the host-side operations fail gracefully.
+#[derive(Clone, Debug)]
+pub struct GoneSite(pub String);
+
+#[async_trait]
+impl Site for GoneSite {
+    fn run_watched<'a>(
+        &'a self,
+        _spec: &'a Spec,
+        _cancel: Option<Cancel>,
+        _on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<Output>> + Send + 'a>> {
+        let err = HostGone(self.0.clone());
+        Box::pin(async move { Err(err.into()) })
+    }
+
+    async fn exists(&self, _path: &Path) -> Result<bool> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    async fn read(&self, _path: &Path) -> Result<Option<Vec<u8>>> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    async fn write(&self, _path: &Path, _data: &[u8], _mode: u32) -> Result<()> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    async fn remove(&self, _path: &Path) -> Result<()> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    async fn make_dir(&self, _path: &Path) -> Result<()> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    async fn replace_dir(&self, _dir: &Path, _files: Vec<(String, Vec<u8>)>) -> Result<()> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    async fn subdirs(&self, _dir: &Path) -> Result<Vec<PathBuf>> {
+        Err(HostGone(self.0.clone()).into())
+    }
+
+    fn host(&self) -> Option<&str> {
+        Some(&self.0)
+    }
+}
+
 /// The host went offline or was lost during a call. Never the ticket's fault.
 #[derive(Debug)]
 pub struct HostGone(pub String);
