@@ -1127,24 +1127,35 @@ async fn host_safety(site: &dyn Site, mirror: &Path, server_mirror: Option<&Path
 async fn server_identity(server_mirror: Option<&Path>) -> (String, String) {
     let fallback_name = "Amaru Light";
     let fallback_email = "amaru-light@users.noreply.github.com";
-    let Some(mirror) = server_mirror.filter(|m| m.join(".git").exists()) else {
-        return (fallback_name.to_owned(), fallback_email.to_owned());
+    let has_clone = match server_mirror {
+        Some(m) => tokio::fs::try_exists(m.join(".git")).await.unwrap_or(false),
+        None => false,
     };
-    let name = git_try(&LocalSite, mirror, &["config", "user.name"])
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_name.to_owned());
-    let email = git_try(&LocalSite, mirror, &["config", "user.email"])
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_email.to_owned());
+    let name = read_git_config(server_mirror, has_clone, "user.name", fallback_name).await;
+    let email = read_git_config(server_mirror, has_clone, "user.email", fallback_email).await;
     (name, email)
+}
+
+async fn read_git_config(
+    mirror: Option<&Path>,
+    has_clone: bool,
+    key: &str,
+    fallback: &str,
+) -> String {
+    let args: Vec<&str> = if has_clone {
+        vec!["config", key]
+    } else {
+        vec!["config", "--global", key]
+    };
+    let cwd = mirror.unwrap_or(Path::new("/tmp"));
+    match git_try(&LocalSite, cwd, &args).await {
+        Ok(Some(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Ok(_) => fallback.to_owned(),
+        Err(e) => {
+            crate::scheduler::log(&format!("cannot read git {key}: {e:#}"));
+            fallback.to_owned()
+        }
+    }
 }
 
 /// Keep the agent's result file out of commits in every worktree.
