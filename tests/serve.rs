@@ -2315,14 +2315,16 @@ fn assert_work_on_host(world: &World, host: &str, ticket: &Value) {
     );
     let host_root = world.root().join(format!("host-{host}"));
     assert!(host_root.join("repos").exists(), "the host has repos");
-    if let Some(wt) = ticket["worktree"].as_str() {
-        let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| PathBuf::from(wt));
-        let root = std::fs::canonicalize(&host_root).unwrap_or(host_root);
-        assert!(
-            wt.starts_with(&root),
-            "worktree {wt:?} is not under the host root {root:?}"
-        );
-    }
+    let wt = ticket["worktree"]
+        .as_str()
+        .unwrap_or_else(|| panic!("ticket has no worktree: {ticket:#?}"));
+    let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| PathBuf::from(wt));
+    let root = std::fs::canonicalize(&host_root).unwrap_or(host_root);
+    assert!(
+        wt.starts_with(&root),
+        "worktree {wt:?} is not under the host root {root:?}"
+    );
+    assert!(wt.exists(), "worktree directory {wt:?} does not exist");
 }
 
 /// Scenario 1: an issue becomes a PR, a review is answered, and the PR is
@@ -2350,18 +2352,23 @@ async fn a_host_takes_an_issue_to_a_merged_pull_request() {
     };
     world.hub.add_review("me/app", pr, review).unwrap();
     world.answered(pr).await;
+    let before = world.wait_for(number, "AWAITING_REVIEW").await;
     world.hub.merge("me/app", pr).await.unwrap();
     world.wait_for(number, "DONE").await;
-    assert_worktree_gone(&world);
+    assert_worktree_gone(&world, &before);
     check_invariants(&world);
 }
 
-fn assert_worktree_gone(world: &World) {
+fn assert_worktree_gone(world: &World, before: &Value) {
     let log = world.log();
     assert!(
         !log.contains("cannot remove the worktree"),
         "removal error in log"
     );
+    if let Some(wt) = before["worktree"].as_str() {
+        let wt = PathBuf::from(wt);
+        assert!(!wt.exists(), "worktree directory should be gone: {wt:?}");
+    }
 }
 
 /// Scenario 2: two hosts and two issues. Each ticket is assigned to a
@@ -2407,13 +2414,13 @@ async fn signal(child: &Child, sig: &str) {
         .unwrap();
 }
 
-/// Scenario 3: pause a host with SIGSTOP mid-turn, then resume with SIGCONT.
-/// The ticket finishes after the resume.
+/// Scenario 3: pause a host with SIGSTOP mid-turn for longer than a poll
+/// cycle (25 s), then resume with SIGCONT. The ticket finishes.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_paused_host_resumes_and_finishes() {
     let mut world = World::new(&HOST_SETUP).await;
-    world.scenario(&json!({ "turns": [{"stall": 15}] }));
+    world.scenario(&json!({ "turns": [{"stall": 60}] }));
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))
@@ -2421,12 +2428,12 @@ async fn a_paused_host_resumes_and_finishes() {
     world.start();
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
-    // Wait for the agent to start (it stalls for 15 s).
     world
         .until("the agent starts", |w| !w.turns().is_empty())
         .await;
+    // Pause for 30 s: longer than one poll cycle (25 s).
     signal(&world.hosts[0], "STOP").await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
     signal(&world.hosts[0], "CONT").await;
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     assert_not_blocked(&ticket);
@@ -2434,8 +2441,9 @@ async fn a_paused_host_resumes_and_finishes() {
     check_invariants(&world);
 }
 
-/// Scenario 4: kill the host mid-turn and start a new one. The ticket
-/// goes on once the new host connects.
+/// Scenario 4: kill the host mid-turn and start a new one. The .instance
+/// file makes the new host reuse the instance ID, so the daemon accepts
+/// it at once instead of waiting 60 s for a name conflict to expire.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
@@ -2454,10 +2462,16 @@ async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
     // Kill the host.
     world.hosts[0].kill().await.ok();
     world.hosts.remove(0);
-    // A new host with the same name must wait for the old session to expire
-    // (60 s). Start it, and expect it to reconnect.
+    // The new host reads .instance from the root, so the daemon recognises
+    // it as the same instance and accepts it at once.
+    let start = std::time::Instant::now();
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the restart took {:?}; .instance should make it instant",
+        start.elapsed()
+    );
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     assert_not_blocked(&ticket);
     opened_from_the_fork(&world, number, &ticket).await;
@@ -2465,19 +2479,23 @@ async fn a_killed_host_is_replaced_and_the_ticket_goes_on() {
 }
 
 /// Scenario 5: the daemon starts with hosts enabled but no host online.
-/// An issue is claimed. Once a host joins, the ticket runs.
+/// No work is claimed until a host joins.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
-async fn a_host_joins_after_the_issue_is_claimed() {
+async fn no_work_is_claimed_until_a_host_joins() {
     let mut world = World::new(&HOST_SETUP).await;
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))
         .unwrap();
     world.start();
-    // No host yet — the ticket is claimed but waits.
+    // No host yet — no ticket is claimed.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    // Now start a host.
+    assert!(
+        world.tickets().await.is_empty(),
+        "no ticket should exist without a host"
+    );
+    // Now start a host: the ticket is claimed and runs.
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
@@ -2486,14 +2504,26 @@ async fn a_host_joins_after_the_issue_is_claimed() {
     check_invariants(&world);
 }
 
-/// Scenario 6: guidance arrives while the agent runs on a host. The old
-/// agent is stopped before the new turn starts.
+async fn send_guidance(world: &World, id: &Value, text: &str) {
+    let url = format!("http://127.0.0.1:{}/api/tickets/{id}/guide", world.port);
+    let body = json!({ "text": text }).to_string();
+    let out = Command::new("curl")
+        .args(API_POST)
+        .args(["-X", "POST", "-d", &body, &url])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "guide failed: {:?}", out.stderr);
+}
+
+/// Scenario 6: guidance arrives while an agent turn runs on the host. The
+/// stalled agent is interrupted and a new turn carries the guidance.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn guidance_during_a_host_turn_restarts_the_agent() {
     let mut world = World::new(&HOST_SETUP).await;
-    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
-    world.scenario(&json!({ "turns": [docs] }));
+    // The first implement turn stalls for 60 s so guidance can arrive.
+    world.scenario(&json!({ "turns": [{"stall": 60}] }));
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))
@@ -2501,18 +2531,29 @@ async fn guidance_during_a_host_turn_restarts_the_agent() {
     world.start();
     world.start_host("mac1").await;
     wait_host_online(&world, "mac1").await;
-    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
-    let pr = opened_from_the_fork(&world, number, &ticket).await;
-    // A review arrives: the feedback starts an addressing turn.
-    let review = Comment {
-        state: Some("CHANGES_REQUESTED".to_owned()),
-        ..by("me", "Please add documentation")
-    };
-    world.hub.add_review("me/app", pr, review).unwrap();
-    world.answered(pr).await;
-    world.wait_for(number, "AWAITING_REVIEW").await;
+    // Wait for the first agent turn to start on the host.
+    world
+        .until("the agent starts", |w| !w.turns().is_empty())
+        .await;
+    let first_pid = world.turns()[0]["pid"].as_u64();
+    // Send guidance while the agent is stalled.
+    let tickets = world.tickets().await;
+    send_guidance(&world, &tickets[0]["id"], "Please use the new API").await;
+    // The ticket runs a new turn with the guidance.
     let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     assert_not_blocked(&ticket);
+    let turns = world.turns();
+    assert!(turns.len() >= 2, "need at least 2 turns: {turns:#?}");
+    let second = &turns[1];
+    let prompt = second["prompt"].as_str().unwrap_or("");
+    assert!(
+        prompt.contains("Please use the new API"),
+        "guidance not in second prompt: {prompt}"
+    );
+    if let Some(pid) = first_pid {
+        let second_pid = second["pid"].as_u64().unwrap_or(0);
+        assert_ne!(pid, second_pid, "same PID: the first agent was not killed");
+    }
     check_invariants(&world);
 }
 
@@ -2540,6 +2581,6 @@ async fn a_pr_merged_after_a_restart_without_the_host_ends_done() {
     world.hub.merge("me/app", pr).await.unwrap();
     let done = world.wait_for(number, "DONE").await;
     assert_not_blocked(&done);
-    assert_worktree_gone(&world);
+    assert_worktree_gone(&world, &ticket);
     check_invariants(&world);
 }
