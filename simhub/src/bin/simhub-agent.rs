@@ -72,7 +72,7 @@ impl Driver {
 /// Keep in step with `prompts/`: an unmatched prompt fails the turn.
 const KINDS: &[(&str, &str)] = &[
     ("You are triaging", "triage"),
-    ("implementation plan", "plan"),
+    ("You are planning the work", "plan"),
     ("\"contract\": 2", "step"),
     ("did not accept your report", "challenge"),
     ("cannot push the branch", "push_fix"),

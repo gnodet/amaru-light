@@ -329,4 +329,25 @@ mod tests {
         // t1 does outrank on "b" though
         assert!(queue.outranked("b", 4, &|_| true));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn ageing_promotes_a_long_waiting_ticket() {
+        use super::super::slots::AGEING;
+
+        let queue = Arc::new(HostQueue::default());
+
+        // t1 at rank 2 asks first, then time advances so it ages.
+        let _a1 = queue.ask(ticket(1), 2, None);
+        tokio::time::advance(AGEING * 7).await;
+        // t2 at rank 5 asks later (after the advance).
+        let mut a2 = queue.ask(ticket(2), 5, None);
+
+        // Register the host after the advance so it is still online.
+        let hub = hub_with(&["a"]);
+
+        // t1's effective rank: 2 + 7 = 9, which beats t2's 5.
+        queue.offer(&reserve_from(&hub));
+        assert_eq!(queue.waiting(), vec![2], "the aged ticket should win");
+        assert!(a2.taken().is_none());
+    }
 }

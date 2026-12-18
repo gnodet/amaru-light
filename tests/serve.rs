@@ -3903,9 +3903,9 @@ fn assert_plan_carried(world: &World, ticket: &Value) {
     );
 }
 
-/// A ticket that plans on a host: the plan turn runs on the host, the
-/// implement turn's prompt contains the plan text, and the PR body has the
-/// plan section.
+/// A planned ticket runs on a host from plan to pull request: the triage
+/// and plan turns run, the implement turn's prompt contains the plan text,
+/// and the PR body says "Planned: yes".
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_host_ticket_that_plans_carries_the_plan_through() {
