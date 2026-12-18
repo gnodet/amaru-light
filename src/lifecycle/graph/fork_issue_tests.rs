@@ -211,6 +211,7 @@ async fn an_open_pull_request_for_a_fork_issue_blocks_instead_of_being_adopted()
         head_sha: "ext".into(),
         head_ref: "fix-branch".into(),
         head_repo: "bot/app".into(),
+        body: String::new(),
         base_ref: "main".into(),
         maintainer_can_modify: false,
         mergeable: None,

@@ -8901,6 +8901,7 @@ async fn crash_while_opening_the_upstream_issue(world: &mut World, number: u64) 
         status: 502,
         after: true,
         times: 1,
+        body_has: None,
     });
     answer_approval(world, &approval, &json!({"approved": true})).await;
     world
