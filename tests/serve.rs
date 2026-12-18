@@ -3905,7 +3905,7 @@ fn assert_plan_carried(world: &World, ticket: &Value) {
 async fn a_host_ticket_that_plans_carries_the_plan_through() {
     let setup = Setup {
         hosts: true,
-        project: "plan: on\neffort:\n  triage: claude\n",
+        project: "plan: adaptive\neffort:\n  triage: claude\n",
         ..DEFAULT
     };
     let mut world = World::new(&setup).await;

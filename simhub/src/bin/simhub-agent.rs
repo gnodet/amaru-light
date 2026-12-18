@@ -71,14 +71,14 @@ impl Driver {
 /// Prompt markers, most specific first, and the turn kind each one means.
 /// Keep in step with `prompts/`: an unmatched prompt fails the turn.
 const KINDS: &[(&str, &str)] = &[
+    ("You are triaging", "triage"),
+    ("implementation plan", "plan"),
     ("\"contract\": 2", "step"),
     ("did not accept your report", "challenge"),
     ("cannot push the branch", "push_fix"),
     ("reached its time limit", "timeout"),
     ("You are a second engineer", "second_opinion"),
     ("stepped in on your work", "guidance"),
-    ("You are triaging", "triage"),
-    ("implementation plan", "plan"),
     ("You are analyzing issue", "analyze"),
     ("You are writing tests", "tests"),
     ("You are working on issue", "implement"),
