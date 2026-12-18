@@ -58,6 +58,8 @@ struct Setup {
     extra_agents: &'static str,
     /// The project's fork; empty for a project the bot pushes to itself.
     fork: &'static str,
+    /// The project's `intake`.
+    intake: &'static str,
 }
 
 const DEFAULT: Setup = Setup {
@@ -70,6 +72,7 @@ const DEFAULT: Setup = Setup {
     daemon: "",
     extra_agents: "",
     fork: "bot/app",
+    intake: "{labels: [amaru]}",
 };
 
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
@@ -233,6 +236,14 @@ impl World {
             .await
     }
 
+    /// Wait until the ticket for item `number` of `kind` (any kind when
+    /// `None`) is in `state`.
+    async fn wait_for_kind(&self, kind: Option<&str>, number: u64, state: &str) -> Value {
+        let what = format!("ticket {number} of kind {kind:?} reaches {state}");
+        let found = |t: &Value| t["state"] == state && kind.is_none_or(|k| t["kind"] == k);
+        self.ticket_where(number, &what, found).await
+    }
+
     /// Wait until the ticket for issue `number` satisfies `done`, and return
     /// it; `what` names the wait when it never ends.
     async fn ticket_where(&self, number: u64, what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -335,8 +346,9 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
         format!("fork: {}\n", setup.fork)
     };
     let project = format!(
-        "repo: me/app\n{fork}agent: {driver}\nintake: {{labels: [amaru]}}\n\
+        "repo: me/app\n{fork}agent: {driver}\nintake: {}\n\
          review: {{reviewers: [me], resolve_threads: {}}}\nchecks:\n  - {{name: check, run: \"{}\"}}\n{}",
+        setup.intake,
         setup.resolve_threads,
         setup.check.replace("{root}", &root.display().to_string()),
         setup.project.replace("{jira}", jira)
@@ -4092,4 +4104,340 @@ async fn promotes_once_after_a_crash_during_promote() {
         "one upstream pull request"
     );
     merged_upstream(&world, number, upstream).await;
+}
+
+const FORK_ISSUES: Setup = Setup {
+    intake: "{labels: [amaru], fork_issues: true}",
+    ..DEFAULT
+};
+const FORK: &str = "fork:bot/app";
+
+/// The step turn that drafts the upstream issue and pull request.
+fn draft_issue(pr_body: &str, title: &str) -> Value {
+    let outputs = json!({ "pr_body": pr_body, "upstream_title": title,
+                          "upstream_body": format!("{title}: what the work found.") });
+    let result = json!({ "contract": 2, "outcome": "completed", "summary": "Drafted",
+                         "outputs": outputs });
+    json!({ "when": "step", "result": result })
+}
+
+/// The bot's fork `bot/app`, with its issues turned on, as a person sets it
+/// up to take tickets from it.
+async fn fork_with_issues(world: &World) {
+    world.hub.fork("me/app", "bot").await.unwrap();
+    world.hub.enable_issues("bot/app").unwrap();
+}
+
+/// Open a labelled issue on the fork.
+fn fork_issue(world: &World, title: &str) -> u64 {
+    let opened = world.hub.open_issue("bot/app", issue(title, &["amaru"]));
+    opened.unwrap()
+}
+
+/// Press Promote on a fork ticket, and give back the approval of the drafts.
+async fn promote_fork(world: &World, number: u64) -> Value {
+    let ticket = world
+        .wait_for_kind(Some(FORK), number, "AWAITING_REVIEW")
+        .await;
+    let path = format!("/api/tickets/{}/promote", ticket["id"]);
+    let (status, answer) = call(world, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{answer}");
+    world.wait_for_kind(Some(FORK), number, "BLOCKED").await;
+    open_approval(world).await
+}
+
+/// The pull request inside the fork for fork issue `number`: it refers to the
+/// fork issue without closing it. Gives back its number.
+fn fork_pull_request(world: &World, number: u64, ticket: &Value) -> u64 {
+    let branch = ticket["branch"].as_str().unwrap();
+    assert!(
+        branch.starts_with(&format!("amaru/fork-{number}-")),
+        "{branch}"
+    );
+    let pulls = world.hub.pulls("bot/app");
+    let pull = pulls
+        .iter()
+        .find(|p| p.pr.as_ref().unwrap().head_ref == branch);
+    let pull = pull.unwrap_or_else(|| panic!("no fork pull request: {pulls:#?}"));
+    assert!(
+        pull.body.starts_with(&format!("Refs bot/app#{number}\n")),
+        "{}",
+        pull.body
+    );
+    assert_eq!(ticket["pr_number"], pull.number);
+    pull.number
+}
+
+/// The upstream issue promotion opened for fork issue `number`, from the
+/// agent's draft and with the marker that finds it again.
+fn upstream_issue_of(world: &World, number: u64, title: &str) -> u64 {
+    let marker = format!("<!-- amaru:promoted-from bot/app#{number} -->");
+    let item = (1..=20)
+        .filter_map(|n| world.hub.item("me/app", n))
+        .find(|i| i.pr.is_none() && i.body.contains(&marker));
+    let item = item.unwrap_or_else(|| panic!("no upstream issue for bot/app#{number}"));
+    assert_eq!(item.title, title);
+    assert!(
+        item.body
+            .starts_with(&format!("{title}: what the work found.")),
+        "{}",
+        item.body
+    );
+    item.number
+}
+
+/// The upstream pull request from the fork branch, fixing `issue`.
+async fn upstream_pull_of(world: &World, branch: &str, body: &str, issue: u64) -> u64 {
+    world
+        .until("the upstream pull request opens", |w| {
+            let pulls = w.hub.pulls("me/app");
+            pulls
+                .iter()
+                .any(|p| p.pr.as_ref().unwrap().head_ref == branch)
+        })
+        .await;
+    let pulls = world.hub.pulls("me/app");
+    let pull = pulls
+        .iter()
+        .find(|p| p.pr.as_ref().unwrap().head_ref == branch)
+        .unwrap();
+    assert_eq!(pull.pr.as_ref().unwrap().head_repo, "bot/app");
+    let opens = format!("{body}\n\nFixes #{issue}");
+    assert!(pull.body.starts_with(&opens), "{}", pull.body);
+    pull.number
+}
+
+/// The bot's comments on fork issue `number`.
+fn fork_comments(world: &World, number: u64) -> Vec<String> {
+    let item = world.hub.item("bot/app", number).unwrap();
+    bot_comments(&item).map(str::to_owned).collect()
+}
+
+/// Merging the upstream pull request ends the fork ticket: the fork issue is
+/// closed with a link, the upstream issue by the pull request.
+async fn merged_fork_issue(world: &World, number: u64, issue: u64, upstream: u64) {
+    world.hub.merge("me/app", upstream).await.unwrap();
+    world.wait_for_kind(Some(FORK), number, "DONE").await;
+    world
+        .until("the fork issue closes", |w| {
+            !w.hub.item("bot/app", number).unwrap().open
+        })
+        .await;
+    let merged = format!("Merged upstream in me/app#{upstream}.");
+    assert!(fork_comments(world, number).contains(&merged));
+    assert!(!world.hub.item("me/app", issue).unwrap().open);
+    let comments = fork_comments(world, number);
+    let mut once = comments.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), comments.len(), "{comments:#?}");
+    check_invariants(world);
+}
+
+/// Wait until the ticket for fork issue `number` is in `state`.
+async fn fork_ticket(world: &World, number: u64, state: &str) -> Value {
+    world.wait_for_kind(Some(FORK), number, state).await
+}
+
+/// Press Promote on fork issue `number`'s ticket and approve the drafts.
+async fn promote_and_approve(world: &World, number: u64) -> Value {
+    let approval = promote_fork(world, number).await;
+    answer_approval(world, &approval, &json!({"approved": true})).await;
+    approval
+}
+
+/// A project that takes its fork's issues, with the scripted `turns`, and
+/// fork issue "Add a feature" open: the world and the issue's number.
+async fn fork_issue_world(turns: &[Value]) -> (World, u64) {
+    let world = World::new(&FORK_ISSUES).await;
+    fork_with_issues(&world).await;
+    world.scenario(&contributor_turns(turns));
+    let number = fork_issue(&world, "Add a feature");
+    (world, number)
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn promotes_a_fork_issue_upstream() {
+    let body = "Adds the feature.";
+    let (mut world, number) = fork_issue_world(&[draft_issue(body, "Add the feature")]).await;
+    world.start();
+    let ticket = fork_ticket(&world, number, "AWAITING_REVIEW").await;
+    let fork_pr = fork_pull_request(&world, number, &ticket);
+    assert!(world.hub.pulls("me/app").is_empty(), "nothing upstream yet");
+    let approval = promote_and_approve(&world, number).await;
+    let shown = &approval["request"]["shown"]["prepare_upstream.upstream_title"];
+    assert_eq!(shown, "Add the feature");
+    let branch = ticket["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, body, 1).await;
+    let issue = upstream_issue_of(&world, number, "Add the feature");
+    world
+        .until("the fork pull request closes", |w| {
+            !w.hub.item("bot/app", fork_pr).unwrap().open
+        })
+        .await;
+    let told = format!("Amaru promoted this work upstream: me/app#{issue} and me/app#{upstream}.");
+    world
+        .until("the fork issue links the upstream work", |w| {
+            fork_comments(w, number).contains(&told)
+        })
+        .await;
+    merged_fork_issue(&world, number, issue, upstream).await;
+}
+
+/// How many times the bot said it opened a pull request on `repo`'s `number`.
+fn opened_notes(world: &World, repo: &str, number: u64) -> usize {
+    let item = world.hub.item(repo, number).unwrap();
+    let notes = bot_comments(&item).filter(|c| c.starts_with("Amaru opened"));
+    notes.count()
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn fork_and_upstream_issues_with_the_same_number() {
+    let (mut world, fork) = fork_issue_world(&[]).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let upstream = world.hub.open_issue("me/app", labelled).unwrap();
+    assert_eq!(upstream, fork, "the same number in both");
+    world.start();
+    let from_fork = fork_ticket(&world, fork, "AWAITING_REVIEW").await;
+    let own = world
+        .wait_for_kind(Some("github"), fork, "AWAITING_REVIEW")
+        .await;
+    assert_ne!(from_fork["id"], own["id"]);
+    // The fork issue's pull request is inside the fork, the upstream issue's
+    // upstream, each on its own branch.
+    fork_pull_request(&world, fork, &from_fork);
+    let pulls = world.hub.pulls("me/app");
+    assert_eq!(pulls.len(), 1, "{pulls:#?}");
+    let head = &pulls[0].pr.as_ref().unwrap().head_ref;
+    assert_eq!(head, own["branch"].as_str().unwrap());
+    let body = &pulls[0].body;
+    assert!(body.starts_with(&format!("Closes #{fork}")), "{body}");
+    assert_eq!(world.hub.pulls("bot/app").len(), 1);
+    // Each issue was told on its own repository.
+    let notes = (
+        opened_notes(&world, "me/app", fork),
+        opened_notes(&world, "bot/app", fork),
+    );
+    assert_eq!(notes, (1, 1));
+    check_invariants(&world);
+}
+
+/// GitHub opens the upstream issue but the answer is lost, and the daemon
+/// dies before it could save anything; it starts again.
+async fn crash_while_opening_the_upstream_issue(world: &mut World, number: u64) {
+    let approval = promote_fork(world, number).await;
+    world.hub.fail(Fault {
+        method: "POST".into(),
+        path: "/repos/me/app/issues".into(),
+        status: 502,
+        after: true,
+        times: 1,
+    });
+    answer_approval(world, &approval, &json!({"approved": true})).await;
+    world
+        .until("the upstream issue opens", |w| {
+            w.hub.item("me/app", 1).is_some()
+        })
+        .await;
+    world.kill().await;
+    world.hub.clear_faults();
+    world.start();
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn promotes_one_issue_after_a_crash_during_promote() {
+    let body = "Adds the feature.";
+    let (mut world, number) = fork_issue_world(&[draft_issue(body, "Add the feature")]).await;
+    world.start();
+    let ticket = fork_ticket(&world, number, "AWAITING_REVIEW").await;
+    crash_while_opening_the_upstream_issue(&mut world, number).await;
+    let branch = ticket["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, body, 1).await;
+    let issue = upstream_issue_of(&world, number, "Add the feature");
+    assert_eq!(issue, 1);
+    let items = (1..=upstream).filter_map(|n| world.hub.item("me/app", n));
+    let issues = items.filter(|i| i.pr.is_none()).count();
+    assert_eq!(issues, 1, "one upstream issue");
+    merged_fork_issue(&world, number, issue, upstream).await;
+}
+
+/// The commits and files an upstream pull request from fork branch `branch`
+/// adds to upstream's `main`.
+async fn upstream_change(world: &World, branch: &str) -> (String, String) {
+    let scratch = world.root().join("scratch");
+    let upstream = world.hub.repo_path("me/app").display().to_string();
+    let fork = world.hub.repo_path("bot/app").display().to_string();
+    git(world.root(), &["clone", "-q", &upstream, "scratch"]).await;
+    git(&scratch, &["fetch", "-q", &fork, branch]).await;
+    let count = ["rev-list", "--count", "origin/main..FETCH_HEAD"];
+    let commits = git(&scratch, &count).await;
+    let names = ["diff", "--name-only", "origin/main...FETCH_HEAD"];
+    let files = git(&scratch, &names).await;
+    (commits, files)
+}
+
+/// Fork issue "Extend the feature", which depends on the fork issue `parent`,
+/// and both tickets in review: the child's number, and both tickets.
+async fn stacked_fork_tickets(world: &mut World, parent: u64) -> (u64, Value, Value) {
+    let mut extend = issue("Extend the feature", &["amaru"]);
+    extend.body = format!("Depends on #{parent}");
+    let child = world.hub.open_issue("bot/app", extend).unwrap();
+    world.start();
+    let first = fork_ticket(world, parent, "AWAITING_REVIEW").await;
+    let second = fork_ticket(world, child, "AWAITING_REVIEW").await;
+    let child_pr = fork_pull_request(world, child, &second);
+    let item = world.hub.item("bot/app", child_pr).unwrap();
+    let base = item.pr.unwrap().base;
+    assert_eq!(
+        base,
+        first["branch"].as_str().unwrap(),
+        "on the parent's branch"
+    );
+    (child, first, second)
+}
+
+/// Promote is refused for `ticket` while its parent is not done.
+async fn promote_refused(world: &World, ticket: &Value) {
+    let path = format!("/api/tickets/{}/promote", ticket["id"]);
+    let (status, refused) = call(world, "POST", &path, &json!({})).await;
+    assert_ne!(status, 200, "{refused}");
+    let said = refused.to_string();
+    assert!(said.contains("promote it once that one is done"), "{said}");
+}
+
+/// Fork issue #2 depends on fork issue #1: its pull request inside the fork
+/// targets #1's branch, and it cannot be promoted before #1 is done. Once #1
+/// merged upstream, it goes upstream on `main` with only its own commit.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_stacked_fork_ticket_promotes_after_its_parent_merges() {
+    // The parent implements first (the child waits for its pull request),
+    // with the default `feature.txt`; the child adds its own file.
+    let parent_work = json!({ "when": "implement" });
+    let child_work = json!({ "when": "implement", "files": { "child.txt": "child\n" } });
+    let first_draft = draft_issue("Adds the feature.", "Add the feature");
+    let second_draft = draft_issue("Extends it.", "Extend the feature");
+    let turns = [parent_work, child_work, first_draft, second_draft];
+    let (mut world, parent) = fork_issue_world(&turns).await;
+    let (child, first, second) = stacked_fork_tickets(&mut world, parent).await;
+    promote_refused(&world, &second).await;
+    // The parent goes upstream and merges.
+    promote_and_approve(&world, parent).await;
+    let branch = first["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, "Adds the feature.", 1).await;
+    let issue = upstream_issue_of(&world, parent, "Add the feature");
+    merged_fork_issue(&world, parent, issue, upstream).await;
+    // Then the child, onto `main` with its own commit only.
+    promote_and_approve(&world, child).await;
+    let branch = second["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, "Extends it.", upstream + 1).await;
+    let pull = world.hub.item("me/app", upstream).unwrap();
+    assert_eq!(pull.pr.unwrap().base, "main");
+    let (commits, files) = upstream_change(&world, branch).await;
+    assert_eq!((commits.as_str(), files.as_str()), ("1", "child.txt"));
+    let issue = upstream_issue_of(&world, child, "Extend the feature");
+    merged_fork_issue(&world, child, issue, upstream).await;
 }

@@ -4,6 +4,7 @@ use super::{
     Web,
     browse::{self, ListQuery},
 };
+use crate::ticket::KindIn;
 use crate::{
     actions::{self, Claimed},
     agents::InUse,
@@ -547,23 +548,21 @@ async fn gh_login(web: &Web) -> Option<String> {
         .cloned()
 }
 
-async fn enrich(
-    web: &Web,
-    project: &ProjectSettings,
-    number: u64,
-    r: &mut crate::forge::ResolvedRef,
-) {
+async fn enrich(web: &Web, reference: &actions::Ref<'_>, r: &mut crate::forge::ResolvedRef) {
     use crate::forge::RefKind;
+    let (project, number) = (reference.project, reference.number);
     let repo = &project.repo;
     if r.kind == RefKind::PullRequest && !r.author.is_empty() {
         enrich_pr(web, repo, number, r).await;
     }
-    if r.kind == RefKind::Issue {
+    // A fork issue's ticket never adopts a pull request: nothing to offer.
+    let fork = matches!(reference.issues, crate::ticket::Kind::Fork(_));
+    if r.kind == RefKind::Issue && !fork {
         enrich_issue(web, project, number, r).await;
     }
     let kind = match r.kind {
         RefKind::PullRequest => crate::ticket::Kind::PullRequest,
-        RefKind::Issue => project.provider().kind(),
+        RefKind::Issue => reference.issues.clone(),
     };
     match web.svc.store.open_ticket(repo, &kind, number) {
         Ok(Some(t)) => {
@@ -673,23 +672,24 @@ async fn resolve(State(web): State<Web>, Query(q): Query<ResolveQuery>) -> Respo
         Ok(r) => r,
         Err(e) => return ApiError::bad(&format!("{e:#}")).into_response(),
     };
-    let (project, number, from_source) = (r.project, r.number, r.from_source);
-    match web.svc.source.resolve(&project.repo, number).await {
+    let (project, number) = (r.project, r.number);
+    match web.svc.source.resolve(r.read_from(), number).await {
         Ok(mut resolved) => {
             // A reference to a `tickets_from` project's source repository is an
             // issue-kind (`External`) claim even when the source number is a
             // pull request, so preview it as an issue to match what the claim
-            // does (`resolve_ref`). A plain GitHub `/issues/N` URL that turns
-            // out to be a pull request keeps its pull-request kind.
-            if from_source {
+            // does (`resolve_ref`); so is a fork issue (`Fork`). A plain GitHub
+            // `/issues/N` URL that turns out to be a pull request keeps its
+            // pull-request kind.
+            if r.elsewhere() {
                 resolved.kind = crate::forge::RefKind::Issue;
             }
             resolved.repo = project.repo.clone();
             resolved.name = match resolved.kind {
                 crate::forge::RefKind::PullRequest => format!("{}#{number}", project.repo),
-                crate::forge::RefKind::Issue => project.issue_name(number),
+                crate::forge::RefKind::Issue => r.issues.issue_name(project, number),
             };
-            enrich(&web, project, number, &mut resolved).await;
+            enrich(&web, &r, &mut resolved).await;
             Json(resolved).into_response()
         }
         Err(e) => ApiError::rejected(&e).into_response(),

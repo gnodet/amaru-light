@@ -11,7 +11,7 @@ use super::{Job, Services, blocked};
 use crate::{
     forge::Target,
     settings::ProjectSettings,
-    ticket::{BranchName, Integration, StackConflict, Ticket},
+    ticket::{BranchName, Integration, Kind, KindIn, StackConflict, Ticket},
     worktree::Merged,
 };
 use anyhow::Result;
@@ -19,11 +19,14 @@ use serde_json::json;
 
 /// The dependencies of `blocked_by` that are tickets of the project with a
 /// pull request to stack on, as their issue number and branch, in order.
-/// Dependencies are looked up with the project's own kind of issue; one whose
-/// pull request is not a ticket only lifts the wait (`waiting_for`).
+/// Dependencies are looked up with `kind`, the child's siblings
+/// (`Kind::siblings`): the project's own kind of issue, or the fork's for a
+/// fork issue. One whose pull request is not a ticket only lifts the wait
+/// (`waiting_for`).
 pub(super) fn stackable_parents(
     svc: &Services,
     project: &ProjectSettings,
+    kind: &Kind,
     blocked_by: &[u64],
 ) -> Result<Vec<(u64, String)>> {
     let mut parents: Vec<(u64, String)> = Vec::new();
@@ -31,9 +34,7 @@ pub(super) fn stackable_parents(
         if parents.iter().any(|(n, _)| *n == dependency) {
             continue;
         }
-        let parent =
-            svc.store
-                .open_ticket(&project.repo, &project.provider().kind(), dependency)?;
+        let parent = svc.store.open_ticket(&project.repo, kind, dependency)?;
         if let Some(branch) = parent.filter(Ticket::has_pr).and_then(|p| p.branch) {
             parents.push((dependency, branch));
         }
@@ -76,7 +77,8 @@ pub async fn stack_conflict_holds(
     let Some(conflict) = &ticket.stack_conflict else {
         return Ok(false);
     };
-    let parents = stackable_parents(svc, project, blocked_by)?;
+    let kind = ticket.kind.siblings(project);
+    let parents = stackable_parents(svc, project, &kind, blocked_by)?;
     let same = parents
         .iter()
         .map(|(n, _)| *n)

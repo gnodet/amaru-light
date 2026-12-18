@@ -8,7 +8,7 @@
 use super::{Exec, agent::Task, shown};
 use crate::{
     lifecycle::{Job, StepEnd, analyze::read_analysis, blocked, plan::PlanEnd, promote::Drafts},
-    ticket::{Owed, State},
+    ticket::{Kind, Owed, State},
     workflow::{
         model::{Graph, NodeKind, SystemAction},
         plan::{Outcome, OutcomeKind, Question, StepStatus},
@@ -252,6 +252,7 @@ impl Job<'_> {
         }
         let drafts = self.drafts(run, graph)?;
         let fork_pr = Box::pin(self.start_promotion()).await?;
+        Box::pin(self.ensure_upstream_issue(&drafts)).await?;
         for _ in 0..MAX_PUBLISH_ROUNDS {
             self.ticket.state = State::Publishing;
             if let Some(pr) = Box::pin(self.promote(fork_pr, &drafts)).await? {
@@ -279,10 +280,15 @@ impl Job<'_> {
             .find_map(|s| s.outcome);
         let missing = || blocked("no step wrote the upstream text: nothing to promote");
         let outcome = latest.ok_or_else(missing)?;
-        Ok(Drafts {
+        let drafts = Drafts {
             upstream_title: text_output(&outcome, "upstream_title"),
             upstream_body: text_output(&outcome, "upstream_body"),
             pr_body: text_output(&outcome, "pr_body").ok_or_else(missing)?,
-        })
+        };
+        // A fork issue has no upstream issue yet: its texts are required.
+        if matches!(self.ticket.kind, Kind::Fork(_)) {
+            crate::lifecycle::promote::issue_drafts(&drafts)?;
+        }
+        Ok(drafts)
     }
 }
