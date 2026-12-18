@@ -317,3 +317,51 @@ async fn a_fork_issue_gets_screened_context() {
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
     assert!(fake.prompts().is_empty());
 }
+
+/// A promotion that opened the upstream issue and then failed to open the
+/// pull request; a person then closed the fork pull request, which ends the
+/// ticket, and retried it: it starts over with a new fork pull request.
+async fn retried_after_the_upstream_issue(fake: &Fake) -> Ticket {
+    let ticket = in_review(fake).await;
+    fake.forge.state().fail_once.push("open_pr");
+    let ticket = approved(fake, &ticket, DRAFT).await;
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    assert!(
+        job.drive().await.is_err(),
+        "the upstream pull request fails"
+    );
+    let ticket = stored(fake, job.ticket());
+    assert_eq!(ticket.upstream_issue(), Some(50));
+    assert!(!ticket.promoted());
+    fake.forge.state().pr_states[0].ending = Ending::Closed;
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    let ticket = actions::retry(&fake.svc, ticket.id).await.unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr(), pr("bot/app", 101));
+    ticket
+}
+
+/// Drafting again after the upstream issue exists leaves the issue's texts
+/// out, as the prompt tells the agent once the issue exists, and the
+/// promotion reuses that issue.
+#[tokio::test]
+async fn drafts_again_without_issue_texts_once_the_upstream_issue_exists() {
+    let fake = fork_issues().await;
+    let ticket = Box::pin(retried_after_the_upstream_issue(&fake)).await;
+    let ticket = promote_with(&fake, &ticket, NO_ISSUE_DRAFT).await;
+    assert!(ticket.promoted(), "{:?}", ticket.reason);
+    let drafting = fake.prompts().last().unwrap().clone();
+    assert!(
+        drafting.contains("The upstream issue is me/app#50"),
+        "{drafting}"
+    );
+    let forge = fake.forge.state();
+    assert_eq!(forge.issues_opened, [50], "one upstream issue");
+    // The upstream pull request replaces the second fork pull request.
+    assert_eq!(ticket.pr(), pr("me/app", 102));
+    let upstream = &forge.prs[2].body;
+    assert!(upstream.contains("Fixes #50"), "{upstream}");
+    assert_eq!(forge.pr_states[1].ending, Ending::Closed);
+}
