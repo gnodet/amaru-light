@@ -224,17 +224,17 @@ impl Job<'_> {
 
     /// The plan an earlier turn wrote, if there is one. Read through the
     /// Site so that a plan on a remote host is fetched from the host.
-    pub(super) async fn read_plan(&self) -> String {
+    /// A missing file is an empty plan; a Site error (including `HostGone`)
+    /// and invalid UTF-8 propagate.
+    pub(super) async fn read_plan(&self) -> Result<String> {
         let Ok(worktree) = self.worktree() else {
-            return String::new();
+            return Ok(String::new());
         };
-        self.site()
-            .read(&worktree.join(PLAN_FILE))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|data| String::from_utf8(data).ok())
-            .unwrap_or_default()
+        match self.site().read(&worktree.join(PLAN_FILE)).await? {
+            Some(data) => Ok(String::from_utf8(data)
+                .map_err(|_| anyhow::anyhow!("{PLAN_FILE} is not valid UTF-8"))?),
+            None => Ok(String::new()),
+        }
     }
 
     /// Remove the plan, so the ticket plans afresh after a handover.
@@ -247,15 +247,15 @@ impl Job<'_> {
 
     /// The `## The plan` section for an implement or step prompt, empty when
     /// there is no plan.
-    pub(super) async fn plan_section(&self) -> String {
-        let plan = self.read_plan().await;
+    pub(super) async fn plan_section(&self) -> Result<String> {
+        let plan = self.read_plan().await?;
         if plan.trim().is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
-        format!(
+        Ok(format!(
             "\n## The plan\n\n{}\n\nFollow this plan; if it is wrong, say where in your summary.\n",
             plan.trim()
-        )
+        ))
     }
 
     /// The classic path's plan step: run the plan phase and go on to

@@ -137,14 +137,14 @@ impl Job<'_> {
              succeed ({signal}). Amaru raised the level and started this fresh session. The branch \
              is kept as it is, with its commits: build on it, or reset it, as you judge best.\n\n\
              ## Why it was escalated\n\n- {reason}\n{}",
-            self.attempt_details().await
+            self.attempt_details().await?
         );
         self.site().write(&path, note.as_bytes(), 0o644).await
     }
 
     /// What the earlier attempt reported and decided, the check that kept
     /// failing, and the plan if there is one, for the handover note.
-    async fn attempt_details(&self) -> String {
+    async fn attempt_details(&self) -> Result<String> {
         let mut note = String::new();
         let summary = self.ticket.summary.as_deref().unwrap_or_default().trim();
         if !summary.is_empty() {
@@ -168,35 +168,38 @@ impl Job<'_> {
                 f.command
             ));
         }
-        let plan = self.read_plan().await;
+        let plan = self.read_plan().await?;
         if !plan.trim().is_empty() {
             note.push_str(&format!("\n## The plan\n\n{}\n", plan.trim()));
         }
-        note
+        Ok(note)
     }
 
     /// The `## Earlier attempt` section for an implement, fix or step prompt
-    /// after an escalation, empty when there is no handover note.
-    pub(super) async fn handover_section(&self) -> String {
+    /// after an escalation, empty when there is no handover note. A missing
+    /// file is empty; a Site error (including `HostGone`) and invalid UTF-8
+    /// propagate.
+    pub(super) async fn handover_section(&self) -> Result<String> {
         let Ok(worktree) = self.worktree() else {
-            return String::new();
+            return Ok(String::new());
         };
-        let note = self
+        let note = match self
             .site()
             .read(&worktree.join(".amaru/handover.md"))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|data| String::from_utf8(data).ok())
-            .unwrap_or_default();
+            .await?
+        {
+            Some(data) => String::from_utf8(data)
+                .map_err(|_| anyhow::anyhow!(".amaru/handover.md is not valid UTF-8"))?,
+            None => return Ok(String::new()),
+        };
         if note.trim().is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
-        format!(
+        Ok(format!(
             "\n## Earlier attempt (handover)\n\n{}\n\nRead this before you start; it is kept in \
              `.amaru/handover.md`.\n",
             note.trim()
-        )
+        ))
     }
 }
 

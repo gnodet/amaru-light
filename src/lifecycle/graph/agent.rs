@@ -375,10 +375,10 @@ impl Job<'_> {
         // note the stronger agent reads (#31).
         vars.push((
             "handover".into(),
-            format!("{}{}", self.handed_over(t)?, self.handover_section().await),
+            format!("{}{}", self.handed_over(t)?, self.handover_section().await?),
         ));
         vars.push(("answers".into(), self.answers(t)?));
-        vars.push(("plan".into(), self.plan_section().await));
+        vars.push(("plan".into(), self.plan_section().await?));
         // Last, so a prior output that happens to contain a `{{...}}` of its
         // own is never expanded by a var that follows it.
         vars.extend(self.prior_outputs(t)?);

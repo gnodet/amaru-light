@@ -446,8 +446,8 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
-        vars.push(("plan".into(), self.plan_section().await));
-        vars.push(("handover".into(), self.handover_section().await));
+        vars.push(("plan".into(), self.plan_section().await?));
+        vars.push(("handover".into(), self.handover_section().await?));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         let prompt = self.with_guidance(prompt)?;
         self.assess_default_effort()?;
@@ -698,7 +698,7 @@ impl Job<'_> {
         }
         let what = format!("the output of `{}`", failure.name);
         Box::pin(self.screen_or_block(GuardInput::Checks, &what, &failure.output)).await?;
-        let handover = self.handover_section().await;
+        let handover = self.handover_section().await?;
         let vars = [
             ("check", failure.command.as_str()),
             ("output", failure.output.as_str()),
@@ -1157,7 +1157,7 @@ impl Job<'_> {
             branch: branch.to_owned(),
             base: base.unwrap_or_else(|| self.project.base_branch.clone()),
             title: self.pr_title(),
-            body: self.pr_body(&log).await,
+            body: self.pr_body(&log).await?,
         })
     }
 
@@ -1216,7 +1216,7 @@ impl Job<'_> {
         format!("{word} {}", subject.markdown(self.project.jira.as_ref()))
     }
 
-    async fn pr_body(&self, log: &str) -> String {
+    async fn pr_body(&self, log: &str) -> Result<String> {
         let t = &self.ticket;
         let link = self.pr_link();
         let supersedes = t
@@ -1236,25 +1236,25 @@ impl Job<'_> {
             .unwrap_or_default();
         let summary = t.summary.clone().unwrap_or_default();
         let decisions = decisions(&t.assumptions);
-        format!(
+        Ok(format!(
             "{link}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
-            self.effort_section().await,
+            self.effort_section().await?,
             self.verification(),
-        )
+        ))
     }
 
     /// The effort the ticket ran at and whether it was planned, for the pull
     /// request. Shown only when a project opted into the effort or plan phase,
     /// so a project that did not keeps today's pull request body.
-    async fn effort_section(&self) -> String {
+    async fn effort_section(&self) -> Result<String> {
         let opted_in = self.project.plan != crate::settings::Adaptive::Off
             || self.project.effort != crate::settings::EffortSettings::default();
         if !opted_in {
-            return String::new();
+            return Ok(String::new());
         }
-        let planned = !self.read_plan().await.trim().is_empty();
+        let planned = !self.read_plan().await?.trim().is_empty();
         let Some(effort) = self.ticket.effort.as_deref() else {
-            return String::new();
+            return Ok(String::new());
         };
         let source = match effort.source {
             crate::ticket::EffortSource::Default => "default",
@@ -1269,11 +1269,11 @@ impl Job<'_> {
             .map(|r| format!(": {}", r.trim()))
             .unwrap_or_default();
         let level = self.ticket.effort_level(self.project);
-        format!(
+        Ok(format!(
             "\n\n## Effort\n- Effort: {level} ({source}){reason}\n- Planned: {}{}",
             if planned { "yes" } else { "no" },
             reviewed_line(effort.review.as_ref()),
-        )
+        ))
     }
 
     /// What the pull request says about the checks.
