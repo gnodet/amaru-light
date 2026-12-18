@@ -263,12 +263,19 @@ pub struct ForgeState {
     /// them, as GitHub does. `ensure_fork` adds the forks it makes, which
     /// GitHub creates without issues.
     pub issues_disabled: Vec<String>,
+    /// Issues of another repository than the project's, such as its fork,
+    /// with their repository. `eligible`, `issue` and `close_issue` for a
+    /// repository that has any read only these there, so that its `#1` is
+    /// not the project's `#1` in `issues`.
+    pub repo_issues: Vec<(String, Issue)>,
+    /// Every comment on an issue or pull request, with its repository.
+    pub commented: Vec<(String, u64, String)>,
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
     pub synced_forks: Vec<(String, String)>,
     /// Calls that fail once, as a daemon that stops at that point sees it:
-    /// `open_pr`, `close_pr` and `comment` fail before they act,
-    /// `open_pr:after`, `close_pr:after` and `comment:after` after (the
-    /// answer was lost).
+    /// `open_pr`, `close_pr`, `comment` and `create_issue` fail before they
+    /// act, `open_pr:after`, `close_pr:after`, `comment:after` and
+    /// `create_issue:after` after (the answer was lost).
     pub fail_once: Vec<&'static str>,
 }
 
@@ -381,6 +388,38 @@ impl FakeForge {
         state.issues.retain(|i| i.number != number);
         state.issues.push(issue);
     }
+    /// Open an issue on another repository than the project's: see
+    /// `ForgeState::repo_issues`.
+    pub fn add_repo_issue(&self, repo: &str, number: u64, title: &str) {
+        let issue = Issue {
+            number,
+            title: title.into(),
+            body: "Please add it".into(),
+            open: true,
+            ..Issue::default()
+        };
+        self.state().repo_issues.push((repo.to_owned(), issue));
+    }
+    /// The issues of `repo` when it is another repository than the
+    /// project's: see `ForgeState::repo_issues`.
+    fn other_repo(&self, repo: &str) -> Option<Vec<Issue>> {
+        let state = self.state();
+        let mut found = state.repo_issues.iter();
+        let mine: Vec<Issue> = found
+            .by_ref()
+            .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+            .map(|(_, i)| i.clone())
+            .collect();
+        (!mine.is_empty()).then_some(mine)
+    }
+    /// The comments on `repo`'s issue or pull request `number`.
+    pub fn comments_on(&self, repo: &str, number: u64) -> Vec<String> {
+        let state = self.state();
+        let on = state.commented.iter();
+        on.filter(|(r, n, _)| r.eq_ignore_ascii_case(repo) && *n == number)
+            .map(|(_, _, c)| c.clone())
+            .collect()
+    }
     fn lookup(&self, number: u64) -> Issue {
         let known = self
             .state()
@@ -408,6 +447,14 @@ impl FakeForge {
     /// `repo`, or one of `issues`. Unknown numbers fail, as GitHub answers 404.
     fn close_known_issue(&self, repo: &str, number: u64) -> Result<()> {
         let mut state = self.state();
+        let other = state
+            .repo_issues
+            .iter_mut()
+            .find(|(r, i)| r.eq_ignore_ascii_case(repo) && i.number == number);
+        if let Some((_, issue)) = other {
+            issue.open = false;
+            return Ok(());
+        }
         let created = state
             .created_issues
             .iter_mut()
@@ -524,9 +571,34 @@ impl FakeForge {
     }
 }
 
+impl FakeForge {
+    /// What `create_issue` does once its faults let it.
+    fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue> {
+        let mut state = self.state();
+        let off = state.issues_disabled.iter();
+        if off.clone().any(|r| r.eq_ignore_ascii_case(repo)) {
+            bail!("Issues are disabled for {repo} (HTTP 410)");
+        }
+        let mine = state.created_issues.iter();
+        let last = mine.filter(|(r, _)| r.eq_ignore_ascii_case(repo)).count();
+        let issue = Issue {
+            number: 201 + last as u64,
+            title: title.to_owned(),
+            body: body.to_owned(),
+            open: true,
+            ..Issue::default()
+        };
+        state.created_issues.push((repo.to_owned(), issue.clone()));
+        Ok(issue)
+    }
+}
+
 #[async_trait]
 impl TicketSource for FakeForge {
-    async fn eligible(&self, _: &str, _: &Selector) -> Result<Vec<Issue>> {
+    async fn eligible(&self, repo: &str, _: &Selector) -> Result<Vec<Issue>> {
+        if let Some(issues) = self.other_repo(repo) {
+            return Ok(issues.into_iter().filter(|i| i.open).collect());
+        }
         Ok(self
             .state()
             .issues
@@ -550,6 +622,10 @@ impl TicketSource for FakeForge {
         if let Some(issue) = self.created(repo, number) {
             return Ok(issue);
         }
+        if let Some(issues) = self.other_repo(repo) {
+            let issue = issues.into_iter().find(|i| i.number == number);
+            return issue.with_context(|| format!("{repo}#{number}: Not Found (HTTP 404)"));
+        }
         if !self.state().pull_requests && self.is_pr(number) {
             return Err(NotAnIssue(format!("{repo}#{number}")).into());
         }
@@ -563,9 +639,12 @@ impl TicketSource for FakeForge {
         );
         Ok(issue)
     }
-    async fn comment(&self, _: &str, number: u64, body: &str) -> Result<()> {
+    async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.fault("comment")?;
-        self.state().comments.push((number, body.into()));
+        let mut state = self.state();
+        state.comments.push((number, body.into()));
+        state.commented.push((repo.to_owned(), number, body.into()));
+        drop(state);
         self.fault("comment:after")
     }
     async fn add_label(&self, _: &str, number: u64, label: &str) -> Result<()> {
@@ -600,27 +679,20 @@ impl TicketSource for FakeForge {
         Ok(self.resolve_ref(number))
     }
     async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue> {
-        let mut state = self.state();
-        let off = state.issues_disabled.iter();
-        if off.clone().any(|r| r.eq_ignore_ascii_case(repo)) {
-            bail!("Issues are disabled for {repo} (HTTP 410)");
-        }
-        let mine = state.created_issues.iter();
-        let last = mine.filter(|(r, _)| r.eq_ignore_ascii_case(repo)).count();
-        let issue = Issue {
-            number: 201 + last as u64,
-            title: title.to_owned(),
-            body: body.to_owned(),
-            open: true,
-            ..Issue::default()
-        };
-        state.created_issues.push((repo.to_owned(), issue.clone()));
+        self.fault("create_issue")?;
+        let issue = self.open_issue(repo, title, body)?;
+        self.fault("create_issue:after")?;
         Ok(issue)
     }
+
     /// Like GitHub: the comment is posted, then the issue closed.
     async fn close_issue(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        let other = self.other_repo(repo);
         let known = self.created(repo, number).is_some()
-            || self.state().issues.iter().any(|i| i.number == number);
+            || other.map_or_else(
+                || self.state().issues.iter().any(|i| i.number == number),
+                |issues| issues.iter().any(|i| i.number == number),
+            );
         anyhow::ensure!(known, "{repo}#{number}: Not Found (HTTP 404)");
         self.comment(repo, number, comment).await?;
         self.close_known_issue(repo, number)
@@ -1166,6 +1238,21 @@ impl Fake {
             goal: crate::ticket::Goal::Implement,
             origin: Origin::Manual,
             fork_first: project.fork.clone().filter(|_| project.promote.is_some()),
+        };
+        self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
+    }
+
+    /// Claim issue `number` of the project's fork `bot/app`, as the intake
+    /// does with `intake.fork_issues`.
+    pub async fn claim_fork(&self, number: u64) -> Ticket {
+        let issue = self.forge.issue("bot/app", number).await.unwrap();
+        let kind = crate::ticket::Kind::Fork("bot/app".into());
+        let new = crate::db::NewIssue {
+            kind: &kind,
+            issue: &issue,
+            goal: crate::ticket::Goal::Implement,
+            origin: Origin::Manual,
+            fork_first: None,
         };
         self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }

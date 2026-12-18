@@ -1555,3 +1555,69 @@ async fn a_job_gives_its_slot_to_a_review_round_at_its_next_step() {
     // X asked again at its new step, behind the review round.
     assert!(events.iter().any(|k| k == "WAITING_FOR_SLOT"), "{events:?}");
 }
+
+const FORK_ISSUES: &str = "fork: bot/app\nintake: {labels: [amaru], fork_issues: true}\n";
+
+/// The fork's #1 and upstream #1 are two tickets, each of its own kind.
+#[tokio::test]
+async fn claims_fork_and_upstream_issues_with_the_same_number() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge.update_issue(1, |_| {});
+    fake.forge
+        .add_repo_issue("bot/app", 1, "Fix the fork's docs");
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    let upstream = open(&fake, 1).unwrap();
+    assert!(!upstream.fork_first());
+    let fork = Kind::Fork("bot/app".into());
+    let store = &fake.svc.store;
+    let from_fork = store.open_ticket("me/app", &fork, 1).unwrap().unwrap();
+    assert_eq!(from_fork.title, "Fix the fork's docs");
+    assert!(from_fork.fork_first() && from_fork.fork() == Some("bot/app"));
+    assert_ne!(upstream.id, from_fork.id);
+    // Claimed once each, whatever the number.
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(store.unfinished().unwrap().len(), 2);
+}
+
+/// A fork issue's dependency is a fork issue: an upstream ticket with the same
+/// number and a pull request does not let it start, the fork's one does.
+#[tokio::test]
+async fn a_fork_issue_waits_for_the_fork_issue_it_depends_on() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge
+        .add_repo_issue("bot/app", 2, "Extend the feature");
+    fake.forge.state().repo_issues[0].1.blocked_by = vec![1];
+    let mut upstream = fake.claim(1).await;
+    upstream.set_pr(100);
+    fake.svc.store.save(&mut upstream).unwrap();
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    let fork = Kind::Fork("bot/app".into());
+    let store = &fake.svc.store;
+    assert!(store.open_ticket("me/app", &fork, 2).unwrap().is_none());
+    fake.forge.add_repo_issue("bot/app", 1, "Add the feature");
+    let mut parent = fake.claim_fork(1).await;
+    parent.set_pr(101);
+    store.save(&mut parent).unwrap();
+    scheduler.claim_new().await.unwrap();
+    assert!(store.open_ticket("me/app", &fork, 2).unwrap().is_some());
+}
+
+/// Milestone intake takes upstream issues only.
+#[tokio::test]
+async fn a_milestone_drain_leaves_the_fork_issues() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge
+        .update_issue(1, |i| i.milestone = Some("v1".into()));
+    fake.forge
+        .add_repo_issue("bot/app", 1, "Fix the fork's docs");
+    let milestone = Intake::Milestone {
+        repo: "me/app".into(),
+        milestone: "v1".into(),
+    };
+    scheduler(&fake, milestone).claim_new().await.unwrap();
+    let unfinished = fake.svc.store.unfinished().unwrap();
+    let kinds: Vec<_> = unfinished.iter().map(|t| t.kind.clone()).collect();
+    assert_eq!(kinds, [Kind::GitHub]);
+}

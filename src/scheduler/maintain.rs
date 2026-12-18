@@ -133,7 +133,8 @@ impl Scheduler {
             .settings
             .project(&ticket.repo)
             .context("unknown project")?;
-        let reason = waiting_for(&svc, project, blocked_by).await?;
+        let siblings = ticket.kind.siblings(project);
+        let reason = waiting_for(&svc, project, &siblings, blocked_by).await?;
         if reason.is_some() {
             if reason != ticket.reason {
                 ticket.reason = reason;

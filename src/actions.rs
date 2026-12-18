@@ -25,10 +25,30 @@ pub(crate) struct Ref<'a> {
     pub project: &'a ProjectSettings,
     pub number: u64,
     pub hint: RefHint,
-    /// The reference named the source repository of a `tickets_from` project,
-    /// so its number is one of that repository's issues or pull requests, which
-    /// are all issue-kind tickets of the project.
-    pub from_source: bool,
+    /// The kind of ticket the number makes when it is an issue: the project's
+    /// (`Kind::issues_of`); `External` when the reference named the source
+    /// repository of a `tickets_from` project, whose issues and pull requests
+    /// are all issue-kind tickets of the project; `Fork` when it named the
+    /// project's fork and the project takes the fork's issues.
+    pub issues: Kind,
+}
+
+impl Ref<'_> {
+    /// Whether the reference named another repository than the project's:
+    /// its number is always an issue-kind ticket.
+    pub(crate) const fn elsewhere(&self) -> bool {
+        matches!(self.issues, Kind::External(_) | Kind::Fork(_))
+    }
+
+    /// The repository to read the issue from: the fork for a fork issue,
+    /// else the project's, which the ticket source redirects to the tracker
+    /// that holds its issues.
+    pub(crate) fn read_from(&self) -> &str {
+        match &self.issues {
+            Kind::Fork(fork) => fork,
+            _ => &self.project.repo,
+        }
+    }
 }
 
 /// Find the project and number of `owner/name#42`, a GitHub issue/PR URL,
@@ -41,7 +61,7 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             project,
             number,
             hint: RefHint::Issue,
-            from_source: false,
+            issues: Kind::Jira,
         });
     }
     let parsed = parse_reference(reference, &svc.settings.daemon.github_url())
@@ -52,9 +72,14 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             project,
             number: parsed.number,
             hint: parsed.hint,
-            from_source: false,
+            issues: Kind::issues_of(project),
         });
     }
+    elsewhere_ref(svc, parsed)
+}
+
+/// A reference to another repository than a project's own.
+fn elsewhere_ref(svc: &Services, parsed: ParsedRef) -> Result<Ref<'_>> {
     // The reference names the source repository of a `tickets_from` project.
     // Both its issues and its pull requests are tickets of the project, so a
     // pull request URL makes an issue-kind claim, not an adoption.
@@ -63,10 +88,32 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             project,
             number: parsed.number,
             hint: RefHint::Issue,
-            from_source: true,
+            issues: Kind::issues_of(project),
         });
     }
+    if let Some(project) = svc.settings.fork_of(&parsed.repo) {
+        return fork_ref(project, parsed);
+    }
     bail!("{} is not a configured project", parsed.repo)
+}
+
+/// A reference to the fork of a project that takes its issues. A pull
+/// request inside the fork is a fork-first ticket's own work, not a ticket.
+fn fork_ref(project: &ProjectSettings, parsed: ParsedRef) -> Result<Ref<'_>> {
+    if parsed.hint == RefHint::PullRequest {
+        bail!(
+            "{}#{} is a pull request inside the fork: claim the issue, or the upstream pull request",
+            parsed.repo,
+            parsed.number
+        );
+    }
+    Ok(Ref {
+        project,
+        number: parsed.number,
+        hint: RefHint::Issue,
+        // The fork as the settings name it, whatever the reference's case.
+        issues: Kind::Fork(project.fork.clone().unwrap_or(parsed.repo)),
+    })
 }
 
 /// Check a reference to the project's own repository: a pull request can only
@@ -125,7 +172,11 @@ impl ClaimOpts<'_> {
 
 /// Refuse `--promote` where nothing can be promoted: promotion opens an
 /// upstream pull request for a GitHub issue of the project, from its fork.
-fn check_promote(project: &ProjectSettings, opts: &ClaimOpts<'_>) -> Result<()> {
+fn check_promote(r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<()> {
+    if let Kind::Fork(fork) = &r.issues {
+        return check_fork_issue(fork, opts);
+    }
+    let project = r.project;
     if opts.promote != Some(true) {
         return Ok(());
     }
@@ -138,6 +189,20 @@ fn check_promote(project: &ProjectSettings, opts: &ClaimOpts<'_>) -> Result<()> 
     }
     if opts.analyze || opts.adopt_mode.is_some() {
         bail!("--promote cannot be combined with --analyze, --babysit or --takeover");
+    }
+    Ok(())
+}
+
+/// A fork issue always works on the fork first, and has no pull request to
+/// adopt: refuse the options that say otherwise.
+fn check_fork_issue(fork: &str, opts: &ClaimOpts<'_>) -> Result<()> {
+    if opts.promote == Some(false) {
+        bail!("an issue of {fork} always works on the fork first: --no-promote does not apply");
+    }
+    if opts.adopt_mode.is_some() {
+        bail!(
+            "an issue of {fork} cannot adopt a pull request: --babysit and --takeover do not apply"
+        );
     }
     Ok(())
 }
@@ -158,7 +223,7 @@ pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Resu
         bail!("--analyze cannot be combined with --babysit or --takeover");
     }
     let r = resolve_ref(svc, reference)?;
-    check_promote(r.project, &opts)?;
+    check_promote(&r, &opts)?;
     if let Some(agent) = opts.agent {
         let agent = known_agent(svc, agent)?;
         svc.check_agent_account(r.project, agent)?;
@@ -188,9 +253,10 @@ async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<
             return wake_on_queued(svc, pr_result);
         }
     }
-    let result = match try_issue(svc, r.project, r.number, opts, agent).await {
+    let result = match try_issue(svc, r, opts, agent).await {
         IssueResult::Claimed(c) => Ok(*c),
-        IssueResult::Closed => bail!("{} is closed", r.project.issue_name(r.number)),
+        IssueResult::Closed => bail!("{} is closed", r.issues.issue_name(r.project, r.number)),
+        IssueResult::NotFound(e) if matches!(r.issues, Kind::Fork(_)) => Err(e),
         IssueResult::NotFound(_) if opts.promote == Some(true) => Err(promoted_pr()),
         IssueResult::NotFound(_) if r.hint != RefHint::PullRequest => {
             claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await
@@ -203,7 +269,7 @@ async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<
 /// The unfinished ticket for what the reference names: the pull request,
 /// the issue, or either when the reference does not tell.
 fn claimed_already(svc: &Services, r: &Ref<'_>) -> Result<Option<Ticket>> {
-    let issue = Kind::issues_of(r.project);
+    let issue = r.issues.clone();
     let kinds = match r.hint {
         RefHint::PullRequest => vec![Kind::PullRequest],
         RefHint::Issue => vec![issue],
@@ -317,15 +383,13 @@ enum IssueResult {
 
 async fn try_issue(
     svc: &Services,
-    project: &ProjectSettings,
-    number: u64,
+    r: &Ref<'_>,
     opts: &ClaimOpts<'_>,
     agent: Option<&str>,
 ) -> IssueResult {
-    let repo = &project.repo;
-    match svc.source.issue(repo, number).await {
+    match svc.source.issue(r.read_from(), r.number).await {
         Ok(issue) if !issue.open => IssueResult::Closed,
-        Ok(issue) => match enqueue(svc, project, &issue, opts, agent) {
+        Ok(issue) => match enqueue(svc, r, &issue, opts, agent) {
             Ok(c) => IssueResult::Claimed(Box::new(c)),
             Err(e) => IssueResult::NotFound(e),
         },
@@ -480,12 +544,13 @@ fn enqueue_adopted(
 /// Queue the fetched issue, unless a ticket for it appeared meanwhile.
 fn enqueue(
     svc: &Services,
-    project: &ProjectSettings,
+    r: &Ref<'_>,
     issue: &Issue,
     opts: &ClaimOpts<'_>,
     agent: Option<&str>,
 ) -> Result<Claimed> {
-    let (repo, kind) = (&project.repo, Kind::issues_of(project));
+    let (project, kind) = (r.project, &r.issues);
+    let repo = &project.repo;
     // The ticket is created with its goal, instead of being saved again
     // as an analysis once claimed.
     let goal = if opts.analyze {
@@ -494,7 +559,7 @@ fn enqueue(
         Goal::Implement
     };
     let new = crate::db::NewIssue {
-        kind: &kind,
+        kind,
         issue,
         goal,
         origin: Origin::Manual,
@@ -509,7 +574,7 @@ fn enqueue(
             Ok(Claimed::Queued(setup(svc, ticket, agent)?))
         }
         None => {
-            let existing = svc.store.open_ticket(repo, &kind, issue.number)?;
+            let existing = svc.store.open_ticket(repo, kind, issue.number)?;
             Ok(Claimed::Exists(Box::new(
                 existing.context("ticket vanished")?,
             )))
@@ -1139,6 +1204,54 @@ mod tests {
         assert_eq!(ticket.kind, Kind::External("org/lib".into()));
         assert_eq!(ticket.origin, Origin::Manual);
         assert_eq!(ticket.number, 7);
+    }
+
+    const FORK_ISSUES: &str = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+
+    /// A reference to the fork of a project that takes its issues claims a
+    /// fork-kind ticket, apart from the upstream issue with the same number.
+    #[tokio::test]
+    async fn a_fork_reference_claims_the_fork_issue() {
+        let fake = Fake::with_project("", FORK_ISSUES).await;
+        fake.forge
+            .add_repo_issue("bot/app", 7, "Fix the fork's docs");
+        let claimed = claim(&fake.svc, "Bot/App#7", opts(None, None)).await;
+        let Claimed::Queued(ticket) = claimed.unwrap() else {
+            unreachable!("a fork issue is a new ticket")
+        };
+        assert_eq!(ticket.kind, Kind::Fork("bot/app".into()));
+        assert_eq!(ticket.push_to.as_deref(), Some("bot/app"));
+        assert_eq!(ticket.title, "Fix the fork's docs");
+        assert!(ticket.fork_first());
+        let again = claim(&fake.svc, "bot/app#7", opts(None, None)).await;
+        assert!(matches!(again, Ok(Claimed::Exists(_))), "{again:?}");
+        let upstream = claim(&fake.svc, "me/app#7", opts(None, None)).await;
+        let Claimed::Queued(upstream) = upstream.unwrap() else {
+            unreachable!("upstream #7 is another ticket")
+        };
+        assert_eq!(upstream.kind, Kind::GitHub);
+    }
+
+    /// What a fork reference refuses: a pull request inside the fork,
+    /// `--no-promote` and an adoption mode.
+    #[tokio::test]
+    async fn a_fork_reference_refuses_what_a_fork_issue_cannot_be() {
+        let fake = Fake::with_project("", FORK_ISSUES).await;
+        fake.forge
+            .add_repo_issue("bot/app", 7, "Fix the fork's docs");
+        let pull = "https://github.com/bot/app/pull/7";
+        let err = claim(&fake.svc, pull, opts(None, None)).await.unwrap_err();
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("claim the issue, or the upstream pull request"),
+            "{said}"
+        );
+        let mut no = opts(None, None);
+        no.promote = Some(false);
+        assert!(claim(&fake.svc, "bot/app#7", no).await.is_err());
+        let babysit = opts(None, Some(AdoptMode::Babysit));
+        assert!(claim(&fake.svc, "bot/app#7", babysit).await.is_err());
+        assert!(fake.svc.store.unfinished().unwrap().is_empty());
     }
 
     /// Adopting a pull request stays unsupported for a Jira project; the claim
