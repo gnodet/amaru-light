@@ -78,7 +78,9 @@ impl Scheduler {
     }
 
     /// Claim the issues of the project's fork too, when it takes them
-    /// (`intake.fork_issues`): one more `eligible` call per poll. Milestone
+    /// (`intake.fork_issues`): one more `eligible` call per poll, which on
+    /// GitHub lists the fork's issues once per intake label and once for the
+    /// assignee, then reads the blockers of each issue found. Milestone
     /// intake stays upstream only.
     async fn claim_from_fork(&self, project: &ProjectSettings) -> Result<()> {
         let fork = project

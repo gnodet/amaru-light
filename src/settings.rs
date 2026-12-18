@@ -1169,9 +1169,30 @@ impl Settings {
     }
 
     /// Check a project against these settings' runtimes.
+    /// A fork that gives its issues (`intake.fork_issues`) is not a project
+    /// too: its issues would be tickets of both, claimed twice.
+    fn validate_fork_project(&self, project: &ProjectSettings) -> Result<()> {
+        let repo = &project.repo;
+        let fork = project
+            .fork
+            .as_deref()
+            .filter(|_| project.intake.fork_issues);
+        if let Some(fork) = fork.filter(|f| self.project(f).is_some()) {
+            bail!("{repo}: intake.fork_issues takes the issues of {fork}, which is a project too");
+        }
+        if let Some(upstream) = self.fork_of(repo) {
+            let upstream = &upstream.repo;
+            bail!(
+                "{repo}: {upstream} takes this repository's issues as its fork (intake.fork_issues)"
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         let repo = &project.repo;
         validate_repos(project)?;
+        self.validate_fork_project(project)?;
         self.agent(&project.agent)?;
         if project.review.self_review == SelfReview::OtherAgent {
             let reviewer = project.review.reviewer_agent.as_deref();
@@ -1391,6 +1412,28 @@ mod tests {
             "{fork}promote: on_ready\njira:\n  url: https://issues.example.org/\n  project: APP\n"
         );
         assert!(load(DAEMON, &jira).is_err());
+    }
+
+    /// The fork whose issues a project takes cannot be a project as well,
+    /// whichever of the two comes first.
+    #[test]
+    fn refuses_a_fork_that_gives_its_issues_and_is_a_project_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = "agents:\n  claude:\n    driver: claude\n    command: claude\nprojects: [a.yaml, b.yaml]\n";
+        std::fs::write(dir.path().join("daemon.yaml"), daemon).unwrap();
+        let upstream = "repo: me/app\nagent: claude\nfork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+        let fork = "repo: bot/app\nagent: claude\nintake: {labels: [a]}\n";
+        for (a, b) in [(upstream, fork), (fork, upstream)] {
+            std::fs::write(dir.path().join("a.yaml"), a).unwrap();
+            std::fs::write(dir.path().join("b.yaml"), b).unwrap();
+            let err = Settings::load(&dir.path().join("daemon.yaml")).unwrap_err();
+            assert!(format!("{err:#}").contains("fork_issues"), "{err:#}");
+        }
+        // Without fork_issues, the fork may be a project of its own.
+        let plain = upstream.replace(", fork_issues: true", "");
+        std::fs::write(dir.path().join("a.yaml"), plain).unwrap();
+        std::fs::write(dir.path().join("b.yaml"), fork).unwrap();
+        assert!(Settings::load(&dir.path().join("daemon.yaml")).is_ok());
     }
 
     #[test]

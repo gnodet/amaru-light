@@ -284,3 +284,48 @@ async fn a_fork_issue_gets_screened_context() {
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
     assert!(fake.prompts().is_empty());
 }
+
+/// A promotion that opened the upstream issue and then failed to open the
+/// pull request, until the ticket was cancelled.
+async fn cancelled_after_the_upstream_issue(fake: &Fake) -> Ticket {
+    let ticket = in_review(fake).await;
+    fake.forge.state().fail_once.extend(["open_pr"; 5]);
+    let ticket = approved(fake, &ticket, DRAFT).await;
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    for _ in 0..5 {
+        assert!(
+            job.drive().await.is_err(),
+            "the upstream pull request fails"
+        );
+    }
+    let ticket = stored(fake, job.ticket());
+    assert_eq!(ticket.upstream_issue(), Some(201));
+    assert!(!ticket.promoted());
+    actions::cancel(&fake.svc, ticket.id).unwrap()
+}
+
+/// Retried into a new run, the ticket drafts again without the upstream
+/// issue's texts, as the prompt tells the agent once the issue exists, and
+/// the promotion reuses that issue.
+#[tokio::test]
+async fn drafts_again_without_issue_texts_once_the_upstream_issue_exists() {
+    let fake = fork_issues().await;
+    let ticket = cancelled_after_the_upstream_issue(&fake).await;
+    let ticket = actions::retry(&fake.svc, ticket.id).unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let ticket = promote_with(&fake, &ticket, NO_ISSUE_DRAFT).await;
+    assert!(ticket.promoted(), "{:?}", ticket.reason);
+    let drafting = fake.prompts().last().unwrap().clone();
+    assert!(
+        drafting.contains("The upstream issue is me/app#201"),
+        "{drafting}"
+    );
+    let forge = fake.forge.state();
+    assert_eq!(forge.created_issues.len(), 1, "one upstream issue");
+    assert!(
+        forge.prs[1].body.contains("Fixes #201"),
+        "{}",
+        forge.prs[1].body
+    );
+}

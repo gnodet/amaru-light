@@ -351,9 +351,11 @@ things on the project: `promote: on_ready` (above) for upstream issues, and
 `intake.fork_issues: true` to take tickets from the fork's issues too (both
 need `fork`; neither works with `jira` or `tickets_from`). The autonomous
 intake then runs its selector against the fork as well (one more `eligible`
-call per poll) and claims those issues as `Kind::Fork` tickets; a person can
+call per poll: on GitHub, one issue list per intake label and one for the
+assignee, then the blockers of each issue found) and claims those issues as `Kind::Fork` tickets; a person can
 claim one with `owner/fork#N` on the command line or the web page, but not a
-pull request inside the fork. Milestone intake stays upstream only. Such a
+pull request inside the fork. The fork cannot also be a configured project:
+its issues would then be tickets of both. Milestone intake stays upstream only. Such a
 ticket is always fork-first, whatever `promote` says, and nothing clears it:
 an open pull request inside the fork that already closes the fork issue
 blocks it instead of being adopted. Its comments and labels go on the fork
@@ -363,7 +365,8 @@ dependencies and stacking look the parent up with the child's kind
 (`Kind::siblings`, `Store::dependents`).
 
 Promoting a fork ticket also opens the upstream issue, from the drafts'
-`upstream_title` and `upstream_body`, which it then requires. The issue's
+`upstream_title` and `upstream_body`, which it requires until that issue
+exists (drafting again after it was opened leaves them out). The issue's
 body carries a marker, `<!-- amaru:promoted-from owner/fork#N -->`; the
 marker is saved before the issue is asked for, so an attempt after a crash
 looks for it (`find_issue`, the search API) instead of opening a second one,

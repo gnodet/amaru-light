@@ -1580,6 +1580,28 @@ async fn resolves_a_fork_issue_reference() {
     assert_ne!(status, StatusCode::OK);
 }
 
+/// The shorthand to a pull request inside the fork is refused as the claim
+/// refuses it, instead of previewing an issue the claim cannot take.
+#[tokio::test]
+async fn refuses_a_fork_shorthand_to_a_pull_request() {
+    let project = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+    let fake = Fake::with_project("", project).await;
+    fake.forge
+        .add_repo_issue("bot/app", 5, "Fix the fork's docs");
+    fake.forge.add_repo_pr("bot/app", 6);
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = resolve(&app, "bot/app#6").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("claim the issue, or the upstream pull request"),
+        "{body}"
+    );
+    let (status, body) = resolve(&app, "bot/app#5").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "issue");
+}
+
 mod mcp;
 
 #[tokio::test]
