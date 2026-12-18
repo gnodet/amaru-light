@@ -308,7 +308,8 @@ work.
 A project with a `fork` and `promote: on_ready` works on its upstream GitHub
 issues inside the fork first (`ImplementationData::fork_first`, set when the
 ticket is claimed, or with `amaru claim --promote` / `--no-promote`, and fixed
-from then on). Jira, `tickets_from` and adopted tickets refuse it, and an issue
+from then on; the fork itself is pinned in `Ticket::push_to` at claim, so a
+later change of the project's `fork` does not move the ticket). Jira, `tickets_from` and adopted tickets refuse it, and an issue
 that already has an open pull request is adopted as usual and loses
 `fork_first`. Such a ticket always runs a workflow with a Promote step: the one
 its labels map to when it has one (else it blocks and says why), or the
@@ -329,15 +330,18 @@ first (`Forge::sync_fork`), then opens the pull request inside the fork
 done: it keeps waiting for Promote. The Promote button (`POST
 /api/tickets/{id}/promote`, `actions::promote`) ends the review wait with
 `promote`; it is refused for a ticket that is not fork-first or is promoted
-already, one that is not waiting for review, and one stacked on a parent that
-is not `DONE`. The Promote step (`src/lifecycle/promote.rs`) pushes the branch
+already, one that is not waiting for review, one stacked on a parent that is
+not `DONE`, and one whose workflow has no Promote step or no branch for the
+`promote` review result (`Graph::branches_on`). The Promote step (`src/lifecycle/promote.rs`) pushes the branch
 from the worktree's `HEAD`, opens the upstream pull request from the same fork
 branch with the approved description, closes the fork one, comments on the
 issue and records `PROMOTED`. Each forge call is followed by a save of what it
 made (`Promotion`), so a daemon that stops halfway opens one upstream pull
 request, closes the fork one once and comments on the issue once (the step run
 again after a restart finishes what is missing); a fork pull request left open
-is closed at the next review poll. A human step the run reaches again says
+is closed at the next review poll, and a close that keeps failing is recorded
+once (`FORK_PR_NOT_CLOSED`). Review rounds count afresh on the upstream pull
+request, and the drafting step's summary does not replace the work's. A human step the run reaches again says
 which round its request is in the issue notice.
 
 ### Ticket origins
@@ -394,8 +398,9 @@ mode, the one a takeover supersedes, and whether the ticket works on the fork
 first and how far its promotion got. `Ticket::goal()` reads it.
 
 A ticket's pull request is read through `Ticket::pr`, which gives its number
-with the repository it lives in (`Ticket::pr_repo`): the project's fork while a
-fork-first ticket is not promoted, the ticket's repository otherwise. The
+with the repository it lives in (`Ticket::pr_repo`): the fork pinned at claim
+while a fork-first ticket is not promoted (none if it has no pinned fork, never
+the upstream repository), the ticket's repository otherwise. The
 number changes meaning at promotion, from the fork pull request to the
 upstream one, so it is never read without that repository.
 
@@ -493,7 +498,9 @@ code.
   `{{node_id.field}}` (for example `{{analyze.plan}}`), taking the latest
   run of that step when it ran more than once. The agent
   An objective that holds `{{promotion}}` gets the `promote` prompt there,
-  with the fork pull request's conversation screened by the guard. The agent
+  with what the project's reviewers (`review.reviewers`, not the bot) said on
+  the fork pull request, screened by the guard; a rejected comment is only left
+  out there, not answered, since the step runs again on every draft. The agent
   plans, implements, tests and fixes on its own, then writes a result with
   `"contract": 2` (`src/contract.rs`). The engine checks the outputs and
   any handover target against the step, and asks again

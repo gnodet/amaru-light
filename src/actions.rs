@@ -116,9 +116,10 @@ pub struct ClaimOpts<'a> {
 }
 
 impl ClaimOpts<'_> {
-    /// Whether a claimed issue works on the fork first.
-    fn fork_first(&self, project: &ProjectSettings) -> bool {
-        !self.analyze && self.promote.unwrap_or(project.promote.is_some())
+    /// The fork a claimed issue works on first, if it does.
+    fn fork_first(&self, project: &ProjectSettings) -> Option<String> {
+        let promote = !self.analyze && self.promote.unwrap_or(project.promote.is_some());
+        project.fork.clone().filter(|_| promote)
     }
 }
 

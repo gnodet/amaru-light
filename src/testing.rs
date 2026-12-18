@@ -1089,7 +1089,7 @@ impl Fake {
             issue: &issue,
             goal: crate::ticket::Goal::Implement,
             origin: Origin::Manual,
-            fork_first: project.promote.is_some(),
+            fork_first: project.fork.clone().filter(|_| project.promote.is_some()),
         };
         self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }

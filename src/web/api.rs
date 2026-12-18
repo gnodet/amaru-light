@@ -142,10 +142,8 @@ fn issue_url(svc: &Services, t: &crate::ticket::Ticket) -> String {
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
     let issue_url = issue_url(svc, t);
-    let pr_url = svc
-        .settings
-        .project(&t.repo)
-        .and_then(|p| t.pr(p))
+    let pr_url = t
+        .pr()
         .map(|pr| format!("https://github.com/{}/pull/{}", pr.repo, pr.number));
     let branch_url = branch_url(svc, t);
     let agent = svc

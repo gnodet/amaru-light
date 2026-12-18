@@ -8,6 +8,6 @@ What you reported about the work so far:
 
 {{summary}}
 
-The conversation on the pull request inside the fork:
+What the project's reviewers said on the pull request inside the fork:
 
 {{conversation}}

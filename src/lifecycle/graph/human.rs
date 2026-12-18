@@ -458,13 +458,20 @@ fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Run, Graph, St
 /// follow it. The ticket is saved first: a daemon that stops in between
 /// leaves the wait as it was, and the ticket goes back to waiting for review.
 pub fn request_promotion(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
-    let wait = review_wait(svc, ticket)?.filter(|(_, graph, _)| graph.promotes());
-    let Some((run, graph, step)) = wait else {
+    let Some((run, graph, step)) = review_wait(svc, ticket)? else {
         bail!(
-            "{} is not waiting in a workflow's review step: only a workflow with a Promote step can promote it",
+            "{} is not waiting in a workflow's review step",
             ticket.reference()
         );
     };
+    let promote = json!("promote");
+    if !graph.promotes() || !graph.branches_on(&step.node, "result", &promote) {
+        bail!(
+            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
+            ticket.reference(),
+            step.node
+        );
+    }
     ticket.state = State::Implementing;
     let payload = json!({ "by": by, "from": State::AwaitingReview, "to": ticket.state });
     svc.store

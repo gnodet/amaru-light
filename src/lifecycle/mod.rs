@@ -312,9 +312,9 @@ impl<'a> Job<'a> {
     /// otherwise [`Job::target`]. `target` itself stays the real upstream:
     /// the remotes and `freshen` rebase on upstream's base either way.
     fn pr_target(&self) -> Target {
-        match &self.project.fork {
+        match self.ticket.fork() {
             Some(fork) if self.ticket.fork_first_unpromoted() => Target {
-                upstream: fork.clone(),
+                upstream: fork.to_owned(),
                 fork: None,
             },
             _ => self.target(),
