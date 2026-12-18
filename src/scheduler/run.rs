@@ -417,7 +417,10 @@ impl Scheduler {
     fn host_holders(&self, hub: &crate::host::Hub) -> Vec<String> {
         // Only the log and the event name the holders: one that cannot be
         // read is named by its id.
-        let held = hub.hosts().into_iter().filter_map(|h| Some((h.ticket?, h.name)));
+        let held = hub
+            .hosts()
+            .into_iter()
+            .filter_map(|h| Some((h.ticket?, h.name)));
         held.map(|(id, host)| match self.svc().store.get(id) {
             Ok(Some(t)) => format!("{} ({}) on {host}", t.reference(), t.state),
             Ok(None) => format!("ticket {id} on {host}"),

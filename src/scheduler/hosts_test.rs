@@ -1,6 +1,7 @@
 //! The scheduler with remote hosts: placement, waiting, and a host that
 //! stops answering. The hub is driven by hand, as a host's polls would.
 
+use super::run::Slot;
 use super::{hosts::Place, *};
 use crate::{
     host::{
@@ -12,7 +13,6 @@ use crate::{
     testing::Fake,
     ticket::{State, Ticket},
 };
-use super::run::Slot;
 use anyhow::Result;
 use std::{collections::BTreeSet, pin::pin, time::Duration};
 

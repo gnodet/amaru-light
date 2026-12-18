@@ -217,7 +217,9 @@ impl Job<'_> {
     /// Write the plan to the worktree, outside the branch, for later turns.
     async fn save_plan(&self, plan: &str) -> Result<()> {
         let path = self.worktree()?.join(PLAN_FILE);
-        self.site().write(&path, plan.trim().as_bytes(), 0o644).await
+        self.site()
+            .write(&path, plan.trim().as_bytes(), 0o644)
+            .await
     }
 
     /// The plan an earlier turn wrote, if there is one. Read through std::fs

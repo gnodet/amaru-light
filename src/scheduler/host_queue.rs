@@ -157,9 +157,10 @@ impl HostQueue {
     pub fn outranked(&self, host: &str, rank: u32, usable: &dyn Fn(&Ticket) -> bool) -> bool {
         let inner = lock(&self.inner);
         let now = Instant::now();
-        inner.waiting.iter().any(|w| {
-            w.rank_at(now).0 > u64::from(rank) && w.takes(host) && usable(&w.ticket)
-        })
+        inner
+            .waiting
+            .iter()
+            .any(|w| w.rank_at(now).0 > u64::from(rank) && w.takes(host) && usable(&w.ticket))
     }
 
     /// The tickets that wait, in the order they were queued.

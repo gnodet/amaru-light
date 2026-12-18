@@ -141,3 +141,10 @@ GitHub. The GitHub token never leaves the server.
 - **No capability routing.** Every new ticket goes to any free host.
   Moving tickets between hosts, multiple tickets per host, and
   capability-based host choice are left out.
+- **Plan and handover reads are local.** `read_plan` and
+  `handover_section` use `std::fs` because their callers are sync. For
+  a host ticket the read returns empty: the PR body then lacks the plan
+  section and the effort says "no plan". The writes go through the Site.
+- **Wanaku gateway unreachable from hosts.** The gateway's MCP endpoint
+  defaults to `http://127.0.0.1:8081`, which only the server can reach.
+  An agent on a remote host cannot use it.

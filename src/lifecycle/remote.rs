@@ -201,7 +201,13 @@ async fn a_worktree_is_looked_for_on_the_site_of_the_ticket() {
 #[tokio::test]
 async fn an_offline_host_does_not_hold_up_the_stacked_base_check() {
     let dir = tempfile::tempdir().unwrap();
-    let mut ticket = Ticket::new(1, String::new(), 1, String::new(), crate::ticket::Origin::Manual);
+    let mut ticket = Ticket::new(
+        1,
+        String::new(),
+        1,
+        String::new(),
+        crate::ticket::Origin::Manual,
+    );
     ticket.worktree = Some(dir.path().to_path_buf());
     let online = RemoteSite::default();
     assert!(present_worktree(&online, &ticket).await.unwrap().is_some());
