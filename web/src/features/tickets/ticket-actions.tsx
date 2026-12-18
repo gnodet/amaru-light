@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Ban, FastForward, LoaderCircle, Play, RotateCcw, Upload } from 'lucide-react'
+import { Ban, Check, FastForward, LoaderCircle, Play, RotateCcw, Upload } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Confirm } from '@/components/app/confirm-button'
 import { errorText } from '@/components/app/page'
@@ -12,9 +12,11 @@ import { optionLabel } from '@/lib/agents'
 import {
   awaitedMode,
   canPublish,
+  canResolve,
   canRetry,
   canSkipChecks,
   canUnblock,
+  isDiscussion,
   isOpen,
   projectOf,
 } from '@/lib/tickets'
@@ -26,6 +28,7 @@ const DONE: Record<TicketAction, string> = {
   'skip-checks': 'The checks are skipped this time.',
   retry: 'Retrying: the ticket is picked up at the next poll.',
   cancel: 'Cancelled.',
+  resolve: 'Resolved.',
 }
 
 function AgentSwitch({ ticket }: { ticket: Ticket }) {
@@ -122,17 +125,31 @@ export function TicketActions({ ticket }: { ticket: Ticket }) {
           </Button>
         </Tooltip>
       ) : null}
+      {canResolve(ticket) ? (
+        <Tooltip content="Mark the discussion done. You can still reopen it by sending a message.">
+          <Button variant="primary" disabled={action.isPending} onClick={() => run('resolve')}>
+            {icon('resolve', <Check />)}
+            Resolve
+          </Button>
+        </Tooltip>
+      ) : null}
       {isOpen(ticket) ? (
         <Confirm
-          title={`Cancel ticket ${ticket.id}?`}
-          description="A running agent is stopped. The branch and the pull request stay. It is not picked up again by itself: retry or guide this ticket to go on."
-          confirm="Cancel ticket"
+          title={
+            isDiscussion(ticket) ? `Close discussion ${ticket.id}?` : `Cancel ticket ${ticket.id}?`
+          }
+          description={
+            isDiscussion(ticket)
+              ? 'A running agent turn is stopped. You can reopen it later by sending a message.'
+              : 'A running agent is stopped. The branch and the pull request stay. It is not picked up again by itself: retry or guide this ticket to go on.'
+          }
+          confirm={isDiscussion(ticket) ? 'Close discussion' : 'Cancel ticket'}
           destructive
           onConfirm={() => run('cancel')}
           trigger={
             <Button variant="destructive" disabled={action.isPending}>
               {icon('cancel', <Ban />)}
-              Cancel
+              {isDiscussion(ticket) ? 'Close' : 'Cancel'}
             </Button>
           }
         />

@@ -3,6 +3,7 @@ import {
   DollarSign,
   HardDrive,
   ListTodo,
+  MessagesSquare,
   Settings,
   Bot,
   FolderGit2,
@@ -14,7 +15,16 @@ import {
 /** A page of this web interface. */
 export interface NavPage {
   to:
-    '/' | '/projects' | '/agents' | '/mcp' | '/plugins' | '/costs' | '/cron' | '/disk' | '/settings'
+    | '/'
+    | '/discussions'
+    | '/projects'
+    | '/agents'
+    | '/mcp'
+    | '/plugins'
+    | '/costs'
+    | '/cron'
+    | '/disk'
+    | '/settings'
   label: string
   icon: LucideIcon
   description: string
@@ -24,6 +34,12 @@ export interface NavPage {
 
 export const NAV: NavPage[] = [
   { to: '/', label: 'Tickets', icon: ListTodo, description: 'Issues the daemon works on' },
+  {
+    to: '/discussions',
+    label: 'Discussions',
+    icon: MessagesSquare,
+    description: 'Conversations with the agent',
+  },
   {
     to: '/projects',
     label: 'Projects',

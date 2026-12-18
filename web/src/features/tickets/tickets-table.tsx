@@ -22,7 +22,15 @@ import {
 } from '@/components/ui/table'
 import type { Ticket } from '@/lib/api/types'
 import { firstLine, relative, stamp } from '@/lib/format'
-import { goalNote, isHeld, limitText, restText, slotText, type SortKey } from '@/lib/tickets'
+import {
+  goalNote,
+  isDiscussion,
+  isHeld,
+  limitText,
+  restText,
+  slotText,
+  type SortKey,
+} from '@/lib/tickets'
 import { useTimeZone } from '@/lib/time-zone'
 import { cn } from '@/lib/utils'
 import { TicketLink } from './ticket-link'
@@ -93,6 +101,7 @@ const columns = column.columns([
           {t.reference}
           {t.agent ? ` · ${t.agent}` : ''}
           {goalNote(t.goal) ? ` · ${t.goal}` : ''}
+          {isDiscussion(t) ? ' · discussion' : ''}
         </span>
         <span className="mt-1 flex flex-wrap gap-1 sm:hidden">
           <StateBadge state={t.state} waits={isHeld(t)} />

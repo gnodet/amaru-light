@@ -438,6 +438,11 @@ pub enum SystemAction {
     /// Open an issue about a failed build, with the step's `labels`, and say
     /// why the step before could not fix it. Outputs `issue`.
     ReportBuild,
+    /// Wait for the user's next message, as a discussion does between turns:
+    /// the run rests until `/api/tickets/{id}/guide` delivers one, then takes
+    /// the edge back to the agent step. Outputs `result`: `message` or
+    /// `closed`.
+    AwaitGuidance,
 }
 
 impl SystemAction {
@@ -446,7 +451,7 @@ impl SystemAction {
         match self {
             Self::Plan => &["level", "plan_needed", "plan"],
             Self::RunChecks | Self::RetryBuild => &["passed"],
-            Self::AwaitReview => &["result"],
+            Self::AwaitReview | Self::AwaitGuidance => &["result"],
             Self::PostReview => &["verdict", "round", "more"],
             Self::CherryPick => &["result", "command", "conflicts"],
             Self::ReportBuild => &["issue"],

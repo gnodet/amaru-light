@@ -24,6 +24,7 @@ import {
   awaitedMode,
   failedBuild,
   goalNote,
+  isDiscussion,
   isHeld,
   restText,
   slotText,
@@ -115,6 +116,7 @@ export function TicketPage({ id }: { id: number }) {
               <span className="text-label">{slotText(t.waits_for_slot)}</span>
             ) : null}
             {goalNote(t.goal) ? <span className="text-label">{t.goal} only</span> : null}
+            {isDiscussion(t) ? <span className="text-label">discussion</span> : null}
             <span className="text-label" title={stamp(t.updated_at, zone)}>
               updated {relative(t.updated_at)}
             </span>
@@ -123,23 +125,27 @@ export function TicketPage({ id }: { id: number }) {
         actions={<TicketActions ticket={t} />}
         stackActions
       >
-        <div className="flex flex-wrap gap-2">
-          <ExternalLinkButton href={t.issue_url}>
-            {failedBuild(t)?.issue === null ? 'CI run' : 'Issue'}
-          </ExternalLinkButton>
-          {t.pr_url ? (
-            <ExternalLinkButton href={t.pr_url}>
-              <GitPullRequest aria-hidden="true" />
-              Pull request #{t.pr_number}
-            </ExternalLinkButton>
-          ) : null}
-          {t.branch_url ? (
-            <ExternalLinkButton href={t.branch_url}>
-              <GitBranch aria-hidden="true" />
-              Branch
-            </ExternalLinkButton>
-          ) : null}
-        </div>
+        {t.issue_url || t.pr_url || t.branch_url ? (
+          <div className="flex flex-wrap gap-2">
+            {t.issue_url ? (
+              <ExternalLinkButton href={t.issue_url}>
+                {failedBuild(t)?.issue === null ? 'CI run' : 'Issue'}
+              </ExternalLinkButton>
+            ) : null}
+            {t.pr_url ? (
+              <ExternalLinkButton href={t.pr_url}>
+                <GitPullRequest aria-hidden="true" />
+                Pull request #{t.pr_number}
+              </ExternalLinkButton>
+            ) : null}
+            {t.branch_url ? (
+              <ExternalLinkButton href={t.branch_url}>
+                <GitBranch aria-hidden="true" />
+                Branch
+              </ExternalLinkButton>
+            ) : null}
+          </div>
+        ) : null}
       </PageHeader>
 
       {query.isError ? <ErrorState error={query.error} /> : null}
@@ -200,7 +206,7 @@ export function TicketPage({ id }: { id: number }) {
           <DescriptionPanel body={t.body} />
           <TicketRunCard ticket={t.id} waits={isHeld(t)} />
           <PendingPanel id={t.id} />
-          <FeedbackPanel ticket={t} />
+          {isDiscussion(t) ? null : <FeedbackPanel ticket={t} />}
           <FollowUpsPanel id={t.id} />
           <Timeline id={t.id} />
         </div>

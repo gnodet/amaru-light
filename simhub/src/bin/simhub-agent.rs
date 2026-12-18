@@ -94,6 +94,7 @@ const KINDS: &[(&str, &str)] = &[
     ("You are a second engineer", "second_opinion"),
     ("stepped in on your work", "guidance"),
     ("You are analyzing issue", "analyze"),
+    ("think a topic through", "discuss"),
     ("You are writing tests", "tests"),
     ("Continue your work on issue", "continue"),
     ("Continue your work on failed CI run", "continue"),

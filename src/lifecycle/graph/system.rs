@@ -40,13 +40,16 @@ fn reported(summary: String) -> Exec {
 
 /// Whether guidance takes a turn before the step's own work. The implement step
 /// decides that itself, a cherry-pick starts the branch, and reviewers get it in
-/// their prompts, as nobody changes the branch they read.
+/// their prompts, as nobody changes the branch they read. A discussion's
+/// `await_guidance` step does no work of its own: the user's next message
+/// settles it.
 const fn takes_guidance(action: SystemAction) -> bool {
     !matches!(
         action,
         SystemAction::Implement
             | SystemAction::CherryPick
             | SystemAction::AwaitReview
+            | SystemAction::AwaitGuidance
             | SystemAction::Review
             | SystemAction::PostReview
             | SystemAction::RetryBuild
@@ -72,7 +75,7 @@ impl Job<'_> {
                 Box::pin(self.refresh_step()).await
             }
             SystemAction::Publish => Box::pin(self.publish_step()).await,
-            SystemAction::AwaitReview => Ok(Exec::Wait),
+            SystemAction::AwaitReview | SystemAction::AwaitGuidance => Ok(Exec::Wait),
             SystemAction::AddressReview => Box::pin(self.address_step()).await,
             SystemAction::PostAnalysis => Box::pin(self.post_analysis()).await,
             SystemAction::Review => Box::pin(self.pull_review_step(t)).await,

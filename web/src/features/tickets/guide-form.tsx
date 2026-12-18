@@ -11,7 +11,7 @@ import { Textarea } from '@/components/ui/input'
 import { toast } from '@/components/ui/toast'
 import { useGuide } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
-import { canSkipChecks, guideDelivery, guideHint } from '@/lib/tickets'
+import { canSkipChecks, guideDelivery, guideHint, isDiscussion } from '@/lib/tickets'
 
 const MD_PATTERN = /[`*_~#[!]|\]\(|^\s*[-+>]|\d+\.\s/m
 
@@ -19,13 +19,14 @@ const MD_PATTERN = /[`*_~#[!]|\]\(|^\s*[-+>]|\d+\.\s/m
 export function GuideForm({ ticket }: { ticket: Ticket }) {
   const guide = useGuide(ticket.id)
   const [refused, setRefused] = useState<string | null>(null)
+  const discuss = isDiscussion(ticket)
   const form = useForm({
     defaultValues: { text: '' },
     onSubmit: async ({ value, formApi }) => {
       try {
         await guide.mutateAsync(value.text)
         formApi.reset()
-        toast.success('Sent to the agent', guideDelivery(ticket))
+        toast.success(discuss ? 'Message sent' : 'Sent to the agent', guideDelivery(ticket))
       } catch (error) {
         setRefused(errorText(error))
       }
@@ -46,12 +47,17 @@ export function GuideForm({ ticket }: { ticket: Ticket }) {
       >
         <Label htmlFor="guide-text" className="flex items-center gap-2 text-control">
           <MessageSquarePlus className="size-4 text-primary" aria-hidden="true" />
-          Guide the agent
+          {discuss ? 'Message the agent' : 'Guide the agent'}
         </Label>
         <form.Field
           name="text"
           validators={{
-            onSubmit: ({ value }) => (value.trim() ? undefined : 'Write what the agent should do.'),
+            onSubmit: ({ value }) =>
+              value.trim()
+                ? undefined
+                : discuss
+                  ? 'Write a message for the agent.'
+                  : 'Write what the agent should do.',
           }}
         >
           {(field) => {
@@ -64,7 +70,7 @@ export function GuideForm({ ticket }: { ticket: Ticket }) {
                   <Textarea
                     id="guide-text"
                     rows={3}
-                    placeholder="Tell the agent what to do next…"
+                    placeholder={discuss ? 'Write a message…' : 'Tell the agent what to do next…'}
                     value={text}
                     onChange={(e) => {
                       setRefused(null)
@@ -103,7 +109,7 @@ export function GuideForm({ ticket }: { ticket: Ticket }) {
             {(submitting) => (
               <Button type="submit" variant="primary" disabled={submitting} className="shrink-0">
                 {submitting ? <LoaderCircle className="animate-spin" /> : <Send />}
-                Send to agent
+                {discuss ? 'Send message' : 'Send to agent'}
                 <span className="hidden items-center gap-0.5 opacity-80 md:inline-flex">
                   <Kbd className="border-primary-foreground/30 bg-transparent text-primary-foreground">
                     Ctrl

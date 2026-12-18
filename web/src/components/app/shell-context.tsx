@@ -3,6 +3,7 @@ import { createContext, use } from 'react'
 export interface ShellActions {
   openPalette: () => void
   openClaim: () => void
+  openDiscussion: () => void
 }
 
 export const ShellContext = createContext<ShellActions | null>(null)

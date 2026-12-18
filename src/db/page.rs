@@ -26,6 +26,8 @@ pub struct TicketQuery {
     pub origin: Option<String>,
     /// `implement` or `analyze`.
     pub goal: Option<String>,
+    /// The ticket kind column, e.g. `discussion` for the Discussions page.
+    pub kind: Option<String>,
     /// Text found in the reference, title, branch or reason; a number
     /// matches the ticket id or the issue number.
     pub q: Option<String>,
@@ -129,6 +131,11 @@ fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
                  IN ('implement', 'backport')
              AND state NOT IN ({terminal})"
         ));
+    }
+    if let Some(kind) = &query.kind {
+        // The kind is its own column; a discussion has kind = 'discussion'.
+        let p = bind(args, Sql::Text(kind.clone()));
+        clauses.push(format!("kind = {p}"));
     }
 }
 

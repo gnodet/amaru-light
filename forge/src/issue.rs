@@ -23,10 +23,15 @@ pub enum Kind {
     Backport(String),
     /// A failed CI run of the project's base branch, by the id of the run.
     Build,
+    /// A discussion: a conversation driven by the Discuss workflow. Its
+    /// `number` comes from its own `kind = 'discussion'` namespace and names
+    /// no tracker item, so it never stands for an issue or pull request, and
+    /// the kind keeps it apart from the issue that shares its number.
+    Discussion,
 }
 
 impl Kind {
-    /// How the store names it: `github`, `jira`, `pull_request`, `build`,
+    /// How the store names it: `github`, `jira`, `pull_request`, `build`, `discussion`,
     /// `backport:<branch>`, whose case counts as it does in Git, or
     /// `external:owner/name` in lower case, so that the issues of another
     /// `tickets_from` repository are other items.
@@ -38,6 +43,7 @@ impl Kind {
             Self::PullRequest => "pull_request".into(),
             Self::Backport(branch) => format!("backport:{branch}"),
             Self::Build => "build".into(),
+            Self::Discussion => "discussion".into(),
         }
     }
 
@@ -65,6 +71,7 @@ impl TryFrom<String> for Kind {
             "jira" => Ok(Self::Jira),
             "pull_request" => Ok(Self::PullRequest),
             "build" => Ok(Self::Build),
+            "discussion" => Ok(Self::Discussion),
             _ => match name.split_once(':') {
                 Some(("external", repo)) if !repo.is_empty() => Ok(Self::External(repo.to_owned())),
                 Some(("backport", branch)) if !branch.is_empty() => {

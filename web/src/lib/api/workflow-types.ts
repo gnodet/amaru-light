@@ -22,6 +22,7 @@ export type SystemAction =
   | 'cherry_pick'
   | 'retry_build'
   | 'report_build'
+  | 'await_guidance'
 export type JoinPolicy = 'all' | 'any'
 export type TerminalResult = 'success' | 'failure' | 'cancelled'
 export type Op = 'eq' | 'ne' | 'gt' | 'lt' | 'in' | 'exists'

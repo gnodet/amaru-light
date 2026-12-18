@@ -157,6 +157,7 @@ export const SYSTEM_LABEL: Record<SystemAction, string> = {
   cherry_pick: 'Cherry-pick pull request',
   retry_build: 'Retry build',
   report_build: 'Report build',
+  await_guidance: 'Await message',
 }
 
 /** What a workflow that reviews pull requests may do. */
@@ -553,7 +554,8 @@ export function conditionPaths(graph: Pick<Graph, 'nodes'>): string[] {
       else paths.push(`${n.id}.approved`)
     }
     if (n.kind === 'system' && n.action === 'run_checks') paths.push(`${n.id}.passed`)
-    if (n.kind === 'system' && n.action === 'await_review') paths.push(`${n.id}.result`)
+    if (n.kind === 'system' && (n.action === 'await_review' || n.action === 'await_guidance'))
+      paths.push(`${n.id}.result`)
     if (n.kind === 'system' && n.action === 'cherry_pick') paths.push(`${n.id}.result`)
     if (n.kind === 'system' && n.action === 'post_review')
       paths.push(`${n.id}.verdict`, `${n.id}.round`, `${n.id}.more`)

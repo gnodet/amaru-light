@@ -42,6 +42,12 @@ impl Job<'_> {
     /// the caller already fetched, or `None` when it has none.
     pub(super) async fn prepare_input(&mut self, pr: Option<&PullRequest>) -> Result<()> {
         let worktree = self.worktree()?;
+        if self.ticket.is_discussion() {
+            // A discussion has no forge issue to fetch or screen: the agent
+            // works from the topic (the ticket body, user-authored like
+            // guidance) and the conversation so far. Just clear stale context.
+            return self.clear_context(&worktree).map(drop);
+        }
         if self.ticket.backport_to().is_some() {
             Box::pin(self.write_backport_files()).await?;
             return self.write_context_pr(&ensure_dir(&worktree)?, pr);
@@ -52,8 +58,7 @@ impl Job<'_> {
             let text = format!("{}\n\n{}", self.ticket.title, self.ticket.body);
             self.screen_or_block(GuardInput::Review, "the pull request", &text)
                 .await?;
-            let dir = fresh_dir(&worktree)?;
-            self.context_files.clear();
+            let dir = self.clear_context(&worktree)?;
             return self.write_context_pr(&dir, pr);
         }
         let repo = self.ticket.repo.clone();
@@ -66,10 +71,16 @@ impl Job<'_> {
         let comments = Box::pin(self.keep_passed_comments("the issue", comments)).await?;
         let refs = find_references(&issue.body, &comments, issue.number);
         let referenced = Box::pin(self.referenced(&repo, &refs)).await?;
-        let dir = fresh_dir(&worktree)?;
-        self.context_files.clear();
+        let dir = self.clear_context(&worktree)?;
         self.write_issue_context(&dir, &issue, &comments, &referenced)?;
         self.write_context_pr(&dir, pr)
+    }
+
+    /// Empty the worktree's context directory and forget the files it held.
+    fn clear_context(&mut self, worktree: &Path) -> Result<PathBuf> {
+        let dir = fresh_dir(worktree)?;
+        self.context_files.clear();
+        Ok(dir)
     }
 
     fn write_issue_context(
