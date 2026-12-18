@@ -3985,3 +3985,62 @@ async fn catch_up_after_a_base_rebase_does_not_replay_the_base() {
         "the base's commit was replayed into the diff:\n{subjects}"
     );
 }
+
+/// How many workflow runs the ticket has had.
+fn runs_of(fake: &Fake, id: i64) -> Vec<crate::workflow::records::Run> {
+    let query = crate::db::RunQuery {
+        ticket: Some(id),
+        limit: 10,
+        ..crate::db::RunQuery::default()
+    };
+    fake.svc.store.runs(&query).unwrap().0
+}
+
+/// The page switches a fork-first ticket to work upstream after its job read
+/// it and before the job starts its workflow: the job starts no Contributor
+/// run for the old choice, gives way, and the next job works upstream.
+#[tokio::test]
+async fn a_switch_to_upstream_during_preparation_starts_no_contributor_run() {
+    let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+    let held = fake.claim(1).await;
+    assert!(held.fork_first());
+    crate::actions::set_fork_first(&fake.svc, held.id, false, "web").unwrap();
+    drive(&fake, held.clone()).await;
+    assert!(
+        runs_of(&fake, held.id).is_empty(),
+        "no run for the old choice"
+    );
+    let stored = fake.svc.store.get(held.id).unwrap().unwrap();
+    assert!(!stored.fork_first(), "the switch stands");
+    assert_eq!(stored.push_to, None);
+
+    let ticket = drive(&fake, stored).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr().unwrap().repo, "me/app");
+    assert!(runs_of(&fake, held.id).is_empty());
+}
+
+/// The page switches a ticket to the fork after its job read it: the job's
+/// own save gives way without undoing the switch, and the next job runs the
+/// Contributor workflow inside the fork.
+#[tokio::test]
+async fn a_switch_to_the_fork_during_preparation_stands() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    let held = fake.claim(1).await;
+    assert!(!held.fork_first());
+    crate::actions::set_fork_first(&fake.svc, held.id, true, "web").unwrap();
+    drive(&fake, held.clone()).await;
+    let stored = fake.svc.store.get(held.id).unwrap().unwrap();
+    assert!(stored.fork_first(), "the switch stands");
+    assert_eq!(stored.push_to.as_deref(), Some("bot/app"));
+
+    let ticket = drive(&fake, stored).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr().unwrap().repo, "bot/app");
+    let runs = runs_of(&fake, held.id);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].workflow_id,
+        crate::workflow::builtin::CONTRIBUTOR_ID
+    );
+}

@@ -81,6 +81,9 @@ function AgentSwitch({ ticket }: { ticket: Ticket }) {
   )
 }
 
+/** A control that cannot act now but stays focusable, so its reason can be read. */
+const UNAVAILABLE = 'aria-disabled:cursor-not-allowed aria-disabled:opacity-50'
+
 /** "Work on the fork first": changes only until the ticket's workflow starts. */
 function ForkFirstSwitch({ ticket }: { ticket: Ticket }) {
   const { data: info } = useQuery(infoQuery)
@@ -90,20 +93,26 @@ function ForkFirstSwitch({ ticket }: { ticket: Ticket }) {
   const fork = workFork(ticket) ?? project?.fork
   const refusal = ticket.fork_first_refusal
   const id = `fork-first-${ticket.id}`
+  const reasonId = `${id}-reason`
   return (
-    <Tooltip
-      content={
-        refusal ??
-        `The pull request opens inside ${fork ?? 'the fork'} first, and upstream only once you promote it and approve its text.`
-      }
-    >
-      {/* A disabled switch gets no pointer events: the wrapper shows the reason on hover. */}
-      <span className="flex items-center gap-2">
+    <span className="flex items-center gap-2">
+      <Tooltip
+        content={
+          refusal ??
+          `The pull request opens inside ${fork ?? 'the fork'} first, and upstream only once you promote it and approve its text.`
+        }
+      >
+        {/* Unavailable, not disabled: it stays focusable, so the tooltip and the
+            description give the reason to keyboard and screen reader users too. */}
         <Switch
           id={id}
           checked={ticket.fork_first}
-          disabled={Boolean(refusal) || change.isPending}
-          onCheckedChange={(on) =>
+          disabled={change.isPending}
+          aria-disabled={refusal ? true : undefined}
+          aria-describedby={refusal ? reasonId : undefined}
+          className={UNAVAILABLE}
+          onCheckedChange={(on) => {
+            if (refusal) return
             change.mutate(on, {
               onSuccess: () =>
                 toast.success(
@@ -111,14 +120,18 @@ function ForkFirstSwitch({ ticket }: { ticket: Ticket }) {
                 ),
               onError: (e) => toast.error('The daemon refused', errorText(e)),
             })
-          }
+          }}
         />
-        <Label htmlFor={id} className="font-normal">
-          Work on the fork first
-        </Label>
-        {refusal ? <span className="sr-only">{refusal}</span> : null}
-      </span>
-    </Tooltip>
+      </Tooltip>
+      <Label htmlFor={id} className="font-normal">
+        Work on the fork first
+      </Label>
+      {refusal ? (
+        <span id={reasonId} className="sr-only">
+          {refusal}
+        </span>
+      ) : null}
+    </span>
   )
 }
 
@@ -137,21 +150,30 @@ function PromoteButton({
 }) {
   if (!offersPromote(ticket)) return null
   const refusal = ticket.promote_refusal
+  const reasonId = `promote-${ticket.id}-reason`
   const button = (
-    <Button variant="primary" disabled={disabled || Boolean(refusal)}>
+    <Button
+      variant="primary"
+      disabled={disabled}
+      aria-disabled={refusal ? true : undefined}
+      aria-describedby={refusal ? reasonId : undefined}
+      className={UNAVAILABLE}
+      onClick={refusal ? (e) => e.preventDefault() : undefined}
+    >
       {pending ? <LoaderCircle className="animate-spin" /> : <ArrowUpFromLine />}
       Promote
     </Button>
   )
   if (refusal) {
+    // Unavailable, not disabled: it stays focusable, so the tooltip and the
+    // description give the reason to keyboard and screen reader users too.
     return (
-      <Tooltip content={refusal}>
-        {/* A disabled button gets no pointer events: the wrapper shows the reason on hover. */}
-        <span>
-          {button}
-          <span className="sr-only">{refusal}</span>
+      <>
+        <Tooltip content={refusal}>{button}</Tooltip>
+        <span id={reasonId} className="sr-only">
+          {refusal}
         </span>
-      </Tooltip>
+      </>
     )
   }
   return (

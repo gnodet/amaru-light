@@ -40,7 +40,8 @@ use std::{
 use tokio::sync::Notify;
 
 pub use graph::{
-    answer, request_promotion, run_graph, start as start_run, sync_run, waits_on_page,
+    answer, promotion_blocked, request_promotion, run_graph, start as start_run, sync_run,
+    waits_on_page,
 };
 pub use item::comment_on;
 use item::{add_label_on, remove_label_on};
@@ -437,10 +438,11 @@ impl<'a> Job<'a> {
 
     /// Someone else saved the ticket while the job held it. Only an operator
     /// changes a ticket a job holds: they cancelled it, and maybe retried it
-    /// since. Their state stands, but the job's copy keeps what the job did
-    /// that the stored one lacks, such as a pull request it opened or an
-    /// agent session. The job then ends; the scheduler starts it again if
-    /// the ticket still needs work.
+    /// since, or switched a ticket that had not started between the fork and
+    /// upstream (`actions::set_fork_first`). Their change stands, but the
+    /// job's copy keeps what the job did that the stored one lacks, such as
+    /// a pull request it opened or an agent session. The job then ends; the
+    /// scheduler starts it again if the ticket still needs work.
     async fn give_way(&mut self, conflict: &anyhow::Error) -> Result<()> {
         self.log(&format!("{conflict:#}; stopping to let that change stand"));
         let stored = self
@@ -451,12 +453,29 @@ impl<'a> Job<'a> {
         if stored.state == State::Cancelled {
             return Box::pin(self.end_cancelled()).await;
         }
+        self.keep_fork_switch(&stored);
         // Retrying a cancelled ticket sets these three; nothing else does.
         self.ticket.version = stored.version;
         self.ticket.state = stored.state;
         self.ticket.reason = stored.reason;
         self.ticket.blocked_from = stored.blocked_from;
         self.save()
+    }
+
+    /// Take the stored ticket's choice of working on the fork first, and the
+    /// fork it pins, unless the job adopted a pull request meanwhile: the
+    /// adopted pull request says where the work lives, whatever the switch.
+    fn keep_fork_switch(&mut self, stored: &Ticket) {
+        if self.ticket.origin == crate::ticket::Origin::Adopted {
+            return;
+        }
+        let Some(fork_first) = stored.impl_data().map(|d| d.fork_first) else {
+            return;
+        };
+        if let Some(d) = self.ticket.impl_data_mut() {
+            d.fork_first = fork_first;
+            self.ticket.push_to.clone_from(&stored.push_to);
+        }
     }
 
     /// End the job on a cancelled ticket. When the operator cancelled it,
