@@ -26,10 +26,12 @@ mod turn;
 use crate::{
     db::{AgentScope, Conflict, Store, now},
     forge::{Forge, ForkError, Target, TicketSource},
+    host::{Hub, RemoteSite},
     login::SignIns,
     process::Cancel,
     prompts::Prompts,
     settings::{ProjectSettings, SelfReview, Settings},
+    site::{GoneSite, HostGone, Site},
     ticket::{State, Ticket},
     worktree::Workspace,
 };
@@ -40,6 +42,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::Notify;
 
@@ -57,6 +60,11 @@ pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
 pub use steps::waiting_for;
+
+/// How long a remote host may stay silent during a call.
+pub(crate) const HOST_WAIT: Duration = Duration::from_secs(600);
+/// The same, for the scheduler's main loop.
+pub(crate) const QUICK_WAIT: Duration = Duration::from_secs(30);
 
 /// Marks an issue the daemon is working on.
 pub const WORKING_LABEL: &str = "amaru:working";
@@ -84,6 +92,8 @@ pub struct Services {
     pub wake: Arc<Notify>,
     /// Ticket ids that need `maintain()` now, pushed by actions.
     pub wake_ids: Arc<Mutex<Vec<i64>>>,
+    /// The hub that tracks connected remote hosts, when hosts are enabled.
+    pub hub: Option<Arc<Hub>>,
 }
 
 impl fmt::Debug for Services {
@@ -97,6 +107,55 @@ impl Services {
     pub fn queue_wake(&self, id: i64) {
         crate::scheduler::lock(&self.wake_ids).push(id);
         self.wake.notify_one();
+    }
+
+    /// A `Services` whose workspace routes through the host, when the ticket
+    /// has one. With hosts enabled, an offline or unknown host is `HostGone`,
+    /// never the server: a job that starts on the server would recreate the
+    /// worktree there. Without a host the ticket has not been assigned yet,
+    /// and the base services are returned.
+    pub fn for_ticket(self: &Arc<Self>, ticket: &Ticket, wait: Duration) -> Result<Arc<Self>> {
+        let Some(hub) = &self.hub else {
+            return Ok(Arc::clone(self));
+        };
+        let Some(host) = ticket.host.as_deref() else {
+            return Ok(Arc::clone(self));
+        };
+        let root = hub
+            .root(host)
+            .ok_or_else(|| HostGone(format!("{host}: unknown")))?;
+        if !hub.online(host) {
+            return Err(HostGone(format!("{host}: offline")).into());
+        }
+        let site: Arc<dyn Site> = Arc::new(RemoteSite::new(Arc::clone(hub), host, wait));
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Ok(Arc::new(copy))
+    }
+
+    /// Like [`for_ticket`](Self::for_ticket) but for the main loop, which
+    /// must look after a ticket even when its host is away: a merged pull
+    /// request must still end the ticket, and a closed issue must cancel it.
+    /// The returned services have a site that fails each call with
+    /// `HostGone`, so `present_worktree` and `release` handle it gracefully.
+    pub fn for_ticket_maintain(self: &Arc<Self>, ticket: &Ticket) -> Arc<Self> {
+        let Some(hub) = &self.hub else {
+            return Arc::clone(self);
+        };
+        let Some(host) = ticket.host.as_deref() else {
+            return Arc::clone(self);
+        };
+        if let Some(root) = hub.root(host).filter(|_| hub.online(host)) {
+            let site: Arc<dyn Site> = Arc::new(RemoteSite::new(Arc::clone(hub), host, QUICK_WAIT));
+            let mut copy = (**self).clone();
+            copy.workspace = self.workspace.on_host(site, &root);
+            return Arc::new(copy);
+        }
+        let site: Arc<dyn Site> = Arc::new(GoneSite(host.to_owned()));
+        let root = hub.root(host).unwrap_or_default();
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Arc::new(copy)
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web
@@ -354,6 +413,39 @@ pub fn blocked(reason: impl Into<String>) -> anyhow::Error {
 /// holds a slot.
 pub type Outranked = Arc<dyn Fn(State) -> bool + Send + Sync>;
 
+/// The error of setting the git remotes. A host that went away says nothing
+/// about the ticket, so it passes through for the scheduler to wait on; any
+/// other failure blocks the ticket.
+fn remotes_error(e: anyhow::Error, upstream: &str) -> anyhow::Error {
+    if e.is::<HostGone>() {
+        return e;
+    }
+    blocked(format!("cannot set the git remotes of {upstream}: {e:#}"))
+}
+
+/// Where the context is written: the worktree on the daemon's machine, a
+/// directory of the server for a remote host.
+fn context_root_at(
+    site: &dyn Site,
+    state_dir: &std::path::Path,
+    ticket_id: i64,
+    worktree: PathBuf,
+) -> PathBuf {
+    if site.host().is_none() {
+        return worktree;
+    }
+    state_dir.join("host-context").join(ticket_id.to_string())
+}
+
+/// Whether the ticket's worktree exists on `site`; a ticket with none has
+/// none to find.
+async fn worktree_present(site: &dyn Site, worktree: Option<&std::path::Path>) -> Result<bool> {
+    match worktree {
+        Some(path) => site.exists(path).await,
+        None => Ok(false),
+    }
+}
+
 /// One ticket being moved through its states.
 pub struct Job<'a> {
     svc: &'a Services,
@@ -509,12 +601,26 @@ impl<'a> Job<'a> {
             .workspace
             .ensure_remotes(&target, worktree)
             .await
-            .map_err(|e| {
-                blocked(format!(
-                    "cannot set the git remotes of {}: {e:#}",
-                    target.upstream
-                ))
-            })
+            .map_err(|e| remotes_error(e, &target.upstream))
+    }
+
+    /// Where this ticket's processes and files are: the workspace's own site,
+    /// set up for the ticket's host by `Services::for_ticket`.
+    fn site(&self) -> &dyn Site {
+        self.svc.workspace.site()
+    }
+
+    /// Where the issue and review context is written: the worktree itself
+    /// on the daemon's machine; for a remote host a directory on the
+    /// server, which `turn_reading` then copies to the worktree.
+    fn context_root(&self) -> Result<PathBuf> {
+        let state = self.svc.settings.state_dir();
+        Ok(context_root_at(
+            self.site(),
+            &state,
+            self.ticket.id,
+            self.worktree()?,
+        ))
     }
 
     fn worktree(&self) -> Result<PathBuf> {
@@ -743,7 +849,7 @@ impl<'a> Job<'a> {
     /// Recreate a missing worktree (after cleanup or on a new machine).
     async fn ensure_worktree(&mut self) -> Result<()> {
         let needs = !matches!(self.ticket.state, State::Queued | State::Preparing);
-        let present = self.ticket.worktree.as_ref().is_some_and(|p| p.exists());
+        let present = worktree_present(self.site(), self.ticket.worktree.as_deref()).await?;
         if needs && !present {
             self.create_worktree().await?;
             self.save()?;
@@ -966,5 +1072,7 @@ pub fn unblock(ticket: &mut Ticket) {
     }
 }
 
+#[cfg(test)]
+mod remote;
 #[cfg(test)]
 mod tests;

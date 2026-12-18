@@ -1,8 +1,9 @@
 //! Project checks run in a ticket's worktree.
 
 use crate::{
-    process::{self, Cancel, Exit},
+    process::{Cancel, Exit},
     settings::CheckSettings,
+    site::{self, Site},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -79,12 +80,19 @@ impl Progress {
 
 /// Run one check; its failure, if it fails.
 pub async fn run_one(
+    site: &dyn Site,
     check: &CheckSettings,
     worktree: &Path,
     cancel: Option<Cancel>,
 ) -> Result<Option<Failure>> {
-    let (exit, output) =
-        process::shell(&check.run, worktree.to_path_buf(), check.timeout.0, cancel).await?;
+    let (exit, output) = site::shell(
+        site,
+        &check.run,
+        worktree.to_path_buf(),
+        check.timeout.0,
+        cancel,
+    )
+    .await?;
     if exit == Exit::Cancelled {
         anyhow::bail!("cancelled");
     }
@@ -101,12 +109,13 @@ pub async fn run_one(
 
 /// Run every check in order and stop at the first failure.
 pub async fn run(
+    site: &dyn Site,
     checks: &[CheckSettings],
     worktree: &Path,
     cancel: Option<Cancel>,
 ) -> Result<Option<Failure>> {
     for check in checks {
-        if let Some(failure) = run_one(check, worktree, cancel.clone()).await? {
+        if let Some(failure) = run_one(site, check, worktree, cancel.clone()).await? {
             return Ok(Some(failure));
         }
     }
@@ -116,7 +125,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Span;
+    use crate::{settings::Span, site::LocalSite};
 
     fn check(name: &str, run: &str) -> CheckSettings {
         CheckSettings {
@@ -131,9 +140,17 @@ mod tests {
     async fn reports_a_failure_with_its_output() {
         let dir = tempfile::tempdir().unwrap();
         let ok = check("ok", "true");
-        assert!(run_one(&ok, dir.path(), None).await.unwrap().is_none());
+        assert!(
+            run_one(&LocalSite, &ok, dir.path(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let tests = check("tests", "echo 2 failed; exit 1");
-        let failure = run_one(&tests, dir.path(), None).await.unwrap().unwrap();
+        let failure = run_one(&LocalSite, &tests, dir.path(), None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(failure.name, "tests");
         assert_eq!(failure.output, "2 failed\n");
     }

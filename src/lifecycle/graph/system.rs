@@ -134,7 +134,7 @@ impl Job<'_> {
     /// Post what the agent steps found on the issue.
     async fn post_analysis(&mut self) -> Result<Exec> {
         let worktree = self.worktree()?;
-        let file = read_analysis(&worktree)?;
+        let file = read_analysis(self.site(), &worktree).await?;
         let text = if file.trim().is_empty() {
             self.ticket.summary.clone().unwrap_or_default()
         } else {

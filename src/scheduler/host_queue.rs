@@ -1,0 +1,171 @@
+//! The tickets that wait for a host, served by step like the worker slots.
+//!
+//! A host is not any slot: a ticket that has one waits for that one, and a
+//! new ticket takes any host where its agents are signed in. So a free host
+//! cannot simply go to the first waiting job, as a worker slot does
+//! ([`super::slots`]). The waiting jobs are kept here instead, and each time
+//! a host may be free every one of them offers the free hosts to all of
+//! them ([`HostQueue::offer`]), in the order the worker slots are served in:
+//! the step the ticket was in when it was dispatched, one more for a stack
+//! parent, one more for each [`AGEING`] it has waited, and ties by arrival.
+//! A job that cannot take a host (its own is busy, its agents are signed in
+//! on none) holds up nobody behind it.
+
+use super::{lock, slots::AGEING};
+use crate::{host::hub::Permit, ticket::Ticket};
+use std::{
+    cmp::Reverse,
+    sync::{Arc, Mutex},
+};
+use tokio::{sync::oneshot, time::Instant};
+
+/// The jobs that wait for a host.
+#[derive(Debug, Default)]
+pub(super) struct HostQueue {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// A few dozen at most: sorted at each offer.
+    waiting: Vec<Waiter>,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct Waiter {
+    /// The ticket as it was dispatched.
+    ticket: Ticket,
+    rank: u32,
+    since: Instant,
+    seq: u64,
+    /// The ticket's own host; a ticket with none takes any.
+    sticky: Option<String>,
+    grant: oneshot::Sender<Permit>,
+}
+
+impl Waiter {
+    /// The rank now, ageing included.
+    fn rank_at(&self, now: Instant) -> (u64, Reverse<u64>) {
+        let aged = now.saturating_duration_since(self.since).as_secs() / AGEING.as_secs();
+        (u64::from(self.rank) + aged, Reverse(self.seq))
+    }
+
+    /// Whether the job could take `host`, were it free.
+    fn takes(&self, host: &str) -> bool {
+        self.sticky.as_deref().is_none_or(|own| own == host)
+    }
+}
+
+/// A job waiting for a host. Dropping it leaves the queue, and gives back a
+/// host granted in the meantime.
+#[derive(Debug)]
+pub(super) struct Asked {
+    queue: Arc<HostQueue>,
+    seq: u64,
+    grant: oneshot::Receiver<Permit>,
+}
+
+impl Asked {
+    /// The host, if an offer gave the job one.
+    pub fn taken(&mut self) -> Option<Permit> {
+        self.grant.try_recv().ok()
+    }
+
+    /// Wait until an offer gives the job a host. None only if the queue let
+    /// go of the job without one, which it does not do while the job waits.
+    pub async fn granted(&mut self) -> Option<Permit> {
+        (&mut self.grant).await.ok()
+    }
+
+    /// The job's place in the queue, from 1, and how many jobs wait, this
+    /// one included; None if it does not wait.
+    pub fn standing(&self) -> Option<(usize, usize)> {
+        let inner = lock(&self.queue.inner);
+        let now = Instant::now();
+        let mine = inner
+            .waiting
+            .iter()
+            .find(|w| w.seq == self.seq)?
+            .rank_at(now);
+        let ahead = inner
+            .waiting
+            .iter()
+            .filter(|w| w.rank_at(now) > mine)
+            .count();
+        Some((ahead + 1, inner.waiting.len()))
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        lock(&self.queue.inner)
+            .waiting
+            .retain(|w| w.seq != self.seq);
+    }
+}
+
+impl HostQueue {
+    /// Queue `ticket` for a host at `rank` (see [`super::slots::step_rank`]):
+    /// for `sticky`, its own, or for any.
+    pub fn ask(self: &Arc<Self>, ticket: Ticket, rank: u32, sticky: Option<String>) -> Asked {
+        let (grant, granted) = oneshot::channel();
+        let mut inner = lock(&self.inner);
+        inner.seq += 1;
+        let seq = inner.seq;
+        inner.waiting.push(Waiter {
+            ticket,
+            rank,
+            since: Instant::now(),
+            seq,
+            sticky,
+            grant,
+        });
+        Asked {
+            queue: Arc::clone(self),
+            seq,
+            grant: granted,
+        }
+    }
+
+    /// Offer the free hosts to the waiting jobs, the highest rank first.
+    /// `reserve` keeps a host for a ticket (its own when it has one), or
+    /// says that it has to wait. A job that got a host leaves the queue.
+    pub fn offer(&self, reserve: &dyn Fn(&Ticket, Option<&str>) -> Option<Permit>) {
+        let mut inner = lock(&self.inner);
+        let now = Instant::now();
+        let mut waiting = std::mem::take(&mut inner.waiting);
+        waiting.sort_by_key(|w| Reverse(w.rank_at(now)));
+        for waiter in waiting {
+            // A waiter whose job is gone takes nothing.
+            if waiter.grant.is_closed() {
+                continue;
+            }
+            match reserve(&waiter.ticket, waiter.sticky.as_deref()) {
+                // A job that went away in between drops the permit with
+                // the message, which frees the host again.
+                Some(permit) => drop(waiter.grant.send(permit)),
+                None => inner.waiting.push(waiter),
+            }
+        }
+    }
+
+    /// Whether a waiting job that could run on `host` ranks above `rank`
+    /// now, ageing included: the job that holds `host` and enters a step of
+    /// that rank should give the host to it. `usable` says whether a
+    /// waiting ticket's agents are signed in there.
+    pub fn outranked(&self, host: &str, rank: u32, usable: &dyn Fn(&Ticket) -> bool) -> bool {
+        let inner = lock(&self.inner);
+        let now = Instant::now();
+        inner.waiting.iter().any(|w| {
+            w.rank_at(now).0 > u64::from(rank) && w.takes(host) && usable(&w.ticket)
+        })
+    }
+
+    /// The tickets that wait, in the order they were queued.
+    #[cfg(test)]
+    pub fn waiting(&self) -> Vec<i64> {
+        let inner = lock(&self.inner);
+        inner.waiting.iter().map(|w| w.ticket.id).collect()
+    }
+}

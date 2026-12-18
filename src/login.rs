@@ -5,7 +5,11 @@
 //! on another device) and passes a line of input back when the CLI asks
 //! for one. The CLI stores its credentials where it always does.
 
-use crate::settings::AgentSettings;
+use crate::{
+    process::{Exit, Spec},
+    settings::AgentSettings,
+    site::{HostGone, LocalSite, Site},
+};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::{
@@ -235,6 +239,40 @@ pub struct Readiness {
 /// not ready; an installed one whose status command is turned off is; one whose status command fails,
 /// cannot run or does not answer is not, because its turns would fail too.
 pub async fn readiness(agent: &AgentSettings) -> Readiness {
+    match readiness_at(&LocalSite, agent).await {
+        Ok(found) => found,
+        // The daemon's own machine is never gone; say so if it ever is.
+        Err(e) => Readiness {
+            ready: false,
+            detail: format!("{e:#}"),
+            checked_at: crate::db::now(),
+        },
+    }
+}
+
+/// [`readiness`] on `site`. On a remote host the status command runs there,
+/// and a command that cannot start there means the CLI is not installed.
+/// Only a host that went away is an error: it says nothing about the agent.
+pub async fn readiness_at(site: &dyn Site, agent: &AgentSettings) -> Result<Readiness> {
+    let (ready, detail) = if let Some(host) = site.host() {
+        // The cloud credentials of a Vertex or Bedrock runtime are files and
+        // variables of the host: the presence check below reads this
+        // machine's, so it does not run for a host. Credentials the back end
+        // rejects still show in the turn's output (`auth_failure`).
+        remote_status(site, host, agent).await?
+    } else {
+        local_readiness(agent).await
+    };
+    Ok(Readiness {
+        ready,
+        detail,
+        checked_at: crate::db::now(),
+    })
+}
+
+/// Readiness on the daemon's own machine: the install, the status command
+/// and the cloud credentials.
+async fn local_readiness(agent: &AgentSettings) -> (bool, String) {
     let (mut ready, mut detail) = installed_readiness(agent).await;
     // A Vertex or Bedrock runtime is only ready with its cloud credentials in
     // place: `claude auth status` reports the provider and exits 0 regardless.
@@ -242,10 +280,76 @@ pub async fn readiness(agent: &AgentSettings) -> Readiness {
         ready = present;
         detail = cloud_detail;
     }
-    Readiness {
-        ready,
-        detail,
-        checked_at: crate::db::now(),
+    (ready, detail)
+}
+
+/// Run the status command on the host `host`: whether the agent is ready
+/// there, and what the command said.
+async fn remote_status(
+    site: &dyn Site,
+    host: &str,
+    agent: &AgentSettings,
+) -> Result<(bool, String)> {
+    let args = agent.status_args();
+    // With no status command, `--version` only tells whether the CLI starts.
+    let probe = if args.is_empty() {
+        vec!["--version".to_owned()]
+    } else {
+        args.clone()
+    };
+    let spec = Spec {
+        program: agent.command.clone(),
+        args: probe,
+        env: agent.env.clone(),
+        cwd: PathBuf::new(),
+        timeout: STATUS_TIMEOUT,
+        ..Spec::default()
+    };
+    match run_on(site, &spec).await? {
+        Ok((exit, said)) => Ok(verdict(&agent.command, args.is_empty(), exit, &said)),
+        Err(e) => {
+            let cmd = &agent.command;
+            let detail = format!("{cmd} is not installed on host {host}: {e}");
+            Ok((false, detail))
+        }
+    }
+}
+
+/// What a status command's end says: ready or not, and why.
+fn verdict(command: &str, unchecked: bool, exit: Exit, said: &str) -> (bool, String) {
+    if exit == Exit::TimedOut {
+        return (false, format!("{command} did not answer in time"));
+    }
+    if unchecked {
+        return (true, "no status command is set".to_owned());
+    }
+    let signed_in = exit == Exit::Code(0);
+    let detail = match (said.trim(), signed_in) {
+        ("", true) => "signed in".to_owned(),
+        ("", false) => "not signed in".to_owned(),
+        (said, _) => tail(said, 2_000),
+    };
+    (signed_in, detail)
+}
+
+/// Run `spec` on `site`: how it ended and what it printed, or `Err` when it
+/// could not start. Only a host that went away is a top-level error.
+async fn run_on(site: &dyn Site, spec: &Spec) -> Result<Result<(Exit, String), anyhow::Error>> {
+    let mut text = String::new();
+    let run = site
+        .run_watched(spec, None, &mut |line| {
+            text.push_str(line);
+            text.push('\n');
+            true
+        })
+        .await;
+    match run {
+        Ok(output) => Ok(Ok((
+            output.exit,
+            clean(&format!("{text}{}", output.stderr)),
+        ))),
+        Err(e) if e.is::<HostGone>() => Err(e),
+        Err(e) => Ok(Err(e)),
     }
 }
 
@@ -490,6 +594,7 @@ pub(crate) fn program(program: &str, args: &[String], env: &BTreeMap<String, Str
         .envs(crate::process::shared_env())
         .envs(env)
         .env("NO_COLOR", "1")
+        .env_remove("AMARU_HOST_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)

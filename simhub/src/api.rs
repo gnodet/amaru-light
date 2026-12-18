@@ -1,6 +1,14 @@
 //! The HTTP side: one handler that reads the request and dispatches on its
 //! path, so that a call without a route is recorded instead of lost.
 
+struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 use crate::{
     Hub, git,
     model::{self, Comment, Item, Pr, Repo, State, closes},
@@ -65,6 +73,9 @@ async fn handle(
         "{method} {}",
         uri.path_and_query().map_or("/", |p| p.as_str())
     );
+    hub.in_flight
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _guard = InFlightGuard(&hub.in_flight);
     hub.lock().requests.push(line.clone());
     let jira = uri.path().starts_with("/jira/");
     let login = match sign_in(&hub, uri.path(), &headers) {

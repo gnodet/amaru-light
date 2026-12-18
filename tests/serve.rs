@@ -55,6 +55,8 @@ struct Setup {
     extra_agents: &'static str,
     /// The project's `intake`.
     intake: &'static str,
+    /// Enable remote hosts.
+    hosts: bool,
 }
 
 const DEFAULT: Setup = Setup {
@@ -67,7 +69,10 @@ const DEFAULT: Setup = Setup {
     daemon: "",
     extra_agents: "",
     intake: "{labels: [amaru]}",
+    hosts: false,
 };
+
+const HOST_TOKEN: &str = "test-host-token";
 
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
 struct World {
@@ -75,6 +80,8 @@ struct World {
     hub: Simhub,
     port: u16,
     daemon: Option<Child>,
+    hosts: Vec<Child>,
+    hosts_enabled: bool,
 }
 
 impl World {
@@ -96,6 +103,8 @@ impl World {
             hub,
             port,
             daemon: None,
+            hosts: Vec::new(),
+            hosts_enabled: setup.hosts,
         }
     }
 
@@ -131,11 +140,41 @@ impl World {
             .stderr(log)
             .kill_on_drop(true);
         isolate(&mut command, self.root(), &self.hub);
+        if self.hosts_enabled {
+            command.env("AMARU_HOST_TOKEN", HOST_TOKEN);
+        }
         self.daemon = Some(command.spawn().unwrap());
+    }
+
+    /// Start a remote host process and wait for it to connect.
+    async fn start_host(&mut self, name: &str) {
+        let host_root = self.root().join(format!("host-{name}"));
+        std::fs::create_dir_all(&host_root).unwrap();
+        let log_file = std::fs::File::create(self.root().join(format!("host-{name}.log"))).unwrap();
+        let url = format!("http://127.0.0.1:{}", self.port);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_amaru"));
+        command
+            .arg("host")
+            .arg("--url")
+            .arg(&url)
+            .arg("--name")
+            .arg(name)
+            .arg("--root")
+            .arg(&host_root)
+            .stdin(Stdio::null())
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .kill_on_drop(true);
+        isolate_host(&mut command, self.root(), &self.hub);
+        command.env("AMARU_HOST_TOKEN", HOST_TOKEN);
+        self.hosts.push(command.spawn().unwrap());
     }
 
     /// Stop the daemon at once, as a crash or a killed container would.
     async fn kill(&mut self) {
+        for mut host in self.hosts.drain(..) {
+            host.kill().await.ok();
+        }
         let mut daemon = self.daemon.take().unwrap();
         daemon.kill().await.unwrap();
     }
@@ -306,6 +345,32 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
     command.envs(set);
 }
 
+/// The environment of a host: simhub's git rewriting, no GH_TOKEN, no proxy
+/// variables from the host machine.
+fn isolate_host(command: &mut Command, root: &Path, hub: &Simhub) {
+    for name in UNSET {
+        command.env_remove(name);
+    }
+    command.env_remove("GH_TOKEN");
+    let remotes = format!("file://{}/", hub.remotes().display());
+    let path = |name: &str| root.join(name).display().to_string();
+    let (home, agent) = (path("home"), path("agent"));
+    let set = [
+        ("HOME", home.as_str()),
+        ("SIMHUB_AGENT", agent.as_str()),
+        ("GH_HOST", "github.localhost"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+        ("GH_PROMPT_DISABLED", "1"),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", &format!("url.{remotes}.insteadOf")),
+        ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+    ];
+    command.envs(set);
+}
+
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
@@ -318,8 +383,14 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
     let driver = setup.driver;
     let bin = agent_binary().display().to_string();
     let extra_agents = setup.extra_agents.replace("{bin}", &bin);
+    let hosts_line = if setup.hosts {
+        "hosts: {enabled: true}\nmax_parallel: 2\n"
+    } else {
+        ""
+    };
     let daemon = format!(
         "state_dir: state\npoll_interval: 1s\ngh: gh\nbot_login: bot\nweb: {{listen: \"127.0.0.1:{port}\"}}\n\
+         {hosts_line}\
          agents:\n  {driver}: {{driver: {driver}, command: \"{bin}\"{}}}\n{extra_agents}projects: [project.yaml]\nguard: {}\n{}",
         setup.runtime,
         setup.guard,
@@ -978,8 +1049,19 @@ async fn a_refused_account_blocks_the_ticket_before_any_turn() {
 }
 
 /// What must hold after any scenario: simhub knew every call, no head has
-/// two open pull requests, and the bot never posted the same comment twice
-/// on one issue or pull request.
+/// Wait until simhub has no request being handled.
+async fn wait_quiescent(world: &World) {
+    for _ in 0..200 {
+        if world.hub.in_flight() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// At the end of a scenario: simhub received nothing it did not expect, no
+/// two open pull requests share a head, and the bot never posted the same
+/// comment twice on one issue or pull request.
 fn check_invariants(world: &World) {
     world.hub.check_no_unknown().unwrap();
     let pulls = world.hub.pulls("me/app");
@@ -1412,11 +1494,13 @@ async fn an_idle_tick_makes_only_conditional_calls() {
     // Let intake and every poll endpoint warm too before measuring.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // Measure the same window for both lists, so a request that got a 304 once
-    // earlier cannot excuse a full 200 of the same request in this window.
+    // Start the window when no request is in flight, so a 304 that arrives
+    // during the window is never from a request that started before it.
+    wait_quiescent(&world).await;
     let requests_before = world.hub.requests().len();
     let not_modified_before = world.hub.not_modified().len();
     tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_quiescent(&world).await;
     let new = world.hub.requests().split_off(requests_before);
     let new_304 = world.hub.not_modified().split_off(not_modified_before);
     assert_idle_window(&new, new_304);
@@ -3471,4 +3555,324 @@ async fn a_stacked_fork_ticket_promotes_after_its_parent_merges() {
     assert_eq!((commits.as_str(), files.as_str()), ("1", "child.txt"));
     let issue = upstream_issue_of(&world, child, "Extend the feature");
     merged_fork_issue(&world, child, issue, upstream).await;
+}
+
+// --- Remote host scenarios ---
+
+const HOST_SETUP: Setup = Setup {
+    hosts: true,
+    ..DEFAULT
+};
+
+/// Wait for the daemon's /api/hosts to show `name` as online.
+async fn wait_host_online(world: &World, name: &str) {
+    for _ in 0..120 {
+        let url = format!("http://127.0.0.1:{}/api/hosts", world.port);
+        let out = Command::new("curl")
+            .args(["-sS", "--noproxy", "*", "--max-time", "2", &url])
+            .output()
+            .await
+            .unwrap();
+        let hosts: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if let Some(arr) = hosts.as_array() {
+            let found = arr.iter().any(|h| h["name"] == name && h["online"] == true);
+            if found {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "host {name} never came online\n--- daemon log ---\n{}",
+        world.log()
+    );
+}
+
+/// The server has no worktrees and the host has a worktree under its root.
+fn assert_work_on_host(world: &World, host: &str, ticket: &Value) {
+    let server_worktrees = world.root().join("state/repos/me/app/worktrees");
+    assert!(
+        !server_worktrees.exists(),
+        "the server should not have worktrees"
+    );
+    let host_root = world.root().join(format!("host-{host}"));
+    assert!(host_root.join("repos").exists(), "the host has repos");
+    let wt = ticket["worktree"]
+        .as_str()
+        .unwrap_or_else(|| panic!("ticket has no worktree: {ticket:#?}"));
+    let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| PathBuf::from(wt));
+    let root = std::fs::canonicalize(&host_root).unwrap_or(host_root);
+    assert!(
+        wt.starts_with(&root),
+        "worktree {wt:?} is not under the host root {root:?}"
+    );
+    assert!(wt.exists(), "worktree directory {wt:?} does not exist");
+}
+
+/// Scenario 1: an issue becomes a PR, a review is answered, and the PR is
+/// merged. The server never creates a worktree and the host does.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_takes_an_issue_to_a_merged_pull_request() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(ticket["host"], "mac1");
+    assert_work_on_host(&world, "mac1", &ticket);
+    let review = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please add documentation")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+    let before = world.wait_for(number, "AWAITING_REVIEW").await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    assert_worktree_gone(&world, &before).await;
+    check_invariants(&world);
+}
+
+async fn assert_worktree_gone(world: &World, before: &Value) {
+    let log = world.log();
+    assert!(
+        !log.contains("cannot remove the worktree"),
+        "removal error in log"
+    );
+    if let Some(wt) = before["worktree"].as_str() {
+        let wt = PathBuf::from(wt);
+        for _ in 0..40 {
+            if !wt.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(!wt.exists(), "worktree directory should be gone: {wt:?}");
+    }
+}
+
+/// Scenario 2: two hosts and two issues. Each ticket is assigned to a
+/// different host and both reach a pull request.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn two_hosts_work_two_issues_at_the_same_time() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let n1 = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]))
+        .unwrap();
+    let n2 = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    world.start_host("mac2").await;
+    wait_host_online(&world, "mac1").await;
+    wait_host_online(&world, "mac2").await;
+    // Both tickets get assigned and reach a pull request.
+    let (t1, t2) = tokio::join!(
+        world.wait_for(n1, "AWAITING_REVIEW"),
+        world.wait_for(n2, "AWAITING_REVIEW"),
+    );
+    assert_ne!(t1["host"], t2["host"], "each ticket on its own host");
+    assert_eq!(world.hub.pulls("me/app").len(), 2);
+    check_invariants(&world);
+}
+
+fn assert_not_blocked(ticket: &Value) {
+    let state = ticket["state"].as_str().unwrap_or("");
+    assert_ne!(state, "BLOCKED", "ticket is blocked: {ticket:#?}");
+}
+
+async fn signal(child: &Child, sig: &str) {
+    let pid = child.id().unwrap().to_string();
+    Command::new("kill")
+        .args([&format!("-{sig}"), &pid])
+        .status()
+        .await
+        .unwrap();
+}
+
+/// Scenario 3: pause a host with SIGSTOP for 30 s (longer than a poll
+/// cycle) during the implement turn, then resume with SIGCONT. The same
+/// turn finishes: exactly one implement turn, no WAITING_FOR_HOST.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_paused_host_resumes_and_finishes() {
+    let mut world = World::new(&HOST_SETUP).await;
+    world.scenario(&json!({ "turns": [{"when":"implement","stall": 60}] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world.wait_for(number, "IMPLEMENTING").await;
+    signal(&world.hosts[0], "STOP").await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    signal(&world.hosts[0], "CONT").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement"]);
+    assert!(!world.log().contains("WAITING_FOR_HOST"));
+    check_invariants(&world);
+}
+
+/// Scenario 4: stop the host with SIGTERM during the implement turn and
+/// start a new one. SIGTERM (not SIGKILL) is used so the host can kill
+/// the agent; a SIGKILL would leave the agent running in the worktree.
+/// The .instance file makes the new host take over at once.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_stopped_host_is_replaced_and_the_ticket_goes_on() {
+    let mut world = World::new(&HOST_SETUP).await;
+    world.scenario(&json!({ "turns": [{"when":"implement","stall": 60}] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world.wait_for(number, "IMPLEMENTING").await;
+    world
+        .until("the agent stalls", |w| !w.turns().is_empty())
+        .await;
+    // SIGTERM lets the host kill its agent cleanly.
+    signal(&world.hosts[0], "TERM").await;
+    world.hosts.remove(0);
+    let start = std::time::Instant::now();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "the restart took {:?}; .instance should make it instant",
+        start.elapsed()
+    );
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement", "implement"]);
+    check_invariants(&world);
+}
+
+/// Scenario 5: the daemon starts with hosts enabled but no host online.
+/// No work is claimed until a host joins.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn no_work_is_claimed_until_a_host_joins() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    // No host yet — no ticket is claimed.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        world.tickets().await.is_empty(),
+        "no ticket should exist without a host"
+    );
+    // Now start a host: the ticket is claimed and runs.
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
+async fn send_guidance(world: &World, id: &Value, text: &str) {
+    let status = api(
+        world,
+        "POST",
+        &format!("/api/tickets/{id}/guide"),
+        &json!({ "text": text }),
+    )
+    .await;
+    assert!((200..300).contains(&status), "guide returned {status}");
+}
+
+/// Whether a process exists: `kill -0` succeeds for a live process.
+async fn pid_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// Scenario 6: guidance arrives while the implement turn stalls on the
+/// host. The first agent is killed and a new turn carries the guidance.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn guidance_during_a_host_turn_restarts_the_agent() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let stall = json!({"when":"implement","stall": 60});
+    let guided = json!({"when":"guidance","files":{"feature.txt":"guided\n"}});
+    world.scenario(&json!({ "turns": [stall, guided] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world
+        .until("the agent starts", |w| !w.turns().is_empty())
+        .await;
+    let ticket = world.wait_for(number, "IMPLEMENTING").await;
+    let first_pid = world.turns()[0]["pid"].as_u64().unwrap();
+    send_guidance(&world, &ticket["id"], "Please use the new API").await;
+    world.until("two turns", |w| w.turns().len() >= 2).await;
+    assert!(!pid_alive(first_pid).await, "first agent still alive");
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    let turns = world.turns();
+    let prompt = turns[1]["prompt"].as_str().unwrap_or("");
+    assert!(
+        prompt.contains("Please use the new API"),
+        "guidance not in prompt"
+    );
+    check_invariants(&world);
+}
+
+/// Scenario 7: the host is killed, the daemon restarts, and the PR is merged.
+/// The daemon does not know the host, but the ticket still ends as DONE.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pr_merged_after_a_restart_without_the_host_ends_done() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    // Kill the host, then restart the daemon without it.
+    world.hosts[0].kill().await.ok();
+    world.hosts.remove(0);
+    world.kill().await;
+    world.start();
+    // Merge the PR: the daemon does not know mac1, but finishes the ticket.
+    world.hub.merge("me/app", pr).await.unwrap();
+    let done = world.wait_for(number, "DONE").await;
+    assert_not_blocked(&done);
+    // The worktree is on the host and cannot be removed: the daemon logs
+    // the error and moves on. The ticket still ends as DONE.
+    check_invariants(&world);
 }

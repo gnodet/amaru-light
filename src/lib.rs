@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg_attr(
     test,
     allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)
@@ -19,6 +20,7 @@ pub mod db;
 pub mod diagnostics;
 pub mod forge;
 pub mod guard;
+pub mod host;
 pub mod init;
 pub mod install;
 pub mod lifecycle;
@@ -30,6 +32,7 @@ pub mod prompts;
 pub mod scheduler;
 pub mod settings;
 pub mod setup;
+pub mod site;
 #[cfg(test)]
 mod testing;
 pub mod ticket;

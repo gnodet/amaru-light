@@ -222,6 +222,7 @@ fn log_turn(
     let entry = json!({
         "kind": kind,
         "driver": driver.name(),
+        "pid": std::process::id(),
         "args": args,
         "cwd": std::env::current_dir()?.display().to_string(),
         "mcp": mcp_servers(driver),

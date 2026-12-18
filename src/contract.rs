@@ -4,6 +4,7 @@
 //! writing `.amaru/result.json` in the worktree, which is validated here.
 
 use crate::settings::Level;
+use crate::site::Site;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -262,13 +263,10 @@ impl StepReport {
     }
 }
 
-/// Read and validate a workflow step's result file.
-pub fn read_step(worktree: &Path) -> Result<StepReport> {
-    let file = path(worktree);
-    let text = std::fs::read_to_string(&file)
-        .with_context(|| format!("the agent did not write {RESULT_FILE}"))?;
+/// Validate the text of a workflow step's result file.
+pub fn read_step(text: &str) -> Result<StepReport> {
     let report: StepReport =
-        serde_json::from_str(&text).with_context(|| format!("{RESULT_FILE} is not valid"))?;
+        serde_json::from_str(text).with_context(|| format!("{RESULT_FILE} is not valid"))?;
     if report.contract != 2 {
         anyhow::bail!("{RESULT_FILE} must say \"contract\": 2");
     }
@@ -281,8 +279,8 @@ pub fn read_step(worktree: &Path) -> Result<StepReport> {
 /// Read and validate a triage turn's result: a contract-2 report that, when
 /// it completes, must name a `level` and say whether a plan is `plan_needed`.
 /// A missing field is challenged like an invalid result (#29).
-pub fn read_triage(worktree: &Path) -> Result<StepReport> {
-    let report = read_step(worktree)?;
+pub fn read_triage(text: &str) -> Result<StepReport> {
+    let report = read_step(text)?;
     if report.outcome == StepOutcome::Completed {
         if report.level.is_none() {
             anyhow::bail!("{RESULT_FILE} must report \"level\": lite, balanced or max");
@@ -298,8 +296,8 @@ pub fn read_triage(worktree: &Path) -> Result<StepReport> {
 /// when it completes, must name a `level`. A review triage judges only how much
 /// review a change needs, so (unlike the plan triage) it reports no
 /// `plan_needed`. A missing level is challenged like an invalid result (#30).
-pub fn read_review_triage(worktree: &Path) -> Result<StepReport> {
-    let report = read_step(worktree)?;
+pub fn read_review_triage(text: &str) -> Result<StepReport> {
+    let report = read_step(text)?;
     if report.outcome == StepOutcome::Completed && report.level.is_none() {
         anyhow::bail!("{RESULT_FILE} must report \"level\": lite, balanced or max");
     }
@@ -311,20 +309,33 @@ pub fn path(worktree: &Path) -> PathBuf {
 }
 
 /// Remove a stale result before a new step starts.
-pub fn clear(worktree: &Path) -> Result<()> {
-    match std::fs::remove_file(path(worktree)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
+pub async fn clear(site: &dyn Site, worktree: &Path) -> Result<()> {
+    site.remove(&path(worktree)).await
 }
 
-/// Read and validate the result file.
-pub fn read(worktree: &Path) -> Result<Report> {
-    let file = path(worktree);
-    let text = std::fs::read_to_string(&file)
-        .with_context(|| format!("the agent did not write {RESULT_FILE}"))?;
+/// Read the result file in `worktree` on `site` and validate it with
+/// `parse`. The outer error is the site's (a host that went away): it is
+/// not the agent's fault. The inner one is the agent's: a file it did not
+/// write, or one that is not valid, which the turn asks it to fix.
+pub async fn load<T>(
+    site: &dyn Site,
+    worktree: &Path,
+    parse: fn(&str) -> Result<T>,
+) -> Result<Result<T>> {
+    let Some(data) = site.read(&path(worktree)).await? else {
+        return Ok(Err(anyhow::anyhow!(
+            "the agent did not write {RESULT_FILE}"
+        )));
+    };
+    Ok(String::from_utf8(data)
+        .with_context(|| format!("{RESULT_FILE} is not valid UTF-8"))
+        .and_then(|text| parse(&text)))
+}
+
+/// Validate the text of the result file.
+pub fn read(text: &str) -> Result<Report> {
     let report: Report =
-        serde_json::from_str(&text).with_context(|| format!("{RESULT_FILE} is not valid"))?;
+        serde_json::from_str(text).with_context(|| format!("{RESULT_FILE} is not valid"))?;
     if report.summary.trim().is_empty() {
         anyhow::bail!("{RESULT_FILE} has an empty summary");
     }
@@ -334,71 +345,71 @@ pub fn read(worktree: &Path) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::site::LocalSite;
 
     fn write(dir: &Path, text: &str) {
         std::fs::create_dir_all(dir.join(".amaru")).unwrap();
         std::fs::write(path(dir), text).unwrap();
     }
 
-    #[test]
-    fn reads_a_valid_report() {
+    /// The report in the result file of `dir`, as the turn reads it.
+    async fn loaded(dir: &Path) -> Result<Report> {
+        load(&LocalSite, dir, read).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reads_a_valid_report() {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
             r#"{"status":"done","summary":"Added X","complete":true,"replies":[{"thread_id":"1","body":"fixed"}]}"#,
         );
-        let report = read(dir.path()).unwrap();
+        let report = loaded(dir.path()).await.unwrap();
         assert_eq!(report.status, Status::Done);
         assert!(report.complete);
         assert_eq!(report.replies[0].body, "fixed");
     }
 
-    #[test]
-    fn rejects_missing_invalid_and_unknown() {
+    #[tokio::test]
+    async fn a_missing_file_says_the_agent_did_not_write_it() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read(dir.path()).is_err());
-        write(dir.path(), r#"{"status":"finished","summary":"x"}"#);
-        assert!(read(dir.path()).is_err());
-        write(dir.path(), r#"{"status":"done","summary":"x","extra":1}"#);
-        assert!(read(dir.path()).is_err());
-        write(dir.path(), r#"{"status":"done","summary":" "}"#);
-        assert!(read(dir.path()).is_err());
+        let error = loaded(dir.path()).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "the agent did not write .amaru/result.json"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_unknown() {
+        assert!(read(r#"{"status":"finished","summary":"x"}"#).is_err());
+        assert!(read(r#"{"status":"done","summary":"x","extra":1}"#).is_err());
+        assert!(read(r#"{"status":"done","summary":" "}"#).is_err());
     }
 
     #[test]
     fn reads_a_step_report_and_its_legacy_meaning() {
-        let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
+        let report = read_step(
             r#"{"contract":2,"outcome":"needs_input","summary":"Asked","outputs":{"risk":"low"},
                 "questions":[{"text":"Which API?","essential":true}]}"#,
-        );
-        let report = read_step(dir.path()).unwrap();
+        )
+        .unwrap();
         assert_eq!(report.outcome, StepOutcome::NeedsInput);
         assert_eq!(report.outputs["risk"], "low");
         let legacy = report.legacy();
         assert_eq!(legacy.status, Status::NeedsClarification);
         assert_eq!(legacy.question.as_deref(), Some("Which API?"));
-        write(dir.path(), r#"{"status":"done","summary":"x"}"#);
-        assert!(read_step(dir.path()).is_err());
-        write(
-            dir.path(),
-            r#"{"contract":1,"outcome":"completed","summary":"x"}"#,
-        );
-        assert!(read_step(dir.path()).is_err());
-        write(
-            dir.path(),
-            r#"{"status":"done","summary":"legacy still reads"}"#,
-        );
-        assert!(read(dir.path()).is_ok());
+        assert!(read_step(r#"{"status":"done","summary":"x"}"#).is_err());
+        assert!(read_step(r#"{"contract":1,"outcome":"completed","summary":"x"}"#).is_err());
+        assert!(read(r#"{"status":"done","summary":"legacy still reads"}"#).is_ok());
     }
 
-    #[test]
-    fn clear_tolerates_a_missing_file() {
+    #[tokio::test]
+    async fn clear_tolerates_a_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        clear(dir.path()).unwrap();
+        clear(&LocalSite, dir.path()).await.unwrap();
         write(dir.path(), "{}");
-        clear(dir.path()).unwrap();
+        clear(&LocalSite, dir.path()).await.unwrap();
         assert!(!path(dir.path()).exists());
     }
 }
