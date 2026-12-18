@@ -28,9 +28,18 @@ the agent CLI and sends the results back.
    export AMARU_HOST_TOKEN=$(openssl rand -hex 32)
    ```
 
-3. Put a reverse proxy (Caddy, for example) in front of the daemon and
-   expose only `/host/*` to the hosts. The proxy handles TLS; the
-   daemon listens on `127.0.0.1`.
+3. Put a reverse proxy in front of the daemon and expose only `/host/*`
+   to the hosts. The proxy handles TLS; the daemon listens on
+   `127.0.0.1`. A minimal Caddy example:
+
+   ```
+   amaru.example.com {
+       handle /host/* {
+           reverse_proxy 127.0.0.1:3000
+       }
+       respond 404
+   }
+   ```
 
 ## Running a host
 
@@ -56,20 +65,40 @@ one. Checks run on the host without taking the slot.
 ### What a restart looks like
 
 When the host process is killed (Ctrl-C, SIGTERM or `kill`), the agent
-it was running is killed too. The daemon sees the host go offline after
-60 seconds (or at once if the host said goodbye), and the ticket waits
-for it (`WAITING_FOR_HOST`).
+it was running is killed too. There is no "goodbye": the daemon sees the
+host go offline when it has not polled for 60 seconds, and the ticket
+waits for it (`WAITING_FOR_HOST`). In-flight calls fail with `HostGone`
+after 10 minutes without a poll.
 
 Starting `amaru host` with the same `--name` and `--root` reconnects at
 once: the instance ID is read from `<root>/.instance`, so the daemon
 recognises it as the same host rather than a name conflict. The ticket's
-agent turn starts over in a new session, with a context pack.
+agent turn resumes the existing CLI session when it has one; only a
+ticket with no session starts fresh with a context pack.
 
 ### Stopping a host
 
 Ctrl-C, SIGTERM or SIGHUP stop the host gracefully: running processes
 are killed and the host disconnects. Closing the terminal sends SIGHUP,
 which does the same thing.
+
+### Proxy
+
+The host reads the proxy from the `HTTPS_PROXY` or `ALL_PROXY`
+environment variable (not from macOS system settings). Set it before
+starting the host:
+
+```sh
+export HTTPS_PROXY=http://proxy.local:8080
+```
+
+At startup the host logs which proxy it uses, or that none is set.
+
+### Seeing which hosts are connected
+
+The daemon's web page shows the hosts. The API at `GET /api/hosts`
+returns a JSON array with each host's name, platform, online status and
+the ticket it holds.
 
 ## How it works
 
