@@ -18,10 +18,15 @@ pub enum Kind {
     External(String),
     /// A pull request of the project's repository, adopted.
     PullRequest,
+    /// A discussion: a conversation driven by the Discuss workflow. Its
+    /// `number` comes from its own `kind = 'discussion'` namespace and names
+    /// no tracker item, so it never stands for an issue or pull request, and
+    /// the kind keeps it apart from the issue that shares its number.
+    Discussion,
 }
 
 impl Kind {
-    /// How the store names it: `github`, `jira`, `pull_request`, or
+    /// How the store names it: `github`, `jira`, `pull_request`, `discussion`, or
     /// `external:owner/name` in lower case, so that the issues of another
     /// `tickets_from` repository are other items.
     pub fn name(&self) -> String {
@@ -30,6 +35,7 @@ impl Kind {
             Self::Jira => "jira".into(),
             Self::External(repo) => format!("external:{}", repo.to_lowercase()),
             Self::PullRequest => "pull_request".into(),
+            Self::Discussion => "discussion".into(),
         }
     }
 
@@ -55,6 +61,7 @@ impl TryFrom<String> for Kind {
             "github" => Ok(Self::GitHub),
             "jira" => Ok(Self::Jira),
             "pull_request" => Ok(Self::PullRequest),
+            "discussion" => Ok(Self::Discussion),
             _ => match name.strip_prefix("external:") {
                 Some(repo) if !repo.is_empty() => Ok(Self::External(repo.to_owned())),
                 _ => Err(format!("unknown ticket kind {name:?}")),

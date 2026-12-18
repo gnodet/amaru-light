@@ -753,6 +753,13 @@ impl Ticket {
             .ok_or_else(|| anyhow::anyhow!("{reference} is a {goal} ticket, not an implementation"))
     }
 
+    /// Whether this ticket is a discussion: a conversation driven by the
+    /// Discuss workflow, with no forge issue and no pull request. The kind is
+    /// the sole marker; a discussion keeps the default goal and data.
+    pub const fn is_discussion(&self) -> bool {
+        matches!(self.kind, Kind::Discussion)
+    }
+
     /// The pull request this ticket waits for a person to choose babysit or
     /// takeover for, if any.
     pub fn awaiting_mode(&self) -> Option<u64> {
@@ -841,7 +848,12 @@ impl Ticket {
         self.stack_conflict = None;
     }
 
-    /// What the ticket works on.
+    /// What the ticket works on. A discussion has no forge subject: its number
+    /// names no forge item, so [`Ticket::issue`] is `None` for it. Issue
+    /// comments go through `Job::comment_on_issue` and labels through
+    /// `try_label`/`try_unlabel`, which skip a discussion, so its subject is
+    /// never sent to the forge; the GitHub issue ref it falls back to here only
+    /// serves the display helpers.
     pub fn subject(&self) -> Subject {
         if self.kind == Kind::PullRequest {
             return Subject::PullRequest(self.number);
@@ -850,8 +862,8 @@ impl Ticket {
         Subject::Issue(self.issue().unwrap_or(IssueRef::GitHub(self.number)))
     }
 
-    /// The issue the ticket works on. `None` for a pull request, and for a
-    /// Jira ticket without the key that names its issue.
+    /// The issue the ticket works on. `None` for a pull request, a discussion,
+    /// and a Jira ticket without the key that names its issue.
     pub fn issue(&self) -> Option<IssueRef> {
         match &self.kind {
             Kind::GitHub => Some(IssueRef::GitHub(self.number)),
@@ -860,12 +872,16 @@ impl Ticket {
                 repo: repo.clone(),
                 number: self.number,
             }),
-            Kind::PullRequest => None,
+            Kind::PullRequest | Kind::Discussion => None,
         }
     }
 
-    /// `owner/name#42` or the Jira key, for logs and comments.
+    /// `owner/name#42` or the Jira key, for logs and comments; `owner/name ~ 42`
+    /// for a discussion, which has no forge issue behind its number.
     pub fn reference(&self) -> String {
+        if self.is_discussion() {
+            return format!("{} ~ {}", self.repo, self.number);
+        }
         self.subject().display(&self.repo)
     }
 
@@ -1093,11 +1109,13 @@ mod tests {
             Kind::Jira,
             Kind::External("org/lib".into()),
             Kind::PullRequest,
+            Kind::Discussion,
         ] {
             let json = serde_json::to_value(&kind).unwrap();
             assert_eq!(serde_json::from_value::<Kind>(json).unwrap(), kind);
         }
         assert_eq!(serde_json::to_value(Kind::GitHub).unwrap(), "github");
+        assert_eq!(Kind::Discussion.name(), "discussion");
         let tests = Kind::External("Org/Lib".into());
         assert_eq!(serde_json::to_value(tests).unwrap(), "external:org/lib");
         assert!(serde_json::from_value::<Kind>("external:".into()).is_err());
@@ -1222,6 +1240,20 @@ mod tests {
         assert!(analysis.impl_data_mut_or_err().is_err());
         let mut implement = Ticket::new(2, "me/app".into(), 2, "t".into(), Origin::Manual);
         assert!(implement.impl_data_mut_or_err().is_ok());
+    }
+
+    /// A discussion names itself `owner/name ~ N`, apart from the issues and
+    /// pull requests its number could otherwise look like.
+    #[test]
+    fn a_discussion_reference_uses_a_tilde() {
+        let discussion = Ticket {
+            repo: "me/app".into(),
+            number: 3,
+            kind: Kind::Discussion,
+            ..Ticket::default()
+        };
+        assert_eq!(discussion.reference(), "me/app ~ 3");
+        assert!(discussion.is_discussion());
     }
 
     #[test]

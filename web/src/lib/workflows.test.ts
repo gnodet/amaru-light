@@ -157,6 +157,7 @@ describe('conditions', () => {
           outputs: [{ name: 'ok', type: 'boolean', description: '', required: true, options: [] }],
         },
         { ...newNode('system', 'checks') },
+        { ...(newNode('system', 'wait') as SystemNode), action: 'await_guidance' },
         newNode('human', 'gate'),
         newNode('terminal', 'done'),
       ],
@@ -166,6 +167,8 @@ describe('conditions', () => {
       'a.ok',
       'checks.outcome',
       'checks.passed',
+      'wait.outcome',
+      'wait.result',
       'gate.outcome',
       'gate.approved',
     ])

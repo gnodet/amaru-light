@@ -212,6 +212,46 @@ impl World {
         assert!(out.status.success(), "retry: {error}");
     }
 
+    /// Start a discussion through the web API; gives back its ticket.
+    async fn start_discussion(&self, title: &str, topic: &str) -> Value {
+        let body = json!({ "repo": "me/app", "title": title, "topic": topic });
+        let (status, answer) = call(self, "POST", "/api/discussions", &body).await;
+        assert_eq!(status, 201, "{answer}");
+        answer["ticket"].clone()
+    }
+
+    /// Send a message to a discussion's agent, as the chat input does.
+    async fn message(&self, id: &Value, text: &str) {
+        let path = format!("/api/tickets/{id}/guide");
+        let (status, answer) = call(self, "POST", &path, &json!({ "text": text })).await;
+        assert!((200..300).contains(&status), "{status}: {answer}");
+    }
+
+    /// Resolve a discussion.
+    async fn resolve(&self, id: &Value) {
+        let path = format!("/api/tickets/{id}/resolve");
+        let (status, answer) = call(self, "POST", &path, &Value::Null).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+
+    /// Wait until the ticket with `id` is in `state`.
+    async fn wait_state(&self, id: &Value, state: &str) -> Value {
+        for _ in 0..240 {
+            let tickets = self.tickets().await;
+            if let Some(t) = tickets.iter().find(|t| &t["id"] == id)
+                && t["state"] == state
+            {
+                return t.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!(
+            "ticket {id} never reached {state}\n--- agent turns ---\n{:#?}\n--- daemon log ---\n{}",
+            self.turns(),
+            self.log()
+        );
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(self.root().join("daemon.log")).unwrap_or_default()
     }
@@ -813,6 +853,76 @@ async fn only_the_child_is_left(world: &World, second: u64) {
     let open = world.hub.item("me/app", pr).unwrap().open;
     assert!(open, "the child's pull request stays open");
     check_invariants(world);
+}
+
+/// Send a message to the discussion and wait for the agent's `replies`-th reply,
+/// back resting at await_guidance (shown AWAITING_REVIEW).
+async fn discuss_message(world: &World, id: &Value, text: &str, replies: usize) {
+    world.message(id, text).await;
+    world
+        .until("an agent reply", |w| {
+            w.turns().iter().filter(|t| t["kind"] == "step").count() >= replies
+        })
+        .await;
+    world.wait_state(id, "AWAITING_REVIEW").await;
+}
+
+/// A discussion runs without a forge issue: the agent replies, waits for the
+/// next message, replies again, and the user resolves it. A message after
+/// Resolve reopens it on a fresh run (the web page promises this), never ending
+/// back at DONE and never touching the issue that shares its number. No pull
+/// request is ever opened and no branch is pushed.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn holds_a_discussion_and_resolves_it() {
+    let mut world = World::new(&DEFAULT).await;
+    // Issue #1 exists before discussion ~1: same number, different kind. The
+    // first reply leaves a non-essential question, which belongs in the
+    // conversation, not on issue #1.
+    let issue = issue("Pre-existing issue", &[]);
+    let issue_num = world.hub.open_issue("me/app", issue).unwrap();
+    world.scenario(&json!({ "turns": [{ "result": {
+        "contract": 2, "outcome": "completed", "summary": "Shared some thoughts",
+        "questions": [{ "text": "Do you want X or Y?", "essential": false }],
+    } }] }));
+    world.start();
+    let ticket = world
+        .start_discussion("Explore caching", "mind the TTLs")
+        .await;
+    let id = ticket["id"].clone();
+    assert_eq!(ticket["kind"], "discussion");
+    assert_eq!(ticket["reference"], "me/app ~ 1");
+    // The agent step replies once, then rests at await_guidance (AWAITING_REVIEW).
+    world.wait_state(&id, "AWAITING_REVIEW").await;
+    assert_eq!(kinds(&world), ["step"]);
+    // A message loops it back to reply; resolving ends it; a message after
+    // Resolve reopens it on a fresh run and it replies again.
+    discuss_message(&world, &id, "what about eviction?", 2).await;
+    world.resolve(&id).await;
+    world.wait_state(&id, "DONE").await;
+    discuss_message(&world, &id, "one more question", 3).await;
+    world.resolve(&id).await;
+    world.wait_state(&id, "DONE").await;
+    // Nothing pushed or opened, and issue #1 was left completely alone.
+    assert!(world.hub.pulls("me/app").is_empty());
+    assert_eq!(bot_branches(&world, "bot/app").await, "");
+    assert_issue_untouched(&world, issue_num).await;
+    check_invariants(&world);
+}
+
+/// The forge issue that shares a discussion's number is left alone: no bot
+/// comment (not even the agent's question), no `amaru:*` label, and it is still
+/// open and claimable by intake.
+async fn assert_issue_untouched(world: &World, number: u64) {
+    let item = world.hub.item("me/app", number).unwrap();
+    assert!(item.open);
+    assert_eq!(bot_comments(&item).count(), 0, "{:#?}", item.comments);
+    assert!(
+        !item.labels.iter().any(|l| l.starts_with("amaru:")),
+        "{:?}",
+        item.labels
+    );
+    claimed(world, &format!("me/app#{number}"), "").await;
 }
 
 /// The bot has no write access: its branch is on its fork, the pull request

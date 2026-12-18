@@ -28,7 +28,9 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 pub use entry::stopped_in;
-pub use human::{ReviewEnd, answer, end_review, resume_run, suspend_for, waits_on_page};
+pub use human::{
+    ReviewEnd, answer, deliver_guidance, end_review, resume_run, suspend_for, waits_on_page,
+};
 pub use publish::{Taken, take_stopped};
 pub use shown::{disagreement, go_on};
 
@@ -61,7 +63,7 @@ const fn mirror(action: SystemAction) -> State {
         SystemAction::RunChecks => State::Checking,
         SystemAction::SelfReview => State::SelfReview,
         SystemAction::Publish | SystemAction::PostAnalysis => State::Publishing,
-        SystemAction::AwaitReview => State::AwaitingReview,
+        SystemAction::AwaitReview | SystemAction::AwaitGuidance => State::AwaitingReview,
         SystemAction::AddressReview => State::AddressingReview,
     }
 }
@@ -146,6 +148,15 @@ fn reviewing<'a>(
 fn handover(outcome: &Outcome) -> Option<&Handover> {
     let given = outcome.kind == OutcomeKind::Handover;
     outcome.handover.as_ref().filter(|_| given)
+}
+
+/// The `await_guidance` step of a discussion that waits for the next message.
+fn waiting_for_message<'a>(graph: &'a Graph, steps: &'a [StepRun]) -> Option<&'a StepRun> {
+    steps.iter().find(|s| {
+        s.status == StepStatus::Waiting
+            && matches!(graph.node(&s.node).map(|n| &n.kind),
+                        Some(NodeKind::System(sys)) if sys.action == SystemAction::AwaitGuidance)
+    })
 }
 
 /// What follows when `step` ends with `outcome`.
@@ -478,7 +489,8 @@ impl Job<'_> {
     /// Nothing is ready to run: wait for the review, or for a person.
     async fn rest(&mut self, run: &Run, graph: &Graph, steps: &[StepRun]) -> Result<()> {
         let open = self.svc.store.interventions(None, Some(run.id), true)?;
-        if reviewing(graph, steps, &open).is_some() {
+        // A discussion's `await_guidance` rests like a review, until a message.
+        if reviewing(graph, steps, &open).is_some() || waiting_for_message(graph, steps).is_some() {
             if self.ticket.state != State::AwaitingReview {
                 self.transition(State::AwaitingReview)?;
             }
