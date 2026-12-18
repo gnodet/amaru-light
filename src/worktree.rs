@@ -608,7 +608,7 @@ impl Workspace {
         let _guard = repo_lock.lock().await;
         let mirror = publisher.refresh(job.target).await?;
         let source = match bundle {
-            Some(ref theirs) => self.fetch_and_push(publisher, job, &mirror, theirs).await?,
+            Some(ref theirs) => self.carry_bundle(publisher, job, &mirror, theirs).await?,
             None => head,
         };
         self.push_source(publisher, job, &mirror, &source).await
@@ -661,7 +661,7 @@ impl Workspace {
     }
 
     /// Copy the bundle to the server, fetch it and return the incoming ref.
-    async fn fetch_and_push(
+    async fn carry_bundle(
         &self,
         publisher: &Self,
         job: &Publish<'_>,
@@ -688,8 +688,6 @@ impl Workspace {
         publisher.site.write(ours, &data, 0o600).await
     }
 
-    /// Bring the commits of a host worktree to the server in a bundle, and
-    /// return the ref they were fetched into.
     /// Fetch a bundle into `refs/amaru/incoming/<branch>` of `mirror`.
     async fn fetch_bundle(&self, bundle: &Path, mirror: &Path, branch: &str) -> Result<String> {
         let incoming = format!("{INCOMING}/{branch}");

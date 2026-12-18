@@ -95,6 +95,10 @@ GitHub. The GitHub token never leaves the server.
 - **Security boundary.** The agent runs as the macOS user and can reach
   that user's files, SSH keys, `gh` and Git credentials. Anyone with the
   host token or server control can run commands on the Mac.
+- **`kill -9` leaves the agent running.** A host killed with `SIGKILL`
+  cannot clean up its child processes. A restarted host then starts a
+  second agent in the same worktree. Use Ctrl-C, `SIGTERM` or
+  `SIGHUP` for a clean stop; they kill the agent before exiting.
 - **Rerun cost.** A server restart, or a laptop offline for more than 10
   minutes, reruns the current turn and costs its tokens again.
 - **Stuck tickets.** If a Mac never returns, the ticket must be cancelled
