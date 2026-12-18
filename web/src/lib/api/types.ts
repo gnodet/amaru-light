@@ -922,21 +922,27 @@ export interface SessionCost {
   created_at: string
 }
 
+/** Costs of one agent profile. `profile_id` is null for turns run without
+ * a profile; `name` is null when the profile was deleted. */
+export interface ProfileBreakdown extends CostSummary {
+  profile_id: string | null
+  name: string | null
+  /** The profile's role, which tells apart profiles with the same name; null with `name`. */
+  role: string | null
+}
+
+/** Costs over a period, for every project or the one asked for. */
 export interface CostsOverview {
   summary: CostSummary
   by_project: CostBreakdown[]
+  by_profile: ProfileBreakdown[]
+  by_model: CostBreakdown[]
+  by_runtime: CostBreakdown[]
 }
 
 export interface TicketCostView {
   summary: CostSummary
   sessions: SessionCost[]
-}
-
-export interface ProjectCostView {
-  repo: string
-  summary: CostSummary
-  by_model: CostBreakdown[]
-  by_runtime: CostBreakdown[]
 }
 
 // --- Cron jobs ---

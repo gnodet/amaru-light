@@ -671,12 +671,19 @@ export function useClean() {
 
 // --- Cost tracking ---
 
-import type { CostsOverview, TicketCostView, ProjectCostView } from './types'
+import type { CostsOverview, TicketCostView } from './types'
 
-export const costsOverviewQuery = (period?: string) =>
+/** Costs over `period` (all time without it), for `project` (`owner/name`) or every project. */
+export const costsOverviewQuery = (period?: string, project?: string) =>
   queryOptions({
-    queryKey: ['costs', period ?? 'all'] as const,
-    queryFn: () => api.get<CostsOverview>(period ? `/api/costs?period=${period}` : '/api/costs'),
+    queryKey: ['costs', period ?? 'all', project ?? 'all'] as const,
+    queryFn: () => {
+      const params = new URLSearchParams()
+      if (period) params.set('period', period)
+      if (project) params.set('project', project)
+      const query = params.toString()
+      return api.get<CostsOverview>(query ? `/api/costs?${query}` : '/api/costs')
+    },
     refetchInterval: POLL.list,
   })
 
@@ -685,16 +692,6 @@ export const ticketCostsQuery = (id: number) =>
     queryKey: ['costs', 'ticket', id] as const,
     queryFn: () => api.get<TicketCostView>(`/api/costs/tickets/${id}`),
     refetchInterval: POLL.ticket,
-  })
-
-export const projectCostsQuery = (repo: string, period?: string) =>
-  queryOptions({
-    queryKey: ['costs', 'project', repo, period ?? 'all'] as const,
-    queryFn: () => {
-      const base = `/api/costs/projects/${encodeURIComponent(repo)}`
-      return api.get<ProjectCostView>(period ? `${base}?period=${period}` : base)
-    },
-    refetchInterval: POLL.list,
   })
 
 // --- Cron jobs ---

@@ -1451,6 +1451,8 @@ async fn refuses_to_retry_a_done_ticket() {
     assert!(body["error"].as_str().unwrap().contains("cannot retry"));
 }
 
+mod costs;
+
 mod cron;
 
 mod workflows;

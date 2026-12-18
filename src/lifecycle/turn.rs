@@ -205,9 +205,7 @@ impl Job<'_> {
         let runtime = resolved
             .as_ref()
             .map_or_else(|| agent.to_owned(), |r| r.runtime.clone());
-        let agent_profile = resolved
-            .as_ref()
-            .and_then(|r| r.profile.as_ref().map(|p| format!("profile:{}", p.id)));
+        let agent_profile = cost_profile(agent, resolved.as_ref());
         let cost = crate::db::RecordCost {
             ticket_id: Some(self.ticket.id),
             repo: self.ticket.repo.clone(),
@@ -614,6 +612,22 @@ impl Job<'_> {
     }
 }
 
+/// The profile a turn's cost is recorded under: the resolved one, else the
+/// profile `agent` names when it could not be resolved (deleted during the
+/// turn), so its cost does not fall on the "no profile" row.
+fn cost_profile(agent: &str, resolved: Option<&Resolved>) -> Option<String> {
+    match resolved {
+        Some(r) => r
+            .profile
+            .as_ref()
+            .map(|p| crate::agents::profile_key(&p.id)),
+        None => match crate::agents::AgentKey::parse(agent) {
+            crate::agents::AgentKey::Profile(id) => Some(crate::agents::profile_key(id)),
+            crate::agents::AgentKey::Runtime(_) => None,
+        },
+    }
+}
+
 /// Borrow owned placeholder pairs for `Prompts`.
 pub(super) fn as_refs(vars: &[(String, String)]) -> Vec<(&str, &str)> {
     vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
@@ -623,6 +637,15 @@ pub(super) fn as_refs(vars: &[(String, String)]) -> Vec<(&str, &str)> {
 mod tests {
     use super::one_line;
     use crate::agent::AgentEvent;
+
+    #[test]
+    fn an_unresolved_profile_keeps_its_cost() {
+        assert_eq!(
+            super::cost_profile("profile:gone", None).as_deref(),
+            Some("profile:gone")
+        );
+        assert_eq!(super::cost_profile("claude", None), None);
+    }
 
     #[test]
     fn log_lines_keep_the_first_line_only() {

@@ -34,9 +34,17 @@ impl Table {
     }
 }
 
-/// `base`, or `base-2`, `base-3`... whichever is free.
+/// `base`, or `base-2`, `base-3`... whichever is free. A profile id stays
+/// taken while session costs name it, so a new profile never inherits a
+/// deleted one's costs.
 pub(super) fn unique_id(c: &Connection, table: Table, base: &str) -> Result<String> {
-    let sql = format!("SELECT 1 FROM {} WHERE id = ?1", table.name());
+    let mut sql = format!("SELECT 1 FROM {} WHERE id = ?1", table.name());
+    if matches!(table, Table::Profiles) {
+        sql.push_str(
+            " UNION ALL SELECT 1 FROM session_costs
+              WHERE agent_profile = 'profile:' || ?1",
+        );
+    }
     for n in 1..1000 {
         let id = if n == 1 {
             base.to_owned()

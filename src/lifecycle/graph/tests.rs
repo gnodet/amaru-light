@@ -1216,3 +1216,33 @@ async fn the_default_workflow_escalates_out_of_fix_rounds() {
     );
     assert!(ticket.worktree.as_ref().unwrap().join("fixed.txt").exists());
 }
+
+#[tokio::test]
+async fn a_workflow_step_records_its_own_profile_with_its_cost() {
+    let fake = Fake::new("").await;
+    let spec = crate::agents::ProfileSpec {
+        name: "Reviewer".into(),
+        role: "senior-software-engineer".into(),
+        runtime: "claude".into(),
+        model: None,
+        reasoning_effort: None,
+        account: None,
+        resources: vec![],
+        mcp_servers: vec![],
+    };
+    let reviewer = fake.svc.store.create_profile(&spec).unwrap();
+    // The project's default agent is the bare `claude` runtime; step `b`
+    // runs as the profile.
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), agent("b", &json!({"agent": reviewer.key})),
+                  end("done", "success")],
+        "edges": [edge("a", "b"), edge("b", "done")]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Done);
+    let costs = fake.svc.store.ticket_costs(ticket.id).unwrap();
+    let profiles: Vec<_> = costs.iter().map(|c| c.agent_profile.as_deref()).collect();
+    assert_eq!(profiles, [None, Some("profile:reviewer")]);
+    assert!(costs.iter().all(|c| c.runtime == "claude"));
+}

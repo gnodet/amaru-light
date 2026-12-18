@@ -108556,114 +108556,138 @@
                                         },
                                         "kd6o2": {
                                           "type": "frame",
-                                          "id": "PHKqf",
-                                          "name": "CostsPeriodSelect",
-                                          "fill": "$muted",
-                                          "cornerRadius": "$radius-lg",
-                                          "stroke": "$border",
-                                          "strokeWidth": 1,
-                                          "gap": 4,
-                                          "padding": 2,
+                                          "id": "pQ5jk",
+                                          "name": "CostsHeaderActions",
+                                          "gap": 8,
+                                          "alignItems": "center",
                                           "children": [
                                             {
-                                              "type": "frame",
-                                              "id": "y4yFmk",
-                                              "name": "PeriodOption",
-                                              "fill": "#00000000",
-                                              "cornerRadius": "$radius-md",
-                                              "padding": [
-                                                4,
-                                                12
-                                              ],
-                                              "children": [
-                                                {
-                                                  "type": "text",
-                                                  "id": "K2k0A",
-                                                  "name": "PeriodOptionText",
-                                                  "fill": "$muted-foreground",
-                                                  "content": "Last 24 hours",
-                                                  "fontFamily": "$font-sans",
-                                                  "fontSize": 12,
-                                                  "fontWeight": "500"
-                                                }
-                                              ]
-                                            },
-                                            {
-                                              "type": "frame",
-                                              "id": "I10W6",
-                                              "name": "PeriodOption",
-                                              "fill": "#00000000",
-                                              "cornerRadius": "$radius-md",
-                                              "padding": [
-                                                4,
-                                                12
-                                              ],
-                                              "children": [
-                                                {
-                                                  "type": "text",
-                                                  "id": "nOcSf",
-                                                  "name": "PeriodOptionText",
-                                                  "fill": "$muted-foreground",
-                                                  "content": "Last 7 days",
-                                                  "fontFamily": "$font-sans",
-                                                  "fontSize": 12,
-                                                  "fontWeight": "500"
-                                                }
-                                              ]
-                                            },
-                                            {
-                                              "type": "frame",
-                                              "id": "Jr2lY",
-                                              "name": "PeriodOption",
-                                              "fill": "$background",
-                                              "cornerRadius": "$radius-md",
-                                              "effect": {
-                                                "type": "shadow",
-                                                "shadowType": "outer",
-                                                "color": "#0000001A",
-                                                "offset": {
-                                                  "x": 0,
-                                                  "y": 1
-                                                },
-                                                "blur": 2
+                                              "id": "Fk9TO",
+                                              "type": "ref",
+                                              "ref": "f0kh2",
+                                              "variant": {
+                                                "state": "default"
                                               },
-                                              "padding": [
-                                                4,
-                                                12
-                                              ],
-                                              "children": [
-                                                {
-                                                  "type": "text",
-                                                  "id": "sEMOm",
-                                                  "name": "PeriodOptionText",
-                                                  "fill": "$foreground",
-                                                  "content": "Last 30 days",
-                                                  "fontFamily": "$font-sans",
-                                                  "fontSize": 12,
-                                                  "fontWeight": "500"
+                                              "name": "CostsProjectSelect",
+                                              "width": 180,
+                                              "descendants": {
+                                                "r9TDW": {
+                                                  "content": "All projects"
                                                 }
-                                              ]
+                                              }
                                             },
                                             {
                                               "type": "frame",
-                                              "id": "GjjIy",
-                                              "name": "PeriodOption",
-                                              "fill": "#00000000",
-                                              "cornerRadius": "$radius-md",
-                                              "padding": [
-                                                4,
-                                                12
-                                              ],
+                                              "id": "PHKqf",
+                                              "name": "CostsPeriodSelect",
+                                              "fill": "$muted",
+                                              "cornerRadius": "$radius-lg",
+                                              "stroke": "$border",
+                                              "strokeWidth": 1,
+                                              "gap": 4,
+                                              "padding": 2,
                                               "children": [
                                                 {
-                                                  "type": "text",
-                                                  "id": "tG6Hd",
-                                                  "name": "PeriodOptionText",
-                                                  "fill": "$muted-foreground",
-                                                  "content": "All time",
-                                                  "fontFamily": "$font-sans",
-                                                  "fontSize": 12,
-                                                  "fontWeight": "500"
+                                                  "type": "frame",
+                                                  "id": "y4yFmk",
+                                                  "name": "PeriodOption",
+                                                  "fill": "#00000000",
+                                                  "cornerRadius": "$radius-md",
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "K2k0A",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$muted-foreground",
+                                                      "content": "Last 24 hours",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "I10W6",
+                                                  "name": "PeriodOption",
+                                                  "fill": "#00000000",
+                                                  "cornerRadius": "$radius-md",
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "nOcSf",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$muted-foreground",
+                                                      "content": "Last 7 days",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "Jr2lY",
+                                                  "name": "PeriodOption",
+                                                  "fill": "$background",
+                                                  "cornerRadius": "$radius-md",
+                                                  "effect": {
+                                                    "type": "shadow",
+                                                    "shadowType": "outer",
+                                                    "color": "#0000001A",
+                                                    "offset": {
+                                                      "x": 0,
+                                                      "y": 1
+                                                    },
+                                                    "blur": 2
+                                                  },
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "sEMOm",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$foreground",
+                                                      "content": "Last 30 days",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "GjjIy",
+                                                  "name": "PeriodOption",
+                                                  "fill": "#00000000",
+                                                  "cornerRadius": "$radius-md",
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "tG6Hd",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$muted-foreground",
+                                                      "content": "All time",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
                                                 }
                                               ]
                                             }
@@ -109251,6 +109275,506 @@
                                           ]
                                         }
                                       ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "poBUy",
+                                      "name": "CostsByProfile",
+                                      "width": "fill_container",
+                                      "layout": "vertical",
+                                      "gap": 12,
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "goP4h",
+                                          "name": "CostsByProfileTitle",
+                                          "fill": "$foreground",
+                                          "content": "By profile",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 16,
+                                          "fontWeight": "600"
+                                        },
+                                        {
+                                          "type": "frame",
+                                          "id": "F9AZx",
+                                          "name": "CostsByProfileTable",
+                                          "clip": true,
+                                          "width": "fill_container",
+                                          "fill": "$card",
+                                          "cornerRadius": "$radius-lg",
+                                          "stroke": "$border",
+                                          "strokeWidth": 1,
+                                          "layout": "vertical",
+                                          "children": [
+                                            {
+                                              "type": "frame",
+                                              "id": "G1X50",
+                                              "name": "CostsTableHeader",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                10,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "P9MjF",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Profile",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "X7PUV",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Cost",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "SLNfO",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "Sessions",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "w77rn",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Input tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "k4b5M",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Output tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "RTDjS",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Duration",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "W25it",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "EZrsP",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Engineer",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "g2tM3",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$84.20",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "tQyCl",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "171",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "nyZEL",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "22.6M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "GT9tU",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "1.8M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Euy1O",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "9h 51m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "oglha",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "n0vDY",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Reviewer",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "bnYrN",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$38.95",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "SwEOl",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "104",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Tz7Eo",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "11.9M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "vPIWD",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.9M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "dKDpc",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "5h 12m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "u4qfm",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "X57rJ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "No profile",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "qj9y2",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$13.02",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "S9YNZ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "31",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "PbFqn",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "4.1M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "PzS3v",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.3M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Cr51O",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "2h 40m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "vKSic",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "Q986V",
+                                                  "name": "CostsCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "planner (deleted)",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "iu65p",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$6.20",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "S0t0a",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "12",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "gwtRl",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "1.6M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "gu3Y3",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.1M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "yXUlV",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "59m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
                                     }
                                   ]
                                 }
@@ -109269,30 +109793,1376 @@
                               "content": "CostsPage"
                             },
                             "fOb08": {
-                              "content": "#/costs"
+                              "content": "#/costs · #/costs?project=owner/name"
                             },
                             "fuBfC": {
-                              "content": "What do agent sessions cost, across all projects and per project?"
+                              "content": "What do agent sessions cost, and on what: per project, per agent profile, and for one project per model and runtime?"
                             },
                             "iwxOE": {
-                              "content": "Choose the period: Last 24 hours · Last 7 days · Last 30 days (default) · All time. Read only: no mutations."
+                              "content": "Choose the period: Last 24 hours · Last 7 days · Last 30 days (default) · All time. Choose the project: All projects (default) or one configured project; a project in the address that is no longer configured is added to the list. Clicking a By project row selects that project. Read only: no mutations."
                             },
                             "X1QAJ": {
-                              "content": "Totals come from recorded agent sessions; a session counts once its cost is known. The period is page state, not in the address. Per-ticket costs show on the ticket page (GET /api/costs/tickets/{id})."
+                              "content": "Without a project: tiles, By project, By profile. With a project (CostsPageProject): tiles, By profile, By model, By runtime. By profile shows the profile's current name, with its role muted next to it (profile names are not unique); a deleted profile shows “<id> (deleted)” and turns without a profile share a “No profile” row, so the rows add up to the total. The project is in the address (?project=owner/name), the period is page state. Per-ticket costs show on the ticket page (GET /api/costs/tickets/{id})."
                             },
                             "HmH89": {
                               "content": "Behind the token gate when AMARU_WEB_TOKEN is set (401 → Sign in). Single user: no roles. Mutations send X-Amaru-Action (403 without it)."
                             },
                             "yWU7J": {
-                              "content": "Loading: four tile skeletons. Empty: dollar-sign EmptyState “No session costs recorded yet”. Error: ErrorState with Retry."
+                              "content": "Loading: four tile skeletons. Empty: dollar-sign EmptyState “No session costs recorded yet”, or “No session costs for owner/name” with a project. Error: ErrorState with Retry."
                             },
                             "MUNjC": {
-                              "content": "GET /api/costs?period=day|week|month (no period = all time) → summary + by_project."
+                              "content": "GET /api/costs?period=day|week|month&project=owner/name (no period = all time, no project = every project; a project not shaped owner/name → 422) → summary + by_project + by_profile + by_model + by_runtime."
                             },
                             "B2qVuR": {
-                              "content": "Tiles 2 columns below lg; Input/Output tokens hide below md, Duration below lg; the period select stacks under the title on small screens."
+                              "content": "Tiles 2 columns below lg; Input/Output tokens hide below md, Duration below lg; the project and period selects stack under the title on small screens and wrap."
                             }
                           }
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "gioDf",
+                      "name": "CostsProjectPageRow",
+                      "gap": 40,
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "u6Mg2",
+                          "name": "CostsPageProject",
+                          "clip": true,
+                          "width": 1440,
+                          "fill": "$background",
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "id": "UVTfC",
+                              "type": "ref",
+                              "ref": "M5lcH",
+                              "name": "CostsPageShell",
+                              "descendants": {
+                                "UKX26/blilA": {
+                                  "variant": {
+                                    "state": "default"
+                                  }
+                                },
+                                "UKX26/kaFr9": {
+                                  "variant": {
+                                    "state": "default"
+                                  }
+                                },
+                                "UKX26/k7LPM4": {
+                                  "variant": {
+                                    "state": "default"
+                                  }
+                                },
+                                "UKX26/JNpgQ": {
+                                  "variant": {
+                                    "state": "active"
+                                  }
+                                },
+                                "UKX26/joUGm": {
+                                  "variant": {
+                                    "state": "default"
+                                  }
+                                },
+                                "UKX26/juxUp": {
+                                  "variant": {
+                                    "state": "default"
+                                  }
+                                },
+                                "UKX26/E40amH": {
+                                  "variant": {
+                                    "state": "default"
+                                  }
+                                },
+                                "uKo7t": {
+                                  "type": "frame",
+                                  "id": "d4xxf",
+                                  "name": "CostsPageProjectMain",
+                                  "width": "fill_container",
+                                  "layout": "vertical",
+                                  "gap": 24,
+                                  "padding": [
+                                    32,
+                                    32,
+                                    48,
+                                    32
+                                  ],
+                                  "children": [
+                                    {
+                                      "id": "didku",
+                                      "type": "ref",
+                                      "ref": "xBAUd",
+                                      "name": "CostsPageHeader",
+                                      "width": "fill_container",
+                                      "descendants": {
+                                        "Nb0LO": {
+                                          "enabled": false
+                                        },
+                                        "vxPVy": {
+                                          "content": "Costs"
+                                        },
+                                        "LySeI": {
+                                          "content": "Agent session costs for apache/camel."
+                                        },
+                                        "kd6o2": {
+                                          "type": "frame",
+                                          "id": "ZLpJT",
+                                          "name": "CostsHeaderActions",
+                                          "gap": 8,
+                                          "alignItems": "center",
+                                          "children": [
+                                            {
+                                              "id": "ihDxn",
+                                              "type": "ref",
+                                              "ref": "f0kh2",
+                                              "variant": {
+                                                "state": "filtered"
+                                              },
+                                              "name": "CostsProjectSelect",
+                                              "width": 180,
+                                              "descendants": {
+                                                "EX3g2": {
+                                                  "content": "apache/camel"
+                                                }
+                                              }
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "tXx6x",
+                                              "name": "CostsPeriodSelect",
+                                              "fill": "$muted",
+                                              "cornerRadius": "$radius-lg",
+                                              "stroke": "$border",
+                                              "strokeWidth": 1,
+                                              "gap": 4,
+                                              "padding": 2,
+                                              "children": [
+                                                {
+                                                  "type": "frame",
+                                                  "id": "o2gdY",
+                                                  "name": "PeriodOption",
+                                                  "fill": "#00000000",
+                                                  "cornerRadius": "$radius-md",
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "qNpRf",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$muted-foreground",
+                                                      "content": "Last 24 hours",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "CvQYO",
+                                                  "name": "PeriodOption",
+                                                  "fill": "#00000000",
+                                                  "cornerRadius": "$radius-md",
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "MXlhh",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$muted-foreground",
+                                                      "content": "Last 7 days",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "j1NMA",
+                                                  "name": "PeriodOption",
+                                                  "fill": "$background",
+                                                  "cornerRadius": "$radius-md",
+                                                  "effect": {
+                                                    "type": "shadow",
+                                                    "shadowType": "outer",
+                                                    "color": "#0000001A",
+                                                    "offset": {
+                                                      "x": 0,
+                                                      "y": 1
+                                                    },
+                                                    "blur": 2
+                                                  },
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "R9207",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$foreground",
+                                                      "content": "Last 30 days",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "EhsxB",
+                                                  "name": "PeriodOption",
+                                                  "fill": "#00000000",
+                                                  "cornerRadius": "$radius-md",
+                                                  "padding": [
+                                                    4,
+                                                    12
+                                                  ],
+                                                  "children": [
+                                                    {
+                                                      "type": "text",
+                                                      "id": "grV40",
+                                                      "name": "PeriodOptionText",
+                                                      "fill": "$muted-foreground",
+                                                      "content": "All time",
+                                                      "fontFamily": "$font-sans",
+                                                      "fontSize": 12,
+                                                      "fontWeight": "500"
+                                                    }
+                                                  ]
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "dzR8C",
+                                      "name": "CostsStatTiles",
+                                      "width": "fill_container",
+                                      "gap": 12,
+                                      "children": [
+                                        {
+                                          "id": "RWQeB",
+                                          "type": "ref",
+                                          "ref": "L8I0B",
+                                          "name": "CostsStat",
+                                          "width": "fill_container",
+                                          "descendants": {
+                                            "YYUEm": {
+                                              "content": "Total cost"
+                                            },
+                                            "u9FSj": {
+                                              "content": "$88.12"
+                                            },
+                                            "AxVo2": {
+                                              "enabled": false
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "id": "W4rmv",
+                                          "type": "ref",
+                                          "ref": "L8I0B",
+                                          "name": "CostsStat",
+                                          "width": "fill_container",
+                                          "descendants": {
+                                            "YYUEm": {
+                                              "content": "Sessions"
+                                            },
+                                            "u9FSj": {
+                                              "content": "196"
+                                            },
+                                            "AxVo2": {
+                                              "enabled": false
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "id": "PHkel",
+                                          "type": "ref",
+                                          "ref": "L8I0B",
+                                          "name": "CostsStat",
+                                          "width": "fill_container",
+                                          "descendants": {
+                                            "YYUEm": {
+                                              "content": "Total tokens"
+                                            },
+                                            "u9FSj": {
+                                              "content": "26.0M"
+                                            },
+                                            "AxVo2": {
+                                              "enabled": false
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "id": "NDj1B",
+                                          "type": "ref",
+                                          "ref": "L8I0B",
+                                          "name": "CostsStat",
+                                          "width": "fill_container",
+                                          "descendants": {
+                                            "YYUEm": {
+                                              "content": "Total duration"
+                                            },
+                                            "u9FSj": {
+                                              "content": "11h 02m"
+                                            },
+                                            "AxVo2": {
+                                              "enabled": false
+                                            }
+                                          }
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "tLwzo",
+                                      "name": "CostsByProfile",
+                                      "width": "fill_container",
+                                      "layout": "vertical",
+                                      "gap": 12,
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "dpz1y",
+                                          "name": "CostsByProfileTitle",
+                                          "fill": "$foreground",
+                                          "content": "By profile",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 16,
+                                          "fontWeight": "600"
+                                        },
+                                        {
+                                          "type": "frame",
+                                          "id": "EPMFH",
+                                          "name": "CostsByProfileTable",
+                                          "clip": true,
+                                          "width": "fill_container",
+                                          "fill": "$card",
+                                          "cornerRadius": "$radius-lg",
+                                          "stroke": "$border",
+                                          "strokeWidth": 1,
+                                          "layout": "vertical",
+                                          "children": [
+                                            {
+                                              "type": "frame",
+                                              "id": "OZMhd",
+                                              "name": "CostsTableHeader",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                10,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "l3EJf",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Profile",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "uWLqS",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Cost",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "LNLjC",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "Sessions",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "XXEEP",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Input tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "sZYch",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Output tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "QfX0C",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Duration",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "zu6gC",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "CrcWE",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Engineer",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "KkAD5",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$52.40",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "o5X8j",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "104",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "toLU1",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "13.9M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "pXk1k",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "1.1M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Mkl2p",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "6h 05m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "M6FxV",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "B8SrE",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Reviewer",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "tQRq7",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$27.10",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Um0nJ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "70",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "OzB9c",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "8.0M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "QZGz3",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.6M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "wvuYT",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "3h 41m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "tsMaG",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "mm1z3",
+                                                  "name": "CostsCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "No profile",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "oTNDO",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$8.62",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Qed1Q",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "22",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "oRJSW",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "2.2M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "nBrjZ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.2M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "NBPi0",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "1h 16m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "gr6qf",
+                                      "name": "CostsByModel",
+                                      "width": "fill_container",
+                                      "layout": "vertical",
+                                      "gap": 12,
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "mWb1F",
+                                          "name": "CostsByModelTitle",
+                                          "fill": "$foreground",
+                                          "content": "By model",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 16,
+                                          "fontWeight": "600"
+                                        },
+                                        {
+                                          "type": "frame",
+                                          "id": "BY8Ei",
+                                          "name": "CostsByModelTable",
+                                          "clip": true,
+                                          "width": "fill_container",
+                                          "fill": "$card",
+                                          "cornerRadius": "$radius-lg",
+                                          "stroke": "$border",
+                                          "strokeWidth": 1,
+                                          "layout": "vertical",
+                                          "children": [
+                                            {
+                                              "type": "frame",
+                                              "id": "stgwZ",
+                                              "name": "CostsTableHeader",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                10,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "rUFuI",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Model",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "cOM6f",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Cost",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "uQ06x",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "Sessions",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "cFET3",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Input tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Lg7W9",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Output tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "ASRx4",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Duration",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "H9e7D",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "eCr3v",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "opus",
+                                                  "fontFamily": "$font-mono",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Hn9yK",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$71.30",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "RcsJW",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "142",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "xzEKZ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "19.2M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "yu1BK",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "1.5M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "sHbn2",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "8h 20m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "ZuJ7d",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "ldYls",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "sonnet",
+                                                  "fontFamily": "$font-mono",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "QMSgz",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$16.82",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "rmMtN",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "54",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "agx8s",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "4.9M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "P3UhA",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.4M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Cowls",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "2h 42m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "LvJNq",
+                                      "name": "CostsByRuntime",
+                                      "width": "fill_container",
+                                      "layout": "vertical",
+                                      "gap": 12,
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "zKvMQ",
+                                          "name": "CostsByRuntimeTitle",
+                                          "fill": "$foreground",
+                                          "content": "By runtime",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 16,
+                                          "fontWeight": "600"
+                                        },
+                                        {
+                                          "type": "frame",
+                                          "id": "ofrQ2",
+                                          "name": "CostsByRuntimeTable",
+                                          "clip": true,
+                                          "width": "fill_container",
+                                          "fill": "$card",
+                                          "cornerRadius": "$radius-lg",
+                                          "stroke": "$border",
+                                          "strokeWidth": 1,
+                                          "layout": "vertical",
+                                          "children": [
+                                            {
+                                              "type": "frame",
+                                              "id": "UNCtp",
+                                              "name": "CostsTableHeader",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                10,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "tqL3a",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "Runtime",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "PaMcx",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Cost",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "yz3pp",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "Sessions",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "dPk4v",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Input tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "I88RA",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "Output tokens",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "L3exa",
+                                                  "name": "CostsHeadCell",
+                                                  "fill": "$muted-foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "Duration",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "500"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "ut30i",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "stroke": "$border",
+                                              "strokeWidth": {
+                                                "bottom": 1
+                                              },
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "CVmjG",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "claude",
+                                                  "fontFamily": "$font-mono",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "iwTlb",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$80.05",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "vQvkJ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "178",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "wPJFP",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "22.0M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "qSmvk",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "1.7M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "H0vEO",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "9h 58m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "type": "frame",
+                                              "id": "c5840",
+                                              "name": "CostsTableRow",
+                                              "width": "fill_container",
+                                              "padding": [
+                                                12,
+                                                20
+                                              ],
+                                              "alignItems": "center",
+                                              "children": [
+                                                {
+                                                  "type": "text",
+                                                  "id": "tpxAZ",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": "fill_container",
+                                                  "content": "codex",
+                                                  "fontFamily": "$font-mono",
+                                                  "fontSize": 12,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "dzbZD",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "$8.07",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "zO0wP",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 100,
+                                                  "content": "18",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "Lz6cD",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "2.1M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "gYzlk",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 130,
+                                                  "content": "0.2M",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                },
+                                                {
+                                                  "type": "text",
+                                                  "id": "J1qbv",
+                                                  "name": "CostsCell",
+                                                  "fill": "$foreground",
+                                                  "textGrowth": "fixed-width",
+                                                  "width": 110,
+                                                  "content": "1h 04m",
+                                                  "textAlign": "right",
+                                                  "fontFamily": "$font-sans",
+                                                  "fontSize": 13,
+                                                  "fontWeight": "normal"
+                                                }
+                                              ]
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
                         }
                       ]
                     },

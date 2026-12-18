@@ -5,6 +5,9 @@
 import type {
   AgentOption,
   Account,
+  CostBreakdown,
+  CostsOverview,
+  CostSummary,
   CronJob,
   CronLog,
   Effort,
@@ -402,6 +405,59 @@ const costs: TicketCostView = {
     session_count: 1,
   },
   sessions: [],
+}
+
+/** Made-up totals: `usd` spent over `sessions` sessions. */
+const spent = (usd: number, sessions: number): CostSummary => ({
+  total_cost_usd: usd,
+  total_input_tokens: sessions * 52_000,
+  total_output_tokens: sessions * 7_400,
+  total_cache_tokens: sessions * 110_000,
+  total_turns: sessions * 14,
+  total_duration_secs: sessions * 480,
+  session_count: sessions,
+})
+
+const keyed = (key: string, usd: number, sessions: number): CostBreakdown => ({
+  key,
+  ...spent(usd, sessions),
+})
+
+/** Every project over the last 30 days: a deleted profile and bare runtime turns included. */
+const allCosts: CostsOverview = {
+  summary: spent(38.4, 64),
+  by_project: [keyed(REPO, 24.1, 40), keyed(FILE_REPO, 11.3, 19), keyed('acme/legacy', 3.0, 5)],
+  by_profile: [
+    {
+      profile_id: 'engineer',
+      name: 'Engineer',
+      role: 'Senior Software Engineer',
+      ...spent(21.6, 30),
+    },
+    { profile_id: 'reviewer', name: 'Reviewer', role: 'Code Reviewer', ...spent(9.2, 22) },
+    { profile_id: null, name: null, role: null, ...spent(5.1, 8) },
+    { profile_id: 'planner', name: null, role: null, ...spent(2.5, 4) },
+  ],
+  by_model: [keyed('opus', 27.9, 38), keyed('sonnet', 8.0, 20), keyed('gpt-5', 2.5, 6)],
+  by_runtime: [keyed('claude', 35.9, 58), keyed('codex', 2.5, 6)],
+}
+
+/** One project over the last 30 days. */
+const projectCosts: CostsOverview = {
+  summary: spent(24.1, 40),
+  by_project: [keyed(REPO, 24.1, 40)],
+  by_profile: [
+    {
+      profile_id: 'engineer',
+      name: 'Engineer',
+      role: 'Senior Software Engineer',
+      ...spent(14.2, 18),
+    },
+    { profile_id: 'reviewer', name: 'Reviewer', role: 'Code Reviewer', ...spent(6.4, 16) },
+    { profile_id: null, name: null, role: null, ...spent(3.5, 6) },
+  ],
+  by_model: [keyed('opus', 17.6, 24), keyed('sonnet', 6.5, 16)],
+  by_runtime: [keyed('claude', 21.6, 36), keyed('codex', 2.5, 4)],
 }
 
 const activity: ProjectEvents = {
@@ -1067,6 +1123,7 @@ export const READS: Record<string, unknown> = {
 /** The daemon's answers to GET requests, by path. */
 export const ANSWERS: Record<string, Answer> = {
   '/api/info': info,
+  '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
   '/api/tickets': page,
   '/api/tickets/counts': counts,
   '/api/projects/events': activity,
