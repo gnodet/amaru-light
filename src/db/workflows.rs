@@ -163,6 +163,12 @@ impl Store {
                 description: builtin::ADOPT_DESCRIPTION,
                 graph: builtin::adopt_graph(),
             },
+            Seed {
+                id: builtin::DISCUSS_ID,
+                name: builtin::DISCUSS_NAME,
+                description: builtin::DISCUSS_DESCRIPTION,
+                graph: builtin::discuss_graph(),
+            },
         ];
         self.with(|c| {
             let at = now();

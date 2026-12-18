@@ -320,8 +320,10 @@ impl Job<'_> {
             "Amaru's agent went on with its own assumptions, and left these questions for later:\n\n{}",
             open.join("\n")
         );
-        let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-        self.svc.source.comment(&repo, number, &body).await
+        // The questions are already in the step's Outcome (the run record and the
+        // ticket conversation); a discussion keeps them there instead of posting
+        // on the issue that shares its number.
+        self.comment_on_issue(&body).await
     }
 
     fn step_prompt(&self, t: &Task<'_>) -> Result<String> {

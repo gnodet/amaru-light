@@ -386,7 +386,7 @@ pub const fn latest() -> usize {
 mod tests {
     use super::migrate;
     use crate::db::Store;
-    use crate::ticket::{AdoptMode, Goal, State, Ticket, TicketData};
+    use crate::ticket::{AdoptMode, Goal, Kind, Origin, State, Ticket, TicketData};
     use rusqlite::Connection;
 
     /// The fields every stored ticket has, besides the ones a test varies.
@@ -559,5 +559,64 @@ mod tests {
             [],
         );
         assert!(again.is_err(), "the index refuses a third");
+    }
+
+    /// A store as #46 leaves it (migration 10, before discussions): an
+    /// unfinished GitHub ticket on me/app#1 and a finished analysis of #2,
+    /// written as that version writes them, and no Discuss workflow.
+    fn as_46_leaves_it(path: &std::path::Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        super::migrate_to(&conn, 10).unwrap();
+        let mut analysis = Ticket::new(2, "me/app".into(), 2, "Two".into(), Origin::Manual);
+        analysis.data = TicketData::Analyze;
+        analysis.state = State::Done;
+        let tickets = [
+            Ticket::new(1, "me/app".into(), 1, "One".into(), Origin::Manual),
+            analysis,
+        ];
+        for t in tickets {
+            let data = serde_json::to_string(&t).unwrap();
+            conn.execute(
+                "INSERT INTO tickets (id, repo, number, kind, state, data, created_at, updated_at)
+                 VALUES (?1, 'me/app', ?2, 'github', ?3, ?4, '', '')",
+                rusqlite::params![t.id, t.number, t.state.as_str(), data],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Discussions need no migration: a store as #46 leaves it opens at the
+    /// latest version with the Discuss workflow seeded, numbers discussions
+    /// apart from the issue of the same number, and reads every row.
+    #[test]
+    fn a_store_as_46_leaves_it_holds_discussions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amaru.db");
+        as_46_leaves_it(&path);
+        let store = Store::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let version: usize = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, super::latest());
+        let discuss = store.workflow(crate::workflow::builtin::DISCUSS_ID);
+        assert!(discuss.unwrap().unwrap().published.is_some());
+        let ids: Vec<(i64, u64)> = ["First", "Second"]
+            .map(|title| store.test_discussion(title).unwrap())
+            .iter()
+            .map(|d| (d.id, d.number))
+            .collect();
+        assert_eq!(ids.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 2]);
+        let open = |k: &Kind| store.open_ticket("me/app", k, 1).unwrap().map(|t| t.id);
+        assert_eq!(open(&Kind::GitHub), Some(1));
+        assert_eq!(open(&Kind::Discussion), Some(ids[0].0));
+        let listed = store.listed(10).unwrap();
+        assert_eq!(listed.len(), 4);
+        let analysis = store.get(2).unwrap().unwrap();
+        assert_eq!(
+            (analysis.goal(), analysis.state),
+            (Goal::Analyze, State::Done)
+        );
     }
 }

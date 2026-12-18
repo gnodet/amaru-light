@@ -28,7 +28,7 @@ describe('settings values', () => {
   })
 
   it('offers no check skip to a project without checks', () => {
-    const ticket = { state: 'IMPLEMENTING', blocked_from: null } as const
+    const ticket = { state: 'IMPLEMENTING', blocked_from: null, kind: 'github' } as const
     expect(canSkipChecks(ticket, { checks: [] })).toBe(false)
     expect(
       canSkipChecks(ticket, {

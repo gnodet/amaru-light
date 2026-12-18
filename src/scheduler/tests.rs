@@ -1115,6 +1115,37 @@ async fn guidance_for_a_workflow_ticket_in_review_runs_a_turn_and_pushes() {
     assert_eq!(nodes[8..], ["self_review", "publish", "await_review"]);
 }
 
+/// A discussion rests at `await_guidance`; a message settles that wait and the
+/// scheduler moves it onto a worker slot for another reply. Its synthetic
+/// number is never looked up as a forge issue (which would 404).
+#[tokio::test]
+async fn a_message_wakes_a_waiting_discussion() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    let get = |id: i64| fake.svc.store.get(id).unwrap().unwrap();
+    let discussion = crate::actions::start_discussion(&fake.svc, "me/app", "Topic", "seed", None)
+        .await
+        .unwrap();
+    let id = discussion.id;
+    // Drive the Discuss run until it replies once and rests at await_guidance.
+    crate::lifecycle::Job::new(&fake.svc, get(id), None)
+        .unwrap()
+        .drive()
+        .await
+        .unwrap();
+    assert_eq!(get(id).state, State::AwaitingReview);
+    // Nothing pending: maintaining it leaves it resting and never asks the
+    // forge about its synthetic number.
+    Box::pin(scheduler.maintain(get(id))).await.unwrap();
+    assert_eq!(get(id).state, State::AwaitingReview);
+    // A message settles the wait and moves it onto a worker slot.
+    crate::actions::guide(&fake.svc, id, "what next?", "op")
+        .await
+        .unwrap();
+    Box::pin(scheduler.maintain(get(id))).await.unwrap();
+    assert_eq!(get(id).state, State::Implementing);
+}
+
 #[tokio::test]
 async fn cancelling_a_running_ticket_stops_its_job_cancelled() {
     let fake = Fake::new("").await;

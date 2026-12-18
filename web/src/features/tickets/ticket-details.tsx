@@ -5,7 +5,13 @@ import { Card } from '@/components/ui/card'
 import { infoQuery, ticketCostsQuery } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
 import { duration, stamp, tokens, usd } from '@/lib/format'
-import { projectOf, roundsText, stateLabel } from '@/lib/tickets'
+import { isDiscussion, projectOf, roundsText, stateLabel } from '@/lib/tickets'
+
+const GOAL = {
+  implement: 'Implement',
+  analyze: 'Analyze and comment',
+  discuss: 'Discussion',
+} as const
 
 function Fact({ name, children }: { name: string; children: ReactNode }) {
   if (children === null || children === undefined || children === '' || children === false) {
@@ -40,15 +46,20 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
       <Card className="px-5 py-2">
         <dl className="divide-y divide-border">
           <Fact name="Repository">{code(t.repo)}</Fact>
-          <Fact name="Branch">{code(t.branch)}</Fact>
-          <Fact name="Base">{code(t.base)}</Fact>
+          {/* A discussion's branch is a local, never-pushed checkout; it is not
+              part of what the operator tracks, so the row is hidden. */}
+          <Fact name="Branch">{isDiscussion(t) ? null : code(t.branch)}</Fact>
+          <Fact name="Base">{isDiscussion(t) ? null : code(t.base)}</Fact>
           <Fact name="Stacked on">{t.stacked_on ? `#${t.stacked_on}` : null}</Fact>
           <Fact name="Agent">{t.agent}</Fact>
-          <Fact name="Goal">{t.goal === 'analyze' ? 'Analyze and comment' : 'Implement'}</Fact>
+          <Fact name="Goal">{isDiscussion(t) ? 'Discussion' : (GOAL[t.goal] ?? t.goal)}</Fact>
           <Fact name="Origin">{ORIGIN[t.origin] ?? t.origin}</Fact>
-          <Fact name="Fix rounds">{roundsText(t.fix_rounds, project?.max_fix_rounds)}</Fact>
+          {/* Fix and review rounds do not apply to a discussion. */}
+          <Fact name="Fix rounds">
+            {isDiscussion(t) ? null : roundsText(t.fix_rounds, project?.max_fix_rounds)}
+          </Fact>
           <Fact name="Review rounds">
-            {roundsText(t.review_rounds, project?.review.max_rounds)}
+            {isDiscussion(t) ? null : roundsText(t.review_rounds, project?.review.max_rounds)}
           </Fact>
           <Fact name="Blocked from">
             {t.state === 'BLOCKED' && t.blocked_from ? stateLabel(t.blocked_from) : null}

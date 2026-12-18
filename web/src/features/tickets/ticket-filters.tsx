@@ -16,7 +16,16 @@ import { cn } from '@/lib/utils'
 const ALL = '__all'
 
 /** The filters, apart from the page and the order. */
-export const FILTER_KEYS = ['q', 'group', 'repo', 'agent', 'origin', 'goal', 'waiting'] as const
+export const FILTER_KEYS = [
+  'q',
+  'group',
+  'repo',
+  'agent',
+  'origin',
+  'goal',
+  'kind',
+  'waiting',
+] as const
 
 function FacetSelect({
   label,
@@ -57,6 +66,7 @@ export function TicketFilterBar({
   info,
   onChange,
   fixedRepo = false,
+  fixedGoal = false,
   waiting = 0,
 }: {
   filters: TicketFilters
@@ -64,12 +74,16 @@ export function TicketFilterBar({
   onChange: (next: TicketFilters) => void
   /** The list belongs to one project: no project filter. */
   fixedRepo?: boolean
+  /** The list belongs to discussions only: no goal filter. */
+  fixedGoal?: boolean
   /** How many tickets wait for your answer: the filter shows while any do or it is on. */
   waiting?: number
 }) {
   const set = <K extends keyof TicketFilters>(key: K, value: TicketFilters[K]) =>
     onChange({ ...filters, [key]: value || undefined })
-  const active = FILTER_KEYS.some((k) => filters[k] && !(fixedRepo && k === 'repo'))
+  const active = FILTER_KEYS.some(
+    (k) => filters[k] && !(fixedRepo && k === 'repo') && !(fixedGoal && k === 'kind'),
+  )
   const repos = info?.projects.map((p) => p.repo) ?? []
   const agents = info?.agent_options.map((o) => o.key) ?? info?.agent_names ?? []
 
@@ -138,21 +152,24 @@ export function TicketFilterBar({
             { value: 'autonomous', label: 'Picked up by label' },
           ]}
         />
-        <FacetSelect
-          label="Goal"
-          value={filters.goal}
-          onChange={(v) => set('goal', v as TicketFilters['goal'])}
-          options={[
-            { value: 'implement', label: 'Implement' },
-            { value: 'analyze', label: 'Analyze' },
-          ]}
-        />
+        {!fixedGoal ? (
+          <FacetSelect
+            label="Goal"
+            value={filters.goal}
+            onChange={(v) => set('goal', v as TicketFilters['goal'])}
+            options={[
+              { value: 'implement', label: 'Implement' },
+              { value: 'analyze', label: 'Analyze' },
+            ]}
+          />
+        ) : null}
         {active ? (
           <Button
             variant="ghost"
             onClick={() =>
               onChange({
                 repo: fixedRepo ? filters.repo : undefined,
+                kind: fixedGoal ? filters.kind : undefined,
                 per_page: filters.per_page,
                 sort: filters.sort,
                 dir: filters.dir,
