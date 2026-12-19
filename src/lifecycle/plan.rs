@@ -18,7 +18,7 @@ use serde_json::json;
 pub const PLAN_FILE: &str = ".amaru/plan.md";
 
 /// What the three effort levels mean, for the triage prompt.
-const LEVELS: &str = "- **lite**: a small, well-understood, low-risk change — the least effort.\n\
+pub(super) const LEVELS: &str = "- **lite**: a small, well-understood, low-risk change — the least effort.\n\
     - **balanced**: a normal change — the default.\n\
     - **max**: a large, risky or uncertain change, or one that touches many parts — the most effort.";
 
