@@ -196,7 +196,11 @@ async fn pending(
 /// pull request, its reviews, line comments, comments and checks) until the
 /// original closes.
 async fn carried_over(svc: &Services, ticket: &Ticket, pr: &PullRequest) -> Result<Vec<Feedback>> {
-    let Some(original) = ticket.supersedes.filter(|n| *n != pr.number) else {
+    let Some(original) = ticket
+        .impl_data()
+        .and_then(|d| d.supersedes)
+        .filter(|n| *n != pr.number)
+    else {
         return Ok(Vec::new());
     };
     let old = svc.forge.pr(&ticket.repo, original).await?;

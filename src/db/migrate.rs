@@ -5,19 +5,29 @@
 //! `PRAGMA user_version` counts the ones a database already has.
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
+
+/// One schema change: either a batch of SQL, or a step that needs Rust (the
+/// open-item index first cancels the duplicates it would refuse, with an
+/// event for each, which plain SQL cannot).
+enum Step {
+    Sql(&'static str),
+    OpenItemIndex,
+}
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
 /// that shipped: add another.
-const MIGRATIONS: &[&str] = &[
-    WORKFLOWS,
-    CONFIGURATION,
-    SESSION_COSTS,
-    CRON,
-    TICKET_KINDS,
-    TICKET_VERSION,
-    ACCOUNT_PROJECTS,
-    MCP_SERVERS,
+const MIGRATIONS: &[Step] = &[
+    Step::Sql(WORKFLOWS),
+    Step::Sql(CONFIGURATION),
+    Step::Sql(SESSION_COSTS),
+    Step::Sql(CRON),
+    Step::Sql(TICKET_KINDS),
+    Step::Sql(TICKET_VERSION),
+    Step::Sql(ACCOUNT_PROJECTS),
+    Step::Sql(MCP_SERVERS),
+    Step::Sql(TICKET_DATA),
+    Step::OpenItemIndex,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -226,17 +236,143 @@ CREATE TABLE profile_mcp_servers (
 );
 ";
 
+/// Move the goal-specific flat fields into a typed `data` sub-object, so
+/// each goal carries only its own payload (see `ticket::TicketData`), and
+/// store the goal once, as the tag of that payload: the flat `goal` key goes.
+/// `fix_rounds` and `fork_point` stay flat fields: the check budget and the
+/// rebase fork point are used whatever the goal. `COALESCE` on `goal` handles
+/// tickets from before goals, which implement their issue.
+const TICKET_DATA: &str = "
+UPDATE tickets
+SET data = json_set(
+    json_remove(data, '$.adopt_mode', '$.awaiting_mode', '$.supersedes'),
+    '$.data', json_object(
+        'goal',          'implement',
+        'adopt_mode',    json_extract(data, '$.adopt_mode'),
+        'awaiting_mode', json_extract(data, '$.awaiting_mode'),
+        'supersedes',    json_extract(data, '$.supersedes')
+    )
+)
+WHERE json_extract(data, '$.data') IS NULL
+  AND COALESCE(json_extract(data, '$.goal'), 'implement') != 'analyze';
+
+UPDATE tickets
+SET data = json_set(data, '$.data', json_object('goal', 'analyze'))
+WHERE json_extract(data, '$.data') IS NULL
+  AND json_extract(data, '$.goal') = 'analyze';
+
+UPDATE tickets SET data = json_remove(data, '$.goal');
+";
+
 /// Bring the schema up to date.
 pub fn migrate(conn: &Connection) -> Result<()> {
+    migrate_to(conn, MIGRATIONS.len())
+}
+
+/// Apply the migrations up to version `last`.
+fn migrate_to(conn: &Connection, last: usize) -> Result<()> {
     let applied: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+    for (index, step) in MIGRATIONS.iter().enumerate().take(last).skip(applied) {
         let version = index + 1;
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(sql)
-            .with_context(|| format!("database migration {version}"))?;
+        let result = match step {
+            Step::Sql(sql) => tx.execute_batch(sql).map_err(anyhow::Error::from),
+            Step::OpenItemIndex => create_open_item_index(&tx),
+        };
+        result.with_context(|| format!("database migration {version}"))?;
         tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+/// The partial unique index behind ticket uniqueness: at most one unfinished
+/// ticket per `(repo, kind, number)`, whatever its goal. The `WHERE` matches
+/// [`crate::ticket::State::is_terminal`], so a repository may claim an item
+/// again once its earlier ticket is done or cancelled. It also closes the
+/// check-then-insert race in `Store::insert`. Rows whose `kind` is still NULL
+/// (before `Store::settle_kinds`) never collide: SQLite treats NULLs as
+/// distinct in a unique index.
+///
+/// A store may already hold two unfinished tickets for one item (the race the
+/// index closes). Refusing to migrate would stop the daemon from starting, so
+/// the newest of them is kept and the others are cancelled first.
+fn create_open_item_index(tx: &Connection) -> Result<()> {
+    let terminal = crate::db::terminal_states();
+    let shadowed = format!(
+        "SELECT t.id, MAX(n.id) FROM tickets t JOIN tickets n
+         ON n.repo = t.repo COLLATE NOCASE AND n.kind = t.kind AND n.number = t.number
+         AND n.id > t.id AND n.state NOT IN ({terminal})
+         WHERE t.state NOT IN ({terminal}) GROUP BY t.id"
+    );
+    cancel_shadowed(tx, &shadowed, [])?;
+    tx.execute_batch(&format!(
+        "CREATE UNIQUE INDEX tickets_open_item
+         ON tickets (repo COLLATE NOCASE, kind, number)
+         WHERE state NOT IN ({terminal});"
+    ))?;
+    Ok(())
+}
+
+/// Cancel each unfinished ticket that `find` returns as `(id, kept)`, where
+/// `kept` is the newer unfinished ticket of the same item that stays. Each one
+/// gets a reason, a `CANCELLED` event and its active workflow run ended, as
+/// `actions::cancel` would do. Returns how many were cancelled.
+pub(super) fn cancel_shadowed(
+    c: &Connection,
+    find: &str,
+    args: impl rusqlite::Params,
+) -> Result<usize> {
+    let pairs: Vec<(i64, i64)> = c
+        .prepare(find)?
+        .query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &(id, kept) in &pairs {
+        let reason = format!("Ticket {kept} works on the same item: only one may be unfinished.");
+        cancel_ticket_row(c, id, &reason)?;
+        let payload = serde_json::json!({ "by": "amaru", "reason": reason, "kept": kept });
+        crate::db::insert_event(c, id, None, "CANCELLED", &payload)?;
+        crate::scheduler::log(&format!("cancelled ticket {id}: {reason}"));
+    }
+    Ok(pairs.len())
+}
+
+/// Mark the ticket's row cancelled and end its active run, in SQL: the row may
+/// predate the current `Ticket` shape, so it is not read into one.
+fn cancel_ticket_row(c: &Connection, id: i64, reason: &str) -> Result<()> {
+    let at = crate::db::now();
+    let cancelled = crate::ticket::State::Cancelled.as_str();
+    c.execute(
+        "UPDATE tickets SET state = ?2, updated_at = ?4, version = version + 1,
+         data = json_set(data, '$.state', ?2, '$.reason', ?3) WHERE id = ?1",
+        params![id, cancelled, reason, at],
+    )?;
+    end_active_run(c, id, &at)
+}
+
+/// End the ticket's active workflow run as cancelled, as `Store::end_run`
+/// does when a ticket is cancelled.
+fn end_active_run(c: &Connection, id: i64, at: &str) -> Result<()> {
+    let runs = "SELECT id FROM workflow_runs WHERE ticket_id = ?1
+        AND status IN ('running', 'suspended')";
+    c.execute(
+        &format!(
+            "UPDATE step_runs SET status = 'cancelled', finished_at = ?2
+             WHERE run_id IN ({runs}) AND status IN ('pending', 'running', 'waiting')"
+        ),
+        params![id, at],
+    )?;
+    c.execute(
+        &format!("UPDATE interventions SET status = 'cancelled' WHERE run_id IN ({runs}) AND status = 'open'"),
+        [id],
+    )?;
+    c.execute(
+        &format!(
+            "UPDATE workflow_runs SET status = 'cancelled', error = ?3, updated_at = ?2,
+             finished_at = ?2 WHERE id IN ({runs})"
+        ),
+        params![id, at, "the ticket is CANCELLED"],
+    )?;
     Ok(())
 }
 
@@ -244,4 +380,184 @@ pub fn migrate(conn: &Connection) -> Result<()> {
 /// How many migrations exist: the version of an up-to-date database.
 pub const fn latest() -> usize {
     MIGRATIONS.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migrate;
+    use crate::db::Store;
+    use crate::ticket::{AdoptMode, Goal, State, Ticket, TicketData};
+    use rusqlite::Connection;
+
+    /// The fields every stored ticket has, besides the ones a test varies.
+    const COMMON: &str = r#""reason":null,"branch":null,"base":null,"stacked_on":null,
+        "worktree":null,"session_id":null,"review_rounds":0,"handled_feedback":[],
+        "blocked_at":null,"state":"QUEUED","repo":"me/app","title":"t""#;
+
+    /// A ticket row as a binary from before this change saved it.
+    fn old_row(id: i64, fields: &str) -> String {
+        format!(r#"{{"id":{id},{fields},{COMMON}}}"#)
+    }
+
+    /// A database with the base schema and these rows, from before every
+    /// migration: `(number, data)` each.
+    fn old_database(rows: &[(u64, &str)]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        for (number, data) in rows {
+            conn.execute(
+                "INSERT INTO tickets (repo, number, state, data, created_at, updated_at) \
+                 VALUES ('me/app', ?1, 'QUEUED', ?2, '', '')",
+                rusqlite::params![number, data],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// The stored JSON of the ticket on `number`.
+    fn json(conn: &Connection, number: u64) -> serde_json::Value {
+        let data: String = conn
+            .query_row(
+                "SELECT data FROM tickets WHERE number = ?1",
+                [number],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&data).unwrap()
+    }
+
+    /// Run every migration over old rows and read each ticket back.
+    fn migrated(rows: &[(u64, &str)]) -> Vec<Ticket> {
+        let conn = old_database(rows);
+        migrate(&conn).unwrap();
+        for (number, _) in rows {
+            let json = json(&conn, *number);
+            assert!(
+                json.get("goal").is_none(),
+                "the goal is stored once: {json}"
+            );
+        }
+        rows.iter()
+            .map(|(number, _)| serde_json::from_value(json(&conn, *number)).unwrap())
+            .collect()
+    }
+
+    /// Old rows: a takeover of an adopted pull request, an implementation
+    /// awaiting a mode, an analysis, and a ticket from before goals.
+    const OLD_ROWS: [(u64, &str); 4] = [
+        (
+            42,
+            r#""number":42,"origin":"adopted","goal":"implement","pr_number":42,
+            "adopt_mode":"takeover","supersedes":42,"fix_rounds":2"#,
+        ),
+        (
+            8,
+            r#""number":8,"origin":"autonomous","goal":"implement","pr_number":null,
+            "awaiting_mode":50,"fix_rounds":0"#,
+        ),
+        (
+            7,
+            r#""number":7,"origin":"manual","goal":"analyze","pr_number":null,"fix_rounds":0"#,
+        ),
+        (
+            9,
+            r#""number":9,"origin":"manual","pr_number":null,"fix_rounds":5"#,
+        ),
+    ];
+
+    /// The flat fields of an old implementation ticket move into
+    /// `ImplementationData`, an analyze ticket becomes `TicketData::Analyze`,
+    /// and a ticket from before goals (no `goal` key) implements its issue.
+    #[test]
+    fn ticket_data_migration_moves_flat_fields() {
+        let rows: Vec<(u64, String)> = (1..)
+            .zip(OLD_ROWS)
+            .map(|(id, (number, fields))| (number, old_row(id, fields)))
+            .collect();
+        let rows: Vec<(u64, &str)> = rows.iter().map(|(n, d)| (*n, d.as_str())).collect();
+        let t = migrated(&rows);
+
+        let data = t[0].impl_data().unwrap();
+        assert_eq!(data.adopt_mode, Some(AdoptMode::Takeover));
+        assert_eq!((data.supersedes, data.awaiting_mode), (Some(42), None));
+        assert_eq!(
+            (t[0].goal(), t[0].fix_rounds, t[0].fork_point.as_deref()),
+            (Goal::Implement, 2, None)
+        );
+        assert_eq!(t[1].awaiting_mode(), Some(50));
+        assert_eq!(t[1].impl_data().unwrap().adopt_mode, None);
+        assert_eq!(
+            (t[2].goal(), &t[2].data),
+            (Goal::Analyze, &TicketData::Analyze)
+        );
+        assert_eq!((t[3].goal(), t[3].fix_rounds), (Goal::Implement, 5));
+        assert!(t[3].impl_data().unwrap().adopt_mode.is_none());
+    }
+
+    /// Two unfinished adopted-PR tickets on me/app#5 in a store from before
+    /// this change (migration 8), the older one waiting in a workflow run.
+    fn duplicated(path: &std::path::Path) {
+        let row = r#""number":5,"kind":"pull_request","origin":"adopted","goal":"implement",
+            "pr_number":5,"adopt_mode":"babysit","fix_rounds":0"#;
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        super::migrate_to(&conn, 8).unwrap();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO tickets (id, repo, number, kind, state, data, created_at, updated_at)
+                 VALUES (?1, 'me/app', 5, 'pull_request', 'QUEUED', ?2, '', '')",
+                rusqlite::params![id, old_row(id, row)],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workflows (id, name, created_at, updated_at)
+                VALUES ('flow', 'Flow', '', '');
+            INSERT INTO workflow_runs (id, ticket_id, workflow_id, version, status,
+                started_at, updated_at) VALUES (1, 1, 'flow', 1, 'suspended', '', '');
+            INSERT INTO step_runs (run_id, node_id, visit, attempt, status, created_at)
+                VALUES (1, 'approve', 1, 1, 'waiting', '');
+            INSERT INTO interventions (run_id, step_id, kind, request, status, created_at)
+                VALUES (1, 1, 'approval', '{}', 'open', '');",
+        )
+        .unwrap();
+    }
+
+    /// A store holding two unfinished tickets for one item migrates and starts:
+    /// the newest stays, the other is cancelled with a reason, an event and its
+    /// workflow run ended, and the index then refuses another.
+    #[test]
+    fn a_store_with_duplicate_open_items_migrates_and_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amaru.db");
+        duplicated(&path);
+        let store = Store::open(&path).unwrap();
+        let (old, kept) = (
+            store.get(1).unwrap().unwrap(),
+            store.get(2).unwrap().unwrap(),
+        );
+        assert_eq!((old.state, kept.state), (State::Cancelled, State::Queued));
+        assert!(
+            old.reason
+                .unwrap()
+                .contains("Ticket 2 works on the same item")
+        );
+        let events = store.events(1, 0).unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            ["CANCELLED"]
+        );
+        assert!(store.events(2, 0).unwrap().is_empty());
+        assert!(store.active_run(1).unwrap().is_none(), "the run ended");
+        let open = "SELECT COUNT(*) FROM interventions WHERE status = 'open'";
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(conn.query_row(open, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let again = conn.execute(
+            "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
+             VALUES ('me/app', 5, 'pull_request', 'QUEUED', '{}', '', '')",
+            [],
+        );
+        assert!(again.is_err(), "the index refuses a third");
+    }
 }
