@@ -88,7 +88,9 @@ coding-bot/Containerfile
 - Install the agent CLI. Claude Code (`@anthropic-ai/claude-code`) and
   Codex (`@openai/codex`) come from npm, so they need Node.js. Codex also
   wants `bubblewrap`. IBM Bob (`@ibm/bob`, command `bob`) comes from npm
-  too; IBM's docs ask for Node.js 24.
+  too; IBM's docs ask for Node.js 24. oh-my-pi
+  (`@oh-my-pi/pi-coding-agent`, command `omp`) installs with bun, not npm,
+  so it needs bun with ~/.bun/bin on PATH.
 - Make Git get its HTTPS credentials from gh, which reads GH_TOKEN. Without
   this the clone works but the first push fails:
     RUN git config --system credential.https://github.com.helper '' \
@@ -118,8 +120,11 @@ coding-bot/amaru.yaml (the daemon file)
     IBM Bob:     driver: bob, command: bob, args: [--accept-license],
                  key from BOB_API_KEY at run time (-e BOB_API_KEY)
     OpenCode:    driver: opencode, command: opencode, args: [--auto]
+    oh-my-pi:    driver: omp, command: omp, no unattended args (yolo mode),
+                 key from ANTHROPIC_API_KEY (or the provider's) in env
   Do not add the arguments the daemon passes itself (-p, --output-format,
-  exec, --json, run, --standalone, --format, --trust, --resume, --session).
+  exec, --json, run, --standalone, --format, --trust, --resume, --session,
+  --mode).
 - Only if I ask for plugins or standing instructions for the agent: its
   `setup` steps (argument lists for the CLI, such as
   `[plugin, install, name@marketplace]`; each must be safe to repeat) and
