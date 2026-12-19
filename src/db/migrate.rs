@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 enum Step {
     Sql(&'static str),
     OpenItemIndex,
+    ReconcileLegacyDev,
 }
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
@@ -32,6 +33,9 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(PROFILE_REASONING),
     Step::Sql(TICKET_DATA),
     Step::OpenItemIndex,
+    // The `dev` lineage shipped migrations 1..=11 in a different order and
+    // left stores this branch cannot read: see `reconcile_legacy_dev`.
+    Step::ReconcileLegacyDev,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -288,6 +292,7 @@ fn migrate_to(conn: &Connection, last: usize) -> Result<()> {
         let result = match step {
             Step::Sql(sql) => tx.execute_batch(sql).map_err(anyhow::Error::from),
             Step::OpenItemIndex => create_open_item_index(&tx),
+            Step::ReconcileLegacyDev => reconcile_legacy_dev(&tx),
         };
         result.with_context(|| format!("database migration {version}"))?;
         tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
@@ -381,6 +386,165 @@ fn create_open_item_index(tx: &Connection) -> Result<()> {
          ON tickets (repo COLLATE NOCASE, kind, number)
          WHERE state NOT IN ({terminal});"
     ))?;
+    Ok(())
+}
+
+/// Reconcile a store written by the `dev` lineage, which shipped the same
+/// eleven migrations in a different order and so reaches `user_version = 11`
+/// with a different schema. `migrate_to` skips what a store already counts,
+/// so the mismatch is otherwise silent until a query hits it.
+///
+/// Every action is conditional: a store from this branch's own lineage is
+/// already correct and must come through untouched, so this cannot be plain
+/// SQL (`ALTER TABLE ... ADD COLUMN` on a column that is already there fails
+/// the whole migration, and with it the daemon's start).
+///
+/// Four differences, and the legacy rows the first one leaves behind:
+///
+/// - `profiles.reasoning_effort` is missing: `dev` never reached the
+///   migration that adds it, which here is 9.
+/// - `tickets.goal` is an extra column, and `tickets_open_item` indexes it.
+///   The typed payload keeps the goal in `data`, so the column is dead
+///   weight and the index must key `(repo, kind, number)` like this
+///   branch's.
+/// - Tickets whose `kind` is `'discussion'`, from a design this branch does
+///   not have: `Kind::try_from` refuses the value, so `decode` fails and
+///   *every* store read with it. They are deleted with what hangs off them,
+///   their spend kept by detaching it (`session_costs.ticket_id` is
+///   nullable) so the cost history stays whole.
+/// - The workflows those tickets ran, whose graphs use step kinds this
+///   branch does not have: the same read failure, one table over.
+fn reconcile_legacy_dev(tx: &Connection) -> Result<()> {
+    if !has_column(tx, "profiles", "reasoning_effort")? {
+        tx.execute_batch("ALTER TABLE profiles ADD COLUMN reasoning_effort TEXT;")?;
+    }
+    delete_legacy_discussions(tx)?;
+    delete_unreadable_workflows(tx)?;
+    if has_column(tx, "tickets", "goal")? {
+        tx.execute_batch("DROP INDEX IF EXISTS tickets_open_item;")?;
+        tx.execute_batch("ALTER TABLE tickets DROP COLUMN goal;")?;
+        let terminal = crate::db::terminal_states();
+        tx.execute_batch(&format!(
+            "CREATE UNIQUE INDEX tickets_open_item
+             ON tickets (repo COLLATE NOCASE, kind, number)
+             WHERE state NOT IN ({terminal});"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Delete the workflows whose graph this branch cannot parse, and the rows
+/// that reference them. The `dev` lineage shipped step kinds that are not
+/// variants here (`await_guidance`), so `serde_json` refuses the graph and
+/// every read of the workflow table fails with it -- which is every call
+/// that lists agents, since a profile carries the workflows it may run.
+///
+/// Decided by parsing, not by a list of names: any graph that round-trips
+/// into `Graph` stays, whatever wrote it, and a workflow this branch was
+/// going to break on goes. Runs in flight on such a workflow are already
+/// unreadable, so they go too; their tickets stay and fall back to the
+/// Default pipeline.
+fn delete_unreadable_workflows(tx: &Connection) -> Result<()> {
+    let bad = unreadable_workflow_ids(tx)?;
+    if bad.is_empty() {
+        return Ok(());
+    }
+    for id in &bad {
+        delete_workflow_row(tx, id)?;
+    }
+    crate::scheduler::log(&format!(
+        "removed {} workflow(s) this version cannot read: {}",
+        bad.len(),
+        bad.join(", ")
+    ));
+    Ok(())
+}
+
+/// The ids of the workflows holding at least one version whose graph does
+/// not deserialize, sorted and without repeats.
+fn unreadable_workflow_ids(tx: &Connection) -> Result<Vec<String>> {
+    let mut stmt = tx.prepare("SELECT workflow_id, graph FROM workflow_versions")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut bad: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, graph)| serde_json::from_str::<Graph>(graph).is_err())
+        .map(|(id, _)| id)
+        .collect();
+    bad.sort();
+    bad.dedup();
+    Ok(bad)
+}
+
+/// Delete one workflow and everything that references it, children first.
+fn delete_workflow_row(tx: &Connection, id: &str) -> Result<()> {
+    let runs = "SELECT id FROM workflow_runs WHERE workflow_id = ?1";
+    tx.execute(
+        &format!("DELETE FROM step_runs WHERE run_id IN ({runs})"),
+        [id],
+    )?;
+    tx.execute(
+        &format!("DELETE FROM interventions WHERE run_id IN ({runs})"),
+        [id],
+    )?;
+    tx.execute("DELETE FROM workflow_runs WHERE workflow_id = ?1", [id])?;
+    tx.execute("DELETE FROM project_workflows WHERE workflow_id = ?1", [id])?;
+    tx.execute("DELETE FROM workflow_versions WHERE workflow_id = ?1", [id])?;
+    tx.execute("DELETE FROM workflows WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Whether `table` has `column`, asked of SQLite itself: the store's shape
+/// depends on which lineage wrote it, not on its `user_version`.
+fn has_column(c: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    Ok(names.any(|name| name.as_deref() == Ok(column)))
+}
+
+/// Delete the tickets whose `kind` this branch cannot parse, and the rows
+/// that reference them: every foreign key to `tickets` is `NO ACTION`, so
+/// the children go first. Their `session_costs` are kept and detached
+/// instead, so what was spent stays in the totals.
+fn delete_legacy_discussions(tx: &Connection) -> Result<()> {
+    let ids: Vec<i64> = tx
+        .prepare("SELECT id FROM tickets WHERE kind = 'discussion'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for id in &ids {
+        delete_ticket_row(tx, *id)?;
+    }
+    crate::scheduler::log(&format!(
+        "removed {} legacy discussion ticket(s) this version cannot read",
+        ids.len()
+    ));
+    Ok(())
+}
+
+/// Delete one ticket and everything that references it, children first.
+fn delete_ticket_row(tx: &Connection, id: i64) -> Result<()> {
+    let runs = "SELECT id FROM workflow_runs WHERE ticket_id = ?1";
+    tx.execute(
+        &format!("DELETE FROM step_runs WHERE run_id IN ({runs})"),
+        [id],
+    )?;
+    tx.execute(
+        &format!("DELETE FROM interventions WHERE run_id IN ({runs})"),
+        [id],
+    )?;
+    tx.execute("DELETE FROM workflow_runs WHERE ticket_id = ?1", [id])?;
+    tx.execute("DELETE FROM guidance WHERE ticket_id = ?1", [id])?;
+    tx.execute("DELETE FROM check_skips WHERE ticket_id = ?1", [id])?;
+    tx.execute("DELETE FROM events WHERE ticket_id = ?1", [id])?;
+    tx.execute(
+        "UPDATE session_costs SET ticket_id = NULL WHERE ticket_id = ?1",
+        [id],
+    )?;
+    tx.execute("DELETE FROM tickets WHERE id = ?1", [id])?;
     Ok(())
 }
 
@@ -733,5 +897,190 @@ mod tests {
             [],
         );
         assert!(again.is_err(), "the index refuses a third");
+    }
+
+    /// A store as the `dev` lineage leaves it: `user_version` already 11, so
+    /// `migrate_to` skips every shipped step, but the schema is the other
+    /// order's — no `profiles.reasoning_effort`, an extra `tickets.goal` that
+    /// `tickets_open_item` keys on, and a discussion ticket with the events,
+    /// guidance, run and costs that hang off it.
+    fn as_dev_leaves_it(path: &std::path::Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        super::migrate_to(&conn, 11).unwrap();
+        // Undo what this branch's lineage has and `dev`'s has not.
+        conn.execute_batch(
+            "ALTER TABLE profiles DROP COLUMN reasoning_effort;
+             DROP INDEX tickets_open_item;
+             ALTER TABLE tickets ADD COLUMN goal TEXT;
+             CREATE UNIQUE INDEX tickets_open_item
+                ON tickets (repo COLLATE NOCASE, kind, goal, number)
+                WHERE state NOT IN ('DONE', 'CANCELLED');",
+        )
+        .unwrap();
+        dev_rows(&conn);
+    }
+
+    /// The rows a `dev` store holds: a discussion this version cannot parse,
+    /// a GitHub ticket it can, and what hangs off the discussion.
+    fn dev_rows(conn: &Connection) {
+        let row = r#""number":1,"kind":"discussion","origin":"manual","goal":"implement""#;
+        conn.execute(
+            "INSERT INTO tickets (id, repo, number, kind, state, goal, data, created_at, updated_at)
+             VALUES (1, 'me/app', 1, 'discussion', 'DONE', 'implement', ?1, '', '')",
+            rusqlite::params![old_row(1, row)],
+        )
+        .unwrap();
+        let keep =
+            r#""number":2,"kind":"github","origin":"manual","goal":"implement","fix_rounds":0"#;
+        conn.execute(
+            "INSERT INTO tickets (id, repo, number, kind, state, goal, data, created_at, updated_at)
+             VALUES (2, 'me/app', 2, 'github', 'QUEUED', 'implement', ?1, '', '')",
+            rusqlite::params![old_row(2, keep)],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO workflows (id, name, created_at, updated_at)
+                VALUES ('flow', 'Flow', '', '');
+            INSERT INTO workflow_runs (id, ticket_id, workflow_id, version, status,
+                started_at, updated_at) VALUES (1, 1, 'flow', 1, 'suspended', '', '');
+            INSERT INTO step_runs (run_id, node_id, visit, attempt, status, created_at)
+                VALUES (1, 'respond', 1, 1, 'waiting', '');
+            INSERT INTO events (ticket_id, at, kind, payload) VALUES (1, '', 'CREATED', '{}');
+            INSERT INTO guidance (ticket_id, at, by, text) VALUES (1, '', 'me', 'go on');
+            INSERT INTO session_costs (ticket_id, repo, runtime, cost_usd, duration_secs,
+                created_at) VALUES (1, 'me/app', 'claude', 1.5, 1, '');",
+        )
+        .unwrap();
+        dev_workflow(conn);
+    }
+
+    /// The `discuss` workflow as the `dev` lineage published it: its
+    /// `await_guidance` step is not a variant here, so the graph does not
+    /// parse and every read of the workflow table fails with it. A valid
+    /// workflow sits beside it to show the migration keeps what it can read.
+    fn dev_workflow(conn: &Connection) {
+        let unreadable = r#"{"start":"respond","nodes":[
+            {"id":"respond","name":"Respond","kind":"agent","position":{"x":0.0,"y":0.0}},
+            {"id":"await_guidance","name":"Wait","kind":"system",
+             "position":{"x":0.0,"y":1.0}}],"edges":[]}"#;
+        insert_workflow(conn, "discuss", "Discuss", unreadable);
+        let good = serde_json::to_string(&builtin::adopt_graph()).unwrap();
+        insert_workflow(conn, "keep", "Keep", &good);
+        conn.execute(
+            "INSERT INTO project_workflows (repo, label, workflow_id)
+             VALUES ('me/app', 'chat', 'discuss')",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// A workflow with one published version holding `graph`.
+    fn insert_workflow(conn: &Connection, id: &str, name: &str, graph: &str) {
+        conn.execute(
+            "INSERT INTO workflows (id, name, builtin, created_at, updated_at)
+             VALUES (?1, ?2, 0, '', '')",
+            rusqlite::params![id, name],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_versions (workflow_id, version, graph, issues, note,
+             created_at, updated_at, published_at) VALUES (?1, 1, ?2, '[]', '', '', '', '')",
+            rusqlite::params![id, graph],
+        )
+        .unwrap();
+    }
+
+    /// A store from the `dev` lineage opens: the discussion rows it holds,
+    /// which this version cannot parse, are gone with what referenced them,
+    /// their spend stays in the totals, the schema matches this branch, and
+    /// the tickets it can read survive.
+    #[test]
+    fn a_store_as_dev_leaves_it_migrates_and_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amaru.db");
+        as_dev_leaves_it(&path);
+        // Without the migration the unknown kind fails every read.
+        let store = Store::open(&path).unwrap();
+        assert!(store.get(1).unwrap().is_none(), "the discussion is gone");
+        let kept = store.get(2).unwrap().unwrap();
+        assert_eq!((kept.number, kept.state), (2, State::Queued));
+        assert_eq!(store.listed(10).unwrap().len(), 1);
+
+        let conn = Connection::open(&path).unwrap();
+        assert_dev_store_reconciled(&conn);
+    }
+
+    /// The rows the migration removed, the spend it kept, and the schema it
+    /// put back to this branch's.
+    fn assert_dev_store_reconciled(conn: &Connection) {
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM events WHERE ticket_id = 1"), 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM guidance WHERE ticket_id = 1"),
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM workflow_runs"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM step_runs"), 0);
+        // The spend stays, detached from the ticket that is gone.
+        assert_eq!(count("SELECT COUNT(*) FROM session_costs"), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM session_costs WHERE ticket_id IS NULL"),
+            1
+        );
+        // The schema is this branch's again.
+        assert!(super::has_column(conn, "profiles", "reasoning_effort").unwrap());
+        assert!(!super::has_column(conn, "tickets", "goal").unwrap());
+        let index: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'tickets_open_item'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!index.contains("goal"), "the index drops the goal: {index}");
+        assert_workflows_readable(conn);
+    }
+
+    /// The workflow whose graph does not parse is gone, with its version and
+    /// the project that ran it; the one that parses stays, and everything
+    /// left reads back.
+    fn assert_workflows_readable(conn: &Connection) {
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM project_workflows"), 0);
+        let ids = |sql: &str| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows
+        };
+        let left = ids("SELECT id FROM workflows ORDER BY id");
+        assert!(!left.contains(&"discuss".to_string()), "left: {left:?}");
+        assert!(left.contains(&"keep".to_string()), "left: {left:?}");
+        assert!(!ids("SELECT workflow_id FROM workflow_versions").contains(&"discuss".to_string()));
+        for graph in ids("SELECT graph FROM workflow_versions") {
+            serde_json::from_str::<super::Graph>(&graph).expect("a graph this branch cannot read");
+        }
+    }
+
+    /// A store this branch wrote is already right: the reconciling migration
+    /// must leave it alone rather than fail on what is already there.
+    #[test]
+    fn a_store_of_this_lineage_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amaru.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap(); // idempotent
+        assert!(super::has_column(&conn, "profiles", "reasoning_effort").unwrap());
+        assert!(!super::has_column(&conn, "tickets", "goal").unwrap());
+        let version: usize = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, super::latest());
     }
 }
