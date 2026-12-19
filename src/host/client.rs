@@ -1334,11 +1334,18 @@ mod tests {
     #[tokio::test]
     async fn a_long_line_is_sent_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let big = "x".repeat(LINES_SIZE_LIMIT + 1);
-        let script = format!("echo {}; echo short", big);
+        // The long line is printed by the shell, not passed as an argument:
+        // `execve` refuses a single argument above MAX_ARG_STRLEN (128 KiB),
+        // well under `LINES_SIZE_LIMIT`.
+        let script = format!(
+            "printf '%*s\\n' {} '' | tr ' ' x; echo short",
+            LINES_SIZE_LIMIT + 1
+        );
         let steps = vec![Step::Calls(vec![sh("c1", &script)])];
         let (script_state, host, handle) = start(steps, dir.path()).await;
         until("done", || !dones(&script_state).is_empty()).await;
+        let exit = exited(&dones(&script_state)[0].1);
+        assert_eq!(exit, Some(crate::process::Exit::Code(0)), "the shell ran");
         let out = output(&script_state);
         let big_alone = out
             .iter()
