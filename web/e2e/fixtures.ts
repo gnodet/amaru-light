@@ -256,6 +256,7 @@ function ticket(
     pr_url: null,
     branch_url: null,
     agent: 'claude',
+    answer_on_page: false,
     ...extra,
   }
 }

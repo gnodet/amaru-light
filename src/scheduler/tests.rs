@@ -673,6 +673,91 @@ async fn a_reviewer_reply_on_the_issue_resumes_a_blocked_ticket() {
     assert!(!guided.contains("Delete the repository"));
 }
 
+/// Make a workflow of agent `a`, an approval and agent `b` the default of
+/// `me/app`; its id.
+fn approval_workflow(fake: &Fake) -> String {
+    let step = |id: &str| {
+        serde_json::json!({"id": id, "name": id, "kind": "agent",
+                           "contract": {"objective": format!("Do {id}")}})
+    };
+    let graph = serde_json::json!({
+        "start": "a",
+        "nodes": [step("a"),
+                  {"id": "approve", "name": "approve", "kind": "human",
+                   "request": "approval", "prompt": "Ship it?"},
+                  step("b"),
+                  {"id": "done", "name": "done", "kind": "terminal", "result": "success"}],
+        "edges": [{"id": "e1", "from": "a", "to": "approve"},
+                  {"id": "e2", "from": "approve", "to": "b"},
+                  {"id": "e3", "from": "b", "to": "done"}]
+    });
+    let graph = serde_json::from_value(graph).unwrap();
+    let spec = crate::workflow::records::WorkflowSpec {
+        name: "Gate".into(),
+        description: String::new(),
+    };
+    let store = &fake.svc.store;
+    let flow = store.create_workflow("me/app", &spec, &graph).unwrap();
+    store.publish(&flow.id, 1).unwrap();
+    let mapping = crate::workflow::records::Mapping {
+        label: String::new(),
+        workflow_id: flow.id.clone(),
+    };
+    store.set_mappings("me/app", &[mapping]).unwrap();
+    flow.id
+}
+
+#[tokio::test]
+async fn removing_the_blocked_label_does_not_approve_a_workflow_step() {
+    let fake = Fake::new("").await;
+    approval_workflow(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let label = (1, BLOCKED_LABEL.to_owned());
+    fake.forge.state().labels.retain(|l| *l != label);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    assert!(fake.forge.state().labels.contains(&label), "label put back");
+    assert_eq!(fake.prompts().len(), 1, "b never ran");
+    let blocks = fake
+        .forge
+        .state()
+        .comments
+        .iter()
+        .filter(|(_, c)| c.starts_with("Amaru stopped"))
+        .count();
+    assert_eq!(blocks, 1, "no second block comment");
+}
+
+#[tokio::test]
+async fn a_reviewer_reply_does_not_approve_a_workflow_step() {
+    let fake = Fake::new("").await;
+    approval_workflow(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let mut reply = comment("1", "me", "Not yet: rename this first");
+    reply.1.created_at = chrono::Utc::now().to_rfc3339();
+    let created_at = reply.1.created_at.clone();
+    fake.forge.state().issue_comments.push(reply);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    assert_eq!(fake.prompts().len(), 1, "b never ran");
+    let ticket = open(&fake, 1).unwrap();
+    assert_eq!(
+        ticket.blocked_at,
+        Some(created_at),
+        "the comment is taken once"
+    );
+    let pending = fake.svc.store.pending_guidance(ticket.id).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
 #[tokio::test]
 async fn closing_the_pull_request_ends_the_ticket() {
     let fake = Fake::new("").await;
@@ -1211,6 +1296,39 @@ async fn a_stalled_adopted_pull_request_resumes_when_its_label_is_removed() {
     let ticket = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert!(ticket.addressing_feedback.is_empty());
+}
+
+/// An adopted pull request waiting for a workflow approval (a run started
+/// on it from the web page): removing its blocked label puts the label back
+/// and approves nothing.
+#[tokio::test]
+async fn removing_the_label_of_an_adopted_pull_request_does_not_approve() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let ticket = taken_over(&fake, &scheduler).await;
+    let id = ticket.id;
+    leave_feedback_open(&fake, ticket);
+    settle(&scheduler).await;
+    // The takeover runs the built-in Adopt workflow; end it so that a run
+    // of the approval workflow can start, as from the web page.
+    let adopt = fake.svc.store.active_run(id).unwrap().unwrap();
+    let cancelled = crate::workflow::plan::RunStatus::Cancelled;
+    fake.svc.store.end_run(adopt.id, cancelled, None).unwrap();
+    let flow = approval_workflow(&fake);
+    let run = crate::lifecycle::start_run(&fake.svc, id, &flow, 1).unwrap();
+    crate::actions::resume(&fake.svc, id).await.unwrap();
+    settle(&scheduler).await;
+    let reason = fake.svc.store.get(id).unwrap().unwrap().reason;
+    assert!(reason.unwrap_or_default().contains("Approve or reject"));
+    remove_blocked_label(&fake, 100);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    let label = (100, BLOCKED_LABEL.to_owned());
+    assert!(fake.forge.state().labels.contains(&label), "label put back");
+    let ticket = fake.svc.store.get(id).unwrap().unwrap();
+    assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
+    let steps = fake.svc.store.steps(run.id).unwrap();
+    assert!(steps.iter().all(|s| s.node != "b"), "b never ran");
 }
 
 /// A failed read of the adopted pull request's labels is an error, not a

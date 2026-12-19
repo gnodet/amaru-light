@@ -24,7 +24,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde_json::json;
 
-pub use human::{answer, sync_run};
+pub use human::{answer, sync_run, waits_on_page};
 
 /// What running a step came to.
 enum Exec {
@@ -376,7 +376,7 @@ impl Job<'_> {
             return Ok(());
         }
         let open = self.svc.store.interventions(None, Some(run.id), true)?;
-        let Some(first) = open.first() else {
+        let Some((first, answer)) = human::blocking(&open) else {
             anyhow::bail!("run {} has nothing to run and nothing to wait for", run.id);
         };
         self.svc
@@ -385,7 +385,7 @@ impl Job<'_> {
         let reason = human::reason(first);
         // Unblocking resumes the workflow: it goes back to a step state.
         self.ticket.state = State::Implementing;
-        self.block(&reason).await
+        self.block_for(&reason, answer).await
     }
 
     /// The run ended: so does the ticket, unless the run failed, which

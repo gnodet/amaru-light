@@ -414,6 +414,14 @@ async fn guide(
         None => message.join(" "),
     };
     let ticket = actions::guide(svc, id, &text, "command line").await?;
+    if ticket.state == State::Blocked {
+        // Still blocked: its workflow waits for an approval or a form.
+        println!(
+            "guidance saved for ticket {id}: its workflow waits for an answer on the web page; \
+             the next agent step receives the guidance once it is answered"
+        );
+        return Ok(());
+    }
     let when = if ticket.state == State::AwaitingReview {
         "runs a turn for it, checks and pushes"
     } else {

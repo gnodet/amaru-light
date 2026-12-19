@@ -2623,3 +2623,135 @@ async fn the_built_in_guard_screens_issues_in_the_daemon() {
     assert!(!log.contains("prompt guard is not ready"), "{log}");
     check_invariants(&world);
 }
+
+/// Send `body` to the daemon's API as the page does; the status and the
+/// parsed answer.
+async fn call(world: &World, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    let url = format!("http://127.0.0.1:{}{path}", world.port);
+    let body = body.to_string();
+    for _ in 0..40 {
+        let out = Command::new("curl")
+            .args(["-sS", "--noproxy", "*", "-w", "\n%{http_code}"])
+            .args(["-H", "x-amaru-action: page"])
+            .args(["-H", "content-type: application/json"])
+            .args(["-X", method, "-d", &body, &url])
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (answer, status) = text.rsplit_once('\n').unwrap_or(("", "000"));
+        let status: u16 = status.trim().parse().unwrap_or(0);
+        if status != 0 {
+            return (status, serde_json::from_str(answer).unwrap_or(Value::Null));
+        }
+        // The daemon is still starting.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the daemon never answered {path}\n{}", world.log());
+}
+
+/// Publish a workflow of agent `a`, an approval and agent `b`, and make it
+/// the project's default.
+async fn approval_workflow(world: &World) {
+    let step = |id: &str| json!({"id": id, "name": id, "kind": "agent", "contract": {"objective": format!("Do {id}")}});
+    let graph = json!({
+        "start": "a",
+        "nodes": [step("a"),
+                  {"id": "approve", "name": "approve", "kind": "human", "request": "approval", "prompt": "Ship it?"},
+                  step("b"),
+                  {"id": "done", "name": "done", "kind": "terminal", "result": "success"}],
+        "edges": [{"id": "e1", "from": "a", "to": "approve"},
+                  {"id": "e2", "from": "approve", "to": "b"},
+                  {"id": "e3", "from": "b", "to": "done"}]
+    });
+    let body = json!({"name": "Gate", "repo": "me/app", "graph": graph});
+    let (status, created) = call(world, "POST", "/api/workflows", &body).await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["workflow"]["id"].as_str().unwrap();
+    let version = &created["version"]["version"];
+    let path = format!("/api/workflows/{id}/versions/{version}/publish");
+    let (status, published) = call(world, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{published}");
+    let mapping = json!({"repo": "me/app", "mappings": [{"label": "", "workflow_id": id}]});
+    let (status, mapped) = call(world, "PUT", "/api/projects/workflows", &mapping).await;
+    assert_eq!(status, 200, "{mapped}");
+}
+
+fn step_turns(world: &World) -> Vec<Value> {
+    world
+        .turns()
+        .into_iter()
+        .filter(|t| t["kind"] == "step")
+        .collect()
+}
+
+/// Wait until ticket `id` recorded guidance.
+async fn wait_for_guidance(world: &World, id: &Value) {
+    let events = format!("/api/tickets/{id}/events");
+    for _ in 0..240 {
+        let (_, page) = call(world, "GET", &events, &Value::Null).await;
+        let guided = page["events"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|e| e["kind"] == "GUIDANCE"));
+        if guided {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("never: guidance for ticket {id}\n{}", world.log());
+}
+
+/// The one open request, still unanswered: the approval.
+async fn open_approval(world: &World) -> Value {
+    let (_, open) = call(world, "GET", "/api/interventions", &Value::Null).await;
+    let open = open.as_array().unwrap().clone();
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0]["kind"], "approval");
+    assert!(open[0]["response"].is_null(), "{open:#?}");
+    open[0].clone()
+}
+
+/// `a` ran, and the issue says how to answer the approval.
+fn asked_for_approval(world: &World, number: u64) {
+    let item = world.hub.item("me/app", number).unwrap();
+    let asked = bot_comments(&item).last().unwrap().to_owned();
+    let how = "Approve or reject it on the web page";
+    assert!(asked.contains(how), "{asked}");
+    assert!(!asked.contains("Remove the"), "{asked}");
+    assert_eq!(step_turns(world).len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_reviewer_comment_does_not_approve_a_workflow_step() {
+    let mut world = World::new(&DEFAULT).await;
+    world.start();
+    approval_workflow(&world).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let number = world.hub.open_issue("me/app", labelled).unwrap();
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    asked_for_approval(&world, number);
+
+    // The reviewer answers on the issue: that is guidance, not an approval.
+    let reply = "Not yet: rename this first";
+    world
+        .hub
+        .add_comment("me/app", number, "me", reply)
+        .unwrap();
+    wait_for_guidance(&world, &ticket["id"]).await;
+    // A few more polls: the ticket stays blocked, and `b` does not run.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    world.wait_for(number, "BLOCKED").await;
+    assert_eq!(step_turns(&world).len(), 1, "{:#?}", world.turns());
+    let approval = open_approval(&world).await;
+
+    // The approval on the web page lets it go on, with the comment for `b`.
+    let path = format!("/api/interventions/{}/answer", approval["id"]);
+    let (status, answered) = call(&world, "POST", &path, &json!({"approved": true})).await;
+    assert_eq!(status, 200, "{answered}");
+    world.wait_for(number, "DONE").await;
+    let steps = step_turns(&world);
+    assert_eq!(steps.len(), 2, "{steps:#?}");
+    assert!(steps[1]["prompt"].as_str().unwrap().contains(reply));
+    check_invariants(&world);
+}
