@@ -1677,3 +1677,143 @@ async fn refuses_to_promote_a_ticket_that_works_upstream() {
         "{body}"
     );
 }
+
+/// Ask to work on the fork first (`on`) or upstream.
+async fn switch(app: &Router, id: i64, on: bool) -> (StatusCode, Value) {
+    let path = format!("/api/tickets/{id}/fork-first");
+    call(app, post(&path, &json!({ "fork_first": on }).to_string())).await
+}
+
+/// A queued ticket switches to the fork and back, and the fork it pins is
+/// the project's.
+#[tokio::test]
+async fn switches_a_queued_ticket_to_the_fork_first() {
+    let fake = Fake::with_project(
+        "",
+        "fork: bot/app
+",
+    )
+    .await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert_eq!(body["fork_first"], false, "{body}");
+    assert!(body["fork_first_refusal"].is_null(), "{body}");
+    assert!(body["promote_refusal"].is_null(), "{body}");
+
+    let (status, body) = switch(&app, ticket.id, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fork_first"], true, "{body}");
+    assert_eq!(body["push_to"], "bot/app", "{body}");
+    let said = body["promote_refusal"].as_str().unwrap_or_default();
+    assert!(said.contains("while it waits for review"), "{body}");
+    let (status, body) = switch(&app, ticket.id, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fork_first"], false, "{body}");
+    assert!(body.get("push_to").is_none(), "{body}");
+    let (status, _) = switch(&app, 99, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Switched on, the ticket opens its pull request inside the fork, and once
+/// it started the switch is refused.
+#[tokio::test]
+async fn a_switched_ticket_works_on_the_fork_and_stays_there() {
+    let fake = Fake::with_project(
+        "",
+        "fork: bot/app
+",
+    )
+    .await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let (status, _) = switch(&app, ticket.id, true).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    let ticket = fake.drive(stored).await;
+    assert_eq!(ticket.state, crate::ticket::State::AwaitingReview);
+    assert_eq!(ticket.pr().unwrap().repo, "bot/app");
+    let (status, body) = switch(&app, ticket.id, false).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(said.contains("changes only before it starts"), "{body}");
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert!(body["promote_refusal"].is_null(), "{body}");
+    assert!(body["fork_first_refusal"].is_string(), "{body}");
+}
+
+/// Without a fork there is nowhere to work first, and a fork issue always
+/// works there.
+#[tokio::test]
+async fn refuses_to_switch_where_the_fork_cannot_change() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim(1).await;
+    let (status, body) = switch(&app, ticket.id, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("has no fork"),
+        "{body}"
+    );
+
+    let project = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+    let fake = Fake::with_project("", project).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.claim_fork(5).await;
+    let (status, body) = switch(&app, ticket.id, false).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(said.contains("always works on the fork first"), "{body}");
+    let (_, body) = call(&app, get(&format!("/api/tickets/{}", ticket.id))).await;
+    assert_eq!(body["fork_first"], true, "{body}");
+    assert!(body["fork_first_refusal"].is_string(), "{body}");
+}
+
+/// A ticket claimed to adopt a pull request stays upstream, as
+/// `claim --promote` with an adoption mode is refused.
+#[tokio::test]
+async fn refuses_to_switch_a_ticket_claimed_to_adopt() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let claim = r#"{"issue":"me/app#1","adopt_mode":"takeover"}"#;
+    let (status, body) = call(&app, post("/api/tickets", claim)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    let said = body["ticket"]["fork_first_refusal"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(said.contains("adopt a pull request"), "{body}");
+    let (status, body) = switch(&app, id, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(said.contains("adopt a pull request"), "{body}");
+}
+
+/// A fork-first ticket waiting for review whose run no longer waits in a
+/// review step: the view says so, as Promote would refuse it.
+#[tokio::test]
+async fn the_view_says_when_the_workflow_cannot_take_promote() {
+    let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    let view = format!("/api/tickets/{}", ticket.id);
+    let (_, body) = call(&app, get(&view)).await;
+    assert!(body["promote_refusal"].is_null(), "{body}");
+    let run = fake.svc.store.active_run(ticket.id).unwrap().unwrap();
+    let cancelled = crate::workflow::plan::RunStatus::Cancelled;
+    fake.svc
+        .store
+        .set_run_status(run.id, cancelled, None)
+        .unwrap();
+    let (_, body) = call(&app, get(&view)).await;
+    let said = body["promote_refusal"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("not waiting in a workflow's review step"),
+        "{body}"
+    );
+    let promote = format!("/api/tickets/{}/promote", ticket.id);
+    let (status, refused) = call(&app, post(&promote, "")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"], body["promote_refusal"], "{refused}");
+}

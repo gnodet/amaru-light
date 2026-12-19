@@ -92,6 +92,20 @@ export interface ImplementationData {
   adopt_mode?: AdoptMode | null
   awaiting_mode?: number | null
   supersedes?: number | null
+  /** Work on the fork first and be promoted upstream; fixed once the workflow starts. */
+  fork_first?: boolean
+  /** How far promoting the work upstream got, from the first Promote attempt. */
+  promotion?: Promotion | null
+}
+
+/** As `Promotion` in src/ticket.rs: each number is saved as soon as it exists. */
+export interface Promotion {
+  /** The pull request inside the fork that the upstream one replaces. */
+  fork_pr: number
+  /** The upstream issue created for a ticket from a fork issue. */
+  upstream_issue?: number | null
+  upstream_pr?: number | null
+  fork_pr_closed?: boolean
 }
 
 /** A `Goal::Analyze` ticket carries no extra fields. */
@@ -107,6 +121,9 @@ export interface Ticket {
   id: number
   repo: string
   number: number
+  /** What `number` names, as `Kind` in src/ticket.rs: `github`, `jira`,
+   * `pull_request`, `external:owner/name` or `fork:owner/name`. */
+  kind: string
   key: string | null
   title: string
   body: string
@@ -118,6 +135,9 @@ export interface Ticket {
   reason: string | null
   branch: string | null
   base: string | null
+  /** The repository the branch is pushed to when not the project's fork; the
+   * pinned fork of a fork-first ticket. */
+  push_to?: string | null
   stacked_on: number | null
   worktree: string | null
   session_id: string | null
@@ -145,6 +165,12 @@ export interface Ticket {
   agent: string | null
   /** Blocked for a workflow approval or required form, answered only on the page. */
   answer_on_page: boolean
+  /** Works on the fork first and is promoted upstream (always, for a fork issue). */
+  fork_first: boolean
+  /** Why Promote cannot send the ticket on now; null when it can, or does not apply. */
+  promote_refusal: string | null
+  /** Why the ticket cannot switch between the fork and upstream now. */
+  fork_first_refusal: string | null
 }
 
 export interface TicketEvent {
@@ -206,10 +232,15 @@ export interface JiraSettings {
 }
 
 /** A project file, with every default filled in (`ProjectSettings`). */
+/** When fork-first work is promoted upstream, as `PromoteMode` in src/settings.rs. */
+export type PromoteMode = 'on_ready'
+
 export interface ProjectSettings {
   repo: string
   base_branch: string
   fork: string | null
+  /** Work on upstream issues inside the fork first, promoted once approved. Needs `fork`. */
+  promote?: PromoteMode | null
   branch_prefix: string
   jira: JiraSettings | null
   tickets_from: string | null
@@ -221,6 +252,8 @@ export interface ProjectSettings {
     skip_labels: string[]
     priority_labels: string[]
     analyze_label: string | null
+    /** Also take tickets from the fork's issues. Needs `fork`. */
+    fork_issues?: boolean
   }
   agent: string
   step_timeout: string
