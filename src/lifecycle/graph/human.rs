@@ -8,7 +8,7 @@ use crate::{
     lifecycle::{Answer, BLOCKED_LABEL, Services, unblock},
     ticket::{State, Ticket},
     workflow::{
-        model::{EdgeOn, Graph, HumanKind, NodeKind, SystemAction},
+        model::{EdgeOn, Graph, HumanKind, HumanStep, NodeKind, SystemAction},
         plan::{self, Advance, NewStep, Outcome, OutcomeKind, RunStatus, StepStatus},
         records::{Intervention, InterventionKind, Run, StepRun},
     },
@@ -62,18 +62,15 @@ pub(super) fn open_for_new_steps(svc: &Services, run: &Run, graph: &Graph) -> Re
         .iter()
         .map(|i| i.step_id)
         .collect();
-    for step in svc.store.steps(run.id)? {
+    let steps = svc.store.steps(run.id)?;
+    for step in &steps {
         let Some(NodeKind::Human(h)) = graph.node(&step.node).map(|n| &n.kind) else {
             continue;
         };
         if step.status != StepStatus::Waiting || asked.contains(&step.id) {
             continue;
         }
-        let kind = match h.ask {
-            HumanKind::Approval => InterventionKind::Approval,
-            HumanKind::Input => InterventionKind::Input,
-        };
-        let request = json!({ "prompt": h.prompt, "fields": h.fields });
+        let (kind, request) = request_of(h, step, &steps);
         let id = svc
             .store
             .open_intervention(run.id, step.id, kind, &request)?;
@@ -88,6 +85,39 @@ pub(super) fn open_for_new_steps(svc: &Services, run: &Run, graph: &Graph) -> Re
     Ok(())
 }
 
+/// What a human step asks: its kind, and the request with what it shows
+/// and, when the run asks it again, which time this is.
+fn request_of(h: &HumanStep, step: &StepRun, steps: &[StepRun]) -> (InterventionKind, Value) {
+    let kind = match h.ask {
+        HumanKind::Approval => InterventionKind::Approval,
+        HumanKind::Input => InterventionKind::Input,
+    };
+    let mut request = json!({ "prompt": h.prompt, "fields": h.fields });
+    if step.visit > 1 {
+        request["visit"] = json!(step.visit);
+    }
+    if !h.show.is_empty() {
+        request["shown"] = shown(&plan_steps(steps), &h.show);
+    }
+    (kind, request)
+}
+
+/// The earlier outputs a human step shows, by their `node.output` path,
+/// from the latest completed run of each node; a path nothing reported yet
+/// is left out.
+fn shown(steps: &[plan::Step], paths: &[String]) -> Value {
+    let mut values = Map::new();
+    for path in paths {
+        let Some((node, field)) = path.split_once('.') else {
+            continue;
+        };
+        if let Some(value) = plan::lookup(steps, node, field).filter(|v| !v.is_null()) {
+            values.insert(path.clone(), value);
+        }
+    }
+    Value::Object(values)
+}
+
 /// What the issue comment says when the run waits for a person.
 pub(super) fn reason(i: &Intervention) -> String {
     let text = |key: &str| {
@@ -97,15 +127,16 @@ pub(super) fn reason(i: &Intervention) -> String {
             .trim()
             .to_owned()
     };
+    let round = round(&i.request);
     match i.kind {
         InterventionKind::Approval => format!(
-            "the workflow waits for an approval: {} Approve or reject it on the web page: \
-             guidance, comments and unblocking do not answer it.",
+            "the workflow waits for an approval{round}: {} Approve or reject it on the web \
+             page: guidance, comments and unblocking do not answer it.",
             sentence(&text("prompt"))
         ),
         InterventionKind::Input if has_required(&i.request) => format!(
-            "the workflow waits for input: {} Fill in the form on the web page: guidance, \
-             comments and unblocking do not answer it.",
+            "the workflow waits for input{round}: {} Fill in the form on the web page: \
+             guidance, comments and unblocking do not answer it.",
             sentence(&text("prompt"))
         ),
         InterventionKind::Input => format!("the workflow waits for input: {}", text("prompt")),
@@ -118,6 +149,14 @@ pub(super) fn reason(i: &Intervention) -> String {
         }
         InterventionKind::Unblock => text("reason"),
     }
+}
+
+/// " (round N)" for a step the run asks again, so that its notice is not
+/// the last one word for word; nothing the first time.
+fn round(request: &Value) -> String {
+    request["visit"]
+        .as_u64()
+        .map_or_else(String::new, |v| format!(" (round {v})"))
 }
 
 /// `text` ending as a sentence does, for another one to follow.
@@ -212,6 +251,7 @@ pub async fn answer(svc: &Services, id: i64, response: &Value, by: &str) -> Resu
         ));
     }
     resolve(svc, &run, &graph, &i, response)?;
+    rejection_as_guidance(svc, (&run, &i), response, by)?;
     unblock_answered(svc, run.ticket_id, by).await
 }
 
@@ -228,6 +268,29 @@ async fn unblock_answered(svc: &Services, ticket_id: i64, by: &str) -> Result<()
         crate::lifecycle::try_unlabel(svc, &ticket, BLOCKED_LABEL).await;
     }
     Ok(())
+}
+
+/// A person who rejects an approval with a comment says why: the agent of
+/// the steps the rejection goes back to reads it as guidance, as from the
+/// web page (`actions::guide`).
+fn rejection_as_guidance(
+    svc: &Services,
+    (run, i): (&Run, &Intervention),
+    response: &Value,
+    by: &str,
+) -> Result<()> {
+    let comment = response["comment"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
+    let rejected = i.kind == InterventionKind::Approval && response["approved"] == json!(false);
+    if !rejected || comment.is_empty() {
+        return Ok(());
+    }
+    let text = format!("A person rejected \"{}\": {comment}", i.node);
+    svc.store.add_guidance(run.ticket_id, by, &text, None)?;
+    let payload = json!({ "by": by, "text": text, "rejected": i.node });
+    svc.store.event(run.ticket_id, "GUIDANCE", &payload)
 }
 
 /// An input form's required fields are filled in.
@@ -375,6 +438,48 @@ const fn review_result(state: State) -> Option<&'static str> {
         State::AddressingReview | State::Checking => Some("changes"),
         _ => None,
     }
+}
+
+/// The review wait of a ticket's run, when it waits in one.
+fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Run, Graph, StepRun)>> {
+    let Some(run) = svc.store.active_run(ticket.id)? else {
+        return Ok(None);
+    };
+    let graph = run_graph(svc, &run)?;
+    let step = svc.store.steps(run.id)?.into_iter().find(|step| {
+        step.status == StepStatus::Waiting
+            && matches!(graph.node(&step.node).map(|n| &n.kind),
+                Some(NodeKind::System(s)) if s.action == SystemAction::AwaitReview)
+    });
+    Ok(step.map(|step| (run, graph, step)))
+}
+
+/// A person pressed Promote on a fork-first ticket waiting for review: the
+/// review wait ends with `promote`, and the run goes on with the steps that
+/// follow it. The ticket is saved first: a daemon that stops in between
+/// leaves the wait as it was, and the ticket goes back to waiting for review.
+pub fn request_promotion(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
+    let Some((run, graph, step)) = review_wait(svc, ticket)? else {
+        bail!(
+            "{} is not waiting in a workflow's review step",
+            ticket.reference()
+        );
+    };
+    let promote = json!("promote");
+    if !graph.promotes() || !graph.branches_on(&step.node, "result", &promote) {
+        bail!(
+            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
+            ticket.reference(),
+            step.node
+        );
+    }
+    ticket.state = State::Implementing;
+    let payload = json!({ "by": by, "from": State::AwaitingReview, "to": ticket.state });
+    svc.store
+        .save_with_event(ticket, None, "PROMOTE_REQUESTED", &payload)?;
+    let mut outcome = Outcome::of(OutcomeKind::Completed);
+    outcome.outputs.insert("result".into(), json!("promote"));
+    settle_waiting(svc, &run, &graph, &step, &outcome)
 }
 
 /// Keep a ticket's run in step with what happened outside it: a review

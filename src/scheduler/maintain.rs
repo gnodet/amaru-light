@@ -25,7 +25,7 @@ impl Scheduler {
         let item = ticket.forge_item().context("the ticket has no issue")?;
         let issue = self.svc().source.issue(&item.repo, item.number).await?;
         if !issue.open && !self.tests_elsewhere(&ticket) {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         Box::pin(self.maintain_states(&mut ticket, &issue)).await
     }
@@ -70,7 +70,7 @@ impl Scheduler {
         };
         let pr = self.svc().forge.pr(&repo, number).await?;
         if !pr.open {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         let label_removed = ticket.state == State::Blocked
             && ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
@@ -208,6 +208,7 @@ impl Scheduler {
     async fn closed(&self, mut ticket: Ticket) -> Result<()> {
         if let Some(pr) = ticket.pr()
             && self.svc().forge.pr(&pr.repo, pr.number).await?.merged
+            && !ticket.fork_first_unpromoted()
         {
             finish(&self.svc(), &mut ticket).await?;
             log(&format!(

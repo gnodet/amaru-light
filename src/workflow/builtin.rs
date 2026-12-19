@@ -3,8 +3,8 @@
 
 use super::{
     model::{
-        AgentStep, Contract, Edge, EdgeOn, Graph, Node, NodeKind, Position, SystemAction,
-        SystemStep, TerminalResult, TerminalStep,
+        AgentStep, Contract, Edge, EdgeOn, Field, Graph, HumanKind, HumanStep, Node, NodeKind,
+        Position, SystemAction, SystemStep, TerminalResult, TerminalStep,
     },
     predicate::{Op, Predicate, Test},
 };
@@ -199,6 +199,122 @@ pub fn adopt_graph() -> Graph {
     }
 }
 
+pub const CONTRIBUTOR_ID: &str = "contributor";
+pub const CONTRIBUTOR_NAME: &str = "Contributor";
+pub const CONTRIBUTOR_DESCRIPTION: &str = "Work on the issue in a pull request inside the project's fork, follow its review there, and open the upstream pull request once you press Promote and approve the drafts.";
+
+/// The placeholder the Prepare upstream step's objective holds: the job
+/// fills it with the `promote` prompt, the fork pull request's conversation
+/// included (`Job::promotion_brief`).
+pub const PROMOTION_PLACEHOLDER: &str = "{{promotion}}";
+
+/// Where the designer draws each step of the Contributor workflow: the
+/// Default pipeline, with the promotion below the review.
+fn contributor_place(id: &str) -> Position {
+    let (x, y) = match id {
+        "prepare_upstream" => (1500.0, 300.0),
+        "approve_promotion" => (1200.0, 300.0),
+        "promote" => (900.0, 300.0),
+        other => return place(other),
+    };
+    Position { x, y }
+}
+
+fn output(name: &str, description: &str, required: bool) -> Field {
+    Field {
+        name: name.into(),
+        description: description.into(),
+        required,
+        ..Field::default()
+    }
+}
+
+/// The agent step that drafts the upstream texts.
+fn prepare_upstream() -> NodeKind {
+    NodeKind::Agent(Box::new(AgentStep {
+        contract: Contract {
+            objective: PROMOTION_PLACEHOLDER.into(),
+            scope: "The texts of the upstream pull request (and issue); not the code.".into(),
+            criteria: vec!["`pr_body` describes the change for the upstream reviewers.".into()],
+            ..Contract::default()
+        },
+        outputs: vec![
+            output(
+                "upstream_title",
+                "the upstream issue's title, for a fork issue only",
+                false,
+            ),
+            output(
+                "upstream_body",
+                "the upstream issue's body, for a fork issue only",
+                false,
+            ),
+            output(
+                "pr_body",
+                "the upstream pull request's description, in Markdown",
+                true,
+            ),
+        ],
+        max_visits: Some(20),
+        ..AgentStep::default()
+    }))
+}
+
+/// The person's approval of the drafts, before anything is public.
+fn approve_promotion() -> NodeKind {
+    NodeKind::Human(HumanStep {
+        ask: HumanKind::Approval,
+        prompt: "Approve the upstream pull request description below: approving opens the \
+                 pull request upstream, in public. Reject it with a comment to send the work \
+                 back to the fork with your reasons."
+            .into(),
+        fields: Vec::new(),
+        show: ["pr_body", "upstream_title", "upstream_body"]
+            .iter()
+            .map(|o| format!("prepare_upstream.{o}"))
+            .collect(),
+    })
+}
+
+fn contributor_nodes() -> Vec<Node> {
+    let mut nodes = nodes();
+    nodes.extend([
+        node("prepare_upstream", "Prepare upstream", prepare_upstream()),
+        node(
+            "approve_promotion",
+            "Approve promotion",
+            approve_promotion(),
+        ),
+        node("promote", "Promote", system(SystemAction::Promote, None)),
+    ]);
+    for n in &mut nodes {
+        n.position = contributor_place(&n.id);
+    }
+    nodes
+}
+
+/// The built-in Contributor workflow: the Default pipeline inside the fork,
+/// and from its review a promotion upstream. One review loop serves both:
+/// `Ticket::pr_repo` says which pull request it watches.
+pub fn contributor_graph() -> Graph {
+    let mut edges = edges();
+    edges.extend([
+        edge("review_result", "prepare_upstream", review_is("promote")),
+        edge("prepare_upstream", "approve_promotion", None),
+        edge("approve_promotion", "promote", None),
+        Edge {
+            on: EdgeOn::Failed,
+            ..edge("approve_promotion", "address_review", None)
+        },
+        edge("promote", "await_review", None),
+    ]);
+    Graph {
+        start: "implement".into(),
+        nodes: contributor_nodes(),
+        edges,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +323,28 @@ mod tests {
     #[test]
     fn the_default_workflow_is_valid() {
         assert_eq!(validate(&default_graph(), &|_| true), vec![]);
+    }
+
+    #[test]
+    fn the_contributor_workflow_is_valid() {
+        let graph = contributor_graph();
+        assert_eq!(validate(&graph, &|_| true), vec![]);
+        assert!(graph.promotes() && !default_graph().promotes());
+    }
+
+    #[test]
+    fn only_the_contributor_workflow_branches_on_promote() {
+        let promote = json!("promote");
+        let graph = contributor_graph();
+        assert!(graph.branches_on("await_review", "result", &promote));
+        assert!(graph.branches_on("await_review", "result", &json!("changes")));
+        assert!(!graph.branches_on("await_review", "result", &json!("other")));
+        assert!(!default_graph().branches_on("await_review", "result", &promote));
+        // A Promote step alone is not enough: the review result must lead to it.
+        let mut cut = contributor_graph();
+        cut.edges.retain(|e| e.to != "prepare_upstream");
+        assert!(cut.promotes());
+        assert!(!cut.branches_on("await_review", "result", &promote));
     }
 
     #[test]

@@ -148,7 +148,9 @@ fn seed_one(c: &Connection, s: &Seed, at: &str) -> Result<()> {
 
 // Definitions and versions.
 impl Store {
-    /// Add the built-in workflows a new database starts with.
+    /// Add the built-in workflows a new database starts with. It runs each
+    /// time the store opens and adds only the missing ones, so a built-in
+    /// added later reaches existing databases without a migration.
     pub(super) fn seed_workflows(&self) -> Result<()> {
         let seeds = [
             Seed {
@@ -162,6 +164,12 @@ impl Store {
                 name: builtin::ADOPT_NAME,
                 description: builtin::ADOPT_DESCRIPTION,
                 graph: builtin::adopt_graph(),
+            },
+            Seed {
+                id: builtin::CONTRIBUTOR_ID,
+                name: builtin::CONTRIBUTOR_NAME,
+                description: builtin::CONTRIBUTOR_DESCRIPTION,
+                graph: builtin::contributor_graph(),
             },
         ];
         self.with(|c| {

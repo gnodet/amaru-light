@@ -182,9 +182,11 @@ impl Job<'_> {
     /// Change the pull request's base on the forge to match the retarget.
     /// Best-effort: a forge that refuses only leaves the base as it was, which
     /// a person can fix; it must not stop the ticket. Skipped for fork
-    /// projects, whose pull requests already target the base branch.
+    /// projects, whose pull requests already target the base branch, except
+    /// a pull request inside the fork, which targets its parent's branch.
     async fn retarget_pr(&self, base: &str) {
-        let Some(pr) = self.ticket.pr().filter(|_| self.project.fork.is_none()) else {
+        let retargets = self.project.fork.is_none() || self.pr_in_fork();
+        let Some(pr) = self.ticket.pr().filter(|_| retargets) else {
             return;
         };
         if let Err(e) = self.svc.forge.retarget_pr(&pr.repo, pr.number, base).await {

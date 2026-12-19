@@ -62,6 +62,14 @@ enum Command {
         /// Adopt a PR by opening a new PR on a bot-owned branch.
         #[arg(long, conflicts_with = "babysit")]
         takeover: bool,
+        /// Work on the project's fork first, and open the upstream pull
+        /// request once promoted and approved.
+        #[arg(long, conflicts_with = "no_promote")]
+        promote: bool,
+        /// Open the pull request upstream directly, whatever the project's
+        /// `promote` says.
+        #[arg(long)]
+        no_promote: bool,
     },
     /// Work through the open issues of a milestone, then stop.
     Drain {
@@ -163,6 +171,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             agent,
             babysit,
             takeover,
+            promote,
+            no_promote,
         } => {
             let mode = if babysit {
                 Some(AdoptMode::Babysit)
@@ -175,6 +185,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 analyze,
                 agent: agent.as_deref(),
                 adopt_mode: mode,
+                promote: (promote || no_promote).then_some(promote),
             };
             Box::pin(claim(live, &issue, now, opts)).await
         }

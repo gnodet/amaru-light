@@ -380,6 +380,47 @@ after the access check, takeover records what it supersedes. The files the
 adopted pull request already changes count as part of the change, so the
 agent is not asked whether to keep its author's work.
 
+### Fork-first work and promotion
+
+A project with a `fork` and `promote: on_ready` works on its upstream GitHub
+issues inside the fork first (`ImplementationData::fork_first`, set when the
+ticket is claimed, or with `amaru claim --promote` / `--no-promote`, and fixed
+from then on; the fork itself is pinned in `Ticket::push_to` at claim, so a
+later change of the project's `fork` does not move the ticket). Jira, `tickets_from` and adopted tickets refuse it, and an issue
+that already has an open pull request is adopted as usual and loses
+`fork_first`. Such a ticket always runs a workflow with a Promote step: the one
+its labels map to when it has one (else it blocks and says why), or the
+built-in Contributor workflow; never the classic pipeline, which blocks it.
+
+```text
+implement -> checks -> publish (a pull request inside the fork, "Refs owner/name#N")
+  -> await review <-> address review          (feedback and checks on the fork PR)
+  -> Promote button -> prepare upstream (agent drafts the texts)
+  -> approve promotion (a person; rejecting goes back to the fork, the comment as guidance)
+  -> promote (the upstream pull request, "Fixes #N", the fork PR closed)
+  -> await review <-> address review -> DONE  (the upstream merge)
+```
+
+Publishing a fork-first ticket brings the fork's base branch up to upstream
+first (`Forge::sync_fork`), then opens the pull request inside the fork
+(`Job::pr_target`); merging it there closes nothing, and the ticket is not
+done: it keeps waiting for Promote. The Promote button (`POST
+/api/tickets/{id}/promote`, `actions::promote`) ends the review wait with
+`promote`; it is refused for a ticket that is not fork-first or is promoted
+already, one that is not waiting for review, one stacked on a parent that is
+not `DONE`, and one whose workflow has no Promote step or no branch for the
+`promote` review result (`Graph::branches_on`). The Promote step (`src/lifecycle/promote.rs`) pushes the branch
+from the worktree's `HEAD`, opens the upstream pull request from the same fork
+branch with the approved description, closes the fork one, comments on the
+issue and records `PROMOTED`. Each forge call is followed by a save of what it
+made (`Promotion`), so a daemon that stops halfway opens one upstream pull
+request, closes the fork one once and comments on the issue once (the step run
+again after a restart finishes what is missing); a fork pull request left open
+is closed at the next review poll, and a close that keeps failing is recorded
+once (`FORK_PR_NOT_CLOSED`). Review rounds count afresh on the upstream pull
+request, and the drafting step's summary does not replace the work's. A human step the run reaches again says
+which round its request is in the issue notice.
+
 ### Ticket origins
 
 A ticket enters the queue through one of four origins (`Origin` in
@@ -442,7 +483,15 @@ newest unfinished ticket of an item.
 A ticket's goal (implement or analyze) is stored once, as the tag of its
 payload (`TicketData`), which holds the fields only that goal uses:
 `ImplementationData` keeps the adoption mode, the pull request awaiting a
-mode and the one a takeover supersedes. `Ticket::goal()` reads it.
+mode, the one a takeover supersedes, and whether the ticket works on the fork
+first and how far its promotion got. `Ticket::goal()` reads it.
+
+A ticket's pull request is read through `Ticket::pr`, which gives its number
+with the repository it lives in (`Ticket::pr_repo`): the fork pinned at claim
+while a fork-first ticket is not promoted (none if it has no pinned fork, never
+the upstream repository), the ticket's repository otherwise. The
+number changes meaning at promotion, from the fork pull request to the
+upstream one, so it is never read without that repository.
 
 An issue claimed for analysis (`intake.analyze_label` or `--analyze`) takes
 `PREPARING -> ANALYZING -> DONE`: the agent writes `.amaru/analysis.md`,
@@ -516,7 +565,8 @@ agent owns the implementation.
 A workflow is a graph of steps (`src/workflow/model.rs`): agent steps,
 human steps (an approval or a form), system steps that wrap the built-in
 pipeline's work (run checks, self review, publish, await and address the
-review, post an analysis), conditions, parallel splits and joins, and ends.
+review, post an analysis, promote fork-first work upstream), conditions,
+parallel splits and joins, and ends.
 Connections follow an outcome: `completed`, `failed`, `blocked`,
 `needs_input` or `handover`. A condition's connections carry predicates
 over earlier steps' outputs (`src/workflow/predicate.rs`), data and never
@@ -531,7 +581,13 @@ code.
   web page. The built-in Default workflow (`src/workflow/builtin.rs`)
   reproduces that pipeline as a graph. The built-in Adopt workflow does the
   same for adopted PRs: it runs `run_checks`, review and publish steps,
-  skipping `implement` and `self_review` since the code already exists.
+  skipping `implement` and `self_review` since the code already exists. The
+  built-in Contributor workflow runs fork-first tickets: the Default pipeline
+  inside the fork, and from its review (`await_review.result` is `promote`) a
+  Prepare upstream agent step, an approval that shows its drafts and the
+  Promote system step, back into the same review loop (see "Fork-first work
+  and promotion"). Built-in workflows are added at each start when missing,
+  so a new one reaches existing databases without a migration.
 - **The engine decides.** `src/workflow/plan.rs` computes, as pure
   functions, which steps follow a step that ended. `src/lifecycle/graph.rs`
   runs them in the ticket's job, so steps on parallel branches run one at
@@ -552,6 +608,10 @@ code.
   also reference an earlier agent step's named output by field, written
   `{{node_id.field}}` (for example `{{analyze.plan}}`), taking the latest
   run of that step when it ran more than once. The agent
+  An objective that holds `{{promotion}}` gets the `promote` prompt there,
+  with what the project's reviewers (`review.reviewers`, not the bot) said on
+  the fork pull request, screened by the guard; a rejected comment is only left
+  out there, not answered, since the step runs again on every draft. The agent
   plans, implements, tests and fixes on its own, then writes a result with
   `"contract": 2` (`src/contract.rs`). The engine checks the outputs and
   any handover target against the step, and asks again
@@ -559,7 +619,10 @@ code.
 - **People step in through requests.** An approval, a form, an agent's
   essential question or a stopped step opens an intervention: the ticket
   blocks with its reason on the issue, and the answer on the web page
-  resumes the run (`src/lifecycle/graph/human.rs`). An approval or a form
+  resumes the run (`src/lifecycle/graph/human.rs`). A human step's `show`
+  lists earlier outputs (`node.output`) the request carries under `shown`,
+  read-only; a rejection's comment becomes guidance for the steps the
+  `failed` connection leads to. An approval or a form
   with required fields is answered only there: guidance, a reviewer's
   comment, `amaru unblock` or removing the label never approve it, and
   guidance given meanwhile waits for the next agent step. This holds while

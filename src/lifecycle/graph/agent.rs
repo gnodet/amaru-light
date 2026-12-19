@@ -245,7 +245,14 @@ impl Job<'_> {
         let agent = self.step_agent(t.node)?.context("the step has no agent")?;
         let mode = session(t.spec.session);
         Box::pin(self.prepare_agent_input()).await?;
-        let prompt = self.step_prompt(t)?;
+        let placeholder = crate::workflow::builtin::PROMOTION_PLACEHOLDER;
+        let drafts = t.spec.contract.objective.contains(placeholder);
+        let promotion = if drafts {
+            Box::pin(self.promotion_brief()).await?
+        } else {
+            String::new()
+        };
+        let prompt = self.step_prompt(t, &promotion)?;
         let prompt = self.with_guidance(prompt)?;
         let report = self.step_turn(&agent, &prompt, mode).await?;
         let (report, invalid) = Box::pin(self.challenge(t, &agent, report)).await?;
@@ -255,7 +262,7 @@ impl Job<'_> {
             let error = format!("the agent's result was not valid: {why}");
             return Ok(Exec::Ended(Box::new(Outcome::failed(error))));
         }
-        self.record_report(&report).await?;
+        self.record_report(&report, !drafts).await?;
         Ok(Exec::Ended(Box::new(outcome(&report))))
     }
 
@@ -298,9 +305,14 @@ impl Job<'_> {
 
     /// Keep what the agent reported on the ticket, and post the questions
     /// it went on without.
-    async fn record_report(&mut self, report: &StepReport) -> Result<()> {
-        self.ticket.summary = Some(report.summary.clone());
-        self.ticket.complete = report.outcome == StepOutcome::Completed;
+    /// `of_the_work` is false for the step that drafts the upstream texts:
+    /// its summary is about the drafts, and the ticket's summary stays the
+    /// work's, for the next draft's `{{summary}}` and the page.
+    async fn record_report(&mut self, report: &StepReport, of_the_work: bool) -> Result<()> {
+        if of_the_work {
+            self.ticket.summary = Some(report.summary.clone());
+            self.ticket.complete = report.outcome == StepOutcome::Completed;
+        }
         for assumption in &report.assumptions {
             if !self.ticket.assumptions.contains(assumption) {
                 self.ticket.assumptions.push(assumption.clone());
@@ -324,11 +336,15 @@ impl Job<'_> {
         crate::lifecycle::comment_on(self.svc, item.as_ref(), &body).await
     }
 
-    fn step_prompt(&self, t: &Task<'_>) -> Result<String> {
+    /// The step's prompt. `promotion` fills the objective's `{{promotion}}`,
+    /// which only the objective may hold: it follows the contract's own
+    /// variables and comes before the earlier steps' outputs.
+    fn step_prompt(&self, t: &Task<'_>, promotion: &str) -> Result<String> {
         let mut vars = self.issue_vars();
         vars.push(("workflow".into(), t.run.workflow_name.clone()));
         vars.push(("step".into(), t.node.name.clone()));
         vars.extend(contract_vars(&t.spec.contract));
+        vars.push(("promotion".into(), promotion.to_owned()));
         vars.push(("before".into(), self.before(t)?));
         vars.push(("handover".into(), self.handed_over(t)?));
         vars.push(("answers".into(), self.answers(t)?));
