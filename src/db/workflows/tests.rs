@@ -177,7 +177,7 @@ fn a_ticket_has_one_active_run() {
     assert_eq!(steps.len(), 1);
     assert_eq!(
         (steps[0].node.as_str(), steps[0].status),
-        ("implement", StepStatus::Pending)
+        ("plan", StepStatus::Pending)
     );
 }
 
