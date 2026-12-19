@@ -310,6 +310,41 @@ fn cancel_unsettled_duplicates(c: &Connection, repo: &str, kind: &str) -> Result
     migrate::cancel_shadowed(c, &find, params![repo, kind])
 }
 
+/// Insert the row of a new ticket with an empty payload and give `ticket`
+/// its id. The caller writes the payload with [`fill_new_row`] in the same
+/// transaction, so no reader ever sees the empty row.
+fn insert_ticket_row(c: &Connection, ticket: &mut Ticket) -> rusqlite::Result<()> {
+    let at = now();
+    c.execute(
+        "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?5)",
+        params![
+            ticket.repo,
+            ticket.number,
+            ticket.kind.name(),
+            ticket.state.as_str(),
+            at
+        ],
+    )?;
+    ticket.id = c.last_insert_rowid();
+    Ok(())
+}
+
+/// Write the payload of the row [`insert_ticket_row`] added and its first
+/// event, and commit both with the row.
+fn fill_new_row(
+    tx: rusqlite::Transaction<'_>,
+    ticket: &mut Ticket,
+    event: &str,
+    payload: &Value,
+) -> Result<()> {
+    write_ticket(&tx, ticket)?;
+    insert_event(&tx, ticket.id, None, event, payload)?;
+    tx.commit()?;
+    ticket.version += 1;
+    Ok(())
+}
+
 fn insert_event(
     c: &Connection,
     ticket: i64,
@@ -420,20 +455,8 @@ impl Store {
     fn insert_row(&self, ticket: &mut Ticket, claimed: &Value) -> Result<bool> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            let at = now();
-            let inserted = tx.execute(
-                "INSERT INTO tickets (repo, number, kind, state, data, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?5)",
-                params![
-                    ticket.repo,
-                    ticket.number,
-                    ticket.kind.name(),
-                    ticket.state.as_str(),
-                    at
-                ],
-            );
-            match inserted {
-                Ok(_) => {}
+            match insert_ticket_row(&tx, ticket) {
+                Ok(()) => {}
                 Err(rusqlite::Error::SqliteFailure(e, _))
                     if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
                 {
@@ -441,11 +464,7 @@ impl Store {
                 }
                 Err(e) => return Err(e.into()),
             }
-            ticket.id = tx.last_insert_rowid();
-            write_ticket(&tx, ticket)?;
-            insert_event(&tx, ticket.id, None, "CLAIMED", claimed)?;
-            tx.commit()?;
-            ticket.version += 1;
+            fill_new_row(tx, ticket, "CLAIMED", claimed)?;
             Ok(true)
         })
     }
@@ -455,6 +474,22 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn insert_unchecked(&self, ticket: &mut Ticket) -> Result<bool> {
         self.insert_row(ticket, &serde_json::json!({ "origin": ticket.origin }))
+    }
+
+    /// A discussion of me/app on `title`, as `actions::start_discussion`
+    /// adds it but without its Discuss run.
+    #[cfg(test)]
+    pub(crate) fn test_discussion(&self, title: &str) -> Result<Ticket> {
+        let mut d = Ticket {
+            repo: "me/app".into(),
+            title: title.into(),
+            state: State::Implementing,
+            base: Some("main".into()),
+            ..Ticket::default()
+        };
+        let created = serde_json::json!({ "title": title });
+        self.create_discussion(&mut d, &created, |n| format!("amaru/discuss-{n}"))?;
+        Ok(d)
     }
 
     /// Queue a pull request for adoption: creates a ticket from a PR number,
@@ -613,6 +648,35 @@ impl Store {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         rows.iter().map(|(d, v)| decode(d, *v)).collect()
+    }
+
+    /// Add a new discussion with its `CREATED` event, giving `ticket` its id
+    /// and number, and the branch `branch` names from the number. Unlike
+    /// [`Store::insert`], it does not look for an open ticket of the same
+    /// number first: a discussion has no forge issue, so its number comes from
+    /// its own `kind = 'discussion'` namespace and never stands for an issue or
+    /// pull request. The number, the complete row and the event share one
+    /// transaction, so two discussions started at once cannot take the same
+    /// number and no reader sees a row without its payload.
+    pub fn create_discussion(
+        &self,
+        ticket: &mut Ticket,
+        created: &Value,
+        branch: impl FnOnce(u64) -> String,
+    ) -> Result<()> {
+        ticket.kind = Kind::Discussion;
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            ticket.number = tx.query_row(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM tickets
+                 WHERE repo = ?1 COLLATE NOCASE AND kind = ?2",
+                params![ticket.repo, ticket.kind.name()],
+                |r| r.get(0),
+            )?;
+            ticket.branch = Some(branch(ticket.number));
+            insert_ticket_row(&tx, ticket)?;
+            fill_new_row(tx, ticket, "CREATED", created)
+        })
     }
 
     /// Whether a ticket for the item reached DONE: its pull request merged.
@@ -1186,6 +1250,39 @@ mod tests {
             error.contains("already has another unfinished ticket"),
             "{error}"
         );
+    }
+
+    /// A discussion's own `Kind::Discussion` keeps it apart from the issue that
+    /// shares its number: `open_ticket` and `was_done` separate the two, so a
+    /// discussion never hides issue `#N` from intake or makes it look done. Its
+    /// number comes from the `kind = 'discussion'` namespace.
+    #[test]
+    fn a_discussion_does_not_hide_the_issue_of_the_same_number() {
+        let (_dir, store) = store();
+        let issue = store
+            .claim("me/app", 1, "Issue one", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        let mut d = store.test_discussion("First").unwrap();
+        assert_eq!((d.number, d.kind.clone()), (1, Kind::Discussion));
+        assert_eq!(d.branch.as_deref(), Some("amaru/discuss-1"));
+        // The row is complete as soon as it exists: it decodes, with its event.
+        let stored = store.get(d.id).unwrap().unwrap();
+        assert_eq!((stored.number, stored.title.as_str()), (1, "First"));
+        let events = store.events(d.id, 0).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "CREATED");
+        assert_eq!(store.test_discussion("Second").unwrap().number, 2);
+        let did = d.id;
+        // Issue #1 stays the GitHub ticket; the discussion has its own kind.
+        let open = |k: &Kind| store.open_ticket("me/app", k, 1).unwrap().map(|t| t.id);
+        assert_eq!(open(&Kind::GitHub), Some(issue.id));
+        assert_eq!(open(&Kind::Discussion), Some(did));
+        // Resolving the discussion does not make issue #1 look done.
+        d.state = State::Done;
+        store.save(&mut d).unwrap();
+        assert!(!store.was_done("me/app", &Kind::GitHub, 1).unwrap());
+        assert!(store.was_done("me/app", &Kind::Discussion, 1).unwrap());
     }
 
     #[test]

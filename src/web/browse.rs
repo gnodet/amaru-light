@@ -45,6 +45,7 @@ pub(super) struct ListQuery {
     state: Option<String>,
     origin: Option<String>,
     goal: Option<String>,
+    kind: Option<String>,
     agent: Option<String>,
     q: Option<String>,
     /// `id`, `updated`, `state` or `title`.
@@ -115,6 +116,7 @@ fn ticket_query(q: &ListQuery) -> Result<TicketQuery, ApiError> {
             &["manual", "milestone", "autonomous"],
         )?,
         goal: one_of("goal", q.goal.as_ref(), &["implement", "analyze"])?,
+        kind: one_of("kind", q.kind.as_ref(), &["discussion"])?,
         q: given(q.q.as_ref()),
         waiting: q.waiting,
         sort,

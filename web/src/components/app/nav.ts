@@ -3,6 +3,7 @@ import {
   DollarSign,
   HardDrive,
   ListTodo,
+  MessagesSquare,
   Settings,
   Bot,
   FolderGit2,
@@ -22,7 +23,7 @@ interface NavBase {
 
 /** A page of this web interface. */
 export interface NavPage extends NavBase {
-  to: '/' | '/projects' | '/agents' | '/costs' | '/cron' | '/disk' | '/settings'
+  to: '/' | '/discussions' | '/projects' | '/agents' | '/costs' | '/cron' | '/disk' | '/settings'
 }
 
 /** A page elsewhere, opened in a new tab: the CSP keeps it out of a frame. */
@@ -38,6 +39,12 @@ export function isLink(item: NavItem): item is NavLink {
 
 export const NAV: NavPage[] = [
   { to: '/', label: 'Tickets', icon: ListTodo, description: 'Issues the daemon works on' },
+  {
+    to: '/discussions',
+    label: 'Discussions',
+    icon: MessagesSquare,
+    description: 'Conversations with the agent',
+  },
   {
     to: '/projects',
     label: 'Projects',

@@ -140,6 +140,128 @@ async fn analyzes_a_labelled_issue_and_comments() {
     assert!(!forge.labels.contains(&(1, WORKING_LABEL.to_owned())));
 }
 
+/// Start a discussion and drive its first turn: it replies once and rests at
+/// `await_guidance` (shown `AWAITING_REVIEW`).
+async fn start_and_drive_discussion(fake: &Fake) -> Ticket {
+    let ticket = crate::actions::start_discussion(
+        &fake.svc,
+        "me/app",
+        "Explore caching",
+        "mind the TTLs",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ticket.is_discussion());
+    assert_eq!(ticket.body, "mind the TTLs");
+    drive(fake, ticket).await
+}
+
+/// A discussion runs on the Discuss workflow and rests without touching a forge
+/// issue or opening a pull request: it has no issue behind its number.
+#[tokio::test]
+async fn a_discussion_rests_without_touching_the_forge() {
+    let fake = Fake::new("").await;
+    let ticket = start_and_drive_discussion(&fake).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(ticket.pr_number, None);
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(events.iter().any(|e| e.kind == "AGENT_TURN"));
+    assert!(!fake.upstream_has(&ticket.branch.clone().unwrap()).await);
+    assert!(fake.forge.state().prs.is_empty());
+    assert!(fake.forge.state().comments.is_empty());
+    assert!(fake.forge.state().labels.is_empty());
+}
+
+/// A discussion the scheduler picks up between its creation and the start of
+/// its Discuss run waits for the run: it never falls back on the classic
+/// steps, which would run the implementation agent and push its branch.
+#[tokio::test]
+async fn a_discussion_without_its_run_waits_for_it() {
+    let fake = Fake::new("").await;
+    let ticket = fake.svc.store.test_discussion("Explore caching").unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Implementing);
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "AGENT_TURN"), "{events:?}");
+    assert!(!fake.upstream_has("amaru/discuss-1").await);
+    assert!(fake.forge.state().prs.is_empty());
+    assert!(fake.forge.state().comments.is_empty());
+}
+
+/// A message settles the wait so the discussion replies again; resolving ends
+/// it and its run. The second reply resumes the first turn's session, so the
+/// agent keeps the whole thread rather than starting over each turn.
+#[tokio::test]
+async fn a_message_loops_the_discussion_and_resolving_ends_it() {
+    let fake = Fake::new("").await;
+    let ticket = start_and_drive_discussion(&fake).await;
+    // The first turn started and kept the ticket's own session.
+    assert_eq!(ticket.session_id.as_deref(), Some("sess-1"));
+    crate::actions::guide(&fake.svc, ticket.id, "what about eviction?", "op")
+        .await
+        .unwrap();
+    assert!(crate::lifecycle::deliver_guidance(&fake.svc, ticket.id).unwrap());
+    let mut again = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    again.state = State::Implementing;
+    fake.svc.store.save(&mut again).unwrap();
+    let again = drive(&fake, again).await;
+    assert_eq!(again.state, State::AwaitingReview);
+    let delivered = fake.svc.store.events(again.id, 0).unwrap();
+    assert!(delivered.iter().any(|e| e.kind == "GUIDANCE_DELIVERED"));
+    // The discussion runs in one continuous session: the reply after the message
+    // resumes it (`SessionMode::Continue`) instead of a fresh session per turn.
+    assert_eq!(again.session_id.as_deref(), Some("sess-1"));
+    assert!(fake.resumed_every_turn_after_the_first());
+    let resolved = crate::actions::resolve_discussion(&fake.svc, again.id, "op").unwrap();
+    assert_eq!(resolved.state, State::Done);
+    assert!(fake.svc.store.active_run(again.id).unwrap().is_none());
+}
+
+/// Reopening a resolved discussion by message starts a fresh Discuss run and
+/// replies, instead of ending straight back at DONE or running the classic
+/// prepare step on the forge issue that shares its number.
+#[tokio::test]
+async fn a_message_after_resolve_reopens_the_discussion() {
+    let fake = Fake::new("").await;
+    let ticket = start_and_drive_discussion(&fake).await;
+    let resolved = crate::actions::resolve_discussion(&fake.svc, ticket.id, "op").unwrap();
+    assert_eq!(resolved.state, State::Done);
+    // A message reopens it onto a fresh run, not Queued (which would prepare the
+    // forge issue #N) and not straight back to DONE.
+    let reopened = crate::actions::guide(&fake.svc, ticket.id, "one more thing", "op")
+        .await
+        .unwrap();
+    assert_eq!(reopened.state, State::Implementing);
+    assert!(fake.svc.store.active_run(ticket.id).unwrap().is_some());
+    let replied = drive(&fake, fake.svc.store.get(ticket.id).unwrap().unwrap()).await;
+    assert_eq!(replied.state, State::AwaitingReview);
+    assert!(fake.forge.state().comments.is_empty());
+    assert!(fake.forge.state().labels.is_empty());
+}
+
+/// A non-essential question the agent leaves stays in the conversation; it is
+/// never posted on the issue that shares the discussion's number. The step
+/// prompt names the work `discussion ~N`, not `issue #N`.
+#[tokio::test]
+async fn a_discussion_question_stays_in_the_conversation() {
+    let fake = Fake::new("").await;
+    fake.step_results(&[concat!(
+        r#"{"contract":2,"outcome":"completed","summary":"Shared some thoughts","#,
+        r#""questions":[{"text":"Do you want X or Y?","essential":false}]}"#,
+    )]);
+    let ticket = start_and_drive_discussion(&fake).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    // The question did not reach the forge.
+    assert!(fake.forge.state().comments.is_empty());
+    assert!(fake.forge.state().labels.is_empty());
+    // The step prompt calls it a discussion, never an issue.
+    let prompt = &fake.prompts()[0];
+    assert!(prompt.contains("discussion ~1"), "{prompt}");
+    assert!(!prompt.contains("issue #1"), "{prompt}");
+    assert!(!prompt.contains("posted on the issue"), "{prompt}");
+}
+
 #[tokio::test]
 async fn implements_a_labelled_issue_when_analysis_is_off() {
     let fake = Fake::new("").await;

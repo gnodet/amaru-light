@@ -191,8 +191,7 @@ impl Job<'_> {
                 let question = report.question.clone().unwrap_or(report.summary);
                 let body =
                     format!("Amaru needs clarification before it can continue:\n\n{question}");
-                let (repo, number) = (self.ticket.repo.clone(), self.ticket.number);
-                self.svc.source.comment(&repo, number, &body).await?;
+                self.comment_on_issue(&body).await?;
                 Err(blocked(format!("waiting for an answer: {question}")))
             }
         }

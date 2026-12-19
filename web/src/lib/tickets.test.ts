@@ -3,11 +3,14 @@ import type { StateInfo, Ticket } from './api/types'
 import {
   canPublish,
   canUnblock,
-  guideHint,
+  canResolve,
+  canRetry,
   canSkipChecks,
   countsToGroups,
   groupOf,
   groupStates,
+  guideHint,
+  isDiscussion,
   selfReviewLabel,
   stateLabel,
   ticketParams,
@@ -25,6 +28,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     body: '',
     origin: 'manual',
     goal: 'implement',
+    kind: 'github',
     state: 'QUEUED',
     reason: null,
     branch: null,
@@ -122,6 +126,42 @@ group('canSkipChecks', () => {
     expect(canSkipChecks(ticket({ state: 'BLOCKED', blocked_from: 'CHECKING' }))).toBe(true)
     expect(canSkipChecks(ticket({ state: 'BLOCKED', blocked_from: 'PREPARING' }))).toBe(false)
     expect(canSkipChecks(ticket({ state: 'AWAITING_REVIEW' }))).toBe(false)
+  })
+})
+
+group('discussions', () => {
+  it('resolves only an open discussion', () => {
+    expect(canResolve(ticket({ kind: 'discussion', state: 'AWAITING_REVIEW' }))).toBe(true)
+    expect(canResolve(ticket({ kind: 'discussion', state: 'DONE' }))).toBe(false)
+    expect(canResolve(ticket({ kind: 'github', state: 'AWAITING_REVIEW' }))).toBe(false)
+    expect(isDiscussion(ticket({ kind: 'discussion' }))).toBe(true)
+  })
+  it('never offers to skip or publish a discussion', () => {
+    const d = ticket({ kind: 'discussion', state: 'IMPLEMENTING' })
+    expect(canSkipChecks(d)).toBe(false)
+    expect(
+      canPublish(
+        ticket({
+          kind: 'discussion',
+          state: 'BLOCKED',
+          blocked_from: 'CHECKING',
+          branch: 'amaru/discuss-1',
+        }),
+      ),
+    ).toBe(false)
+  })
+  it('hints at a conversation, not checks', () => {
+    expect(guideHint(ticket({ kind: 'discussion', state: 'AWAITING_REVIEW' }))).toMatch(
+      /reads your message/,
+    )
+    expect(guideHint(ticket({ kind: 'discussion', state: 'IMPLEMENTING' }))).toMatch(/replies when/)
+    // A discussion never waits for a workflow request on the page.
+    const blocked = ticket({ kind: 'discussion', state: 'BLOCKED', answer_on_page: true })
+    expect(guideHint(blocked)).toMatch(/replies when/)
+  })
+  it('reopens a discussion by message, never by retry', () => {
+    expect(canRetry(ticket({ kind: 'discussion', state: 'CANCELLED' }))).toBe(false)
+    expect(canRetry(ticket({ kind: 'github', state: 'CANCELLED' }))).toBe(true)
   })
 })
 
