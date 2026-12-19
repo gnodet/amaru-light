@@ -87,7 +87,7 @@ impl Scheduler {
     /// Check one agent again on `site`, and record it under `key`. Only a
     /// host that went away is an error: it says nothing about the agent.
     async fn check_agent_at(&self, site: &dyn Site, key: &str, name: &str) -> Result<bool> {
-        let Ok(resolved) = self.svc().resolve(name) else {
+        let Ok(resolved) = self.svc().resolve_at(name, site.host()) else {
             return Ok(true);
         };
         let found = crate::login::readiness_at(site, &resolved.settings).await?;

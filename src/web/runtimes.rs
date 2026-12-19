@@ -196,7 +196,9 @@ fn busy_tickets(web: &Web, name: &str) -> anyhow::Result<Vec<i64>> {
         let agent = svc.ticket_agent(p, &t)?;
         // An agent that no longer resolves runs on no runtime.
         if svc
-            .resolve_pinned(&agent, t.session_pin.as_deref())
+            // The runtime is the same in every place: a host only
+            // overrides how it is run, never which one it is.
+            .resolve_pinned(&agent, t.session_pin.as_deref(), None)
             .is_ok_and(|r| r.runtime == name)
         {
             busy.push(t.id);

@@ -239,19 +239,31 @@ row blocks the ticket.
 
 ### Remote hosts
 
-With `hosts: {enabled: true}`, every new ticket runs on a remote host
-(`amaru host`) instead of on the daemon's machine. The `Site` trait
+With `hosts: {enabled: true}`, remote hosts (`amaru host`) are capacity on
+top of the daemon's machine: a new ticket runs on a host when one can take
+it, and on the daemon's machine otherwise. The `Site` trait
 (`src/site.rs`) abstracts where processes and file access run:
 `LocalSite` for the daemon, `RemoteSite` (`src/host/remote.rs`) for a
 host. The hub (`src/host/hub.rs`) tracks connected hosts and dispatches
 calls; the client (`src/host/client.rs`) is the host-side loop.
 
-The scheduler assigns each ticket to a free host and records it
+A place is the daemon's machine or an online host.
+`Scheduler::ready_somewhere` asks each in turn, so an agent signed out in
+one place does not stop the work: `can_work` and `Place::Any`
+(`src/scheduler/hosts.rs`) only give up when every place is out, and the
+web page shows them one by one (`agent_places` in `/api/info`). The
+scheduler assigns each ticket to a free host and records it
 (`ticket.host`). `Services::for_ticket` builds a `Services` with the
 right workspace and site for the ticket's host, and returns `HostGone`
 when the host is offline — never the server. The host pushes through
 Git bundles that the server imports and pushes to GitHub; the token
 never leaves the server.
+
+The daemon file's runtimes name paths and variables of the daemon's own
+machine. A host that keeps the CLI elsewhere, or reaches a different
+endpoint, overrides them under `hosts.hosts.<name>.agents.<runtime>`;
+`Services::resolve_at` and `resolve_pinned` apply it, so the sign-in check
+and the turn agree on what a host runs.
 
 See [remote-host-poc.md](remote-host-poc.md) for setup and operation.
 

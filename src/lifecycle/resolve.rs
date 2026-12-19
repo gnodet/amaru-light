@@ -57,6 +57,23 @@ impl Services {
         }
     }
 
+    /// `key` as `host` runs it: the daemon file's paths and variables name
+    /// the daemon's own machine, so a host that keeps the CLI elsewhere, or
+    /// reaches a different endpoint, overrides them in
+    /// `hosts.hosts.<name>.agents.<runtime>`. `None` is the daemon's own
+    /// machine, which takes the settings as they are.
+    pub fn resolve_at(&self, key: &str, host: Option<&str>) -> Result<Resolved> {
+        let mut resolved = self.resolve(key)?;
+        if let Some(host) = host {
+            resolved.settings =
+                self.settings
+                    .daemon
+                    .hosts
+                    .on_host(host, &resolved.runtime, &resolved.settings);
+        }
+        Ok(resolved)
+    }
+
     fn resolve_profile(&self, id: &str) -> Result<Resolved> {
         let profile = self
             .store
@@ -88,8 +105,14 @@ impl Services {
 
     /// `key`, but with the runtime, account and model of `pin` when the
     /// session it names started under a profile: the session stays where
-    /// it lives even after the profile changed.
-    pub fn resolve_pinned(&self, key: &str, pin: Option<&SessionPin>) -> Result<Resolved> {
+    /// it lives even after the profile changed. On a host, the host's own
+    /// overrides are applied last (see [`Self::resolve_at`]).
+    pub fn resolve_pinned(
+        &self,
+        key: &str,
+        pin: Option<&SessionPin>,
+        host: Option<&str>,
+    ) -> Result<Resolved> {
         let mut resolved = self.resolve(key)?;
         if let Some(pin) = pin.filter(|_| resolved.profile.is_some()) {
             resolved.settings = self.pinned_settings(pin)?;
@@ -102,6 +125,13 @@ impl Services {
             // profile as it is now (see `resolve_profile`).
             resolved.settings.reasoning_effort =
                 resolved.profile.as_ref().and_then(|p| p.reasoning_effort);
+        }
+        if let Some(host) = host {
+            resolved.settings =
+                self.settings
+                    .daemon
+                    .hosts
+                    .on_host(host, &resolved.runtime, &resolved.settings);
         }
         Ok(resolved)
     }

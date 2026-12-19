@@ -321,7 +321,7 @@ impl Job<'_> {
     pub(super) fn resolved(&self, agent: &str, session: Option<&str>) -> Result<Resolved> {
         let own = session.is_some() && self.ticket.session_agent.as_deref() == Some(agent);
         let pin = self.ticket.session_pin.as_deref().filter(|_| own);
-        self.svc.resolve_pinned(agent, pin)
+        self.svc.resolve_pinned(agent, pin, self.site().host())
     }
 
     /// The agent whose session the ticket has: a session from before
