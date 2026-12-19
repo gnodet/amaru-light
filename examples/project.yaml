@@ -12,6 +12,7 @@ intake:
   assignee: amaru-bot      # and/or issues assigned to the bot (it needs access to the repo)
   skip_labels: [amaru:hold, needs-human]
   priority_labels: [priority:high, priority:medium]
+  # fork_issues: true      # with a fork: also take the fork's issues; promoting one opens the upstream issue too
 
 agent: claude
 step_timeout: 45m
