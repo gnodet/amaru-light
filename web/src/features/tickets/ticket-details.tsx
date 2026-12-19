@@ -5,6 +5,7 @@ import { Card } from '@/components/ui/card'
 import { infoQuery, ticketCostsQuery } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
 import { duration, stamp, tokens, usd } from '@/lib/format'
+import { githubUrl } from '@/lib/github'
 import { forkFlow } from '@/lib/promotion'
 import { projectOf, roundsText, stateLabel } from '@/lib/tickets'
 
@@ -31,8 +32,8 @@ const ORIGIN = {
 } as const
 
 /** Where fork-first work is: each place a link once it exists, else what makes it. */
-function ForkFlow({ ticket }: { ticket: Ticket }) {
-  const flow = forkFlow(ticket)
+function ForkFlow({ ticket, web }: { ticket: Ticket; web: string }) {
+  const flow = forkFlow(ticket, web)
   if (!flow) return null
   return (
     <>
@@ -70,7 +71,7 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
   const project = projectOf(info?.projects, t.repo)
   return (
     <section aria-labelledby="details-title" className="flex flex-col gap-3">
-      <ForkFlow ticket={t} />
+      <ForkFlow ticket={t} web={githubUrl(info?.daemon.github_host)} />
       <h2 id="details-title" className={forkFlow(t) ? 'mt-3 text-subheading' : 'text-subheading'}>
         Details
       </h2>
