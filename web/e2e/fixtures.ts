@@ -532,14 +532,12 @@ const worktrees: Worktrees = {
     {
       repo: REPO,
       path: '/home/amaru/amaru/worktrees/acme-widgets-101',
-      bytes: 184_000_000,
       ticket: 1,
       reference: `${REPO}#101`,
       state: 'IMPLEMENTING',
       usage: 'active',
     },
   ],
-  total_bytes: 184_000_000,
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },
 }
 
@@ -1017,6 +1015,7 @@ export const ANSWERS: Record<string, Answer> = {
     interventions: [],
   },
   '/api/worktrees': worktrees,
+  '/api/worktrees/size': (url: URL) => ({ path: url.searchParams.get('path'), bytes: 184_000_000 }),
   '/api/resolve': (url: URL) => {
     const ref = url.searchParams.get('ref') ?? ''
     if (ref === `${FILE_REPO}#7`)

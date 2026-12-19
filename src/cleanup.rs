@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// What to delete besides the worktrees of finished tickets.
@@ -136,12 +136,12 @@ pub enum Usage {
     Leftover,
 }
 
-/// A worktree on disk, with its size and the ticket it belongs to.
+/// A worktree on disk and the ticket it belongs to. Its size is measured
+/// apart, with [`measure`].
 #[derive(Clone, Debug, Serialize)]
 pub struct Worktree {
     pub repo: String,
     pub path: PathBuf,
-    pub bytes: u64,
     /// The ticket of its branch: an unfinished one first, else the newest.
     pub ticket: Option<i64>,
     pub reference: Option<String>,
@@ -166,9 +166,9 @@ fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
     Ok(owners)
 }
 
-/// Every worktree on disk with its size, its ticket, and whether a cleanup
-/// would delete it. Sizes take a walk over every file, so this is slow on
-/// large build trees: call it when asked, not on every poll.
+/// Every worktree on disk with its ticket, and whether a cleanup would
+/// delete it. Quick: it reads directories and the store, not the files in
+/// the worktrees; [`measure`] sizes them one by one.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
     let found = svc.workspace.worktrees()?;
     let owners = owners(svc)?;
@@ -180,12 +180,9 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
             Some(s) if !s.is_terminal() => Usage::Active,
             _ => Usage::Leftover,
         };
-        let measured = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || disk_usage(&measured)).await?;
         all.push(Worktree {
             repo,
             path,
-            bytes,
             ticket: owner.map(|t| t.id),
             reference: owner.map(Ticket::reference),
             state: owner.map(|t| t.state),
@@ -193,6 +190,41 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
         });
     }
     Ok(all)
+}
+
+/// Walks over worktree files at once: more only make the disk seek.
+static MEASURING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The size in bytes of one worktree on disk; `None` when `path` is not one
+/// of the worktrees [`survey`] lists. It walks over every file, so it is
+/// slow on large build trees: call it when asked, not on every poll.
+pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
+    let known = svc
+        .workspace
+        .worktrees()?
+        .into_iter()
+        .any(|(_, p)| p == path);
+    if !known {
+        return Ok(None);
+    }
+    let measured = path.to_path_buf();
+    Ok(Some(walk(&MEASURING, move || disk_usage(&measured)).await?))
+}
+
+/// Runs a blocking walk once `limit` has a permit for it. The permit goes
+/// into the walk, not the caller's future: a walk cannot be cancelled, so a
+/// request dropped mid-walk (a closed tab) keeps its permit until the walk
+/// ends, and `limit` still bounds the walks running on the disk.
+async fn walk<T: Send + 'static>(
+    limit: &'static tokio::sync::Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let permit = limit.acquire().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await?)
 }
 
 /// The size and free space, in bytes, of the file system that holds the
@@ -236,6 +268,10 @@ pub fn human(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::{lifecycle::BLOCKED_LABEL, testing::Fake};
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     async fn worked(fake: &Fake, number: u64) -> Ticket {
         fake.drive(fake.claim(number).await).await
@@ -317,5 +353,77 @@ mod tests {
         assert_eq!(human(512), "512 B");
         assert_eq!(human(1536), "1.5 KB");
         assert_eq!(human(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    /// Walks that block until the gate opens, counting how many run at once.
+    struct Walks {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        running: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+    }
+
+    impl Walks {
+        fn start(&self, limit: &'static tokio::sync::Semaphore) -> tokio::task::JoinHandle<()> {
+            let (gate, running, most) = (
+                Arc::clone(&self.gate),
+                Arc::clone(&self.running),
+                Arc::clone(&self.most),
+            );
+            tokio::spawn(async move {
+                walk(limit, move || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = opened.wait(open).unwrap();
+                    }
+                    running.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+            })
+        }
+
+        async fn until_running(&self, n: usize) {
+            for _ in 0..500 {
+                if self.running.load(Ordering::SeqCst) == n {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(self.running.load(Ordering::SeqCst), n, "walks running");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn walks_stay_bounded_after_their_requests_are_dropped() {
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let walks = Walks {
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+            running: Arc::new(AtomicUsize::new(0)),
+            most: Arc::new(AtomicUsize::new(0)),
+        };
+        // Two requests start walking, then their clients go away.
+        let first: Vec<_> = (0..2).map(|_| walks.start(&LIMIT)).collect();
+        walks.until_running(2).await;
+        for request in &first {
+            request.abort();
+        }
+        // The next page load asks again: its walks wait for the first ones.
+        let second: Vec<_> = (0..3).map(|_| walks.start(&LIMIT)).collect();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let most = walks.most.load(Ordering::SeqCst);
+        // Open the gate before asserting, so a failure does not leave the
+        // walks blocked and the runtime waiting for them on shutdown.
+        let (open, opened) = &*walks.gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+        assert_eq!(most, 2, "walks ran at once beyond the limit");
+        for request in second {
+            request.await.unwrap();
+        }
+        walks.until_running(0).await;
+        assert_eq!(walks.most.load(Ordering::SeqCst), 2);
     }
 }
