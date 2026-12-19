@@ -851,9 +851,7 @@ async fn reclaiming_a_mode_less_adopted_ticket_as_babysit_settles_it() {
     // A pre-#177 adopted ticket: no mode and nothing a takeover recorded, so
     // its own pr_number names the pull request to adopt.
     let mut ticket = claim_takeover(&fake).await;
-    let d = ticket.impl_data_mut_or_err().unwrap();
-    d.adopt_mode = None;
-    d.supersedes = None;
+    *ticket.impl_data_mut_or_err().unwrap() = crate::ticket::ImplementationData::default();
     fake.svc.store.save(&mut ticket).unwrap();
 
     let blocked = drive(&fake, ticket).await;
