@@ -42,6 +42,7 @@ use tokio::sync::Notify;
 
 pub use graph::{answer, run_graph, start as start_run, sync_run};
 pub use mcp::McpChoice;
+pub use plan::PLAN_FILE;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};

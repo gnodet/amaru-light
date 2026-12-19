@@ -88,4 +88,87 @@ describe('project settings', () => {
     const next = { ...p, base_branch: 'dev', review: { ...p.review, respond: false } }
     expect(changedSections(p, next)).toEqual(['repository', 'review'])
   })
+
+  it('flags only the lifecycle area whose fields change', () => {
+    const p = base()
+    // Plan mode and the plan row are the Plan area.
+    expect(changedSections(p, { ...p, plan: 'on' as const })).toEqual(['plan'])
+    // Escalates is the Implementation area.
+    expect(
+      changedSections(p, { ...p, effort: { default: 'balanced', max: 'max', escalate: true } }),
+    ).toEqual(['implementation'])
+    // The default level is a Triage bound.
+    expect(
+      changedSections(p, { ...p, effort: { default: 'lite', max: 'max', escalate: false } }),
+    ).toEqual(['triage'])
+    // Risky paths are a Review concern.
+    expect(
+      changedSections(p, {
+        ...p,
+        effort: { default: 'balanced', max: 'max', escalate: false, risk_paths: ['src/**'] },
+      }),
+    ).toEqual(['review'])
+  })
+
+  it('editing the plan row leaves triage and implementation clean', () => {
+    const p = base()
+    const next = {
+      ...p,
+      effort: {
+        default: 'balanced' as const,
+        max: 'max' as const,
+        escalate: false,
+        agents: { plan: { max: 'profile:architect' } },
+      },
+    }
+    expect(changedSections(p, next)).toEqual(['plan'])
+  })
+
+  it('does not count filling in the effort defaults as a change', () => {
+    const p = base()
+    const filled = {
+      ...p,
+      effort: { default: 'balanced' as const, max: 'max' as const, escalate: false },
+    }
+    expect(changedSections(p, filled)).toEqual([])
+  })
+
+  it('does not count an emptied matrix cell as a change', () => {
+    const p = base()
+    const empty = {
+      ...p,
+      effort: {
+        default: 'balanced' as const,
+        max: 'max' as const,
+        escalate: false,
+        agents: { plan: { lite: '' } },
+      },
+    }
+    expect(changedSections(p, empty)).toEqual([])
+  })
+
+  it('cleans the effort block: empty triage, globs and agents go', () => {
+    const p = {
+      ...base(),
+      effort: {
+        default: 'balanced' as const,
+        max: 'max' as const,
+        escalate: false,
+        triage: '  ',
+        risk_paths: ['', 'src/**'],
+        agents: { plan: { lite: '' }, review: { max: 'profile:reviewer' } },
+      },
+    }
+    const c = cleaned(p)
+    expect(c.effort?.triage).toBeNull()
+    expect(c.effort?.risk_paths).toEqual(['src/**'])
+    expect(c.effort?.agents).toEqual({ review: { max: 'profile:reviewer' } })
+  })
+
+  it('refuses the effort the daemon would', () => {
+    expect(settingsProblem({ ...base(), plan: 'adaptive' })).toMatch(/triage/)
+    expect(
+      settingsProblem({ ...base(), effort: { default: 'max', max: 'balanced', escalate: false } }),
+    ).toMatch(/below/)
+  })
 })
