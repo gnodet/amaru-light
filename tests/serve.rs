@@ -383,8 +383,10 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
     let driver = setup.driver;
     let bin = agent_binary().display().to_string();
     let extra_agents = setup.extra_agents.replace("{bin}", &bin);
+    // `max_parallel` is left to `setup.daemon`: the host scenarios set it
+    // to 0 so every ticket runs on a host.
     let hosts_line = if setup.hosts {
-        "hosts: {enabled: true}\nmax_parallel: 2\n"
+        "hosts: {enabled: true}\n"
     } else {
         ""
     };
@@ -3559,8 +3561,13 @@ async fn a_stacked_fork_ticket_promotes_after_its_parent_merges() {
 
 // --- Remote host scenarios ---
 
+/// Hosts take every ticket: the daemon's machine works on none of its own
+/// (`max_parallel: 0`), so a scenario does not race the host's first poll
+/// — without it the daemon claims and starts the ticket here before the
+/// host has said hello.
 const HOST_SETUP: Setup = Setup {
     hosts: true,
+    daemon: "max_parallel: 0\n",
     ..DEFAULT
 };
 
@@ -3767,8 +3774,9 @@ async fn a_stopped_host_is_replaced_and_the_ticket_goes_on() {
     check_invariants(&world);
 }
 
-/// Scenario 5: the daemon starts with hosts enabled but no host online.
-/// No work is claimed until a host joins.
+/// Scenario 5: the daemon starts with hosts enabled and no slot of its own
+/// (`max_parallel: 0`, from `HOST_SETUP`), so it is an orchestrator. No
+/// work is claimed until a host joins.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn no_work_is_claimed_until_a_host_joins() {
@@ -3911,6 +3919,7 @@ fn assert_plan_carried(world: &World, ticket: &Value) {
 async fn a_host_ticket_that_plans_carries_the_plan_through() {
     let setup = Setup {
         hosts: true,
+        daemon: "max_parallel: 0\n",
         project: "plan: adaptive\neffort:\n  triage: claude\n",
         ..DEFAULT
     };

@@ -319,10 +319,21 @@ async fn reports_settings_and_serves_the_page() {
         json!(["claude"])
     );
     assert_eq!(info["agents"]["claude"]["ready"], false);
+    assert_places_name_the_local_machine(&info);
     let response = app.clone().oneshot(get("/")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let policy = response.headers().get(header::CONTENT_SECURITY_POLICY);
     assert!(policy.is_some());
+}
+
+/// The places say WHERE the agent is signed out, which a single flag
+/// cannot: without a hub there is one, the daemon's own machine.
+fn assert_places_name_the_local_machine(info: &serde_json::Value) {
+    let places = &info["projects"][0]["agent_places"]["claude"];
+    assert_eq!(places[0]["name"], "local");
+    assert_eq!(places[0]["ready"], false);
+    assert_eq!(places[0]["detail"], "Not logged in");
+    assert_eq!(places.as_array().unwrap().len(), 1, "no hub, no host");
 }
 
 #[tokio::test]

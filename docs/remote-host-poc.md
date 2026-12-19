@@ -22,6 +22,12 @@ the agent CLI and sends the results back.
    serve`. The host protocol runs over the web server, so
    `web.enabled` must be on (the default).
 
+   The daemon's machine keeps working on `max_parallel` tickets of its
+   own beside the hosts. Set `max_parallel: 0` to leave every ticket to
+   them: the daemon then only polls, talks to the forge and serves the
+   page. It is refused with the hosts off, since nothing would run a
+   ticket.
+
    The runtimes in the daemon file name paths and variables of the
    server's own machine. When a host keeps the CLI somewhere else — a
    Homebrew path on a Mac against a Linux server — or reaches a
@@ -160,9 +166,9 @@ GitHub. The GitHub token never leaves the server.
   they use.
 - **One ticket per host.** The host takes one ticket at a time.
 - **No capability routing.** A new ticket goes to any free host that can
-  take it, and to the daemon's own machine when none can. Moving tickets
-  between hosts, multiple tickets per host, and capability-based host
-  choice are left out.
+  take it, and to the daemon's own machine when none can and that machine
+  has a slot (`max_parallel`). Moving tickets between hosts, multiple
+  tickets per host, and capability-based host choice are left out.
 - **Wanaku gateway on hosts requires a routable address.** When
   `wanaku.mcp_url` is a loopback address (`127.0.0.1`, `localhost`), a
   turn on a host skips the gateway and logs `MCP_SERVER_FAILED` with the

@@ -84,6 +84,7 @@ const project: Project = {
   plan: 'adaptive',
   effort,
   waiting_for_sign_in: [],
+  agent_places: { claude: [{ name: 'local', ready: true }] },
   jira_token_set: false,
   settings: {
     repo: REPO,

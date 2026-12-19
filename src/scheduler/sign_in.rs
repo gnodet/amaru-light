@@ -131,28 +131,25 @@ impl Scheduler {
     }
 
     /// Whether every agent new work for `project` needs could take work at
-    /// the last check. With hosts, on at least one online host.
+    /// the last check, in any place: the daemon's machine, or an online
+    /// host. A host that is asleep or has no CLI does not stop an issue
+    /// being claimed; the ticket waits in the queue and runs where it can.
     pub(super) fn can_work(&self, project: &ProjectSettings) -> bool {
         let agents = self.agents_of(project, None);
-        if self.svc().hub.is_some() {
-            return self
-                .online_hosts()
-                .iter()
-                .any(|h| self.ready_on(h, &agents));
-        }
-        agents.iter().all(|name| self.svc().sign_ins.ready(name))
+        self.ready_somewhere(&agents)
     }
 
     /// Whether every agent `ticket` needs could take work at the last check:
-    /// on its own host, which must be online, or on any online host while it
-    /// has none yet.
+    /// on its own host, which must be online, or in any place while it has
+    /// none yet.
     pub(super) fn can_run(&self, project: &ProjectSettings, ticket: &Ticket) -> bool {
         let agents = self.agents_of(project, Some(ticket));
-        let online = self.online_hosts();
         match self.place(ticket) {
-            Place::Local => agents.iter().all(|name| self.svc().sign_ins.ready(name)),
-            Place::Host(host) => online.contains(&host) && self.ready_on(&host, &agents),
-            Place::Any => online.iter().any(|h| self.ready_on(h, &agents)),
+            Place::Local => self.ready_here(&agents),
+            Place::Host(host) => {
+                self.online_hosts().contains(&host) && self.ready_on(&host, &agents)
+            }
+            Place::Any => self.ready_somewhere(&agents),
         }
     }
 

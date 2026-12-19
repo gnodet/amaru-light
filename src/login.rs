@@ -577,6 +577,11 @@ impl SignIns {
         self.map().get(name).is_none_or(|r| r.ready)
     }
 
+    /// The last check of `name`, or none when it has not been checked.
+    pub fn found(&self, name: &str) -> Option<Readiness> {
+        self.map().get(name).cloned()
+    }
+
     /// Every agent checked so far.
     pub fn all(&self) -> BTreeMap<String, Readiness> {
         self.map().clone()

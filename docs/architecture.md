@@ -239,21 +239,24 @@ row blocks the ticket.
 
 ### Remote hosts
 
-With `hosts: {enabled: true}`, remote hosts (`amaru host`) are capacity on
-top of the daemon's machine: a new ticket runs on a host when one can take
-it, and on the daemon's machine otherwise. The `Site` trait
+With `hosts: {enabled: true}`, remote hosts (`amaru host`) are capacity
+beside the daemon's machine: a new ticket runs on a host when one can take
+it, and on the daemon's machine when that machine has a slot of its own
+(`max_parallel`). `max_parallel: 0` makes the daemon an orchestrator — it
+still polls, talks to the forge and serves the web page, but every ticket
+runs on a host. The `Site` trait
 (`src/site.rs`) abstracts where processes and file access run:
 `LocalSite` for the daemon, `RemoteSite` (`src/host/remote.rs`) for a
 host. The hub (`src/host/hub.rs`) tracks connected hosts and dispatches
 calls; the client (`src/host/client.rs`) is the host-side loop.
 
-A place is the daemon's machine or an online host.
-`Scheduler::ready_somewhere` asks each in turn, so an agent signed out in
-one place does not stop the work: `can_work` and `Place::Any`
-(`src/scheduler/hosts.rs`) only give up when every place is out, and the
-web page shows them one by one (`agent_places` in `/api/info`). The
-scheduler assigns each ticket to a free host and records it
-(`ticket.host`). `Services::for_ticket` builds a `Services` with the
+A place is the daemon's machine (when `max_parallel` is not 0) or an
+online host. `Scheduler::ready_somewhere` asks each in turn, so an agent
+signed out in one place does not stop the work: `can_work` and
+`Place::Any` (`src/scheduler/hosts.rs`) only give up when every place is
+out, and the web page shows them one by one (`agent_places` in
+`/api/info`). The scheduler assigns each ticket to a free host and records
+it (`ticket.host`). `Services::for_ticket` builds a `Services` with the
 right workspace and site for the ticket's host, and returns `HostGone`
 when the host is offline — never the server. The host pushes through
 Git bundles that the server imports and pushes to GitHub; the token

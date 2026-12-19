@@ -404,6 +404,9 @@ export interface Project {
   /** Always present, with defaults filled in. */
   effort: EffortSettings
   waiting_for_sign_in: string[]
+  /** Where each of the project's agents stands, by agent name: the daemon's
+   *  machine (`local`) first, then every online host. */
+  agent_places: Record<string, AgentPlace[]>
   /** Whether the Jira token's environment variable is set; never the token. */
   jira_token_set: boolean
   settings: ProjectSettings
@@ -411,6 +414,15 @@ export interface Project {
   source: 'file' | 'web'
   /** The last access check since the daemon started, or `null`. */
   access: AccessReport | null
+}
+
+/** One place an agent may be signed in (src/web/api.rs): the daemon's own
+ *  machine, named `local`, or a connected host, named after the host. */
+export interface AgentPlace {
+  name: string
+  ready: boolean
+  /** What the last check said; absent when it has not run yet. */
+  detail?: string
 }
 
 /** `POST /api/projects/{owner}/{name}/access` (src/access.rs): whether the
@@ -893,6 +905,8 @@ export interface PolicyView {
   stored: Policy
   /** Policy keys the daemon file sets; the page cannot change them. */
   file_keys: string[]
+  /** Hosts are on, so the daemon may work on no ticket of its own. */
+  hosts_enabled: boolean
 }
 
 export interface SecretInfo {

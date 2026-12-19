@@ -1604,8 +1604,11 @@ impl Settings {
     }
 
     fn validate_daemon(&self) -> Result<()> {
-        if !(1..=MAX_PARALLEL).contains(&self.daemon.max_parallel) {
-            bail!("max_parallel must be between 1 and {MAX_PARALLEL}");
+        if self.daemon.max_parallel > MAX_PARALLEL {
+            bail!("max_parallel must be between 0 and {MAX_PARALLEL}");
+        }
+        if self.daemon.max_parallel == 0 && !self.daemon.hosts.enabled {
+            bail!("max_parallel is 0 and hosts are off: nothing would run a ticket");
         }
         if self
             .daemon
@@ -1983,6 +1986,23 @@ mod tests {
         assert!(load(&format!("{DAEMON}max_parallel: 5\n"), PROJECT).is_err());
         let four = load(&format!("{DAEMON}max_parallel: 4\n"), PROJECT).unwrap();
         assert_eq!(four.daemon.max_parallel, 4);
+    }
+
+    #[test]
+    fn a_daemon_that_works_on_no_ticket_needs_hosts() {
+        // 0 is the orchestrator: every ticket runs on a host. Without
+        // hosts nothing would ever run it, so the file is refused.
+        let err = load(&format!("{DAEMON}max_parallel: 0\n"), PROJECT).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("nothing would run a ticket"),
+            "{err:#}"
+        );
+        let with_hosts = load(
+            &format!("{DAEMON}max_parallel: 0\nhosts:\n  enabled: true\n"),
+            PROJECT,
+        )
+        .unwrap();
+        assert_eq!(with_hosts.daemon.max_parallel, 0);
     }
 
     #[test]
