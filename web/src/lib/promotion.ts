@@ -39,6 +39,7 @@ export function isPromoted(t: Pick<Ticket, 'data'>): boolean {
 }
 
 const item = (
+  web: string,
   name: string,
   repo: string | null,
   path: 'issues' | 'pull',
@@ -49,17 +50,18 @@ const item = (
     ? {
         name,
         label: `${repo}#${number}`,
-        url: `https://github.com/${repo}/${path}/${number}`,
+        url: `${web}/${repo}/${path}/${number}`,
         pending: null,
       }
     : { name, label: null, url: null, pending }
 
 /**
  * The fork issue (for a ticket from one), the fork pull request, the upstream
- * issue and the upstream pull request of a fork-first ticket; null for a
- * ticket that works upstream.
+ * issue and the upstream pull request of a fork-first ticket, linked on `web`
+ * (`githubUrl` of the daemon's GitHub host); null for a ticket that works
+ * upstream.
  */
-export function forkFlow(t: FlowTicket): FlowItem[] | null {
+export function forkFlow(t: FlowTicket, web = 'https://github.com'): FlowItem[] | null {
   if (!t.fork_first || !impl(t)) return null
   const fork = workFork(t)
   const promotion = impl(t)?.promotion
@@ -76,10 +78,13 @@ export function forkFlow(t: FlowTicket): FlowItem[] | null {
   }
   // Until promotion the ticket's pull request is the one inside the fork.
   const forkPr = promotion?.fork_pr ?? (promoted ? null : t.pr_number)
-  items.push(item('Fork pull request', fork, 'pull', forkPr, 'Opens when the work is first pushed'))
+  items.push(
+    item(web, 'Fork pull request', fork, 'pull', forkPr, 'Opens when the work is first pushed'),
+  )
   const upstreamIssue = promotion?.upstream_issue ?? (t.kind === 'github' ? t.number : null)
   items.push(
     item(
+      web,
       'Upstream issue',
       t.repo,
       'issues',
@@ -89,6 +94,7 @@ export function forkFlow(t: FlowTicket): FlowItem[] | null {
   )
   items.push(
     item(
+      web,
       'Upstream pull request',
       t.repo,
       'pull',
