@@ -1581,10 +1581,8 @@ mod tests {
     fn checks_take_a_worker_slot_unless_all_run_elsewhere() {
         let checking = |checks: &str, failed: bool| {
             let settings = load(DAEMON, &format!("{PROJECT}{checks}")).unwrap();
-            let mut ticket = Ticket {
-                state: State::Checking,
-                ..Ticket::default()
-            };
+            let mut ticket = Ticket::default();
+            ticket.state = State::Checking;
             if failed {
                 let mut progress = crate::checks::Progress::new("abc");
                 progress.failure = Some(crate::checks::Failure::default());
@@ -1605,9 +1603,10 @@ mod tests {
     #[test]
     fn other_states_take_a_worker_slot_as_they_say() {
         let settings = load(DAEMON, PROJECT).unwrap();
-        let in_state = |state| Ticket {
-            state,
-            ..Ticket::default()
+        let in_state = |state| {
+            let mut ticket = Ticket::default();
+            ticket.state = state;
+            ticket
         };
         let project = &settings.projects[0];
         assert!(!project.ticket_uses_worker(&in_state(State::AwaitingReview)));

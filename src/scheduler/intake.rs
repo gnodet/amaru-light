@@ -20,7 +20,7 @@ async fn dependency_has_pr(
     let parent = svc
         .store
         .open_ticket(repo, &Kind::issues_of(project), dependency)?;
-    if parent.is_some_and(|p| p.pr_number.is_some()) {
+    if parent.is_some_and(|p| p.has_pr()) {
         return Ok(true);
     }
     let external = svc

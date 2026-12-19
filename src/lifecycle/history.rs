@@ -184,20 +184,14 @@ impl Job<'_> {
     /// a person can fix; it must not stop the ticket. Skipped for fork
     /// projects, whose pull requests already target the base branch.
     async fn retarget_pr(&self, base: &str) {
-        let Some(pr) = self
-            .ticket
-            .pr_number
-            .filter(|_| self.project.fork.is_none())
-        else {
+        let Some(pr) = self.ticket.pr().filter(|_| self.project.fork.is_none()) else {
             return;
         };
-        if let Err(e) = self
-            .svc
-            .forge
-            .retarget_pr(&self.ticket.repo, pr, base)
-            .await
-        {
-            self.log(&format!("cannot retarget PR #{pr} to {base}: {e:#}"));
+        if let Err(e) = self.svc.forge.retarget_pr(&pr.repo, pr.number, base).await {
+            self.log(&format!(
+                "cannot retarget PR #{} to {base}: {e:#}",
+                pr.number
+            ));
         }
     }
 
