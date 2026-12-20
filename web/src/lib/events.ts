@@ -79,6 +79,10 @@ export function describe(e: TicketEvent): EventView {
       return v('state', `Unblocked, continues from ${stateLabel(str(p.to))}`)
     case 'CANCELLED':
       return v('bad', 'Cancelled by the operator')
+    case 'REJECTED':
+      return v('bad', `Approval rejected${by(p)}, the workflow stops`, {
+        detail: str(p.comment) || undefined,
+      })
     case 'GUIDANCE':
       return v('operator', `Guidance for the agent${by(p)}`, {
         detail: str(p.text),

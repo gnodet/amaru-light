@@ -789,6 +789,23 @@ pub(crate) async fn block(
     Ok(())
 }
 
+/// Say on the issue why an already blocked ticket stays blocked, in the
+/// same words `block` uses.
+pub(crate) async fn say_blocked(svc: &Services, ticket: &Ticket, reason: &str) -> Result<()> {
+    let project = svc
+        .settings
+        .project(&ticket.repo)
+        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
+    // `labels` holds the labels Amaru put on the issue itself.
+    let labelled = ticket.labels.iter().any(|l| l == BLOCKED_LABEL);
+    // The run ended: unblocking, guidance or a reviewer's comment starts a
+    // new one, so any of them lets the ticket go on.
+    let body = block_comment(project, ticket, reason, labelled, Answer::Anywhere);
+    svc.source
+        .comment(&ticket.repo, ticket.number, body.trim_end())
+        .await
+}
+
 /// The comment a blocked ticket posts: the reason, how to let it continue, and
 /// whether a reviewer can answer on the issue to resume it.
 fn block_comment(

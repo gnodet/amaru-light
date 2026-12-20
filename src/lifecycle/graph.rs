@@ -481,7 +481,9 @@ impl Job<'_> {
     }
 
     /// The run ended: so does the ticket, unless the run failed, which
-    /// stops it for a person.
+    /// stops it for a person. A run cancelled while the ticket goes on was
+    /// rejected by a person (the job was driving when they answered): that
+    /// stops the ticket for a person too, with the rejection as the reason.
     async fn end_ticket(&mut self, run: &Run) -> Result<()> {
         self.log(&format!(
             "workflow run {} ended: {}",
@@ -494,7 +496,7 @@ impl Job<'_> {
                 release(self.svc, &mut self.ticket).await
             }
             RunStatus::Cancelled if !self.ticket.state.is_terminal() => {
-                Box::pin(self.end_cancelled()).await
+                Box::pin(self.end_cancelled_run(run)).await
             }
             RunStatus::Failed => {
                 let why = run
@@ -506,6 +508,23 @@ impl Job<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The run was cancelled. A cancelled ticket ends; otherwise a person
+    /// rejected an approval while the job drove the ticket, which stops it
+    /// for them, with the rejection as the reason.
+    async fn end_cancelled_run(&mut self, run: &Run) -> Result<()> {
+        let stored = self.svc.store.get(self.ticket.id)?;
+        if stored.is_some_and(|t| t.state == State::Cancelled) {
+            return Box::pin(self.end_cancelled()).await;
+        }
+        let why = run
+            .error
+            .clone()
+            .unwrap_or_else(|| "the workflow run was cancelled".into());
+        // Unblocking starts a new run: it goes back to a step state.
+        self.ticket.state = State::Implementing;
+        Err(blocked(why))
     }
 
     /// The agent of an agent step: its own, else the ticket's implement agent.

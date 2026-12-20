@@ -2961,3 +2961,44 @@ async fn a_stacked_workflow_ticket_follows_its_parent_while_it_waits_for_review(
     assert_eq!(kinds(&world), ["step", "step"]);
     check_invariants(&world);
 }
+
+/// A person rejects a workflow's approval: the ticket stops for them, says
+/// why on the issue, and the workflow does not start over by itself.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_rejected_approval_stops_the_ticket_for_a_person() {
+    let mut world = World::new(&DEFAULT).await;
+    world.start();
+    gated_workflow(&world, &[agent_step("b")]).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let number = world.hub.open_issue("me/app", labelled).unwrap();
+    world.wait_for(number, "BLOCKED").await;
+    asked_for_approval(&world, number).await;
+    let approval = open_approval(&world).await;
+    let rejection = json!({"approved": false, "comment": "Not this way"});
+    let path = format!("/api/interventions/{}/answer", approval["id"]);
+    let (status, answered) = call(&world, "POST", &path, &rejection).await;
+    assert_eq!(status, 200, "{answered}");
+    world
+        .until("the issue says the approval was rejected", |w| {
+            let item = w.hub.item("me/app", number).unwrap();
+            bot_comments(&item).any(|b| b.contains("rejected: Not this way"))
+        })
+        .await;
+    // A few polls later it is still blocked on the rejection, and the agent
+    // was not asked again.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("Not this way"), "{reason}");
+    // The bot cannot label here (it works from a fork): the comment says how
+    // to let the ticket go on without the label.
+    let item = world.hub.item("me/app", number).unwrap();
+    let said = bot_comments(&item).find(|b| b.contains("rejected: Not this way"));
+    assert!(said.unwrap().contains("amaru unblock"), "{item:#?}");
+    assert_eq!(step_turns(&world).len(), 1, "{:#?}", world.turns());
+    let runs = format!("/api/tickets/{}/runs", ticket["id"]);
+    let (_, runs) = call(&world, "GET", &runs, &Value::Null).await;
+    assert_eq!(runs.as_array().map(Vec::len), Some(1), "{runs:#}");
+    check_invariants(&world);
+}

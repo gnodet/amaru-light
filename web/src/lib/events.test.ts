@@ -54,6 +54,16 @@ it('handles legacy AGENT_TOOL_RESULT events from early-access', () => {
   expect(v.fold).toBe(true)
 })
 
+it('shows a rejected approval with its comment', () => {
+  const v = describe(event('REJECTED', { by: 'web', comment: 'Not this way' }))
+  expect(v).toMatchObject({
+    tone: 'bad',
+    text: 'Approval rejected (from the web), the workflow stops',
+    detail: 'Not this way',
+  })
+  expect(describe(event('REJECTED', { by: 'web', comment: '' })).detail).toBeUndefined()
+})
+
 it('describes the guard and sign-in events', () => {
   expect(describe(event('GUARD_REJECTED', { what: 'issue body', why: 'injection' }))).toMatchObject(
     { tone: 'bad', text: 'Stopped by the guard: issue body', detail: 'injection' },
