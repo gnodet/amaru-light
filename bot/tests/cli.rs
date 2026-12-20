@@ -100,16 +100,31 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
-/// A port where it and the next two are free; the middle one is then held,
-/// so the second bot must skip it.
+/// Offsets from the first port of every port the tests use: a bot below
+/// it, the first three bots, Wanaku at a test's offset (7) and at the
+/// default one (100) above each of the three.
+const USED: [i32; 8] = [-1, 0, 1, 2, 7, 100, 101, 102];
+
+/// Whether nothing on this host listens on `port`, on any address: a test
+/// may bind the wildcard address, which a port held on one address blocks.
+fn free(port: u16) -> bool {
+    ["0.0.0.0", "127.0.0.1"]
+        .iter()
+        .all(|addr| TcpListener::bind((*addr, port)).is_ok())
+}
+
+/// A first port where every port the tests use (`USED`) is free; the one
+/// after the first is then held, so the second bot must skip it.
 fn ports() -> (u16, TcpListener) {
     // Start somewhere the system picks, so that tests running at the same
     // time do not try the same ports.
     for _ in 0..100 {
         let any = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let first = any.local_addr().unwrap().port().min(u16::MAX - 3);
+        let first = any.local_addr().unwrap().port().clamp(2, u16::MAX - 102);
         drop(any);
-        let all_free = (first..first + 3).all(|p| TcpListener::bind(("127.0.0.1", p)).is_ok());
+        let all_free = USED
+            .iter()
+            .all(|offset| free(u16::try_from(i32::from(first) + offset).unwrap()));
         if all_free && let Ok(held) = TcpListener::bind(("127.0.0.1", first + 1)) {
             return (first, held);
         }
