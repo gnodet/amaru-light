@@ -254,6 +254,30 @@ async fn fixes_failing_checks_in_the_same_session() {
 }
 
 #[tokio::test]
+async fn a_resumed_turn_records_its_own_cost() {
+    let fake = Fake::new("test -f fixed.txt").await;
+    // Claude Code reports the session's running totals on `--resume`.
+    let totals = fake.dir.path().join("agent/totals");
+    std::fs::write(&totals, "0.02417 2821\n0.02837 3670\n").unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(fake.resumed_every_turn_after_the_first());
+    let costs = fake.svc.store.ticket_costs(ticket.id).unwrap();
+    let usd: Vec<f64> = costs.iter().map(|c| c.cost_usd.unwrap()).collect();
+    assert_eq!(usd.len(), 2);
+    assert!((usd[0] - 0.02417).abs() < 1e-9, "{usd:?}");
+    assert!((usd[1] - 0.0042).abs() < 1e-9, "{usd:?}");
+    let summary = fake.svc.store.ticket_cost_summary(ticket.id).unwrap();
+    assert!(
+        (summary.total_cost_usd - 0.02837).abs() < 1e-9,
+        "{summary:?}"
+    );
+    // The API time is 2821 ms then 849 ms, floored to whole seconds.
+    let secs: Vec<u64> = costs.iter().map(|c| c.duration_secs).collect();
+    assert_eq!(secs, [2, 0]);
+}
+
+#[tokio::test]
 async fn blocks_when_checks_keep_failing() {
     let fake = Fake::new("false").await;
     let ticket = drive(&fake, fake.claim(1).await).await;

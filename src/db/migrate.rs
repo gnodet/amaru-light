@@ -36,6 +36,7 @@ const MIGRATIONS: &[Step] = &[
     // The `dev` lineage shipped migrations 1..=11 in a different order and
     // left stores this branch cannot read: see `reconcile_legacy_dev`.
     Step::ReconcileLegacyDev,
+    Step::Sql(SESSION_TOTALS),
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -276,6 +277,16 @@ WHERE json_extract(data, '$.data') IS NULL
   AND json_extract(data, '$.goal') = 'analyze';
 
 UPDATE tickets SET data = json_remove(data, '$.goal');
+";
+
+/// The session a cost row belongs to and the running totals the CLI
+/// reported for it, so that a resumed turn records only its own share.
+/// Rows saved before this have no session.
+const SESSION_TOTALS: &str = "
+ALTER TABLE session_costs ADD COLUMN session_id TEXT;
+ALTER TABLE session_costs ADD COLUMN session_cost_usd REAL;
+ALTER TABLE session_costs ADD COLUMN session_api_ms INTEGER;
+CREATE INDEX session_costs_session ON session_costs (session_id);
 ";
 
 /// Bring the schema up to date.
@@ -1082,5 +1093,41 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, super::latest());
+    }
+
+    /// A store written before the session totals keeps its cost rows, which
+    /// have no session: the migration only adds the columns.
+    #[test]
+    fn keeps_cost_rows_from_before_session_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        super::migrate_to(&conn, super::latest() - 1).unwrap();
+        conn.execute(
+            "INSERT INTO tickets (repo, number, state, data, created_at, updated_at)
+             VALUES ('me/a', 1, 'QUEUED', ?1, 'x', 'x')",
+            rusqlite::params![old_row(1, r#""number":1,"kind":"issue""#)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_costs (ticket_id, repo, runtime, cost_usd,
+                                        duration_secs, created_at)
+             VALUES (1, 'me/a', 'claude', 0.5, 12, 'x')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let costs = store.ticket_costs(1).unwrap();
+        assert_eq!(
+            costs.iter().map(|c| c.cost_usd).collect::<Vec<_>>(),
+            [Some(0.5)]
+        );
+        let session: Option<String> = store
+            .with(|c| Ok(c.query_row("SELECT session_id FROM session_costs", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(session, None);
     }
 }

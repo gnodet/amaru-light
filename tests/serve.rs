@@ -750,21 +750,60 @@ async fn fixes_a_failing_check_in_the_same_session() {
     let (number, ticket) = world.issue_to_pull_request().await;
     opened_from_the_fork(&world, number, &ticket).await;
     assert_eq!(kinds(&world), ["implement", "fix_checks"]);
-    let turns = world.turns();
-    let args: Vec<&str> = turns[1]["args"]
+    assert!(resumes_sess_1(&world.turns()[1]));
+    let fork = world.hub.repo_path("bot/app");
+    let branch = ticket["branch"].as_str().unwrap();
+    let pushed = git(&fork, &["show", &format!("{branch}:fixed.txt")]).await;
+    assert_eq!(pushed, "fixed");
+    check_invariants(&world);
+}
+
+/// The turn resumed the session `sess-1`.
+fn resumes_sess_1(turn: &Value) -> bool {
+    let args: Vec<&str> = turn["args"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        args.windows(2).any(|w| w == ["--resume", "sess-1"]),
-        "{args:?}"
-    );
-    let fork = world.hub.repo_path("bot/app");
-    let branch = ticket["branch"].as_str().unwrap();
-    let pushed = git(&fork, &["show", &format!("{branch}:fixed.txt")]).await;
-    assert_eq!(pushed, "fixed");
+    args.windows(2).any(|w| w == ["--resume", "sess-1"])
+}
+
+/// Claude Code reports a resumed session's running totals; the Costs API
+/// shows what the session really cost, each turn with its own share.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_resumed_session_is_counted_once_on_the_costs_api() {
+    let setup = Setup {
+        check: "test -f fixed.txt",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let implement = json!({ "when": "implement", "cost": 0.25, "api_ms": 2000 });
+    let fix = json!({ "when": "fix_checks", "files": { "fixed.txt": "fixed\n" },
+                      "cost": 0.5, "api_ms": 3000 });
+    world.scenario(&json!({ "turns": [implement, fix] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement", "fix_checks"]);
+    assert!(resumes_sess_1(&world.turns()[1]));
+    let id = ticket["id"].as_i64().unwrap();
+    let (status, costs) = api_json(&world, "GET", &format!("/api/costs/tickets/{id}")).await;
+    assert_eq!(status, 200, "{costs}");
+    // simhub-agent reported 0.25, then 0.75 for the session so far.
+    assert_eq!(costs["summary"]["total_cost_usd"], 0.75, "{costs}");
+    let rows: Vec<(f64, u64)> = costs["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["cost_usd"].as_f64().unwrap(),
+                s["duration_secs"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [(0.25, 2), (0.5, 3)], "{costs}");
     check_invariants(&world);
 }
 

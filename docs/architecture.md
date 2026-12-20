@@ -115,6 +115,14 @@ running job keeps the one it started with. `SIGHUP` reads the file again. See
 | `opencode` | `opencode run --standalone --format json` | `--session <session>` |
 | `omp` | `omp --mode json` | `--resume <session>` |
 
+Each turn saves its cost, tokens and API time as one row of
+`session_costs`, which the Costs page and the ticket's Costs card sum.
+Claude Code reports a resumed session's cost and API time as running
+totals for the whole session (`TurnResult::session_totals`), so the row
+also keeps the session and those totals, and the next turn that resumes
+the session records the difference (`Job::turn_cost`). A new session, or
+a total smaller than the last one, records the total as it is.
+
 A runtime reaches a self-hosted, OpenAI-compatible endpoint the way its
 CLI supports it. Claude Code and Codex read the endpoint from variables
 in the runtime's `env` (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`) and the

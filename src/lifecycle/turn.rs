@@ -5,6 +5,7 @@ use crate::{
     agent::{Agent, AgentEvent, Turn, TurnResult, Workplace},
     agents::DEFAULT_ACCOUNT_PREFIX,
     contract::{self, Report, StepReport},
+    db::SessionTotals,
     login,
     process::Exit,
     process::tail,
@@ -161,8 +162,39 @@ impl Job<'_> {
                 },
             )
             .await?;
-        self.record_turn(agent_name, &result)?;
+        self.record_turn(agent_name, &result, session)?;
         Ok(result)
+    }
+
+    /// What this call cost on its own. A CLI that reports the session's
+    /// running totals (Claude Code on `--resume`) gets the totals last
+    /// recorded for the resumed `session` taken off.
+    fn turn_cost(&self, result: &TurnResult, session: Option<&str>) -> TurnCost {
+        if !result.session_totals {
+            return TurnCost {
+                cost_usd: result.cost_usd,
+                api_ms: result.duration_ms,
+                session: None,
+            };
+        }
+        let before = match session.map(|s| self.svc.store.session_totals(s)) {
+            None | Some(Ok(None)) => SessionTotals::default(),
+            Some(Ok(Some(before))) => before,
+            // Only the cost figures are at stake: the turn records the
+            // session's total, as before, and goes on.
+            Some(Err(e)) => {
+                self.log(&format!("cannot read the session's cost so far: {e:#}"));
+                SessionTotals::default()
+            }
+        };
+        TurnCost {
+            cost_usd: own_share(result.cost_usd, before.cost_usd),
+            api_ms: own_share(result.duration_ms, before.api_ms),
+            session: Some(SessionTotals {
+                cost_usd: result.cost_usd,
+                api_ms: result.duration_ms,
+            }),
+        }
     }
 
     /// Log and record one event of a running turn. `notice` is the latest
@@ -196,9 +228,11 @@ impl Job<'_> {
         }
     }
 
-    /// Log the end of an agent turn and record it as an event.
-    fn record_turn(&self, agent: &str, result: &TurnResult) -> Result<()> {
-        let cost = result
+    /// Log the end of an agent turn, which resumed `session` if any, and
+    /// record it as an event.
+    fn record_turn(&self, agent: &str, result: &TurnResult, session: Option<&str>) -> Result<()> {
+        let own = &self.turn_cost(result, session);
+        let cost = own
             .cost_usd
             .map(|c| format!(", ${c:.2}"))
             .unwrap_or_default();
@@ -214,17 +248,20 @@ impl Job<'_> {
         self.event(
             "AGENT_TURN",
             &json!({ "exit": format!("{:?}", result.exit), "error": result.is_error,
-                     "cost_usd": result.cost_usd, "turns": result.turns,
+                     "cost_usd": own.cost_usd,
+                     "session_cost_usd": own.session.and_then(|s| s.cost_usd),
+                     "turns": result.turns,
                      "input_tokens": result.input_tokens,
                      "output_tokens": result.output_tokens }),
         )?;
-        self.record_cost(agent, result);
+        self.record_cost(agent, result, own);
         Ok(())
     }
 
-    /// Save a cost record for this turn. Best effort: a failure is logged
-    /// but does not stop the ticket.
-    fn record_cost(&self, agent: &str, result: &TurnResult) {
+    /// Save a cost record for this turn: its own cost and API time, and the
+    /// session's running totals when the CLI reports them. Best effort: a
+    /// failure is logged but does not stop the ticket.
+    fn record_cost(&self, agent: &str, result: &TurnResult, own: &TurnCost) {
         let resolved = self.resolved(agent, self.ticket.session_id.as_deref()).ok();
         let runtime = resolved
             .as_ref()
@@ -239,9 +276,12 @@ impl Job<'_> {
             input_tokens: result.input_tokens,
             output_tokens: result.output_tokens,
             cache_tokens: result.cache_tokens,
-            cost_usd: result.cost_usd,
+            cost_usd: own.cost_usd,
             turns: result.turns.and_then(|t| u32::try_from(t).ok()),
-            duration_secs: result.duration_ms.map_or(0, |ms| ms / 1000),
+            duration_secs: own.api_ms.map_or(0, |ms| ms / 1000),
+            session_id: result.session_id.clone(),
+            session_cost_usd: own.session.and_then(|s| s.cost_usd),
+            session_api_ms: own.session.and_then(|s| s.api_ms),
         };
         if let Err(e) = self.svc.store.record_cost(&cost) {
             self.log(&format!("cannot save session cost: {e:#}"));
@@ -645,6 +685,28 @@ impl Job<'_> {
     }
 }
 
+/// What one call cost, and the session's running totals after it when the
+/// CLI reports them.
+#[derive(Clone, Copy, Debug)]
+struct TurnCost {
+    cost_usd: Option<f64>,
+    api_ms: Option<u64>,
+    session: Option<SessionTotals>,
+}
+
+/// This call's share of a running `total`: the difference from the total
+/// `before` it, or the whole total for a new session or when the total
+/// went down (the CLI did not carry the session's totals over).
+fn own_share<T: Copy + PartialOrd + std::ops::Sub<Output = T>>(
+    total: Option<T>,
+    before: Option<T>,
+) -> Option<T> {
+    match (total, before) {
+        (Some(total), Some(before)) if total >= before => Some(total - before),
+        (total, _) => total,
+    }
+}
+
 /// The profile a turn's cost is recorded under: the resolved one, else the
 /// profile `agent` names when it could not be resolved (deleted during the
 /// turn), so its cost does not fall on the "no profile" row.
@@ -670,6 +732,24 @@ pub(super) fn as_refs(vars: &[(String, String)]) -> Vec<(&str, &str)> {
 mod tests {
     use super::one_line;
     use crate::agent::AgentEvent;
+
+    #[test]
+    fn a_resumed_turn_records_its_own_share() {
+        use super::own_share;
+        // A new session: the whole total.
+        assert_eq!(own_share(Some(0.02417), None), Some(0.02417));
+        assert_eq!(own_share(Some(2821_u64), None), Some(2821));
+        // Resumed: the difference from the session's previous total.
+        let share: f64 = own_share(Some(0.02837), Some(0.02417)).unwrap();
+        assert!((share - 0.0042).abs() < 1e-9);
+        assert_eq!(own_share(Some(3670_u64), Some(2821)), Some(849));
+        // A smaller total: the CLI started over, so the total is this call's.
+        assert_eq!(own_share(Some(0.01), Some(0.5)), Some(0.01));
+        assert_eq!(own_share(Some(100_u64), Some(2821)), Some(100));
+        // No total: nothing to record.
+        assert_eq!(own_share(None, Some(0.5)), None);
+        assert_eq!(own_share::<u64>(None, None), None);
+    }
 
     #[test]
     fn an_unresolved_profile_keeps_its_cost() {

@@ -88,6 +88,9 @@ fn finish(message: &Value, result: &mut TurnResult) -> AgentEvent {
         .or_else(|| usage["cache_creation_input_tokens"].as_u64());
     result.model = message["model"].as_str().map(str::to_owned);
     result.duration_ms = message["duration_api_ms"].as_u64();
+    // On `--resume`, `total_cost_usd` and `duration_api_ms` cover the whole
+    // session so far, while `num_turns` and `usage` cover this call.
+    result.session_totals = true;
     AgentEvent::Finished
 }
 
@@ -263,6 +266,26 @@ mod tests {
         assert_eq!(result.output_tokens, Some(50));
         assert_eq!(result.cache_tokens, Some(30));
         assert_eq!(result.duration_ms, Some(12345));
+        assert!(result.session_totals);
+    }
+
+    #[test]
+    fn reports_a_resumed_sessions_running_totals() {
+        // Claude Code 2.1.353: the second call resumes the first one's
+        // session and reports the session's totals, not its own.
+        let (_, first) = parse_lines(&[
+            r#"{"type":"result","is_error":false,"result":"one","session_id":"s1","total_cost_usd":0.02417,"num_turns":1,"duration_api_ms":2821,"usage":{"input_tokens":10,"output_tokens":5}}"#,
+        ]);
+        let (_, second) = parse_lines(&[
+            r#"{"type":"result","is_error":false,"result":"two","session_id":"s1","total_cost_usd":0.02837,"num_turns":1,"duration_api_ms":3670,"usage":{"input_tokens":12,"output_tokens":6}}"#,
+        ]);
+        assert_eq!(first.cost_usd, Some(0.02417));
+        assert_eq!(first.duration_ms, Some(2821));
+        assert_eq!(second.cost_usd, Some(0.02837));
+        assert_eq!(second.duration_ms, Some(3670));
+        assert_eq!(second.turns, Some(1));
+        assert_eq!(second.input_tokens, Some(12));
+        assert!(first.session_totals && second.session_totals);
     }
 
     #[test]

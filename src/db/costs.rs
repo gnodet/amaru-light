@@ -2,7 +2,7 @@
 
 use super::{Store, now};
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 /// The cost of one agent session (one turn).
@@ -37,6 +37,20 @@ pub struct RecordCost {
     pub cost_usd: Option<f64>,
     pub turns: Option<u32>,
     pub duration_secs: u64,
+    /// The session the turn ran in.
+    pub session_id: Option<String>,
+    /// The session's running totals after this turn, when the CLI reports
+    /// them (Claude Code): the next turn that resumes the session records
+    /// the difference.
+    pub session_cost_usd: Option<f64>,
+    pub session_api_ms: Option<u64>,
+}
+
+/// The running totals last recorded for a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SessionTotals {
+    pub cost_usd: Option<f64>,
+    pub api_ms: Option<u64>,
 }
 
 /// Aggregated cost over a time range.
@@ -81,8 +95,10 @@ impl Store {
                 "INSERT INTO session_costs
                  (ticket_id, repo, runtime, agent_profile, model,
                   input_tokens, output_tokens, cache_tokens, cost_usd,
-                  turns, duration_secs, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  turns, duration_secs, created_at,
+                  session_id, session_cost_usd, session_api_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                         ?13, ?14, ?15)",
                 params![
                     cost.ticket_id,
                     cost.repo,
@@ -96,9 +112,35 @@ impl Store {
                     cost.turns.map(i64::from),
                     i64_of(cost.duration_secs),
                     now(),
+                    cost.session_id,
+                    cost.session_cost_usd,
+                    cost.session_api_ms.map(i64_of),
                 ],
             )?;
             Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// The running totals last recorded for `session_id`, skipping rows
+    /// without any (a failed turn, a driver that reports per call); `None`
+    /// when the session has no such row.
+    pub fn session_totals(&self, session_id: &str) -> Result<Option<SessionTotals>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT session_cost_usd, session_api_ms FROM session_costs
+                 WHERE session_id = ?1
+                   AND (session_cost_usd IS NOT NULL OR session_api_ms IS NOT NULL)
+                 ORDER BY id DESC LIMIT 1",
+                [session_id],
+                |r| {
+                    Ok(SessionTotals {
+                        cost_usd: r.get(0)?,
+                        api_ms: r.get::<_, Option<i64>>(1)?.map(u64_of),
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
         })
     }
 
@@ -569,5 +611,40 @@ mod tests {
         let since = Some(earlier.as_str());
         assert_eq!(sessions(store.costs_by_project(None, since).unwrap()), 5);
         assert_eq!(store.costs_by_profile(None, since).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reads_the_latest_totals_of_a_session() {
+        let (_dir, store) = store();
+        assert_eq!(store.session_totals("s1").unwrap(), None);
+        let turn = |session: &str, usd: Option<f64>, ms: Option<u64>| RecordCost {
+            session_id: Some(session.into()),
+            session_cost_usd: usd,
+            session_api_ms: ms,
+            ..cost("me/demo", "claude", 0.01, 1)
+        };
+        store
+            .record_cost(&turn("s1", Some(0.1), Some(1000)))
+            .unwrap();
+        store
+            .record_cost(&turn("s1", Some(0.3), Some(3000)))
+            .unwrap();
+        // A failed turn has no totals and does not hide the last ones.
+        store.record_cost(&turn("s1", None, None)).unwrap();
+        store
+            .record_cost(&turn("s2", Some(9.0), Some(9000)))
+            .unwrap();
+        assert_eq!(
+            store.session_totals("s1").unwrap(),
+            Some(SessionTotals {
+                cost_usd: Some(0.3),
+                api_ms: Some(3000)
+            })
+        );
+        assert_eq!(
+            store.session_totals("s2").unwrap().unwrap().cost_usd,
+            Some(9.0)
+        );
+        assert_eq!(store.session_totals("s3").unwrap(), None);
     }
 }

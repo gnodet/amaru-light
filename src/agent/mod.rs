@@ -65,13 +65,20 @@ pub struct TurnResult {
     pub text: String,
     /// The CLI reported a failure inside the session.
     pub is_error: bool,
+    /// What the turn cost; the session's running total when
+    /// `session_totals` is set.
     pub cost_usd: Option<f64>,
     pub turns: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_tokens: Option<u64>,
     pub model: Option<String>,
+    /// How long the turn's API calls took; the session's running total
+    /// when `session_totals` is set.
     pub duration_ms: Option<u64>,
+    /// `cost_usd` and `duration_ms` are the session's running totals, not
+    /// this call's: Claude Code reports them so for a resumed session.
+    pub session_totals: bool,
     /// How the process ended; `None` until it has.
     pub exit: Option<Exit>,
     pub stderr: String,

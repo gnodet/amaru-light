@@ -10,11 +10,17 @@
 //!
 //! Scenario: `{"turns": [{"when": "implement", "files": {"a.txt": "x\n"},
 //! "run": ["sh command"], "result": {...}, "stall": 40, "fail": "message",
-//! "exit": 2}]}`. The n-th turn of a kind takes the n-th scenario turn with
+//! "exit": 2, "cost": 0.25, "api_ms": 1500}]}`. The n-th turn of a kind takes the n-th scenario turn with
 //! that `when`. Every turn is logged to `turns.jsonl` in the same folder
 //! (kind, driver, arguments, the MCP servers it was given, the prompt). A prompt of no
 //! known kind is logged as `unknown` and fails the turn, so that a test sees
 //! it instead of a silent default.
+//!
+//! Like Claude Code, the Claude driver reports `total_cost_usd` and
+//! `duration_api_ms` as the session's running totals: a resumed session adds
+//! the turn's `cost` (default 0.01) and `api_ms` (default 1000) to what
+//! `cost-<session>` in the same folder holds. The other drivers report the
+//! turn's own cost.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -111,34 +117,61 @@ async fn main() -> Result<()> {
     let session = driver.resumed(&args).unwrap_or_else(|| "sess-1".to_owned());
     let nth = log_turn(&dir, kind, driver, &args, &prompt)?;
     let turn = scenario_turn(&dir, kind, nth)?;
-    if let Some(code) = stop_early(driver, &session, kind, &turn).await? {
+    let resumed = driver.resumed(&args).is_some();
+    let spent = running_totals(&dir, &session, resumed, &turn)?;
+    let out = Out {
+        driver,
+        session: &session,
+        spent,
+    };
+    if let Some(code) = stop_early(&out, kind, &turn).await? {
         std::process::exit(code);
     }
     act(kind, &turn, &prompt).await?;
-    emit(driver, &session, None);
+    emit(&out, None);
     Ok(())
 }
 
-/// Stall or fail as the scenario asks; the exit code when the turn ends here.
-async fn stop_early(
+/// What a turn writes on its stream.
+struct Out<'a> {
     driver: Driver,
-    session: &str,
-    kind: &str,
-    turn: &Value,
-) -> Result<Option<i32>> {
+    session: &'a str,
+    /// The session's running cost and API milliseconds after this turn.
+    spent: (f64, u64),
+}
+
+/// The session's cost and API time after this turn: this turn's, added to
+/// the session's so far when it is resumed. Kept in `cost-<session>`.
+fn running_totals(dir: &Path, session: &str, resumed: bool, turn: &Value) -> Result<(f64, u64)> {
+    let path = dir.join(format!("cost-{session}"));
+    let (mut usd, mut ms) = (0.0, 0);
+    if resumed && let Ok(text) = std::fs::read_to_string(&path) {
+        let mut parts = text.split_whitespace();
+        usd = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0.0);
+        ms = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    }
+    usd += turn["cost"].as_f64().unwrap_or(0.01);
+    ms += turn["api_ms"].as_u64().unwrap_or(1000);
+    std::fs::write(&path, format!("{usd} {ms}"))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok((usd, ms))
+}
+
+/// Stall or fail as the scenario asks; the exit code when the turn ends here.
+async fn stop_early(out: &Out<'_>, kind: &str, turn: &Value) -> Result<Option<i32>> {
     if kind == "unknown" {
         let message = "simhub-agent: no turn kind matches this prompt";
-        emit(driver, session, Some(message));
+        emit(out, Some(message));
         return Ok(Some(3));
     }
     if let Some(secs) = turn["stall"].as_u64() {
-        emit_start(driver, session);
+        emit_start(out.driver, out.session);
         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
     }
     let Some(message) = turn["fail"].as_str() else {
         return Ok(None);
     };
-    emit(driver, session, Some(message));
+    emit(out, Some(message));
     let code = turn["exit"].as_i64().and_then(|c| i32::try_from(c).ok());
     Ok(Some(code.unwrap_or(1)))
 }
@@ -393,23 +426,29 @@ fn emit_start(driver: Driver, session: &str) {
     println!("{line}");
 }
 
+/// Claude Code's `result` message, with the session's running totals.
+fn claude_result(out: &Out<'_>, error: Option<&str>) -> Value {
+    let (usd, ms) = out.spent;
+    json!({ "type": "result", "is_error": error.is_some(), "result": error.unwrap_or("Done."),
+            "session_id": out.session, "total_cost_usd": usd, "duration_api_ms": ms })
+}
+
 /// The rest of the stream: a message and the end of the turn, failed when
 /// `error` is given.
-fn emit(driver: Driver, session: &str, error: Option<&str>) {
-    emit_start(driver, session);
-    for line in end_of_turn(driver, session, error) {
+fn emit(out: &Out<'_>, error: Option<&str>) {
+    emit_start(out.driver, out.session);
+    for line in end_of_turn(out, error) {
         println!("{line}");
     }
 }
 
 /// The lines after the start: the agent's message and the turn's end.
-fn end_of_turn(driver: Driver, session: &str, error: Option<&str>) -> Vec<Value> {
+fn end_of_turn(out: &Out<'_>, error: Option<&str>) -> Vec<Value> {
+    let (driver, session) = (out.driver, out.session);
     let text = error.unwrap_or("Done.");
     let failed = error.is_some();
     match driver {
-        Driver::Claude => vec![
-            json!({ "type": "result", "is_error": failed, "result": text, "session_id": session, "total_cost_usd": 0.01 }),
-        ],
+        Driver::Claude => vec![claude_result(out, error)],
         Driver::Codex => vec![
             json!({ "type": "item.completed", "item": { "type": "agent_message", "text": text } }),
             if failed {

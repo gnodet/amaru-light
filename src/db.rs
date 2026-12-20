@@ -20,7 +20,9 @@ mod page;
 mod workflows;
 
 pub use config::{SecretInfo, SetupState};
-pub use costs::{CostBreakdown, CostSummary, ProfileBreakdown, RecordCost, SessionCost};
+pub use costs::{
+    CostBreakdown, CostSummary, ProfileBreakdown, RecordCost, SessionCost, SessionTotals,
+};
 pub use cron::{CronJob, CronJobSpec, CronLog, CronLogSummary};
 pub use page::{ProjectEvent, SortBy, TicketQuery};
 pub use workflows::{Finish, RunQuery};

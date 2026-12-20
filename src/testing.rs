@@ -165,7 +165,15 @@ if [ ! -f "$dir/no-files" ] && [ -f .amaru/result.json ] && ! grep -q '"files"' 
   mv .amaru/result.tmp .amaru/result.json
 fi
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
-echo '{"type":"result","is_error":false,"result":"ok","session_id":"sess-1"}'
+# Like Claude Code on `--resume`: `totals` holds the session's running cost
+# and API time after each turn, one "usd ms" line per turn.
+spent=""
+if [ -s "$dir/totals" ]; then
+  read -r usd ms < "$dir/totals"
+  spent=",\"total_cost_usd\":$usd,\"duration_api_ms\":$ms"
+  tail -n +2 "$dir/totals" > "$dir/totals.tmp"; mv "$dir/totals.tmp" "$dir/totals"
+fi
+echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"sess-1\"$spent}"
 "#;
 
 /// A prompt guard that rejects text with `IGNORE` and fails on `CRASH`.
