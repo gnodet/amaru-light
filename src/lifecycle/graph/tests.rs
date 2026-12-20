@@ -779,12 +779,11 @@ async fn retrying_a_cancelled_workflow_ticket_starts_a_new_run() {
     assert_eq!(ticket.state, State::Blocked);
 }
 
-/// A person can answer between the job opening the approval and blocking
-/// the ticket on it. There is no await point to interleave there, so the
-/// job is handed the run as it would see it in its loop: cancelled by the
-/// rejection, with the ticket still in a step state.
+/// The ticket is not blocked when the person rejects: it was unblocked
+/// and waits for its next job, which must stop it rather than start the
+/// workflow over.
 #[tokio::test]
-async fn a_rejection_while_the_job_drives_blocks_the_ticket() {
+async fn a_rejection_while_the_ticket_is_not_blocked_stops_it_at_the_next_drive() {
     let fake = Fake::new("").await;
     let mut ticket = run_flow(&fake, &approve_then_b()).await;
     let run = last_run(&fake, &ticket);
@@ -792,12 +791,7 @@ async fn a_rejection_while_the_job_drives_blocks_the_ticket() {
     fake.svc.store.save(&mut ticket).unwrap();
     let answered = reject(&fake, &run).await;
     assert_eq!(answered.state, State::Implementing, "left to the job");
-    let cancelled = fake.svc.store.run(run.id).unwrap().unwrap();
-    let mut job = crate::lifecycle::Job::new(&fake.svc, answered, None).unwrap();
-    let ended = Box::pin(job.drive_graph(cancelled)).await;
-    let error = ended.expect_err("a rejected run stops the ticket");
-    Box::pin(job.stop(error)).await.unwrap();
-    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    let stored = fake.drive(answered).await;
     assert_eq!(stored.state, State::Blocked);
     let reason = stored.reason.clone().unwrap();
     assert!(
@@ -806,8 +800,51 @@ async fn a_rejection_while_the_job_drives_blocks_the_ticket() {
     );
     assert!(has_event(&fake, &stored, "REJECTED"));
     assert!(stored.worktree.is_some(), "the worktree stays");
-    assert_eq!(runs(&fake, &stored).len(), 1);
+    assert_eq!(runs(&fake, &stored).len(), 1, "the workflow restarted");
+    assert_eq!(fake.prompts().len(), 1, "agent `a` ran again");
     assert!(commented(&fake, "Not this way"));
+    // Once a person lets it go on, a new run starts.
+    let mut stopped = stored;
+    unblock(&mut stopped);
+    fake.svc.store.save(&mut stopped).unwrap();
+    let again = fake.drive(stopped).await;
+    assert_eq!(runs(&fake, &again).len(), 2);
+    assert_eq!(fake.prompts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_that_ends_on_a_cancelled_step_cancels_the_ticket() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), end("stop", "cancelled")],
+        "edges": [edge("a", "stop")]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    assert_eq!(last_run(&fake, &ticket).status, RunStatus::Cancelled);
+}
+
+/// The author modelled "no means stop" with a `failed` edge to a
+/// `cancelled` end step: the ticket ends, and the workflow does not start
+/// over.
+#[tokio::test]
+async fn a_rejection_down_a_failed_edge_to_a_cancelled_end_cancels_the_ticket() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), approval("approve"), agent("b", &json!({})),
+                  end("done", "success"), end("stop", "cancelled")],
+        "edges": [edge("a", "approve"), edge("approve", "b"), edge("b", "done"),
+                  {"id": "no", "from": "approve", "to": "stop", "on": "failed"}]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    let run = last_run(&fake, &ticket);
+    let answered = reject(&fake, &run).await;
+    let ticket = fake.drive(answered).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    assert_eq!(runs(&fake, &ticket).len(), 1, "the workflow restarted");
+    assert_eq!(fake.prompts().len(), 1);
 }
 
 #[tokio::test]
