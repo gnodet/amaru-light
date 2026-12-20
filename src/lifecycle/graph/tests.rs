@@ -676,7 +676,8 @@ async fn a_rejection_without_a_failed_edge_cancels_the_run() {
     fake.drive(ticket).await;
     let run = fake.svc.store.run(run.id).unwrap().unwrap();
     assert_eq!(run.status, RunStatus::Cancelled);
-    assert_eq!(run.error.as_deref(), Some("rejected by a person"));
+    let why = "the approval was rejected: Not this way";
+    assert_eq!(run.error.as_deref(), Some(why));
     assert!(!ran(&fake, &run, "b"));
 }
 
