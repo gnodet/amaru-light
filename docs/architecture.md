@@ -668,6 +668,11 @@ at publish rather than failing a run into the default branch.
   another reason (an error) unblocks as usual and the approval stays
   open. A question, a stopped step or a form with nothing required also
   resumes when the ticket is unblocked in any of those ways.
+  A rejected approval takes the step's `failed` edge; with no such edge
+  the run is cancelled and the ticket stays blocked, with the rejection
+  and its comment as the reason. Unblocking or guiding it then starts a
+  new run of the workflow: the person's "no" is never asked again on the
+  same run, and the workflow does not start over by itself.
   Non-essential questions are posted on the issue and the run goes on.
 
 The web page draws a workflow with React Flow: a designer under the
