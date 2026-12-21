@@ -3,6 +3,7 @@ import type { StateInfo, Ticket } from './api/types'
 import {
   canPublish,
   canUnblock,
+  guideDelivery,
   guideHint,
   canSkipChecks,
   countsToGroups,
@@ -98,6 +99,13 @@ group('a ticket that waits for an answer on the page', () => {
   it('says the guidance waits for the next agent step', () => {
     expect(guideHint(ticket(waiting))).toContain('stays blocked')
     expect(guideHint(ticket({ state: 'BLOCKED' }))).toContain('continues')
+  })
+  it('does not promise the next poll', () => {
+    expect(guideDelivery(ticket(waiting))).toContain('answered on this page')
+    expect(guideDelivery(ticket(waiting))).not.toContain('next poll')
+    expect(guideHint(ticket(waiting))).not.toContain('next poll')
+    expect(guideDelivery(ticket({ state: 'BLOCKED' }))).toContain('next poll')
+    expect(guideDelivery(ticket({ state: 'AWAITING_REVIEW' }))).toContain('next poll')
   })
 })
 

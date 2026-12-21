@@ -9,6 +9,8 @@ import { ANSWERS, READS, NOW, Refused } from './fixtures'
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
   { name: 'ticket', path: '/#/tickets/1' },
+  // Blocked until a workflow approval is answered on the page.
+  { name: 'ticket-approval', path: '/#/tickets/6' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
