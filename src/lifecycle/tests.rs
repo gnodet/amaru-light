@@ -4403,3 +4403,31 @@ async fn the_effort_matrix_runs_a_profile_with_its_reasoning_effort() {
         "implement ran with the profile's effort: {turns:?}"
     );
 }
+
+/// A block that only the web page answers says what a reviewer's comment
+/// on the issue does then, instead of how to let the ticket continue.
+#[tokio::test]
+async fn an_approval_block_says_a_reviewer_comment_is_kept_for_the_next_step() {
+    const KEPT: &str = "kept as directions for the next agent step";
+    let fake = Fake::new("").await;
+    let ticket = fake.claim(1).await;
+    let mut project = fake.svc.settings.project(&ticket.repo).unwrap().clone();
+    let on_page = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    assert!(on_page.contains(KEPT), "{on_page}");
+    assert!(on_page.contains("answered on the web page"), "{on_page}");
+    assert!(!on_page.contains("Remove the"), "{on_page}");
+    assert!(!on_page.contains("Or answer here"), "{on_page}");
+    let anywhere = block_comment(&project, &ticket, "stuck", true, Answer::Anywhere);
+    assert!(anywhere.contains("Or answer here"), "{anywhere}");
+    assert!(!anywhere.contains(KEPT), "{anywhere}");
+    project.review.reviewers.clear();
+    let alone = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    assert!(!alone.contains(KEPT), "{alone}");
+    let jira = Fake::jira().await;
+    let ticket = jira.claim(1).await;
+    let mut project = jira.svc.settings.project(&ticket.repo).unwrap().clone();
+    assert!(project.jira.is_some());
+    project.review.reviewers = vec!["me".into()];
+    let jira = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    assert!(!jira.contains(KEPT), "{jira}");
+}

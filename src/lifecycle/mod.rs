@@ -805,12 +805,13 @@ fn block_comment(
     } else {
         format!("Run `amaru unblock {}` to let it continue.", ticket.id)
     };
-    let answer = if choosing {
+    let reviewers = project.jira.is_none() && !project.review.reviewers.is_empty();
+    let answer = if answer == Answer::OnPage && reviewers {
+        "A comment here from one of the project's reviewers is kept as directions for the next agent step; the request itself is answered on the web page."
+    } else if choosing || !reviewers {
         ""
-    } else if project.jira.is_none() && !project.review.reviewers.is_empty() {
-        " Or answer here: a comment from one of the project's reviewers resumes it, with the comment as directions for the agent."
     } else {
-        ""
+        " Or answer here: a comment from one of the project's reviewers resumes it, with the comment as directions for the agent."
     };
     format!("Amaru stopped working on this issue:\n\n> {reason}\n\n{next}{answer}")
 }
