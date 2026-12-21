@@ -36,6 +36,7 @@ export function newProject(agent: string): ProjectSettings {
       resolve_threads: false,
       reaction: 'thumbs_up',
       rerequest: true,
+      by: 'others',
     },
     workspace: { keep_blocked: '7d' },
   }

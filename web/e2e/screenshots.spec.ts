@@ -9,6 +9,9 @@ import { mockApi } from './mock-api'
 /** The screens to capture, as hash addresses. Add a screen a change adds or alters. */
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
+  // In the fork and upstream in a project you review; upstream for others.
+  { name: 'tickets-waiting-you', path: '/#/?waiting_on=you' },
+  { name: 'tickets-waiting-others', path: '/#/?waiting_on=others' },
   { name: 'ticket', path: '/#/tickets/1' },
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },

@@ -173,7 +173,16 @@ export interface Ticket {
   promote_refusal: string | null
   /** Why the ticket cannot switch between the fork and upstream now. */
   fork_first_refusal: string | null
+  /** Whose move the ticket is, as `Ticket::waiting_on` in src/ticket.rs. */
+  waiting_on: WaitingOn | null
 }
+
+/** As `ReviewBy` in src/settings.rs. */
+export type ReviewBy = 'me' | 'others'
+
+/** Whose move a ticket is: a request is open for you, or its pull request
+ * waits for your review (in the fork, or `review.by: me`) or for others'. */
+export type WaitingOn = 'you' | 'others'
 
 export interface TicketEvent {
   id: number
@@ -276,6 +285,9 @@ export interface ProjectSettings {
     resolve_threads: boolean
     reaction: Reaction
     rerequest: boolean
+    /** Who reviews the pull requests in the project's repository: only
+     * changes what the page lists as waiting for you. */
+    by: ReviewBy
   }
   workspace: { keep_blocked: string }
 }
@@ -737,8 +749,10 @@ export interface TicketCounts {
   by_state: Partial<Record<TicketState, number>>
   total: number
   by_agent: Record<string, number>
-  /** Tickets whose workflow run waits for a person's answer. */
+  /** Tickets whose move is yours (`waiting_on=you`). */
   waiting: number
+  /** Tickets awaiting someone else's review (`waiting_on=others`). */
+  waiting_others: number
 }
 
 /** An event of one of a project's tickets. */
