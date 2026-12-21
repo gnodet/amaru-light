@@ -138,6 +138,7 @@ const project: Project = {
       resolve_threads: true,
       reaction: 'eyes',
       rerequest: true,
+      by: 'others',
     },
     workspace: {
       keep_blocked: '7d',
@@ -187,10 +188,12 @@ const jiraProject: Project = {
   repo: JIRA_REPO,
   jira: `GADGET (${gadgetsJira.url})`,
   jira_token_set: true,
+  // Its pull requests are reviewed by you: awaiting review waits for you.
   settings: {
     ...project.settings,
     repo: JIRA_REPO,
     jira: gadgetsJira,
+    review: { ...project.settings.review, by: 'me' },
     plan: 'adaptive',
     effort: {
       default: 'balanced',
@@ -350,6 +353,7 @@ function ticket(
       state === 'QUEUED' || state === 'WAITING'
         ? null
         : `it is ${state}: it changes only before it starts`,
+    waiting_on: null,
     ...extra,
   }
 }
@@ -392,6 +396,7 @@ const tickets: Ticket[] = [
     },
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
+    waiting_on: 'others',
     pr_number: 210,
     pr_url: `https://github.com/${REPO}/pull/210`,
     // Its approval came with notes: see `followUps`.
@@ -421,6 +426,7 @@ const tickets: Ticket[] = [
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(30),
     answer_on_page: true,
+    waiting_on: 'you',
   }),
   // A review bot's comments, with the HTML such bots write.
   ticket(7, 'ADDRESSING_REVIEW', 'Read `SnapshotBuffer` without copying', 5, {
@@ -529,6 +535,8 @@ const tickets: Ticket[] = [
     body: 'Weigh a trait-based API against a config-driven one.',
     labels: [],
     summary: 'Compared the two plugin-API shapes.',
+    // A discussion awaits your next message.
+    waiting_on: 'you',
   }),
 ]
 
@@ -541,6 +549,7 @@ const forkTickets: Ticket[] = [
     pr_url: `https://github.com/${FORK}/pull/14`,
     data: { goal: 'implement', fork_first: true },
     fork_first: true,
+    waiting_on: 'you',
     review_rounds: 1,
     self_reviewed: true,
     complete: true,
@@ -556,6 +565,7 @@ const forkTickets: Ticket[] = [
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(15),
     answer_on_page: true,
+    waiting_on: 'you',
     data: { goal: 'implement', fork_first: true },
     fork_first: true,
     promote_refusal: 'ticket 14 is BLOCKED: it can be promoted while it waits for review',
@@ -572,10 +582,31 @@ const forkTickets: Ticket[] = [
       promotion: { fork_pr: 12, upstream_pr: 230, fork_pr_closed: true },
     },
     fork_first: true,
+    waiting_on: 'others',
     review_rounds: 2,
     complete: true,
   }),
 ]
+
+// Awaiting review upstream in acme/gadgets, whose pull requests you review.
+const ownReview = ticket(16, 'AWAITING_REVIEW', 'Show the gadget firmware version', 55, {
+  repo: JIRA_REPO,
+  kind: 'jira',
+  key: 'GADGET-109',
+  reference: 'GADGET-109',
+  issue_url: `${gadgetsJira.url}/browse/GADGET-109`,
+  pr_number: 64,
+  pr_url: `https://github.com/${JIRA_REPO}/pull/64`,
+  waiting_on: 'you',
+  complete: true,
+})
+
+/** The tickets awaiting each side, as `waiting_on=you` and `waiting_on=others` list them. */
+const waitingOn = (side: string | null): TicketPage | null => {
+  const all = [...tickets, ...forkTickets, ownReview]
+  const found = all.filter((t) => t.waiting_on === side)
+  return side ? { tickets: found, total: found.length, page: 1, per_page: 50 } : null
+}
 
 const counts: TicketCounts = {
   by_state: {
@@ -589,7 +620,8 @@ const counts: TicketCounts = {
   },
   total: tickets.length,
   by_agent: { claude: 8 },
-  waiting: 1,
+  waiting: 5,
+  waiting_others: 2,
 }
 
 const page: TicketPage = { tickets, total: tickets.length, page: 1, per_page: 50 }
@@ -2172,6 +2204,8 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
   '/api/insights': insights,
   '/api/tickets': (url: URL) => {
+    const waiting = waitingOn(url.searchParams.get('waiting_on'))
+    if (waiting) return waiting
     const states = url.searchParams.get('state')?.split(',')
     const found = states ? tickets.filter((t) => states.includes(t.state)) : tickets
     return { ...page, tickets: found, total: found.length }
@@ -2258,7 +2292,7 @@ export const ANSWERS: Record<string, Answer> = {
   // Each ticket; its events only on the first fetch (limit without after),
   // polling fetches return an empty page.
   ...Object.fromEntries(
-    [...tickets, ...forkTickets].flatMap((t) => [
+    [...tickets, ...forkTickets, ownReview].flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
       [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? TICKET_PLAN : null }],

@@ -30,6 +30,7 @@ import type {
   PrReviewSettings,
   ProjectSettings,
   Reaction,
+  ReviewBy,
   SelfReview,
   TicketsWork,
 } from '@/lib/api/types'
@@ -847,6 +848,11 @@ const COMMENTS: { value: CommentTrust; label: string }[] = [
   { value: 'anyone', label: 'Anyone' },
 ]
 
+const REVIEW_BY: { value: ReviewBy; label: string }[] = [
+  { value: 'others', label: 'Others' },
+  { value: 'me', label: 'Me' },
+]
+
 const REACTIONS: { value: Reaction; label: string }[] = [
   { value: 'thumbs_up', label: '👍 thumbs up' },
   { value: 'eyes', label: '👀 eyes' },
@@ -976,6 +982,30 @@ export function ReviewFields({
                 </SelectTrigger>
                 <SelectContent>
                   {REACTIONS.map((x) => (
+                    <SelectItem key={x.value} value={x.value}>
+                      {x.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </Pair>
+          <Pair>
+            <Field
+              id="settings-review-by"
+              label="Reviewed by"
+              hint="Who reviews its pull requests once they are in the project's repository. Only changes what the page lists as waiting for you."
+            >
+              <Select
+                value={r.by}
+                disabled={disabled}
+                onValueChange={(v) => set({ by: v as ReviewBy })}
+              >
+                <SelectTrigger id="settings-review-by" aria-label="Reviewed by">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {REVIEW_BY.map((x) => (
                     <SelectItem key={x.value} value={x.value}>
                       {x.label}
                     </SelectItem>

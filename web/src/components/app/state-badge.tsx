@@ -27,14 +27,17 @@ export const GROUP_STYLE: Record<
 }
 
 /** A ticket's state. `waits`: its next step has to wait (`isHeld`), so the
- *  badge does not look busy. */
+ *  badge does not look busy. `label` replaces the state's name, with the same
+ *  tone and icon (`badgeLabel`: "review in fork"). */
 export function StateBadge({
   state,
   waits = false,
+  label,
   className,
 }: {
   state: TicketState
   waits?: boolean
+  label?: string
   className?: string
 }) {
   const { data: info } = useQuery(infoQuery)
@@ -52,7 +55,7 @@ export function StateBadge({
             : undefined
         }
       />
-      {stateLabel(state)}
+      {label ?? stateLabel(state)}
       {waits ? <span className="sr-only">, waiting</span> : null}
     </Badge>
   )

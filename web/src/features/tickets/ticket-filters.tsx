@@ -1,4 +1,4 @@
-import { Hand, Search, X } from 'lucide-react'
+import { Hand, Search, Users, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -26,7 +26,7 @@ export const FILTER_KEYS = [
   'origin',
   'goal',
   'kind',
-  'waiting',
+  'waiting_on',
 ] as const
 
 function FacetSelect({
@@ -71,6 +71,7 @@ export function TicketFilterBar({
   fixedRepo = false,
   fixedGoal = false,
   waiting = 0,
+  waitingOthers = 0,
 }: {
   filters: TicketFilters
   info: Info | undefined
@@ -81,8 +82,10 @@ export function TicketFilterBar({
   fixedRepo?: boolean
   /** The list belongs to discussions only: no goal filter. */
   fixedGoal?: boolean
-  /** How many tickets wait for your answer: the filter shows while any do or it is on. */
+  /** How many tickets wait for you: the filter shows while any do or it is on. */
   waiting?: number
+  /** How many tickets await others' review: shown under the same rule. */
+  waitingOthers?: number
 }) {
   const set = <K extends keyof TicketFilters>(key: K, value: TicketFilters[K]) =>
     onChange({ ...filters, [key]: value || undefined })
@@ -109,14 +112,27 @@ export function TicketFilterBar({
         />
       </div>
       <div className="flex flex-wrap gap-2">
-        {waiting || filters.waiting ? (
+        {/* The two are exclusive: pressing one releases the other. */}
+        {waiting || filters.waiting_on === 'you' ? (
           <Button
-            variant={filters.waiting ? 'primary' : 'outline'}
-            aria-pressed={filters.waiting === true}
-            onClick={() => set('waiting', !filters.waiting)}
+            variant={filters.waiting_on === 'you' ? 'primary' : 'outline'}
+            aria-pressed={filters.waiting_on === 'you'}
+            onClick={() => set('waiting_on', filters.waiting_on === 'you' ? undefined : 'you')}
           >
             <Hand />
             Waiting for you{waiting ? ` · ${waiting}` : ''}
+          </Button>
+        ) : null}
+        {waitingOthers || filters.waiting_on === 'others' ? (
+          <Button
+            variant={filters.waiting_on === 'others' ? 'primary' : 'outline'}
+            aria-pressed={filters.waiting_on === 'others'}
+            onClick={() =>
+              set('waiting_on', filters.waiting_on === 'others' ? undefined : 'others')
+            }
+          >
+            <Users />
+            Waiting for others{waitingOthers ? ` · ${waitingOthers}` : ''}
           </Button>
         ) : null}
         <StateFacet

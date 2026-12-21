@@ -23,6 +23,7 @@ import {
 import type { Ticket } from '@/lib/api/types'
 import { firstLine, relative, stamp } from '@/lib/format'
 import {
+  badgeLabel,
   goalNote,
   isDiscussion,
   isHeld,
@@ -104,7 +105,7 @@ const columns = column.columns([
           {isDiscussion(t) ? ' · discussion' : ''}
         </span>
         <span className="mt-1 flex flex-wrap gap-1 sm:hidden">
-          <StateBadge state={t.state} waits={isHeld(t)} />
+          <StateBadge state={t.state} waits={isHeld(t)} label={badgeLabel(t)} />
           {t.review_decision ? <DecisionBadge decision={t.review_decision} /> : null}
         </span>
         {t.state === 'BLOCKED' && t.reason ? (
@@ -130,7 +131,7 @@ const columns = column.columns([
     header: 'State',
     cell: ({ row: { original: t } }) => (
       <span className="flex flex-col items-start gap-1">
-        <StateBadge state={t.state} waits={isHeld(t)} />
+        <StateBadge state={t.state} waits={isHeld(t)} label={badgeLabel(t)} />
         {t.review_decision ? <DecisionBadge decision={t.review_decision} /> : null}
       </span>
     ),

@@ -14,6 +14,9 @@ const SCREENS: Screen[] = [
     path: '/#/?state=BLOCKED,IMPLEMENTING',
     setup: (page) => page.getByRole('button', { name: 'State: Custom: 2 states' }).click(),
   },
+  // In the fork and upstream in a project you review; upstream for others.
+  { name: 'tickets-waiting-you', path: '/#/?waiting_on=you' },
+  { name: 'tickets-waiting-others', path: '/#/?waiting_on=others' },
   { name: 'ticket', path: '/#/tickets/1' },
   // The ticket's Effort block, with its plan unfolded.
   {

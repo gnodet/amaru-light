@@ -22,6 +22,7 @@ import { relative, stamp } from '@/lib/format'
 import { useTimeZone } from '@/lib/time-zone'
 import {
   awaitedMode,
+  badgeLabel,
   failedBuild,
   goalNote,
   isDiscussion,
@@ -108,7 +109,7 @@ export function TicketPage({ id }: { id: number }) {
         description={
           <span className="flex flex-wrap items-center gap-2">
             <code className="font-mono text-code text-foreground">{t.reference}</code>
-            <StateBadge state={t.state} waits={isHeld(t)} />
+            <StateBadge state={t.state} waits={isHeld(t)} label={badgeLabel(t)} />
             {t.review_decision ? <DecisionBadge decision={t.review_decision} /> : null}
             {t.review_decision?.outdated ? (
               <span className="text-label">the approval is for an older commit</span>

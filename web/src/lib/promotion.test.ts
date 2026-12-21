@@ -51,6 +51,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     fork_first: true,
     promote_refusal: null,
     fork_first_refusal: null,
+    waiting_on: null,
     ...over,
   }
 }
