@@ -351,6 +351,7 @@ async fn pulls(
             Some(value) => (StatusCode::OK, value),
             None => not_found(),
         },
+        ([_], Some(n)) if req.method == Method::PATCH => edit_pull(hub, req, repo, n).await?,
         ([_, "reviews"], Some(n)) if get => reviews(hub, repo, n, |p| &p.reviews, "PRR"),
         ([_, "comments"], Some(n)) if get => reviews(hub, repo, n, |p| &p.line_comments, "PRRC"),
         ([_, "comments", id, "replies"], Some(n)) if post => reply(hub, req, repo, n, id),
@@ -684,6 +685,12 @@ async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
     if git::head_sha(&hub.path(&holder), &branch).await?.is_empty() {
         return Ok(invalid("Validation Failed: head"));
     }
+    if git::head_sha(&hub.path(repo), &req.field("base"))
+        .await?
+        .is_empty()
+    {
+        return Ok(invalid("Validation Failed: base"));
+    }
     let pr = Pr {
         head_repo: holder,
         head_ref: branch,
@@ -698,6 +705,30 @@ async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
         .await?
         .context("the pull request vanished")?;
     Ok((StatusCode::CREATED, value))
+}
+
+/// Change a pull request's base, as `PATCH /repos/{repo}/pulls/{n}` with
+/// `base` does: like GitHub, refuse a base branch that does not exist.
+async fn edit_pull(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer> {
+    let base = req.field("base");
+    if base.is_empty() || git::head_sha(&hub.path(repo), &base).await?.is_empty() {
+        return Ok(invalid("Validation Failed: base"));
+    }
+    {
+        let mut state = hub.lock();
+        let Some(item) = state.repo_mut(repo).and_then(|r| r.item_mut(number)) else {
+            return Ok(not_found());
+        };
+        let Some(pr) = item.pr.as_mut() else {
+            return Ok(not_found());
+        };
+        pr.base = base;
+        item.touch();
+    }
+    let value = pull(hub, repo, number)
+        .await?
+        .context("the pull request vanished")?;
+    Ok((StatusCode::OK, value))
 }
 
 /// Keep a new pull request, unless its head already has an open one.
