@@ -11,6 +11,13 @@ use amaru_guard::{
 };
 use std::{io::Write, path::Path, process::Stdio};
 
+/// The `amaru-guard` binary Cargo built for these tests. Cargo sets
+/// `CARGO_BIN_EXE_amaru-guard` when it runs them, but Cargo 1.98 does not give a
+/// binary name with a hyphen to the compiler, so `env!` cannot read it.
+fn bin_exe() -> String {
+    std::env::var("CARGO_BIN_EXE_amaru-guard").unwrap()
+}
+
 /// A settings file whose model is the stand-in, already in the cache.
 fn setup(dir: &Path, window: usize) -> (Config, Files) {
     let path = stand_in::install(dir, window).unwrap();
@@ -57,7 +64,7 @@ fn finds_an_injection_at_the_end_of_a_long_text() {
 }
 
 fn run(config: &Path, text: &str) -> (Option<i32>, String) {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_amaru-guard"))
+    let mut child = std::process::Command::new(bin_exe())
         .args(["check", "-c", &config.display().to_string(), "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

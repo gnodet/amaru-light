@@ -12,6 +12,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The `amaru-bot` binary Cargo built for these tests. Cargo sets
+/// `CARGO_BIN_EXE_amaru-bot` when it runs them, but Cargo 1.98 does not give a
+/// binary name with a hyphen to the compiler, so `env!` cannot read it.
+fn bin_exe() -> String {
+    std::env::var("CARGO_BIN_EXE_amaru-bot").unwrap()
+}
+
 const TOKEN: &str = "bot-token-0123456789";
 
 struct Fake {
@@ -53,7 +60,7 @@ impl Fake {
 
     fn command(&self, args: &[&str]) -> Command {
         let path = self.path("bin");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_amaru-bot"));
+        let mut command = Command::new(bin_exe());
         command
             .args(args)
             .env_clear()
