@@ -63,3 +63,18 @@ export function measuring(ws: readonly Worktree[], sizes: Sizes): boolean {
 export function bySize(ws: readonly Worktree[], sizes: Sizes): Worktree[] {
   return ws.toSorted((a, b) => (sizes.bytes.get(b.path) ?? -1) - (sizes.bytes.get(a.path) ?? -1))
 }
+
+/** The worktrees whose build output can be freed now. */
+export function cleanable(ws: readonly Worktree[]): Worktree[] {
+  return ws.filter((w) => w.build?.cleanable)
+}
+
+/**
+ * At most how much freeing the build output of these worktrees gives: their
+ * whole size, since only the project's command knows what it removes.
+ * `null` while some are not measured: no bound is known yet.
+ */
+export function upTo(ws: readonly Worktree[], sizes: Sizes): number | null {
+  const t = total(ws, sizes)
+  return t.partial ? null : t.bytes
+}
