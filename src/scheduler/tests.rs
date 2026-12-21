@@ -1709,7 +1709,10 @@ async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> Str
     for _ in 0..3 {
         settle(scheduler).await;
     }
-    assert_eq!(states(fake), [(1, State::AwaitingReview), (2, State::AwaitingReview)]);
+    assert_eq!(
+        states(fake),
+        [(1, State::AwaitingReview), (2, State::AwaitingReview)]
+    );
     let second = open(fake, 2).unwrap();
     let second_branch = second.branch.clone().unwrap();
     fake.push_commit(&second_branch, "feature.txt", "clash\n")
