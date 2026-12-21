@@ -238,7 +238,7 @@ function ticket(
     reason: null,
     branch: `amaru/${number}`,
     base: 'main',
-    stacked_on: null,
+    stacked_on: [],
     worktree: null,
     session_id: null,
     session_agent: 'claude',

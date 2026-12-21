@@ -703,3 +703,127 @@ fn measures_every_file_or_fails() {
     );
     assert_eq!(best_effort, 100);
 }
+
+/// Push a branch off main with `file` holding `content` to the fork.
+async fn fork_branch(dir: &Path, branch: &str, file: &str, content: &str) {
+    let seed = dir.join("seed");
+    run(&seed, &["checkout", "--quiet", "-B", branch, "main"]).await;
+    std::fs::write(seed.join(file), content).unwrap();
+    run(&seed, &["add", file]).await;
+    run(
+        &seed,
+        &[&ID[..], &["commit", "--quiet", "-m", branch]].concat(),
+    )
+    .await;
+    let fork = dir.join("remotes/bot/app.git");
+    let refspec = format!("+{branch}:{branch}");
+    run(
+        &seed,
+        &["push", "--quiet", &fork.to_string_lossy(), &refspec],
+    )
+    .await;
+}
+
+/// Fetch the parents and give them as `merge_parents` takes them.
+async fn parents(ws: &Workspace, target: &Target, branches: &[&str]) -> Vec<(String, String)> {
+    let mirror = ws.mirror(&target.upstream);
+    let mut out = Vec::new();
+    for branch in branches {
+        let tracking = ws.fetch_ref(target, branch).await.unwrap();
+        let tip = ws.resolve(&mirror, &tracking).await.unwrap();
+        out.push(((*branch).to_owned(), tip));
+    }
+    out
+}
+
+/// The integration commit of `parents` on `upstream/main`.
+async fn built(ws: &Workspace, target: &Target, parents: &[(String, String)]) -> String {
+    let merged = ws
+        .merge_parents(target, "upstream/main", parents)
+        .await
+        .unwrap();
+    assert!(matches!(merged, Merged::Built(_)), "{merged:?}");
+    match merged {
+        Merged::Built(tip) => Some(tip),
+        Merged::Conflict(_) => None,
+    }
+    .unwrap()
+}
+
+#[tokio::test]
+async fn merges_the_parents_in_order_onto_the_base() {
+    let Fixture { dir, ws, target } = fixture().await;
+    fork_branch(dir.path(), "amaru/1-a", "a.txt", "a\n").await;
+    fork_branch(dir.path(), "amaru/2-b", "b.txt", "b\n").await;
+    let both = parents(&ws, &target, &["amaru/1-a", "amaru/2-b"]).await;
+    let tip = built(&ws, &target, &both).await;
+    let mirror = ws.mirror("me/app");
+    for ancestor in [&both[0].1, &both[1].1, "upstream/main"] {
+        assert!(ws.is_ancestor(&mirror, ancestor, &tip).await.unwrap());
+    }
+    let files = run(&mirror, &["ls-tree", "--name-only", &tip]).await;
+    assert_eq!(
+        files.split_whitespace().collect::<Vec<_>>(),
+        ["README", "a.txt", "b.txt"]
+    );
+    // One merge per parent, in order: the last brings in the second parent,
+    // on top of the one that brought in the first.
+    let last = run(&mirror, &["rev-parse", &format!("{tip}^2")]).await;
+    assert_eq!(last.trim(), both[1].1);
+    let before = run(&mirror, &["rev-parse", &format!("{tip}^1^2")]).await;
+    assert_eq!(before.trim(), both[0].1);
+}
+
+#[tokio::test]
+async fn pushes_and_deletes_an_integration_branch() {
+    let Fixture { dir, ws, target } = fixture().await;
+    fork_branch(dir.path(), "amaru/1-a", "a.txt", "a\n").await;
+    fork_branch(dir.path(), "amaru/2-b", "b.txt", "b\n").await;
+    let both = parents(&ws, &target, &["amaru/1-a", "amaru/2-b"]).await;
+    let tip = built(&ws, &target, &both).await;
+    let name = "amaru/3-c-base";
+    ws.push_integration(&target, &tip, name).await.unwrap();
+    let fork = dir.path().join("remotes/bot/app.git");
+    assert_eq!(run(&fork, &["rev-parse", name]).await.trim(), tip);
+    let mirror = ws.mirror("me/app");
+    let tracking = run(&mirror, &["rev-parse", &format!("origin/{name}")]).await;
+    assert_eq!(tracking.trim(), tip);
+    ws.delete_remote_branch(&target, name).await.unwrap();
+    assert!(!branches(&fork).await.contains(name));
+}
+
+#[tokio::test]
+async fn names_the_parents_that_conflict() {
+    let Fixture { dir, ws, target } = fixture().await;
+    fork_branch(dir.path(), "amaru/1-a", "a.txt", "a\n").await;
+    fork_branch(dir.path(), "amaru/2-b", "same.txt", "b\n").await;
+    fork_branch(dir.path(), "amaru/4-d", "same.txt", "d\n").await;
+    let three = parents(&ws, &target, &["amaru/1-a", "amaru/2-b", "amaru/4-d"]).await;
+    let merged = ws
+        .merge_parents(&target, "upstream/main", &three)
+        .await
+        .unwrap();
+    assert_eq!(merged, Merged::Conflict(vec![1, 2]));
+}
+
+#[tokio::test]
+async fn names_a_parent_that_conflicts_with_the_base_alone() {
+    let Fixture { dir, ws, target } = fixture().await;
+    fork_branch(dir.path(), "amaru/1-a", "a.txt", "a\n").await;
+    fork_branch(dir.path(), "amaru/5-e", "README", "e\n").await;
+    let seed = dir.path().join("seed");
+    run(&seed, &["checkout", "--quiet", "main"]).await;
+    std::fs::write(seed.join("README"), "changed\n").unwrap();
+    let commit = [&ID[..], &["commit", "--quiet", "-am", "main"]].concat();
+    run(&seed, &commit).await;
+    let upstream = dir.path().join("remotes/me/app.git");
+    let upstream = upstream.to_string_lossy();
+    run(&seed, &["push", "--quiet", &upstream, "main"]).await;
+    ws.sync(&target).await.unwrap();
+    let two = parents(&ws, &target, &["amaru/1-a", "amaru/5-e"]).await;
+    let merged = ws
+        .merge_parents(&target, "upstream/main", &two)
+        .await
+        .unwrap();
+    assert_eq!(merged, Merged::Conflict(vec![1]));
+}

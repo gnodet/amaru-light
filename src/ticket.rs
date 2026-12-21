@@ -366,6 +366,41 @@ pub struct PinnedResource {
     pub version: i64,
 }
 
+/// The integration branch a ticket stacked on several parents sits on.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Integration {
+    /// The integration commit: the project's base with each parent merged in.
+    pub tip: String,
+    /// The parents merged into it, by issue number, in order.
+    pub parents: Vec<u64>,
+}
+
+/// Parents of a stacked ticket that could not be merged together.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StackConflict {
+    /// The two parents that conflict, by issue number, or the one parent that
+    /// conflicts with the project's base.
+    pub parents: Vec<u64>,
+    /// Every parent's tip when the merge failed, in `stacked_on` order.
+    pub tips: Vec<String>,
+}
+
+/// `stacked_on` as stored: an array, or one number or null on rows saved
+/// before a ticket could stack on several parents.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(u64),
+        Many(Vec<u64>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(n)) => vec![n],
+        Some(OneOrMany::Many(v)) => v,
+    })
+}
+
 /// One piece of work in `repo`: on an issue or an adopted pull request; see
 /// [`Ticket::subject`].
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -410,19 +445,41 @@ pub struct Ticket {
     /// to this branch so the existing pull request receives the work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_ref: Option<String>,
-    /// Another ticket's issue number when this branch is stacked on it.
-    pub stacked_on: Option<u64>,
-    /// For a stacked ticket whose parent merged: the fork point its own work
-    /// sits on, so `freshen` rebases `--onto` the base from there and does not
-    /// replay the parent's commits (squash and rebase merges give them new
-    /// ids). Cleared once the branch is rebased onto the base.
+    /// The issue numbers of the tickets this branch is stacked on, in the
+    /// order of the dependencies: one parent, whose branch is `base`, or
+    /// several, merged into the integration branch that is `base` then
+    /// (see [`Ticket::on_integration`]). Empty when not stacked. Rows saved
+    /// when it held one number, or null, still load.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub stacked_on: Vec<u64>,
+    /// The branches of the tickets in `stacked_on`, in the same order: the
+    /// branch names the very ticket stacked on, which a DONE sibling for the
+    /// same issue does not (see `Store::branch_done`). Empty on rows saved
+    /// before it existed; [`Ticket::parent_branches`] then reads `base`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacked_branches: Vec<String>,
+    /// For a ticket stacked on several parents: the integration commit its
+    /// branch sits on, and the parents it was built from. The old tip is the
+    /// fork point of the `--onto` rebase after a rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<Box<Integration>>,
+    /// Parents whose branches could not be merged into the integration
+    /// branch, and their tips then: the ticket waits (before it has a
+    /// worktree) or keeps its pull request as it is until one of them moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_conflict: Option<Box<StackConflict>>,
+    /// For a stacked ticket whose last parent merged: the fork point its own
+    /// work sits on, so `freshen` rebases `--onto` the base from there and does
+    /// not replay the parents' commits (squash and rebase merges give them new
+    /// ids). Also set when the integration branch is rebuilt, to its old tip.
+    /// Cleared once the branch is rebased onto the base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_point: Option<String>,
-    /// For a stacked ticket: the parent commit a rebase onto the parent was
-    /// last given up on. While `origin/<parent>` still points here, the ticket
-    /// is not republished for maintenance again (the rebase would only conflict
-    /// the same way); it waits for the parent to move past it. Cleared once the
-    /// branch sits on its base.
+    /// For a stacked ticket: the base commit a rebase was last given up on,
+    /// the parent's tip or the integration commit. While the base still
+    /// points here, the ticket is not republished for maintenance again (the
+    /// rebase would only conflict the same way); it waits for a parent to
+    /// move past it. Cleared once the branch sits on its base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase_given_up_at: Option<String>,
     pub worktree: Option<PathBuf>,
@@ -628,16 +685,54 @@ impl Ticket {
     }
 
     /// The git ref the ticket branch starts from and is compared with. A
-    /// stacked ticket reads its parent through `origin/<branch>` (the
-    /// remote-tracking ref kept by `Workspace::fetch_ref`), never the local
-    /// `refs/heads/<branch>`, which belongs to the parent's own job.
+    /// stacked ticket reads its parent, or its integration branch, through
+    /// `origin/<branch>` (the remote-tracking ref kept by
+    /// `Workspace::fetch_ref`), never the local `refs/heads/<branch>`, which
+    /// belongs to the parent's own job.
     pub fn base_ref(&self) -> Option<String> {
         let base = self.base.as_deref()?;
-        Some(if self.stacked_on.is_some() {
+        Some(if self.is_stacked() {
             format!("origin/{base}")
         } else {
             format!("upstream/{base}")
         })
+    }
+
+    /// Whether the branch is stacked on other tickets' branches.
+    pub const fn is_stacked(&self) -> bool {
+        !self.stacked_on.is_empty()
+    }
+
+    /// The branch the daemon builds for a ticket stacked on several parents:
+    /// the ticket's branch with `-base` appended.
+    pub fn integration_branch(&self) -> Option<String> {
+        self.branch.as_deref().map(|b| format!("{b}-base"))
+    }
+
+    /// Whether the ticket sits on its integration branch. The base decides,
+    /// not the number of parents: once one of two parents merged, the other
+    /// is still reached through the integration branch, which then also
+    /// holds the merged parent's change from the project's base.
+    pub fn on_integration(&self) -> bool {
+        self.base.is_some() && self.base == self.integration_branch()
+    }
+
+    /// The branches of the parents in `stacked_on`, in order. A row saved
+    /// before `stacked_branches` existed has one parent, whose branch is
+    /// `base`.
+    pub fn parent_branches(&self) -> Vec<String> {
+        if !self.stacked_branches.is_empty() || !self.is_stacked() {
+            return self.stacked_branches.clone();
+        }
+        self.base.clone().into_iter().collect()
+    }
+
+    /// Stop being stacked: no parents, no integration branch to follow.
+    pub fn unstack(&mut self) {
+        self.stacked_on.clear();
+        self.stacked_branches.clear();
+        self.integration = None;
+        self.stack_conflict = None;
     }
 
     /// What the ticket works on.
@@ -743,9 +838,38 @@ mod tests {
         let mut t = Ticket::new(1, "me/a".into(), 1, "t".into(), Origin::Manual);
         t.base = Some("main".into());
         assert_eq!(t.base_ref().as_deref(), Some("upstream/main"));
-        t.stacked_on = Some(3);
+        t.stacked_on = vec![3];
         t.base = Some("amaru/3-x".into());
         assert_eq!(t.base_ref().as_deref(), Some("origin/amaru/3-x"));
+        assert_eq!(t.parent_branches(), ["amaru/3-x"]);
+        assert!(!t.on_integration());
+        t.branch = Some("amaru/1-t".into());
+        t.base = t.integration_branch();
+        assert_eq!(t.base.as_deref(), Some("amaru/1-t-base"));
+        assert!(t.on_integration());
+        assert_eq!(t.base_ref().as_deref(), Some("origin/amaru/1-t-base"));
+    }
+
+    #[test]
+    fn stacked_on_loads_one_number_null_or_many_and_saves_a_list() {
+        let row = |stacked: &str| {
+            let json = format!(
+                r#"{{"id":1,"repo":"me/app","number":3,"title":"t","origin":"manual",
+                    "state":"QUEUED","reason":null,"branch":null,"base":null,
+                    "stacked_on":{stacked},"worktree":null,"session_id":null,
+                    "pr_number":null,"fix_rounds":0,"review_rounds":0,
+                    "handled_feedback":[],"blocked_at":null}}"#
+            );
+            serde_json::from_str::<Ticket>(&json).unwrap()
+        };
+        assert_eq!(row("3").stacked_on, [3]);
+        assert!(row("null").stacked_on.is_empty());
+        let many = row("[3, 4]");
+        assert_eq!(many.stacked_on, [3, 4]);
+        let saved = serde_json::to_value(&many).unwrap();
+        assert_eq!(saved["stacked_on"], serde_json::json!([3, 4]));
+        let saved = serde_json::to_value(row("3")).unwrap();
+        assert_eq!(saved["stacked_on"], serde_json::json!([3]));
     }
 
     fn ticket(kind: Kind, key: Option<&str>) -> Ticket {

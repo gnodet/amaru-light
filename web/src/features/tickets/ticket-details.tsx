@@ -42,7 +42,9 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
           <Fact name="Repository">{code(t.repo)}</Fact>
           <Fact name="Branch">{code(t.branch)}</Fact>
           <Fact name="Base">{code(t.base)}</Fact>
-          <Fact name="Stacked on">{t.stacked_on ? `#${t.stacked_on}` : null}</Fact>
+          <Fact name="Stacked on">
+            {t.stacked_on.length ? t.stacked_on.map((n) => `#${n}`).join(', ') : null}
+          </Fact>
           <Fact name="Agent">{t.agent}</Fact>
           <Fact name="Goal">{t.goal === 'analyze' ? 'Analyze and comment' : 'Implement'}</Fact>
           <Fact name="Origin">{ORIGIN[t.origin] ?? t.origin}</Fact>

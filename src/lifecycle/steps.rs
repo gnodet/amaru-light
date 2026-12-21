@@ -38,16 +38,27 @@ impl Job<'_> {
         self.ticket.key = issue.key;
         self.ticket.branch = Some(self.branch_name());
         self.ticket.reason = waiting_for(self.svc, self.project, &issue.blocked_by).await?;
-        if let Some(reason) = &self.ticket.reason {
-            self.log(reason);
-            self.note_event("WAITING", &serde_json::json!({ "reason": reason }));
-            return Ok(State::Waiting);
+        if let Some(state) = self.waits() {
+            return Ok(state);
         }
-        self.choose_base(&issue.blocked_by)?;
+        // Before the issue hears of the work: parents that conflict leave
+        // the ticket waiting, with nothing posted.
+        self.ticket.reason = self.choose_base(&issue.blocked_by).await?;
+        if let Some(state) = self.waits() {
+            return Ok(state);
+        }
         self.start_mapped(&issue.labels)?;
         try_label(self.svc, &mut self.ticket, WORKING_LABEL).await;
         self.announce_issue(&repo, number).await?;
         Ok(State::Preparing)
+    }
+
+    /// WAITING, noted, when the ticket has a reason to wait.
+    fn waits(&self) -> Option<State> {
+        let reason = self.ticket.reason.as_ref()?;
+        self.log(reason);
+        self.note_event("WAITING", &serde_json::json!({ "reason": reason }));
+        Some(State::Waiting)
     }
 
     async fn announce_issue(&self, repo: &str, number: u64) -> Result<()> {
@@ -266,23 +277,17 @@ impl Job<'_> {
         )
     }
 
-    /// Start from the base branch, or stack on the ticket this one depends on.
-    fn choose_base(&mut self, blocked_by: &[u64]) -> Result<()> {
+    /// Start from the base branch, or stack on the tickets this one depends
+    /// on: on the one parent's branch, or on an integration branch built from
+    /// several (see `stack`). The reason to wait when the parents conflict.
+    async fn choose_base(&mut self, blocked_by: &[u64]) -> Result<Option<String>> {
         self.ticket.base = Some(self.project.base_branch.clone());
-        self.ticket.stacked_on = None;
-        for &dependency in blocked_by {
-            let parent = self.svc.store.open_ticket(
-                &self.ticket.repo,
-                &Kind::issues_of(self.project),
-                dependency,
-            )?;
-            if let Some(branch) = parent.and_then(|p| p.branch.filter(|_| p.pr_number.is_some())) {
-                self.ticket.base = Some(branch);
-                self.ticket.stacked_on = Some(dependency);
-                break;
-            }
+        self.ticket.unstack();
+        let parents = super::stack::stackable_parents(self.svc, self.project, blocked_by)?;
+        if parents.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        Box::pin(self.stack_on(parents)).await
     }
 
     pub(super) async fn create_worktree(&mut self) -> Result<State> {
@@ -308,14 +313,15 @@ impl Job<'_> {
         })
     }
 
-    /// A stacked branch starts from its parent's `origin/<branch>`, so fetch
-    /// that tracking ref before the worktree is created from it.
+    /// A stacked branch starts from its parent's, or its integration
+    /// branch's, `origin/<branch>`, so fetch that tracking ref before the
+    /// worktree is created from it.
     async fn ensure_stacked_base(&self, target: &Target) -> Result<()> {
         if let Some(parent_branch) = self
             .ticket
             .base
             .clone()
-            .filter(|_| self.ticket.stacked_on.is_some())
+            .filter(|_| self.ticket.is_stacked())
         {
             self.svc.workspace.fetch_ref(target, &parent_branch).await?;
         }
@@ -788,8 +794,10 @@ impl Job<'_> {
     async fn new_pr(&self, branch: &str) -> Result<NewPullRequest> {
         let t = &self.ticket;
         // A pull request from a fork cannot target another fork branch, so a
-        // stacked fork ticket targets the base branch and says so.
-        let stacked_base = t.stacked_on.is_some() && self.project.fork.is_none();
+        // stacked fork ticket targets the base branch and says so. Otherwise
+        // it targets its parent's branch, or its integration branch, so that
+        // its diff shows only its own commits.
+        let stacked_base = t.is_stacked() && self.project.fork.is_none();
         let base = if stacked_base { t.base.clone() } else { None };
         let worktree = self.worktree()?;
         let (log, _) = self
@@ -845,15 +853,7 @@ impl Job<'_> {
             .filter(|_| !t.number_is_pr())
             .map(|n| format!("\n\nSupersedes #{n}."))
             .unwrap_or_default();
-        let stacked = t
-            .stacked_on
-            .map(|n| {
-                format!(
-                    "\n\nThis builds on the work for {}, which is not merged yet.",
-                    self.issue_link(n)
-                )
-            })
-            .unwrap_or_default();
+        let stacked = self.stacked_note();
         let summary = t.summary.clone().unwrap_or_default();
         let decisions = decisions(&t.assumptions);
         format!(
@@ -861,6 +861,35 @@ impl Job<'_> {
             subject.markdown(self.project.jira.as_ref()),
             self.verification(),
         )
+    }
+
+    /// What the pull request says about the parents it builds on, if any.
+    fn stacked_note(&self) -> String {
+        let links: Vec<String> = self
+            .ticket
+            .stacked_on
+            .iter()
+            .map(|&n| self.issue_link(n))
+            .collect();
+        match links.as_slice() {
+            [] => String::new(),
+            [one] => format!("\n\nThis builds on the work for {one}, which is not merged yet."),
+            [rest @ .., last] => {
+                let fork = if self.project.fork.is_some() {
+                    format!(
+                        " A pull request from a fork cannot target their integration branch, so \
+                         this one targets `{}` and its diff also shows their changes.",
+                        self.project.base_branch
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "\n\nThis builds on the work for {} and {last}, which are not merged yet.{fork}",
+                    rest.join(", ")
+                )
+            }
+        }
     }
 
     /// What the pull request says about the checks.

@@ -29,7 +29,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     reason: null,
     branch: null,
     base: null,
-    stacked_on: null,
+    stacked_on: [],
     worktree: null,
     session_id: null,
     session_agent: null,

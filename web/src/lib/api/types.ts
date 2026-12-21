@@ -99,7 +99,8 @@ export interface Ticket {
   reason: string | null
   branch: string | null
   base: string | null
-  stacked_on: number | null
+  /** The issues this ticket is stacked on, in order; empty when it is not. */
+  stacked_on: number[]
   worktree: string | null
   session_id: string | null
   session_agent: string | null

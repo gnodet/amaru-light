@@ -168,7 +168,7 @@ impl Scheduler {
     /// One rank more than its step when other tickets are stacked on the
     /// ticket, since each of them waits on it; none otherwise.
     fn stack_bonus(&self, ticket: &Ticket) -> u32 {
-        // `stacked_on` holds the parent's number in the same repository, and
+        // `stacked_on` holds the parents' numbers in the same repository, and
         // `dependents` does not tell kinds apart: a ticket of another kind
         // with the same number may get the extra rank. That only changes the
         // order, as does a failed read, which ranks the ticket by its step.

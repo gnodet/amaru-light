@@ -270,10 +270,12 @@ PUBLISHING -> AWAITING_REVIEW -> DONE (a human merged the pull request)
                   |      ^
                   v      | push and reply
               ADDRESSING_REVIEW
-AWAITING_REVIEW -> PUBLISHING (a stacked ticket whose base branch moved or
-                   merged: freshen rebases, or retargets onto the base, and
-                   pushes; `src/lifecycle/review.rs`)
-QUEUED -> WAITING (a dependency has no pull request yet) -> QUEUED
+AWAITING_REVIEW -> PUBLISHING (a stacked ticket one of whose parents moved or
+                   merged: freshen rebuilds its integration branch, if it has
+                   one, rebases, or retargets onto the base, and pushes;
+                   `src/lifecycle/review.rs`)
+QUEUED -> WAITING (a dependency has no pull request yet, or the dependencies'
+                   pull requests conflict with each other) -> QUEUED
 any state -> BLOCKED (reason posted on the issue) | CANCELLED (issue closed)
 ```
 
@@ -363,9 +365,34 @@ A later base rebase
 (`freshen`) replays them onto the moved base like any other commit, keeping
 their content under new ids. Catching up runs before `freshen`, so the pushes
 come in before the base moves on. It is skipped only for stacked tickets,
-whose branch is the daemon's alone and which keep themselves on their parent
+whose branch is the daemon's alone and which keep themselves on their parents
 with their own `--onto` rebase (`freshen`); a push to such a branch is not
 caught up: after one rejected push, the daemon forces over it.
+
+A ticket whose issue depends on others that are tickets with a pull request
+is stacked on them (`src/lifecycle/stack.rs`). On one parent, its branch
+starts from the parent's and its pull request targets it. On several, the
+daemon builds an integration branch, the ticket's branch with `-base`
+appended: the project's base with each parent's branch merged in, in the
+order of the dependencies, pushed to `origin`. The ticket's branch starts
+from it and its pull request targets it, so that its diff is its own; a fork
+project's pull request targets the base branch and says so. The integration
+branch is always rebuilt from scratch and force-pushed, never merged into,
+since parents are rebased and squash-merged. Each review poll fetches every
+parent's branch (one `git fetch` each, no forge call). When a parent's tip is
+no longer in the ticket's branch, or a parent's ticket is DONE, the ticket
+goes back to `PUBLISHING`; its own job drops the merged parents, rebuilds
+the integration branch from the base and the parents that remain (even one:
+the base then holds the merged parent's change), and rebases
+`--onto <new tip> <old tip>`. When no parent remains, the ticket retargets
+onto the base branch and the integration branch is deleted, after the pull
+request no longer targets it; it is deleted too when the ticket reaches a
+terminal state. Parents that conflict with each other leave a ticket without
+a worktree `WAITING`, and a published one with its pull request as it is and
+a `STACK_CONFLICT` event; neither is tried again until one of their tips
+moves, and no agent turn is spent on such a conflict. The refresh in review
+is for the built-in pipeline only: a workflow-driven ticket is stacked when
+it is prepared, but its run decides when it publishes again.
 
 Takeover works on a bot-owned branch and opens its own pull request. Its
 body supersedes the original (`Ticket::supersedes`); a takeover that came
