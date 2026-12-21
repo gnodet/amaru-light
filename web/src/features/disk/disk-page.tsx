@@ -178,7 +178,7 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
   return (
     <Card className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
       <p className="text-body-sm">
-        Free the build output of the worktrees kept for review.{' '}
+        Free the build output of the worktrees kept for review or blocked.{' '}
         <span className="text-muted-foreground">
           Each project&apos;s <code className="font-mono">workspace.clean</code> command runs in
           them; the checkout, the branch and uncommitted work stay.
@@ -222,10 +222,12 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
               onClick={() =>
                 free.mutate(undefined, {
                   onSuccess: (r) => {
-                    toast.success(
-                      `Freed ${plural(r.freed.length, 'build output', 'build outputs')}`,
-                      `Freed ${size(r.freed_bytes)}.`,
-                    )
+                    if (r.freed.length || !r.failed.length) {
+                      toast.success(
+                        `Freed ${plural(r.freed.length, 'build output', 'build outputs')}`,
+                        `Freed ${size(r.freed_bytes)}.`,
+                      )
+                    }
                     for (const f of r.failed) {
                       toast.error(`Could not free ${f.reference}`, f.error ?? undefined)
                     }

@@ -1,4 +1,6 @@
 import type { JiraSettings, ProjectSettings, TicketsWork } from '@/lib/api/types'
+
+type Workspace = ProjectSettings['workspace']
 import { isRepo } from '@/lib/setup'
 
 /** Where a project's tickets come from. */
@@ -38,6 +40,23 @@ export function newProject(agent: string): ProjectSettings {
     },
     workspace: { keep_blocked: '7d' },
   }
+}
+
+/**
+ * The workspace with its clean command set to `run`: blank removes
+ * `workspace.clean`, and a new command gets the daemon's defaults
+ * (src/settings.rs) for what the form does not edit.
+ */
+export function withCleanRun(workspace: Workspace, run: string): Workspace {
+  if (!run.trim()) return { ...workspace, clean: null }
+  const was = workspace.clean
+  return { ...workspace, clean: { run, timeout: was?.timeout ?? '10m', after: was?.after ?? '1h' } }
+}
+
+/** The workspace with the idle delay before the daemon frees build output. */
+export function withCleanAfter(workspace: Workspace, after: string): Workspace {
+  const clean = workspace.clean
+  return clean ? { ...workspace, clean: { ...clean, after } } : workspace
 }
 
 export const emptyJira = (): JiraSettings => ({
