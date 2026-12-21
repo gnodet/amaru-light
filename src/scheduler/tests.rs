@@ -1696,3 +1696,41 @@ async fn guidance_for_a_step_waiting_on_remote_checks_takes_a_worker_slot() {
     assert!(guided());
     assert_pushed_fixed(&fake).await;
 }
+
+#[tokio::test]
+async fn dispatch_skips_tickets_being_cleaned() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let ticket = claim_in(&fake, 1, State::AddressingReview).await;
+    lock(&fake.svc.cleaning).insert(ticket.id);
+    scheduler.dispatch().unwrap();
+    assert!(!scheduler.is_running(ticket.id));
+    lock(&fake.svc.cleaning).remove(&ticket.id);
+    scheduler.dispatch().unwrap();
+    assert!(scheduler.is_running(ticket.id));
+    eventually(|| lock(&scheduler.running).is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_tick_frees_the_build_output_of_reviewed_worktrees() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 0s}\n";
+    let fake = Fake::with_project("", extra).await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let worktree = ticket.worktree.clone().unwrap();
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![0u8; 4096]).unwrap();
+    std::fs::write(worktree.join("notes.txt"), "uncommitted").unwrap();
+    scheduler.tick().await.unwrap();
+    eventually(|| !worktree.join("target").exists()).await;
+    assert!(!worktree.join("target").exists());
+    assert!(worktree.join("notes.txt").exists());
+    eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == crate::cleanup::BUILD_CLEANED)
+    );
+}

@@ -781,6 +781,38 @@ async fn lists_and_cleans_worktrees() {
 }
 
 #[tokio::test]
+async fn frees_the_build_output_of_reviewed_worktrees() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\"}\n";
+    let fake = Fake::with_project("", extra).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, crate::ticket::State::AwaitingReview);
+    let worktree = ticket.worktree.clone().unwrap();
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![0u8; 8192]).unwrap();
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["cleanable"], true);
+    assert_eq!(body["worktrees"][0]["build"]["cleaned_at"], Value::Null);
+
+    let dry = r#"{"build":true,"dry_run":true}"#;
+    let (status, body) = call(&app, post("/api/worktrees/clean", dry)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"].as_array().unwrap().len(), 1);
+    assert!(worktree.join("target/big").exists());
+
+    // `clean.after` is an hour, but a request does not wait for it.
+    let (status, body) = call(&app, post("/api/worktrees/clean", r#"{"build":true}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"][0]["ticket"], ticket.id);
+    assert_eq!(body["failed"].as_array().unwrap().len(), 0);
+    assert!(body["freed_bytes"].as_u64().unwrap() >= 8192);
+    assert!(worktree.exists() && !worktree.join("target").exists());
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["cleanable"], false);
+    assert!(body["worktrees"][0]["build"]["cleaned_at"].is_string());
+}
+
+#[tokio::test]
 async fn lists_what_the_agent_has_not_had_yet() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);

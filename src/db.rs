@@ -632,6 +632,22 @@ impl Store {
         self.with(|c| insert_event(c, ticket, None, kind, payload))
     }
 
+    /// When the newest event of a ticket was recorded, leaving out the kinds
+    /// in `except`; `None` when it has none.
+    pub fn last_event_at(&self, ticket: i64, except: &[&str]) -> Result<Option<String>> {
+        let except = serde_json::to_string(except)?;
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT at FROM events WHERE ticket_id = ?1
+                 AND kind NOT IN (SELECT value FROM json_each(?2))
+                 ORDER BY id DESC LIMIT 1",
+                params![ticket, except],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+    }
+
     /// Merge `extra` into the `AGENT_TOOL` event that matches `tool_use_id`,
     /// or the most recent one when no id is given.
     pub fn patch_tool_event(

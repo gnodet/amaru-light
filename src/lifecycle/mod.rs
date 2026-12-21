@@ -66,6 +66,9 @@ pub struct Services {
     pub sign_ins: Arc<SignIns>,
     /// Ticket ids whose error backoff should be cleared by the scheduler.
     pub retries: Arc<Mutex<HashSet<i64>>>,
+    /// Ticket ids whose build output is being freed: the scheduler starts no
+    /// job on them until it is done (see [`crate::cleanup::free_build`]).
+    pub cleaning: Arc<Mutex<HashSet<i64>>>,
     /// Wakes the scheduler loop when a ticket needs attention now.
     pub wake: Arc<Notify>,
     /// Ticket ids that need `maintain()` now, pushed by actions.

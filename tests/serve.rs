@@ -974,6 +974,62 @@ async fn addresses_a_review_and_ignores_strangers() {
     check_invariants(&world);
 }
 
+/// An implement turn that leaves build output and a scratch file, both
+/// ignored as a build leaves them, and a review round that checks the
+/// scratch file is still there and the build output is gone.
+fn build_output_turns() -> Value {
+    // Build output and a scratch file, both ignored, as a build leaves them.
+    let implement = json!({
+        "when": "implement",
+        "files": { "feature.txt": "done\n", ".gitignore": "build-out/\nscratch.txt\n" },
+        "run": ["mkdir -p build-out && head -c 8192 /dev/zero > build-out/big && echo kept > scratch.txt"],
+    });
+    let docs = json!({
+        "when": "address_review",
+        "files": { "docs.txt": "docs\n" },
+        "run": ["test -f scratch.txt", "test ! -e build-out"],
+    });
+    json!({ "turns": [implement, docs] })
+}
+
+/// The build output of a worktree kept for review is freed on a tick, and
+/// nothing else: the review round that comes back finds the files the agent
+/// left in it. Fails if the daemon never frees it, or frees more.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn frees_the_build_output_of_a_worktree_kept_for_review() {
+    let setup = Setup {
+        project: "workspace:\n  clean: {run: \"rm -rf build-out\", after: 0s}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.scenario(&build_output_turns());
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let worktree = world.root().join(ticket["worktree"].as_str().unwrap());
+    world
+        .until("the daemon frees the build output", |_| {
+            !worktree.join("build-out").exists()
+        })
+        .await;
+    assert!(
+        world.log().contains("freed the build output of"),
+        "{}",
+        world.log()
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("scratch.txt")).unwrap(),
+        "kept\n"
+    );
+    assert!(worktree.join("feature.txt").exists());
+
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    review(&world, pr);
+    world.answered(pr).await;
+    assert_eq!(kinds(&world), ["implement", "address_review"]);
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
 /// A follow-up added to a thread while the agent works, before the thread is
 /// resolved, is still read: the round that resolved the thread does not bury
 /// it. Fails if resolved threads are dropped from the feedback.
