@@ -483,6 +483,32 @@ request merges, the ticket closes the fork issue with a link to it
 merging, the fork issue is told and stays open. `amaru doctor` warns when a
 fork whose issues are taken has them turned off, as GitHub does on a new fork.
 
+### Whose move a ticket is
+
+The ticket list says whose move each ticket is: `Ticket::waiting_on`, computed
+for the page and never stored (no state is added for it). The first rule that
+matches wins:
+
+| # | Situation | `waiting_on` |
+| --- | --- | --- |
+| 1 | The ticket ended (`State::is_terminal`) | none |
+| 2 | Its workflow run has a request open for a person | `you` |
+| 3 | `AWAITING_REVIEW` with its pull request still inside the fork (`Ticket::fork_first_unpromoted`) | `you` |
+| 4 | `AWAITING_REVIEW`, any other ticket | the project's `review.by` |
+| 5 | Anything else, `BLOCKED` and `ADDRESSING_REVIEW` included | none |
+
+`review.by` (`me` or `others`, by default `others`) says who reviews the
+project's pull requests once they are in its repository; it only changes what
+the page lists as waiting for you, never what the daemon does with a review. A
+ticket whose project is gone counts as reviewed by others. A project without a
+fork, a Jira project and a `tickets_from` project only reach rows 1, 2, 4 and 5.
+The list filters with `waiting_on=you|others` (`waiting=true` still means
+`you`), `Store::tickets_page` expresses the same rule in SQL, and
+`GET /api/tickets/counts` gives `waiting` (for you) and `waiting_others`.
+The page's "Waiting for you" and "Waiting for others" buttons use them, and
+the state badge of a ticket awaiting review inside the fork reads "review in
+fork". Everything comes from the store and the settings: no forge call.
+
 ### Ticket origins
 
 A ticket enters the queue through one of four origins (`Origin` in
