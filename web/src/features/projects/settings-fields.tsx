@@ -806,7 +806,7 @@ export function WorkspaceFields({ value: p, onChange, disabled }: FieldsProps) {
         <Select
           value={keep}
           disabled={disabled}
-          onValueChange={(v) => onChange({ ...p, workspace: { keep_blocked: v } })}
+          onValueChange={(v) => onChange({ ...p, workspace: { ...p.workspace, keep_blocked: v } })}
         >
           <SelectTrigger id="settings-keep" aria-label="Keep blocked worktrees">
             <SelectValue />

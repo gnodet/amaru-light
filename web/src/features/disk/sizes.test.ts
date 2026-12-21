@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Worktree } from '@/lib/api/types'
-import { bySize, measuring, progress, type Sizes, total } from './sizes'
+import { bySize, cleanable, measuring, progress, type Sizes, total, upTo } from './sizes'
 
 const wt = (path: string): Worktree => ({
   repo: 'acme/widgets',
@@ -9,6 +9,7 @@ const wt = (path: string): Worktree => ({
   reference: null,
   state: null,
   usage: 'leftover',
+  build: null,
 })
 
 const sizes = (
@@ -57,5 +58,25 @@ describe('worktree sizes', () => {
 
   it('counts the sizes settled, measured or failed, out of all', () => {
     expect(progress(ws, sizes({ b: 10 }, ['a', 'c'], ['d']))).toEqual({ done: 2, of: 4 })
+  })
+})
+
+describe('freeing build output', () => {
+  const kept = (path: string, ready: boolean): Worktree => ({
+    ...wt(path),
+    usage: 'active',
+    build: { cleanable: ready, cleaned_at: ready ? null : '2026-12-01T09:00:00Z' },
+  })
+  const ws = [kept('a', true), kept('b', false), wt('c'), kept('d', true)]
+
+  it('offers only the worktrees whose build output can be freed now', () => {
+    expect(cleanable(ws).map((w) => w.path)).toEqual(['a', 'd'])
+  })
+
+  it('bounds what it frees by their whole size, once all are measured', () => {
+    const ready = cleanable(ws)
+    expect(upTo(ready, sizes({ a: 10, b: 99, d: 30 }))).toBe(40)
+    expect(upTo(ready, sizes({ a: 10 }, ['d']))).toBeNull()
+    expect(upTo([], sizes({}))).toBe(0)
   })
 })

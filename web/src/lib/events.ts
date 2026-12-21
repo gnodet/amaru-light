@@ -2,6 +2,7 @@
 // Timeline component draws it.
 
 import type { TicketEvent } from './api/types'
+import { size } from './format'
 import { stateLabel } from './tickets'
 
 export type EventTone =
@@ -240,6 +241,12 @@ export function describe(e: TicketEvent): EventView {
           detail: str(p.error) || undefined,
         },
       )
+    case 'BUILD_CLEANED':
+      return v('quiet', `Freed the build output of the worktree (${size(Number(p.bytes) || 0)})`)
+    case 'BUILD_CLEAN_FAILED':
+      return v('bad', 'Could not free the build output of the worktree', {
+        detail: str(p.error) || undefined,
+      })
     case 'CONTEXT_SKIPPED':
       return v('quiet', `Left ${str(p.what)} out of the agent's context`, {
         detail: str(p.error) || undefined,

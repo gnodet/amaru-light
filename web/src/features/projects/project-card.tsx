@@ -296,10 +296,21 @@ function Review({ project: p }: { project: Project }) {
 
 function Workspace({ project: p }: { project: Project }) {
   const keep = p.settings.workspace.keep_blocked
+  const clean = p.settings.workspace.clean
   return (
     <Section title="Workspace">
       <Setting name="Blocked worktrees" yaml="workspace.keep_blocked">
         {keep === 'forever' ? 'Kept until the ticket ends' : `Kept for ${spanLabel(keep)}`}
+      </Setting>
+      <Setting name="Build output" yaml="workspace.clean">
+        {clean ? (
+          <>
+            <code className="font-mono text-code">{clean.run}</code>, after {spanLabel(clean.after)}{' '}
+            untouched
+          </>
+        ) : (
+          'Kept'
+        )}
       </Setting>
     </Section>
   )
