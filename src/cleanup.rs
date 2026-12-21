@@ -1,15 +1,22 @@
-//! Freeing disk: deleting the worktrees no unfinished ticket uses, with the
-//! build output in them. The daemon does it on every poll; `amaru clean`
-//! does it by hand.
+//! Freeing disk, in two passes. [`sweep`] deletes the worktrees no
+//! unfinished ticket uses, with the build output in them. [`free_build`]
+//! runs the project's `workspace.clean` command in the worktrees that stay
+//! for a review, or blocked, so their build output goes and their checkout,
+//! branch and uncommitted work remain. The daemon does both on every poll;
+//! `amaru clean` and the Disk page do them by hand.
 
 use crate::{
     db::Conflict,
     lifecycle::Services,
+    scheduler::lock,
+    settings::CleanSettings,
     ticket::{State, Ticket},
     worktree::{disk_usage, measure_usage},
 };
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
+use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -124,6 +131,287 @@ fn forget_worktree(svc: &Services, ticket: &Ticket) -> Result<bool> {
     }
 }
 
+/// The ticket event of a worktree whose build output was freed. Neither it
+/// nor [`BUILD_CLEAN_FAILED`] counts as activity on the ticket.
+pub const BUILD_CLEANED: &str = "BUILD_CLEANED";
+/// The ticket event of a `workspace.clean` command that failed.
+pub const BUILD_CLEAN_FAILED: &str = "BUILD_CLEAN_FAILED";
+const OWN_EVENTS: [&str; 2] = [BUILD_CLEANED, BUILD_CLEAN_FAILED];
+
+/// Written in a worktree once its build output is freed, with the time. It
+/// lives under `.amaru/`, which no commit takes, so it is not uncommitted
+/// work either.
+const MARKER: &str = ".amaru/build-cleaned";
+
+/// Whether [`free_build`] waits for `workspace.clean.after`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Idle {
+    /// Only worktrees untouched for that long: the daemon on its own.
+    #[default]
+    Respect,
+    /// Any worktree, now: a person asked.
+    Ignore,
+}
+
+/// Which worktrees to free the build output of.
+#[derive(Clone, Debug, Default)]
+pub struct Free {
+    /// Tickets with a job running; their worktrees are left alone.
+    pub running: Vec<i64>,
+    /// Report what would be freed, and run nothing.
+    pub dry_run: bool,
+    pub idle: Idle,
+}
+
+/// One worktree whose build output was freed, or that a dry run would
+/// free, or whose clean command failed.
+#[derive(Clone, Debug, Serialize)]
+pub struct Freed {
+    pub repo: String,
+    pub path: PathBuf,
+    pub ticket: i64,
+    pub reference: String,
+    /// What the command freed. In a dry run, the whole worktree: only the
+    /// project's command knows what it removes, so it is an upper bound.
+    pub bytes: u64,
+    /// Why it could not be freed.
+    pub error: Option<String>,
+}
+
+impl Freed {
+    fn of(repo: String, path: PathBuf, owner: &Ticket, bytes: u64, error: Option<String>) -> Self {
+        Self {
+            repo,
+            path,
+            ticket: owner.id,
+            reference: owner.reference(),
+            bytes,
+            error,
+        }
+    }
+}
+
+/// The states no job runs in, and whose worktree stays: a ticket waiting
+/// for a review comes back to its worktree, a blocked one may.
+const fn kept(state: State) -> bool {
+    matches!(state, State::AwaitingReview | State::Blocked)
+}
+
+/// What is known about a worktree's build output.
+struct BuildState {
+    clean: CleanSettings,
+    /// When its build output was last freed.
+    cleaned_at: Option<DateTime<Utc>>,
+    /// The ticket's latest event, leaving out the clean's own.
+    active_at: Option<DateTime<Utc>>,
+}
+
+impl BuildState {
+    /// Nothing happened on the ticket since its build output was freed.
+    fn is_clean(&self) -> bool {
+        match (self.cleaned_at, self.active_at) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(cleaned), Some(active)) => active <= cleaned,
+        }
+    }
+
+    /// The ticket was untouched for `workspace.clean.after`.
+    fn is_idle(&self, now: DateTime<Utc>) -> bool {
+        self.active_at.is_none_or(|active| {
+            now.signed_duration_since(active)
+                .to_std()
+                .is_ok_and(|idle| idle >= self.clean.after.0)
+        })
+    }
+}
+
+fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text.trim())
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// The build output of `owner`'s worktree at `path`; `None` when its project
+/// does not say how to free it. A stat, a small read and one store query.
+fn build_state(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<BuildState>> {
+    let Some(project) = svc.settings.project(&owner.repo) else {
+        return Ok(None);
+    };
+    let Some(clean) = project.workspace.clean.clone() else {
+        return Ok(None);
+    };
+    let cleaned_at = match std::fs::read_to_string(path.join(MARKER)) {
+        // A marker that does not parse counts as none: the clean runs again.
+        Ok(text) => parse_time(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(
+                anyhow::Error::new(e).context(format!("reading {MARKER} in {}", path.display()))
+            );
+        }
+    };
+    let active_at = svc
+        .store
+        .last_event_at(owner.id, &OWN_EVENTS)?
+        .as_deref()
+        .and_then(parse_time);
+    Ok(Some(BuildState {
+        clean,
+        cleaned_at,
+        active_at,
+    }))
+}
+
+/// A ticket id held in `Services::cleaning` while its build output is freed;
+/// dropping it lets the scheduler start the ticket again, and wakes it in
+/// case a review came in meanwhile.
+struct Cleaning<'a> {
+    svc: &'a Services,
+    id: i64,
+}
+
+impl<'a> Cleaning<'a> {
+    /// `None` when the ticket is being cleaned already.
+    fn claim(svc: &'a Services, id: i64) -> Option<Self> {
+        // Not `then_some`: it would build, and drop, a guard for a ticket
+        // someone else holds, and free it from under them.
+        let claimed = lock(&svc.cleaning).insert(id);
+        if claimed {
+            Some(Self { svc, id })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Cleaning<'_> {
+    fn drop(&mut self) {
+        lock(&self.svc.cleaning).remove(&self.id);
+        self.svc.queue_wake(self.id);
+    }
+}
+
+/// Free the build output of the worktrees the cleanup keeps: those of
+/// tickets waiting for a review, and of blocked ones still kept, in projects
+/// with `workspace.clean`. Their checkout, branch and uncommitted work stay;
+/// a worktree with a job running in it, or already freed since its ticket
+/// last changed, is left alone. A command that fails is reported for its
+/// worktree, and the others still go.
+pub async fn free_build(svc: &Services, options: &Free) -> Result<Vec<Freed>> {
+    let found = svc.workspace.worktrees()?;
+    let owners = owners(svc)?;
+    let now = Utc::now();
+    let mut freed = Vec::new();
+    for (repo, path) in found {
+        let Some(owner) = owners.get(&key(&path)) else {
+            continue;
+        };
+        let done = match due(svc, owner, &path, options, now) {
+            Ok(Some(clean)) => free_one(svc, owner, &path, &clean, options.dry_run).await,
+            Ok(None) => continue,
+            Err(e) => Err(e),
+        };
+        let (bytes, error) = match done {
+            Ok(Some(bytes)) => (bytes, None),
+            Ok(None) => continue,
+            Err(e) => (0, Some(format!("{e:#}"))),
+        };
+        freed.push(Freed::of(repo, path, owner, bytes, error));
+    }
+    Ok(freed)
+}
+
+/// The clean command to run in `owner`'s worktree at `path` now, if any.
+fn due(
+    svc: &Services,
+    owner: &Ticket,
+    path: &Path,
+    options: &Free,
+    now: DateTime<Utc>,
+) -> Result<Option<CleanSettings>> {
+    if !kept(owner.state) || options.running.contains(&owner.id) {
+        return Ok(None);
+    }
+    Ok(build_state(svc, owner, path)?
+        .filter(|b| !b.is_clean())
+        .filter(|b| options.idle == Idle::Ignore || b.is_idle(now))
+        .map(|b| b.clean))
+}
+
+/// Free one worktree's build output: the bytes freed (all of them for a dry
+/// run), or `None` when the ticket started moving or is being freed by
+/// someone else.
+async fn free_one(
+    svc: &Services,
+    owner: &Ticket,
+    path: &Path,
+    clean: &CleanSettings,
+    dry_run: bool,
+) -> Result<Option<u64>> {
+    let before = usage(path).await?;
+    if dry_run {
+        return Ok(Some(before));
+    }
+    let Some(_cleaning) = Cleaning::claim(svc, owner.id) else {
+        return Ok(None);
+    };
+    // Read again once claimed: from here the scheduler starts no job on the
+    // ticket, and one that started before shows in its state.
+    if !svc.store.get(owner.id)?.is_some_and(|t| kept(t.state)) {
+        return Ok(None);
+    }
+    run_clean(svc, owner, path, clean).await?;
+    let bytes = before.saturating_sub(usage(path).await?);
+    let marker = path.join(MARKER);
+    if let Some(dir) = marker.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    tokio::fs::write(&marker, crate::db::now()).await?;
+    let payload = json!({ "path": path, "bytes": bytes });
+    record(svc, owner, BUILD_CLEANED, &payload);
+    Ok(Some(bytes))
+}
+
+/// The bytes under `path`, counted off the async threads.
+async fn usage(path: &Path) -> Result<u64> {
+    let measured = path.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || disk_usage(&measured)).await?)
+}
+
+/// Run the project's clean command in the worktree; a failure is recorded
+/// on the ticket and returned with the end of the command's output.
+async fn run_clean(
+    svc: &Services,
+    owner: &Ticket,
+    path: &Path,
+    clean: &CleanSettings,
+) -> Result<()> {
+    let (exit, output) =
+        crate::process::shell(&clean.run, path.to_path_buf(), clean.timeout.0, None).await?;
+    if exit == crate::process::Exit::Code(0) {
+        return Ok(());
+    }
+    let lines: Vec<&str> = output.lines().collect();
+    let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+    let error = format!("`{}` ended with {exit:?}: {tail}", clean.run);
+    let payload = json!({ "path": path, "error": error });
+    record(svc, owner, BUILD_CLEAN_FAILED, &payload);
+    anyhow::bail!(error)
+}
+
+/// Note the clean on the ticket's timeline. The clean itself is done or
+/// reported either way, so a store that cannot take the event only costs
+/// the timeline its line: log it and go on.
+fn record(svc: &Services, owner: &Ticket, kind: &str, payload: &serde_json::Value) {
+    if let Err(e) = svc.store.event(owner.id, kind, payload) {
+        crate::scheduler::log(&format!(
+            "{}: cannot record {kind}: {e:#}",
+            owner.reference()
+        ));
+    }
+}
+
 /// Whether a worktree on disk is still needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +435,20 @@ pub struct Worktree {
     pub reference: Option<String>,
     pub state: Option<State>,
     pub usage: Usage,
+    /// Its build output, when its project says how to free it and the
+    /// worktree stays.
+    pub build: Option<Build>,
+}
+
+/// Whether a kept worktree's build output can be freed.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Build {
+    /// Its ticket waits for a review or is blocked, it was not freed since
+    /// the ticket last changed, and it is not being freed now. It does not
+    /// wait for `workspace.clean.after`: a request does not either.
+    pub cleanable: bool,
+    /// When its build output was last freed.
+    pub cleaned_at: Option<String>,
 }
 
 /// The ticket of each worktree path: an unfinished one when there is one,
@@ -166,9 +468,18 @@ fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
     Ok(owners)
 }
 
-/// Every worktree on disk with its ticket, and whether a cleanup would
-/// delete it. Quick: it reads directories and the store, not the files in
-/// the worktrees; [`measure`] sizes them one by one.
+/// What the Disk page shows of a kept worktree's build output.
+fn build_of(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<Build>> {
+    Ok(build_state(svc, owner, path)?.map(|b| Build {
+        cleanable: kept(owner.state) && !b.is_clean() && !lock(&svc.cleaning).contains(&owner.id),
+        cleaned_at: b.cleaned_at.map(|t| t.to_rfc3339()),
+    }))
+}
+
+/// Every worktree on disk with its ticket, whether a cleanup would delete
+/// it, and whether its build output can be freed. Quick: it reads
+/// directories, the store and a marker file, not the files in the
+/// worktrees; [`measure`] sizes them one by one.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
     let found = svc.workspace.worktrees()?;
     let owners = owners(svc)?;
@@ -180,6 +491,10 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
             Some(s) if !s.is_terminal() => Usage::Active,
             _ => Usage::Leftover,
         };
+        let build = match owner {
+            Some(owner) if usage != Usage::Leftover => build_of(svc, owner, &path)?,
+            _ => None,
+        };
         all.push(Worktree {
             repo,
             path,
@@ -187,6 +502,7 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
             reference: owner.map(Ticket::reference),
             state: owner.map(|t| t.state),
             usage,
+            build,
         });
     }
     Ok(all)
@@ -355,6 +671,231 @@ mod tests {
         let stored = fake.svc.store.get(blocked.id).unwrap().unwrap();
         assert_eq!(stored.worktree, None);
         assert_eq!(stored.state, State::Blocked);
+    }
+
+    /// A project that frees its build output with `run`, and `after` idle.
+    async fn cleaning(run: &str, after: &str) -> Fake {
+        let extra = format!("workspace:\n  clean: {{run: \"{run}\", after: {after}}}\n");
+        Fake::with_project("", &extra).await
+    }
+
+    /// A ticket waiting for review, whose worktree has 8 KB of build output.
+    async fn reviewed(fake: &Fake, number: u64) -> (Ticket, PathBuf) {
+        let ticket = worked(fake, number).await;
+        assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+        let path = ticket.worktree.clone().unwrap();
+        std::fs::create_dir_all(path.join("target/debug")).unwrap();
+        std::fs::write(path.join("target/debug/big"), vec![0u8; 8192]).unwrap();
+        (ticket, path)
+    }
+
+    fn head(path: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    const NOW: Free = Free {
+        running: Vec::new(),
+        dry_run: false,
+        idle: Idle::Ignore,
+    };
+
+    /// How many worktrees a pass frees.
+    async fn count(fake: &Fake, options: &Free) -> usize {
+        free_build(&fake.svc, options).await.unwrap().len()
+    }
+
+    fn events_of(fake: &Fake, ticket: i64, kind: &str) -> usize {
+        let events = fake.svc.store.events(ticket, 0).unwrap();
+        events.iter().filter(|e| e.kind == kind).count()
+    }
+
+    #[tokio::test]
+    async fn frees_build_output_of_reviewed_worktrees_only() {
+        let fake = cleaning("rm -rf target", "0s").await;
+        let (reviewed, path) = reviewed(&fake, 1).await;
+        std::fs::write(path.join("notes.txt"), "not committed").unwrap();
+        let before = head(&path);
+        let (mut busy, busy_path) = self::reviewed(&fake, 2).await;
+        busy.state = State::Implementing;
+        fake.svc.store.save(&mut busy).unwrap();
+
+        let freed = free_build(&fake.svc, &NOW).await.unwrap();
+        assert_eq!(freed.len(), 1, "{freed:?}");
+        assert_eq!(
+            (freed[0].ticket, freed[0].error.as_deref()),
+            (reviewed.id, None)
+        );
+        assert!(freed[0].bytes >= 8192, "{freed:?}");
+        assert!(!path.join("target").exists());
+        let notes = std::fs::read_to_string(path.join("notes.txt")).unwrap();
+        assert_eq!(notes, "not committed");
+        assert_eq!(head(&path), before);
+        assert!(busy_path.join("target/debug/big").exists());
+        assert_eq!(events_of(&fake, reviewed.id, BUILD_CLEANED), 1);
+        assert!(lock(&fake.svc.cleaning).is_empty());
+        // The deletions leave both worktrees: their tickets are unfinished.
+        assert!(
+            sweep(&fake.svc, &Sweep::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn survey_reports_what_can_be_freed() {
+        let fake = cleaning("rm -rf target", "0s").await;
+        let (_, path) = reviewed(&fake, 1).await;
+        let (mut busy, busy_path) = reviewed(&fake, 2).await;
+        busy.state = State::Implementing;
+        fake.svc.store.save(&mut busy).unwrap();
+        let build = |all: &[Worktree], p: &Path| {
+            let found = all.iter().find(|w| w.path == p).unwrap();
+            found.build.clone().unwrap()
+        };
+        let all = survey(&fake.svc).await.unwrap();
+        assert!(build(&all, &path).cleanable && build(&all, &path).cleaned_at.is_none());
+        assert!(!build(&all, &busy_path).cleanable);
+
+        free_build(&fake.svc, &NOW).await.unwrap();
+        let all = survey(&fake.svc).await.unwrap();
+        assert!(!build(&all, &path).cleanable && build(&all, &path).cleaned_at.is_some());
+        assert!(build(&all, &busy_path).cleaned_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn skips_running_and_cleaning_tickets() {
+        let fake = cleaning("rm -rf target", "0s").await;
+        let (first, first_path) = reviewed(&fake, 1).await;
+        let (second, second_path) = reviewed(&fake, 2).await;
+        lock(&fake.svc.cleaning).insert(second.id);
+        let options = Free {
+            running: vec![first.id],
+            ..NOW
+        };
+        assert!(free_build(&fake.svc, &options).await.unwrap().is_empty());
+        assert!(first_path.join("target").exists() && second_path.join("target").exists());
+        let all = survey(&fake.svc).await.unwrap();
+        let second_build = all.iter().find(|w| w.path == second_path).unwrap();
+        assert!(!second_build.build.clone().unwrap().cleanable);
+        // The other side's claim still holds once this pass is done.
+        assert!(lock(&fake.svc.cleaning).contains(&second.id));
+    }
+
+    #[tokio::test]
+    async fn failed_clean_is_reported_and_the_rest_go_on() {
+        let fake = cleaning(
+            "test -e fail && echo cannot clean && exit 3; rm -rf target",
+            "0s",
+        )
+        .await;
+        let (failing, failing_path) = reviewed(&fake, 1).await;
+        let (_, ok_path) = reviewed(&fake, 2).await;
+        std::fs::write(failing_path.join("fail"), "").unwrap();
+
+        let freed = free_build(&fake.svc, &NOW).await.unwrap();
+        assert_eq!(freed.len(), 2, "{freed:?}");
+        let failed = freed.iter().find(|f| f.ticket == failing.id).unwrap();
+        let error = failed.error.clone().unwrap();
+        assert!(
+            error.contains("Code(3)") && error.contains("cannot clean"),
+            "{error}"
+        );
+        assert!(!ok_path.join("target").exists());
+        assert!(failing_path.join("target").exists());
+        assert!(!failing_path.join(MARKER).exists());
+        assert_eq!(events_of(&fake, failing.id, BUILD_CLEAN_FAILED), 1);
+
+        // Only the failed one is tried again.
+        let again = free_build(&fake.svc, &NOW).await.unwrap();
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].ticket, failing.id);
+        assert!(again[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn second_run_is_a_no_op_until_new_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs");
+        let run = format!("echo run >> {}; rm -rf target", log.display());
+        let fake = cleaning(&run, "0s").await;
+        let (ticket, path) = reviewed(&fake, 1).await;
+        let runs = || std::fs::read_to_string(&log).unwrap().lines().count();
+        let daemon = Free::default();
+        assert_eq!(count(&fake, &daemon).await, 1);
+        assert_eq!(count(&fake, &daemon).await + count(&fake, &NOW).await, 0);
+        assert_eq!(runs(), 1);
+
+        // A review round builds again.
+        fake.svc
+            .store
+            .event(ticket.id, "REVIEW_RECEIVED", &serde_json::json!({}))
+            .unwrap();
+        std::fs::create_dir_all(path.join("target")).unwrap();
+        let all = survey(&fake.svc).await.unwrap();
+        assert!(all[0].build.clone().unwrap().cleanable);
+        assert_eq!(count(&fake, &daemon).await, 1);
+        assert_eq!(runs(), 2);
+    }
+
+    #[tokio::test]
+    async fn respects_idle_delay() {
+        let fake = cleaning("rm -rf target", "1h").await;
+        let (_, path) = reviewed(&fake, 1).await;
+        // The ticket was just worked on: the daemon waits an hour.
+        assert!(
+            free_build(&fake.svc, &Free::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(path.join("target").exists());
+        // A person asking does not.
+        assert_eq!(free_build(&fake.svc, &NOW).await.unwrap().len(), 1);
+        assert!(!path.join("target").exists());
+    }
+
+    #[tokio::test]
+    async fn blocked_within_retention_is_cleaned() {
+        let fake = cleaning("rm -rf target", "0s").await;
+        let (mut blocked, path) = reviewed(&fake, 1).await;
+        blocked.state = State::Blocked;
+        blocked.labels.push(BLOCKED_LABEL.into());
+        fake.svc.store.save(&mut blocked).unwrap();
+        let freed = free_build(&fake.svc, &Free::default()).await.unwrap();
+        assert_eq!(freed.len(), 1);
+        assert!(path.exists() && !path.join("target").exists());
+    }
+
+    #[tokio::test]
+    async fn dry_run_runs_nothing() {
+        let fake = cleaning("rm -rf target", "0s").await;
+        let (_, path) = reviewed(&fake, 1).await;
+        let dry = Free {
+            dry_run: true,
+            ..NOW
+        };
+        let listed = free_build(&fake.svc, &dry).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        // The whole worktree: an upper bound.
+        assert!(listed[0].bytes >= 8192 && listed[0].error.is_none());
+        assert!(path.join("target/debug/big").exists() && !path.join(MARKER).exists());
+        assert!(lock(&fake.svc.cleaning).is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_clean_command_nothing_is_freed() {
+        let fake = Fake::new("").await;
+        let (_, path) = reviewed(&fake, 1).await;
+        assert!(free_build(&fake.svc, &NOW).await.unwrap().is_empty());
+        assert!(path.join("target").exists());
+        let all = survey(&fake.svc).await.unwrap();
+        assert_eq!(all[0].build, None);
     }
 
     #[test]

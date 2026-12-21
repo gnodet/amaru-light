@@ -39,12 +39,7 @@ impl Scheduler {
         let batch = self.slots.batch();
         let mut start = Vec::new();
         for ticket in self.svc().store.unfinished()? {
-            if !ticket.state.needs_slot() || self.is_running(ticket.id) || self.resting(ticket.id) {
-                continue;
-            }
-            let svc = self.svc();
-            let project = svc.settings.project(&ticket.repo);
-            if project.is_some_and(|p| !self.can_run(p, &ticket)) || self.waits_for_limit(&ticket) {
+            if !self.startable(&ticket) {
                 continue;
             }
             let (stop, cancel) = watch::channel(false);
@@ -375,6 +370,28 @@ impl Scheduler {
     }
 
     /// Whether the ticket rests after an error, and must not start yet.
+    /// Whether `dispatch` may start the ticket now: it has work to do, is
+    /// not running, resting after an error or being cleaned, and its
+    /// project lets it run.
+    fn startable(&self, ticket: &Ticket) -> bool {
+        if !ticket.state.needs_slot()
+            || self.is_running(ticket.id)
+            || self.resting(ticket.id)
+            || self.cleaning(ticket.id)
+        {
+            return false;
+        }
+        let svc = self.svc();
+        let project = svc.settings.project(&ticket.repo);
+        !project.is_some_and(|p| !self.can_run(p, ticket)) && !self.waits_for_limit(ticket)
+    }
+
+    /// Whether the ticket's build output is being freed: it starts at the
+    /// next poll after, so that it does not build under the clean.
+    fn cleaning(&self, id: i64) -> bool {
+        lock(&self.svc().cleaning).contains(&id)
+    }
+
     pub(super) fn resting(&self, id: i64) -> bool {
         lock(&self.errors)
             .get(&id)

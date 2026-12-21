@@ -56,6 +56,13 @@ pr_review:
 
 workspace:
   keep_blocked: 7d         # e.g. 0, 7d or forever
+  # How to free the build output of the worktrees kept for review, and of
+  # blocked ones still kept. Absent: never freed. The checkout, the branch
+  # and uncommitted work stay; a review round that resumes builds again.
+  # clean:
+  #   run: cargo clean       # e.g. mvn -q clean, or rm -rf node_modules dist
+  #   timeout: 10m           # stop the command after this long
+  #   after: 1h              # untouched this long before the daemon frees it on its own
 
 # Whether a ticket plans before it implements. A plan phase triages the
 # effort and, when a plan is wanted, writes one the implement turn follows.

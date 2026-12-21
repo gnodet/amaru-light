@@ -6,7 +6,10 @@ pub use amaru_support::log;
 use anyhow::Result;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -69,6 +72,9 @@ pub struct Scheduler {
     wake_ids: Mutex<Vec<i64>>,
     /// Held while the projects' access is checked, one round at a time.
     checking_access: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a pass freeing build output runs: it can take minutes, so it
+    /// runs beside the loop, one at a time.
+    freeing: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -93,6 +99,19 @@ fn rank(issue: &Issue, priority: &[String]) -> (usize, String, String) {
     (level, due, issue.created_at.clone())
 }
 
+fn log_freed(all: &[crate::cleanup::Freed]) {
+    for freed in all {
+        let path = freed.path.display();
+        match &freed.error {
+            Some(e) => log(&format!("cannot free the build output of {path}: {e}")),
+            None => log(&format!(
+                "freed the build output of {path} ({})",
+                crate::cleanup::human(freed.bytes)
+            )),
+        }
+    }
+}
+
 impl Scheduler {
     /// A scheduler for services that do not change.
     pub fn new(svc: Arc<Services>, intake: Intake) -> Self {
@@ -113,6 +132,7 @@ impl Scheduler {
             intake,
             wake_ids: Mutex::default(),
             checking_access: Arc::default(),
+            freeing: Arc::default(),
         }
     }
 
@@ -207,8 +227,9 @@ impl Scheduler {
 
     /// One round: check that the agents are signed in, claim new work,
     /// update tickets, start what can run, delete the worktrees of tickets
-    /// that are finished, the merged branches no ticket uses any more, and
-    /// the integration branches ended tickets could not delete.
+    /// that are finished, the merged branches no ticket uses any more and
+    /// the integration branches ended tickets could not delete, and free the
+    /// build output of the worktrees kept.
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
         self.resize();
         self.stop_cancelled();
@@ -226,6 +247,7 @@ impl Scheduler {
         if let Err(e) = owed {
             log(&format!("integration branch cleanup failed: {e:#}"));
         }
+        self.free_build();
         result
     }
 
@@ -239,6 +261,36 @@ impl Scheduler {
         tokio::spawn(async move {
             live.check_due_access().await;
             drop(turn);
+        });
+    }
+
+    /// Free, beside the loop, the build output of the worktrees kept for a
+    /// review or blocked, in the projects that set `workspace.clean`, once
+    /// they have been untouched for `clean.after`. Tickets dispatched while
+    /// it runs are safe: `dispatch` skips those being freed, and the pass
+    /// reads each ticket again once it holds it.
+    fn free_build(self: &Arc<Self>) {
+        let svc = self.svc();
+        let wanted = svc
+            .settings
+            .projects
+            .iter()
+            .any(|p| p.workspace.clean.is_some());
+        if !wanted || self.freeing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let running = lock(&me.running).keys().copied().collect();
+            let options = crate::cleanup::Free {
+                running,
+                ..Default::default()
+            };
+            match crate::cleanup::free_build(&svc, &options).await {
+                Ok(all) => log_freed(&all),
+                Err(e) => log(&format!("freeing build output failed: {e:#}")),
+            }
+            me.freeing.store(false, Ordering::SeqCst);
         });
     }
 

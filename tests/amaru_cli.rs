@@ -114,6 +114,58 @@ fn cleans_worktrees_no_ticket_uses() {
     assert!(!old.exists());
 }
 
+/// A project that frees build output with `rm -rf target`, and a ticket of
+/// it waiting for review in a worktree with some: returns the worktree.
+fn reviewed_with_build_output(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let project = dir.path().join("project.yaml");
+    let text = std::fs::read_to_string(&project).unwrap();
+    let text = text.replacen(
+        "  keep_blocked: 7d",
+        "  clean: {run: \"rm -rf target\"}\n  keep_blocked: 7d",
+        1,
+    );
+    std::fs::write(&project, text).unwrap();
+    // As the daemon records it: under the state directory, relative here.
+    let recorded = "data/repos/my-user/my-project/worktrees/amaru-1-review";
+    let worktree = dir.path().join(recorded);
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![0u8; 4096]).unwrap();
+    std::fs::write(worktree.join("notes.txt"), "uncommitted").unwrap();
+    // A ticket waiting for review in that worktree.
+    let store = amaru_light::db::Store::open(&dir.path().join("data/amaru.db")).unwrap();
+    let origin = amaru_light::ticket::Origin::Manual;
+    let mut ticket = store
+        .claim("my-user/my-project", 1, "review", origin)
+        .unwrap()
+        .unwrap();
+    ticket.state = amaru_light::ticket::State::AwaitingReview;
+    ticket.worktree = Some(recorded.into());
+    store.save(&mut ticket).unwrap();
+    worktree
+}
+
+#[test]
+fn frees_the_build_output_of_reviewed_worktrees() {
+    let dir = setup();
+    let worktree = reviewed_with_build_output(&dir);
+    let (ok, text) = amaru(dir.path(), &["clean", "--build", "--dry-run"]);
+    assert!(
+        ok && text.contains("would free ≤") && text.contains("in 1 worktree(s)"),
+        "{text}"
+    );
+    assert!(worktree.join("target/big").exists());
+    let (ok, text) = amaru(dir.path(), &["clean", "--build"]);
+    assert!(
+        ok && text.contains("freed") && text.contains("in 1 worktree(s)"),
+        "{text}"
+    );
+    assert!(!worktree.join("target").exists());
+    assert!(worktree.join("notes.txt").exists());
+    // Freed already: nothing to do until the ticket changes.
+    let (ok, text) = amaru(dir.path(), &["clean", "--build"]);
+    assert!(ok && text.contains("in 0 worktree(s)"), "{text}");
+}
+
 #[test]
 fn claim_takes_one_adoption_mode() {
     let dir = setup();
