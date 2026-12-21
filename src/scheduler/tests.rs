@@ -1697,9 +1697,12 @@ async fn guidance_for_a_step_waiting_on_remote_checks_takes_a_worker_slot() {
     assert_pushed_fixed(&fake).await;
 }
 
-/// Issues 1 and 2 in review, the second's branch then changing the first's
-/// file to other content, and issue 3, which depends on both. Gives back the
-/// second parent's branch.
+/// Issues 1 and 2 in review, each parent's branch then adding `clash.txt`
+/// with other content, and issue 3, which depends on both. Each parent gets
+/// a commit of its own: the scripted agent's commits for the two tickets are
+/// identical, with the same id, when they fall in the same second, so a
+/// change to the file they share would not conflict. Gives back the second
+/// parent's branch.
 async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> String {
     fake.forge.update_issue(1, |_| {});
     fake.forge.update_issue(2, |_| {});
@@ -1713,10 +1716,10 @@ async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> Str
         states(fake),
         [(1, State::AwaitingReview), (2, State::AwaitingReview)]
     );
-    let second = open(fake, 2).unwrap();
-    let second_branch = second.branch.clone().unwrap();
-    fake.push_commit(&second_branch, "feature.txt", "clash\n")
-        .await;
+    let first_branch = open(fake, 1).unwrap().branch.unwrap();
+    let second_branch = open(fake, 2).unwrap().branch.unwrap();
+    fake.push_commit(&first_branch, "clash.txt", "one\n").await;
+    fake.push_commit(&second_branch, "clash.txt", "two\n").await;
     second_branch
 }
 
@@ -1745,8 +1748,7 @@ async fn conflicting_parents_leave_a_ticket_waiting_until_one_moves() {
     assert_eq!(still.state, State::Waiting);
     assert_eq!(fake.svc.store.events(still.id, 0).unwrap().len(), events);
     // The second parent moves to the first's content: the ticket starts.
-    fake.push_commit(&second_branch, "feature.txt", "done\n")
-        .await;
+    fake.push_commit(&second_branch, "clash.txt", "one\n").await;
     for _ in 0..3 {
         settle(&scheduler).await;
     }
