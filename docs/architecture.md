@@ -718,7 +718,11 @@ project's Workflows tab, and a live monitor for each run.
   ticket's build output is freed its id sits in `Services::cleaning`, which
   the scheduler and the web API share: `dispatch` starts no job on it, and
   the pass reads the ticket again once it holds it, so a review that comes
-  in waits for the clean instead of building under it. `amaru clean --build`
+  in waits for the clean instead of building under it. After the command it reads
+  the ticket again and checks the worktree is still there (a merge, the
+  blocked retention or a sweep may remove it meanwhile): if not, it writes
+  no marker and records nothing, and it never recreates the worktree
+  directory, which would make `git worktree add` refuse it later. `amaru clean --build`
   runs outside the daemon and relies on the tickets' states alone. The
   daemon runs this pass beside its loop, one at a time.
 - Provider accounts can be kept apart per project. An account, or a

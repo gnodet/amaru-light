@@ -59,13 +59,14 @@ struct CleanBody {
     build: BuildBody,
 }
 
-/// The part of a clean request that frees build output instead.
+/// The part of a clean request that picks the pass and whether it only
+/// reports.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct BuildBody {
     /// Instead of deleting worktrees, free the build output of those kept.
     build: bool,
-    /// With `build`, report what would be freed, and run nothing.
+    /// Report what would be deleted or freed, and change nothing.
     dry_run: bool,
 }
 
@@ -78,6 +79,7 @@ async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResu
     }
     let options = Sweep {
         blocked: body.blocked,
+        dry_run: body.build.dry_run,
         ..Sweep::default()
     };
     let all = cleanup::sweep(&web.svc, &options)
@@ -85,17 +87,14 @@ async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResu
         .map_err(|e| ApiError::rejected(&e))?;
     let (failed, deleted): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let freed: u64 = deleted.iter().map(|r| r.bytes).sum();
-    for r in &deleted {
-        let size = cleanup::human(r.bytes);
-        crate::scheduler::log(&format!(
-            "web: removed the worktree {} ({size})",
-            r.path.display()
-        ));
+    if !options.dry_run {
+        log_removed(&deleted);
     }
     Ok(Json(json!({
         "deleted": deleted,
         "failed": failed,
         "freed_bytes": freed,
+        "dry_run": options.dry_run,
     })))
 }
 
@@ -136,5 +135,13 @@ fn log_freed(freed: &[cleanup::Freed], failed: &[cleanup::Freed], dry_run: bool)
         crate::scheduler::log(&format!(
             "web: cannot free the build output of {path}: {error}"
         ));
+    }
+}
+
+fn log_removed(deleted: &[cleanup::Removed]) {
+    for r in deleted {
+        let size = cleanup::human(r.bytes);
+        let path = r.path.display();
+        crate::scheduler::log(&format!("web: removed the worktree {path} ({size})"));
     }
 }
