@@ -715,7 +715,7 @@ async fn cancelling_the_ticket_cancels_its_run() {
     let ticket = run_flow(&fake, &approve_then_b()).await;
     assert_eq!(ticket.state, State::Blocked);
     let run = last_run(&fake, &ticket);
-    actions::cancel(&fake.svc, ticket.id).unwrap();
+    actions::cancel(&fake.svc, ticket.id).await.unwrap();
     let run = fake.svc.store.run(run.id).unwrap().unwrap();
     assert_eq!(run.status, RunStatus::Cancelled);
     assert!(
@@ -890,7 +890,7 @@ async fn a_cancel_while_a_workflow_step_runs_lets_go_of_the_issue() {
             assert!(std::time::Instant::now() < deadline, "never implemented");
             tokio::task::yield_now().await;
         }
-        actions::cancel(&fake.svc, ticket_id).unwrap();
+        actions::cancel(&fake.svc, ticket_id).await.unwrap();
     };
     let (driven, ()) = tokio::join!(Box::pin(job.drive()), operator);
     driven.unwrap();
@@ -2452,4 +2452,34 @@ async fn the_default_workflow_escalates_out_of_fix_rounds() {
         "a fresh balanced session: {turns:?}"
     );
     assert!(ticket.worktree.as_ref().unwrap().join("fixed.txt").exists());
+}
+
+#[tokio::test]
+async fn a_workflow_driven_ticket_is_prepared_on_the_integration_branch_of_two_parents() {
+    let fake = Fake::new("").await;
+    fake.drive(fake.claim(1).await).await;
+    fake.drive(fake.claim(2).await).await;
+    // The dependent runs through a workflow: the built-in one, published as
+    // the project's default.
+    let graph = serde_json::to_value(crate::workflow::builtin::default_graph()).unwrap();
+    map(&fake, "", &publish(&fake, &graph));
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let third = fake.drive(fake.claim(3).await).await;
+    assert_eq!(runs(&fake, &third).len(), 1, "it ran through the workflow");
+    assert_eq!(third.stacked_on, [1, 2]);
+    let integration = format!("{}-base", third.branch.as_deref().unwrap());
+    assert_eq!(third.base.as_deref(), Some(integration.as_str()));
+    assert!(fake.upstream_has(&integration).await);
+    let worktree = third.worktree.clone().unwrap();
+    let base_ref = format!("origin/{integration}");
+    let ahead = fake
+        .svc
+        .workspace
+        .ahead(&worktree, &base_ref)
+        .await
+        .unwrap();
+    assert!(ahead >= 1, "its own work on the integration branch");
+    let forge = fake.forge.state();
+    let pr = forge.prs.last().unwrap();
+    assert_eq!(pr.base, integration);
 }

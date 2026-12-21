@@ -1137,15 +1137,19 @@ pub async fn drop_pr(svc: &Services, repo: &str, pr_number: u64) -> Result<Ticke
     if ticket.origin != Origin::Adopted {
         bail!("{repo}#{pr_number} was not adopted");
     }
-    cancel(svc, ticket.id)
+    cancel(svc, ticket.id).await
 }
 
-/// Stop working on a ticket; a running daemon stops its agent at once.
-pub fn cancel(svc: &Services, id: i64) -> Result<Ticket> {
+/// Stop working on a ticket; a running daemon stops its agent at once. Its
+/// integration branch, if it has one, is deleted here: a ticket no job holds
+/// (waiting for review, waiting, blocked) is never released by one. A job
+/// that holds it deletes it again at its end, which finds it gone.
+pub async fn cancel(svc: &Services, id: i64) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
     if ticket.state.is_terminal() {
         bail!("ticket {id} is already {}", ticket.state);
     }
+    crate::lifecycle::drop_integration(svc, &mut ticket).await;
     ticket.state = State::Cancelled;
     let cancelled = serde_json::json!({ "by": "operator" });
     svc.store
@@ -1340,10 +1344,10 @@ mod tests {
             State::Implementing
         );
         assert_eq!(
-            cancel(&fake.svc, ticket.id).unwrap().state,
+            cancel(&fake.svc, ticket.id).await.unwrap().state,
             State::Cancelled
         );
-        assert!(cancel(&fake.svc, ticket.id).is_err());
+        assert!(cancel(&fake.svc, ticket.id).await.is_err());
     }
 
     #[tokio::test]
@@ -1720,7 +1724,7 @@ mod tests {
     async fn cancel_wakes_scheduler() {
         let fake = Fake::new("").await;
         let ticket = fake.claim(5).await;
-        cancel(&fake.svc, ticket.id).unwrap();
+        cancel(&fake.svc, ticket.id).await.unwrap();
         let ids = drain_wake_ids(&fake.svc);
         assert!(ids.is_empty(), "cancel uses bare notify, not queue_wake");
     }

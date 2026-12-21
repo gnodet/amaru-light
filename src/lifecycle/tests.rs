@@ -1040,7 +1040,7 @@ async fn a_cancel_during_an_agent_turn_is_not_undone_by_the_job() {
             assert!(std::time::Instant::now() < deadline, "never implemented");
             tokio::task::yield_now().await;
         }
-        crate::actions::cancel(&fake.svc, id).unwrap();
+        crate::actions::cancel(&fake.svc, id).await.unwrap();
     };
     let (driven, ()) = tokio::join!(Box::pin(job.drive()), operator);
     driven.unwrap();
@@ -1073,7 +1073,7 @@ async fn a_cancel_after_the_pull_request_opened_keeps_it_on_the_ticket() {
     let mut job = Job::new(&fake.svc, ticket, None).unwrap();
     let operator = async {
         until("opened a PR", || !fake.forge.state().prs.is_empty()).await;
-        crate::actions::cancel(&fake.svc, id).unwrap();
+        crate::actions::cancel(&fake.svc, id).await.unwrap();
         gate.add_permits(1);
     };
     let (driven, ()) = tokio::join!(Box::pin(job.drive()), operator);
@@ -1524,7 +1524,7 @@ async fn refuses_an_unknown_agent_and_finished_tickets() {
     assert!(crate::actions::choose_agent(&fake.svc, ticket.id, "nope", "web").is_err());
     assert!(crate::actions::choose_default_agent(&fake.svc, "me/app", Some("nope")).is_err());
     assert!(crate::actions::choose_default_agent(&fake.svc, "me/other", None).is_err());
-    crate::actions::cancel(&fake.svc, ticket.id).unwrap();
+    crate::actions::cancel(&fake.svc, ticket.id).await.unwrap();
     assert!(crate::actions::choose_agent(&fake.svc, ticket.id, "other", "web").is_err());
 }
 
@@ -2754,7 +2754,7 @@ async fn guidance_refuses_a_done_ticket_with_a_merged_pr() {
 async fn guidance_reopens_a_cancelled_ticket_without_a_pr() {
     let fake = Fake::new("").await;
     let ticket = fake.claim(1).await;
-    crate::actions::cancel(&fake.svc, ticket.id).unwrap();
+    crate::actions::cancel(&fake.svc, ticket.id).await.unwrap();
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
     assert_eq!(stored.state, State::Cancelled);
     // Cancelled from Queued: no worktree, so it goes back to Queued.
@@ -2772,7 +2772,7 @@ async fn guidance_reopens_a_cancelled_ticket_with_a_pr() {
     let fake = Fake::new("").await;
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert!(ticket.pr_number().is_some());
-    crate::actions::cancel(&fake.svc, ticket.id).unwrap();
+    crate::actions::cancel(&fake.svc, ticket.id).await.unwrap();
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
     assert_eq!(stored.state, State::Cancelled);
     let guided = crate::actions::guide(&fake.svc, ticket.id, "Fix the bug", "web")
@@ -2801,7 +2801,7 @@ async fn undelivered_guidance_expires_on_merge() {
 async fn guidance_refuses_when_another_ticket_is_open() {
     let fake = Fake::new("").await;
     let ticket = drive(&fake, fake.claim(1).await).await;
-    crate::actions::cancel(&fake.svc, ticket.id).unwrap();
+    crate::actions::cancel(&fake.svc, ticket.id).await.unwrap();
     // Claim the same issue again, creating a second (open) ticket.
     let _second = fake.claim(1).await;
     let err = crate::actions::guide(&fake.svc, ticket.id, "Resume", "web")
@@ -5459,4 +5459,92 @@ async fn a_done_ticket_deletes_its_integration_branch() {
     assert_eq!(third.state, State::Done);
     assert!(!fake.upstream_has(&integration).await);
     assert_eq!(tip(&fake, &third_branch).await, before, "pushed after DONE");
+}
+
+#[tokio::test]
+async fn a_cancelled_ticket_on_two_parents_builds_its_integration_branch_again_for_guidance() {
+    let fake = Fake::new("").await;
+    let (first, second, third) = two_parents_and_a_child(&fake).await;
+    let integration = third.base.clone().unwrap();
+    // An operator cancels the idle ticket: its integration branch goes.
+    let cancelled = crate::actions::cancel(&fake.svc, third.id).await.unwrap();
+    assert!(!fake.upstream_has(&integration).await);
+    assert!(cancelled.integration.is_none());
+    // The sweep then deletes its worktree, as it does for a cancelled ticket.
+    let worktree = third.worktree.clone().unwrap();
+    fake.svc
+        .workspace
+        .remove("me/app", &worktree)
+        .await
+        .unwrap();
+    let guided = crate::actions::guide(&fake.svc, third.id, "Add docs", "me").await;
+    assert_eq!(guided.unwrap().state, State::AddressingReview);
+    let third = fake.svc.store.get(third.id).unwrap().unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert!(fake.upstream_has(&integration).await);
+    assert!(third.integration.is_some());
+    let third_branch = third.branch.clone().unwrap();
+    for parent in [first, second] {
+        let parent_tip = tip(&fake, parent.branch.as_deref().unwrap()).await;
+        assert!(upstream_contains(&fake, &third_branch, &parent_tip).await);
+    }
+    assert_eq!(
+        own_commits(&fake, &third).await,
+        2,
+        "its commit and the guided one"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_retarget_keeps_the_integration_branch_until_it_goes_through() {
+    let fake = Fake::new("").await;
+    let (second, third, _) = Box::pin(squash_merge_the_first_parent(&fake)).await;
+    let integration = third.base.clone().unwrap();
+    fake.forge.state().retarget_error = Some("Validation Failed".into());
+    fake.forge.merge_at(1).await;
+    assert_eq!(
+        poll_review(&fake.svc, second).await.unwrap().state,
+        State::Done
+    );
+    let third = poll_review(&fake.svc, third).await.unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.base.as_deref(), Some("main"));
+    // The pull request still targets the integration branch, so it stays.
+    assert!(fake.upstream_has(&integration).await);
+    assert!(third.integration.is_some());
+    // The next publish retargets the pull request and deletes the branch.
+    fake.forge.state().retarget_error = None;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let third = poll_review(&fake.svc, third).await.unwrap();
+    assert_eq!(third.state, State::AddressingReview);
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    let retargets = fake.forge.state().retargets.clone();
+    assert_eq!(retargets, [(third.pr_number.unwrap(), "main".to_owned())]);
+    assert!(!fake.upstream_has(&integration).await);
+    assert!(third.integration.is_none());
+}
+
+#[tokio::test]
+async fn a_fork_project_pushes_the_integration_branch_to_the_fork_and_targets_the_base() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    drive(&fake, fake.claim(1).await).await;
+    drive(&fake, fake.claim(2).await).await;
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let third = drive(&fake, fake.claim(3).await).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert_eq!(third.stacked_on, [1, 2]);
+    let integration = format!("{}-base", third.branch.as_deref().unwrap());
+    assert_eq!(third.base.as_deref(), Some(integration.as_str()));
+    assert!(fake.repo_has("bot/app", &integration).await);
+    assert!(!fake.upstream_has(&integration).await);
+    let forge = fake.forge.state();
+    assert_eq!(forge.prs[2].base, "main");
+    let body = &forge.prs[2].body;
+    assert!(
+        body.contains("#1 and #2, which are not merged yet"),
+        "{body}"
+    );
+    assert!(body.contains("this one targets `main`"), "{body}");
 }

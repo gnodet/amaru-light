@@ -380,6 +380,7 @@ impl Job<'_> {
                 .await?
         };
         self.ticket.worktree = Some(path);
+        Box::pin(self.settle_on_base()).await?;
         Ok(if self.ticket.goal() == Goal::Analyze {
             State::Analyzing
         } else if self.needs_plan_phase() {
@@ -393,17 +394,30 @@ impl Job<'_> {
 
     /// A stacked branch starts from its parent's, or its integration
     /// branch's, `origin/<branch>`, so fetch that tracking ref before the
-    /// worktree is created from it.
-    async fn ensure_stacked_base(&self, target: &Target) -> Result<()> {
-        if let Some(parent_branch) = self
+    /// worktree is created from it. An integration branch deleted when the
+    /// ticket ended, or gone for another reason, is built again first.
+    async fn ensure_stacked_base(&mut self, target: &Target) -> Result<()> {
+        let Some(base) = self
             .ticket
             .base
             .clone()
             .filter(|_| self.ticket.is_stacked())
-        {
-            self.svc.workspace.fetch_ref(target, &parent_branch).await?;
+        else {
+            return Ok(());
+        };
+        if !self.ticket.on_integration() {
+            self.svc.workspace.fetch_ref(target, &base).await?;
+            return Ok(());
         }
-        Ok(())
+        if self.ticket.integration.is_some() {
+            match self.svc.workspace.fetch_ref(target, &base).await {
+                Ok(_) => return Ok(()),
+                // Building it again is safe: the branch is the daemon's
+                // alone, always force-pushed from scratch.
+                Err(e) => self.log(&format!("cannot fetch {base}, building it again: {e:#}")),
+            }
+        }
+        Box::pin(self.restore_integration()).await
     }
 
     /// A worktree on the adopted pull request's head. The files it changes

@@ -19,30 +19,35 @@ pub enum Merged {
     Conflict(Vec<usize>),
 }
 
-/// The tree of merging `b` into `a`, or `None` on a conflict.
-async fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<Option<String>> {
+/// Run git in `dir` and return its first line of output when it exits 0,
+/// `None` when it exits 1, which git uses for a "no" answer (a conflict, not
+/// an ancestor, no such commit); an error for anything else, such as a
+/// repository it cannot read.
+async fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>> {
     let spec = process::Spec {
         program: "git".into(),
-        args: ["merge-tree", "--write-tree", a, b]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
         cwd: dir.to_path_buf(),
         timeout: super::GIT_TIMEOUT,
         ..process::Spec::default()
     };
-    let mut tree = None;
+    let mut first = None;
     let out = process::run(&spec, None, &mut |line| {
-        if tree.is_none() {
-            tree = Some(line.trim().to_owned());
+        if first.is_none() {
+            first = Some(line.trim().to_owned());
         }
     })
     .await?;
     match out.exit {
-        process::Exit::Code(0) => Ok(tree),
+        process::Exit::Code(0) => Ok(Some(first.unwrap_or_default())),
         process::Exit::Code(1) => Ok(None),
-        _ => bail!("git merge-tree {a} {b} failed: {}", out.stderr.trim()),
+        _ => bail!("git {} failed: {}", args.join(" "), out.stderr.trim()),
     }
+}
+
+/// The tree of merging `b` into `a`, or `None` on a conflict.
+async fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    answer(dir, &["merge-tree", "--write-tree", a, b]).await
 }
 
 impl Workspace {
@@ -97,23 +102,40 @@ impl Workspace {
     }
 
     /// Delete `branch` on the push repository of `target`, and its
-    /// remote-tracking ref. A plain git push: no forge call.
+    /// remote-tracking ref. A plain git push: no forge call. A branch that is
+    /// already gone is left so, which makes a second delete (an operator's
+    /// cancel, then the job's own end) harmless.
     pub async fn delete_remote_branch(&self, target: &Target, branch: &str) -> Result<()> {
         let mirror = self.mirror(&target.upstream);
         let url = self.url(target.push_repo());
-        let refspec = format!(":refs/heads/{branch}");
-        git(&mirror, &["push", "--quiet", &url, &refspec]).await?;
+        let head = format!("refs/heads/{branch}");
+        if !git(&mirror, &["ls-remote", "--heads", &url, &head])
+            .await?
+            .trim()
+            .is_empty()
+        {
+            let refspec = format!(":{head}");
+            git(&mirror, &["push", "--quiet", &url, &refspec]).await?;
+        }
         let tracking = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
-        // The tracking ref may never have been written; the branch is gone
-        // on the remote either way, which is what matters.
-        let _ = git(&mirror, &["update-ref", "-d", &tracking]).await;
+        if self.has_commit(&mirror, &tracking).await? {
+            git(&mirror, &["update-ref", "-d", &tracking]).await?;
+        }
         Ok(())
     }
 
-    /// Whether `ancestor` is in the history of `descendant`, in `dir`.
+    /// Whether `ancestor` is in the history of `descendant`, in `dir`. A
+    /// commit git does not know is an error, not a "no".
     pub async fn is_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
         let args = ["merge-base", "--is-ancestor", ancestor, descendant];
-        Ok(git(dir, &args).await.is_ok())
+        Ok(answer(dir, &args).await?.is_some())
+    }
+
+    /// Whether `rev` names a commit in `dir`.
+    pub async fn has_commit(&self, dir: &Path, rev: &str) -> Result<bool> {
+        let rev = format!("{rev}^{{commit}}");
+        let args = ["rev-parse", "--verify", "--quiet", &rev];
+        Ok(answer(dir, &args).await?.is_some())
     }
 }
 

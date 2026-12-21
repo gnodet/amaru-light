@@ -7,11 +7,11 @@
 //! force-pushed, never merged into, since parents are rebased and
 //! squash-merged.
 
-use super::{Job, Services};
+use super::{Job, Services, blocked};
 use crate::{
     forge::Target,
     settings::ProjectSettings,
-    ticket::{Integration, Kind, StackConflict, Ticket},
+    ticket::{BranchName, Integration, Kind, StackConflict, Ticket},
     worktree::Merged,
 };
 use anyhow::Result;
@@ -248,7 +248,7 @@ impl Job<'_> {
 
     /// Whether the integration branch must be rebuilt: it was built from
     /// other parents (one merged since), a parent's tip is not in it, or it
-    /// is gone from the push repository.
+    /// is gone from the push repository or from the clone.
     async fn integration_stale(&self, tips: &[String]) -> Result<bool> {
         let Some(integration) = &self.ticket.integration else {
             return Ok(true);
@@ -256,61 +256,156 @@ impl Job<'_> {
         if integration.parents != self.ticket.stacked_on {
             return Ok(true);
         }
-        let mirror = self.svc.workspace.mirror(&self.project.repo);
+        let ws = &self.svc.workspace;
+        let mirror = ws.mirror(&self.project.repo);
+        // A clone made again since the last build does not have the old
+        // integration commit: rebuild rather than compare with nothing.
+        if !ws.has_commit(&mirror, &integration.tip).await? {
+            return Ok(true);
+        }
         for tip in tips {
-            if !self
-                .svc
-                .workspace
-                .is_ancestor(&mirror, tip, &integration.tip)
-                .await?
-            {
+            if !ws.is_ancestor(&mirror, tip, &integration.tip).await? {
                 return Ok(true);
             }
         }
         let branch = self.integration_branch()?;
-        Ok(self
-            .svc
-            .workspace
-            .fetch_ref(&self.target(), &branch)
-            .await
-            .is_err())
+        match ws.fetch_ref(&self.target(), &branch).await {
+            Ok(_) => Ok(false),
+            Err(e) => {
+                // Rebuilding is safe whatever the cause: the branch is the
+                // daemon's alone and is always force-pushed from scratch.
+                self.log(&format!("cannot fetch {branch}, rebuilding it: {e:#}"));
+                Ok(true)
+            }
+        }
     }
 
-    /// Delete the integration branch on the push repository. Best-effort:
-    /// a branch left behind only takes room, which a person can clean.
-    pub(super) async fn delete_integration(&self, branch: &str) {
-        if let Err(e) = self
+    /// Build the integration branch again before the worktree is made from
+    /// it, for a ticket that comes back from a terminal state (guidance, a
+    /// retry): the branch was deleted when the ticket ended. Parents that
+    /// merged meanwhile leave the list; with none left the ticket goes on
+    /// from the project's base. Parents that now conflict block the ticket,
+    /// since a worktree cannot be made without its base.
+    pub(super) async fn restore_integration(&mut self) -> Result<()> {
+        let split = self.merged_parents()?;
+        (self.ticket.stacked_on, self.ticket.stacked_branches) = (split.numbers, split.branches);
+        if !self.ticket.is_stacked() {
+            return self.unstack_onto_base(&split.merged).await;
+        }
+        self.ensure_fork().await?;
+        let target = self.target();
+        self.svc.workspace.sync(&target).await?;
+        let tips = fetch_tips(self.svc, &target, &self.ticket.stacked_branches).await?;
+        if let Some(conflict) = self.build_integration(tips).await? {
+            let text = conflict_text(self.project, &conflict);
+            self.record_conflict(conflict);
+            self.save()?;
+            return Err(blocked(format!(
+                "cannot build the integration branch again: {text}"
+            )));
+        }
+        self.rebuilt(None)?;
+        self.save()
+    }
+
+    /// Every parent of a ticket without a worktree merged: it goes on from
+    /// the project's base, from the fork point it kept, and its pull request
+    /// moves there too.
+    async fn unstack_onto_base(&mut self, merged: &[u64]) -> Result<()> {
+        let base = self.project.base_branch.clone();
+        let old = self.ticket.base.replace(base.clone());
+        self.ticket.unstack();
+        self.ticket.rebase_turns = 0;
+        self.ticket.retarget_pending = self.pending_retarget(old.clone());
+        let because = format!("{merged:?} merged");
+        self.log(&format!("{because}: retargeted to {base}"));
+        self.event(
+            "RETARGETED",
+            &json!({ "from": old, "to": base, "because": because }),
+        )?;
+        self.save()?;
+        self.retarget_pr(&base).await
+    }
+
+    /// The pull request still has `old` as its base on the forge until the
+    /// retarget goes through (`Ticket::retarget_pending`), so that branch
+    /// stays on the remote. None when there is no pull request to move, or
+    /// in a fork project, whose pull requests already target the base.
+    pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
+        old.filter(|_| self.ticket.pr_number.is_some() && self.project.fork.is_none())
+            .map(BranchName::boxed)
+    }
+
+    /// The forge refused to retarget the pull request when the last parent
+    /// merged, so the integration branch had to stay: try again while the
+    /// retarget is pending (`poll_review` does too), and delete the branch
+    /// once the pull request no longer targets it. One forge call per
+    /// publish, and only while it is pending.
+    pub(super) async fn finish_retarget(&mut self) -> Result<()> {
+        if self.ticket.is_stacked() || self.ticket.integration.is_none() {
+            return Ok(());
+        }
+        let base = self.project.base_branch.clone();
+        self.retarget_pr(&base).await?;
+        if self.ticket.retarget_pending.is_some() {
+            return Ok(());
+        }
+        let branch = self.integration_branch()?;
+        if self.delete_integration(&branch).await {
+            self.ticket.integration = None;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Delete the integration branch on the push repository; false, logged,
+    /// when it could not be, so that the caller keeps `integration` and the
+    /// ticket's end tries again.
+    pub(super) async fn delete_integration(&self, branch: &str) -> bool {
+        match self
             .svc
             .workspace
             .delete_remote_branch(&self.target(), branch)
             .await
         {
-            self.log(&format!(
-                "cannot delete the integration branch {branch}: {e:#}"
-            ));
+            Ok(()) => true,
+            Err(e) => {
+                self.log(&format!(
+                    "cannot delete the integration branch {branch}: {e:#}"
+                ));
+                false
+            }
         }
     }
 }
 
-/// Delete the integration branch of a ticket whose work is over. Best-effort
-/// and logged; a plain git push, no forge call. Never rebuilds or pushes the
-/// ticket's own branch.
-pub async fn drop_integration(svc: &Services, ticket: &Ticket) {
-    if !ticket.on_integration() {
-        return;
-    }
+/// Delete the integration branch of a ticket whose work is over, if the
+/// daemon pushed one (`Ticket::integration`). True when the ticket changed,
+/// for the caller to save: `integration` is cleared, and its tip kept as the
+/// fork point, so that a ticket reopened later builds the branch again and
+/// rebases only its own commits onto it. Best-effort and logged; a plain git
+/// push, no forge call. Never rebuilds or pushes the ticket's own branch.
+pub async fn drop_integration(svc: &Services, ticket: &mut Ticket) -> bool {
+    let Some(integration) = ticket.integration.clone() else {
+        return false;
+    };
     let (Some(project), Some(branch)) = (
         svc.settings.project(&ticket.repo),
         ticket.integration_branch(),
     ) else {
-        return;
+        return false;
     };
     let target = project_target(project);
-    crate::scheduler::log_err(
-        svc.workspace.delete_remote_branch(&target, &branch).await,
-        &format!(
-            "{}: cannot delete the integration branch {branch}",
+    if let Err(e) = svc.workspace.delete_remote_branch(&target, &branch).await {
+        crate::scheduler::log(&format!(
+            "{}: cannot delete the integration branch {branch}: {e:#}",
             ticket.reference()
-        ),
-    );
+        ));
+        return false;
+    }
+    ticket.integration = None;
+    if ticket.on_integration() && ticket.fork_point.is_none() {
+        ticket.fork_point = Some(integration.tip);
+    }
+    true
 }
