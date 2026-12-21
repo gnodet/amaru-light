@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
 /// that shipped: add another.
-const MIGRATIONS: &[&str] = &[
+pub(super) const MIGRATIONS: &[&str] = &[
     WORKFLOWS,
     CONFIGURATION,
     SESSION_COSTS,
@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     ACCOUNT_PROJECTS,
     MCP_SERVERS,
     PROFILE_REASONING,
+    COMMENT_CURSORS,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -231,6 +232,22 @@ CREATE TABLE profile_mcp_servers (
 /// model. A profile saved before this reads as NULL (none).
 const PROFILE_REASONING: &str = "
 ALTER TABLE profiles ADD COLUMN reasoning_effort TEXT;
+";
+
+/// How far a blocked ticket has read its reviewers' comments on the issue
+/// (`Store::comment_cursor`), kept apart from the ticket row: taking a
+/// comment must neither move the ticket's `blocked_at`, which is the
+/// worktree retention clock, nor count up its version. A cursor counts only
+/// for the block it was written in (`blocked_at`); `at` is the newest
+/// comment taken and `ids` (a JSON array) the comments taken at that time,
+/// since several can share the same second.
+const COMMENT_CURSORS: &str = "
+CREATE TABLE comment_cursors (
+    ticket_id INTEGER PRIMARY KEY REFERENCES tickets (id),
+    blocked_at TEXT NOT NULL,
+    at TEXT NOT NULL,
+    ids TEXT NOT NULL
+);
 ";
 
 /// Bring the schema up to date.
