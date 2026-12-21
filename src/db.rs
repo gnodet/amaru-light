@@ -632,16 +632,18 @@ impl Store {
             .transpose()
     }
 
-    /// Unfinished tickets stacked on the issue `number` of this kind: a
-    /// child stacks on an issue of its own kind (`Kind::siblings`), so a fork
-    /// issue's children are not an upstream issue's with the same number. A
-    /// ticket whose kind is not settled yet matches any kind, as in
-    /// [`Store::open_ticket`].
+    /// Unfinished tickets stacked on the issue `number` of this kind, as any
+    /// of their parents: a child stacks on issues of its own kind
+    /// (`Kind::siblings`), so a fork issue's children are not an upstream
+    /// issue's with the same number. A ticket whose kind is not settled yet
+    /// matches any kind, as in [`Store::open_ticket`]. `json_each` reads a row
+    /// saved with one number as that number, and one saved with null as no
+    /// parent.
     pub fn dependents(&self, repo: &str, kind: &Kind, number: u64) -> Result<Vec<Ticket>> {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
              AND (kind = ?2 OR kind IS NULL)
-             AND json_extract(data, '$.stacked_on') = ?3
+             AND EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?3)
              AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
@@ -1168,6 +1170,55 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn dependents_finds_a_ticket_through_any_parent() {
+        let (_dir, store) = store();
+        let mut two = store
+            .claim("me/app", 3, "Both", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        two.stacked_on = vec![1, 2];
+        store.save(&mut two).unwrap();
+        let found = |n| -> Vec<u64> {
+            let deps = store.dependents("me/app", n).unwrap();
+            deps.iter().map(|t| t.number).collect()
+        };
+        assert_eq!(found(1), [3]);
+        assert_eq!(found(2), [3], "found through its second parent");
+        assert!(found(3).is_empty());
+    }
+
+    /// Set ticket 4's stored `stacked_on` to the JSON `value`, as rows saved
+    /// before it was a list hold it.
+    fn store_stacked_on(store: &Store, value: &str) {
+        let sql = format!(
+            "UPDATE tickets SET data = json_set(data, '$.stacked_on', json('{value}')) WHERE number = 4"
+        );
+        store
+            .with(|c| {
+                c.execute(&sql, [])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn dependents_reads_rows_saved_with_one_number_or_null() {
+        let (_dir, store) = store();
+        let mut old = store
+            .claim("me/app", 4, "Old", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        store.save(&mut old).unwrap();
+        let found = |n| store.dependents("me/app", n).unwrap().len();
+        store_stacked_on(&store, "2");
+        assert_eq!(found(2), 1, "an old row with one number");
+        assert_eq!(store.get(old.id).unwrap().unwrap().stacked_on, [2]);
+        store_stacked_on(&store, "null");
+        assert_eq!(found(2), 0, "an old row with null");
+        assert!(store.get(old.id).unwrap().unwrap().stacked_on.is_empty());
     }
 
     #[test]

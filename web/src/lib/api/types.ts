@@ -139,7 +139,8 @@ export interface Ticket {
   /** The repository the branch is pushed to when not the project's fork; the
    * pinned fork of a fork-first ticket. */
   push_to?: string | null
-  stacked_on: number | null
+  /** The issues this ticket is stacked on, in order; empty when it is not. */
+  stacked_on: number[]
   worktree: string | null
   session_id: string | null
   session_agent: string | null

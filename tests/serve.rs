@@ -60,6 +60,8 @@ struct Setup {
     intake: &'static str,
     /// Enable remote hosts.
     hosts: bool,
+    /// The project's fork; empty for a project the bot pushes to itself.
+    fork: &'static str,
 }
 
 const DEFAULT: Setup = Setup {
@@ -73,6 +75,7 @@ const DEFAULT: Setup = Setup {
     extra_agents: "",
     intake: "{labels: [amaru]}",
     hosts: false,
+    fork: "bot/app",
 };
 
 const HOST_TOKEN: &str = "test-host-token";
@@ -401,8 +404,13 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
         setup.daemon.replace("{wanaku}", &hub.wanaku_url())
     );
     std::fs::write(root.join("daemon.yaml"), daemon).unwrap();
+    let fork = if setup.fork.is_empty() {
+        String::new()
+    } else {
+        format!("fork: {}\n", setup.fork)
+    };
     let project = format!(
-        "repo: me/app\nfork: bot/app\nagent: {driver}\nintake: {}\n\
+        "repo: me/app\n{fork}agent: {driver}\nintake: {}\n\
          review: {{reviewers: [me], resolve_threads: {}}}\nchecks:\n  - {{name: check, run: \"{}\"}}\n{}",
         setup.intake,
         setup.resolve_threads,
@@ -2466,7 +2474,7 @@ async fn a_stacked_ticket_follows_its_parent_after_a_babysit() {
     world.start();
     let first = world.wait_for(parent, "AWAITING_REVIEW").await;
     let second = world.wait_for(child, "AWAITING_REVIEW").await;
-    assert_eq!(second["stacked_on"], parent, "{second:#?}");
+    assert_eq!(second["stacked_on"], json!([parent]), "{second:#?}");
     claimed(&world, &format!("me/app#{pr}"), "babysit").await;
     world.wait_for(pr, "AWAITING_REVIEW").await;
 
@@ -2499,6 +2507,156 @@ fn parent_and_stacked_child(world: &World) -> (u64, u64) {
         ..issue("Add more", &["amaru"])
     };
     (parent, world.hub.open_issue("me/app", child).unwrap())
+}
+
+/// Two issues, and a third that depends on both, in a project the bot pushes
+/// to itself. The third ticket stacks on an integration branch built from
+/// both parents' branches, and its pull request targets it, so that its diff
+/// is its own. A push to a parent reaches it; as the parents merge in turn,
+/// it ends on `main` with the integration branch deleted.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_ticket_stacks_on_two_parents_through_an_integration_branch() {
+    let mut world = World::new(&NO_FORK).await;
+    world.hub.grant("me/app", "bot").unwrap();
+    let [first, second, third] = two_parents_and_a_child(&world);
+    world.start();
+    let one = world.wait_for(first, "AWAITING_REVIEW").await;
+    let two = world.wait_for(second, "AWAITING_REVIEW").await;
+    let ticket = world.wait_for(third, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["stacked_on"], json!([first, second]), "{ticket:#?}");
+    let branch = ticket["branch"].as_str().unwrap().to_owned();
+    assert_eq!(ticket["base"], format!("{branch}-base").as_str());
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    on_its_integration_branch(&world, pr, &branch).await;
+    let body = world.hub.item("me/app", pr).unwrap().body;
+    assert!(body.contains(&format!("#{first} and #{second}")), "{body}");
+
+    reaches_the_child(&world, &one, &branch).await;
+
+    // The parents merge in turn: the first leaves the list, then the pull
+    // request moves to `main` and the integration branch goes.
+    merge(&world, &one, first).await;
+    ticket_until(&world, third, "it drops the merged parent", |t| {
+        t["stacked_on"] == json!([second]) && t["state"] == "AWAITING_REVIEW"
+    })
+    .await;
+    merge(&world, &two, second).await;
+    let ticket = ticket_until(&world, third, "it retargets to main", |t| {
+        t["base"] == "main" && t["state"] == "AWAITING_REVIEW"
+    })
+    .await;
+    assert_eq!(ticket["stacked_on"], json!([]));
+    ends_on_main(&world, pr, &branch).await;
+    check_invariants(&world);
+}
+
+/// A project the bot pushes to itself, with no fork.
+const NO_FORK: Setup = Setup {
+    fork: "",
+    ..DEFAULT
+};
+
+/// Someone pushes to the parent's branch: the child's `branch` gets it.
+async fn reaches_the_child(world: &World, parent: &Value, branch: &str) {
+    let parent_branch = parent["branch"].as_str().unwrap();
+    let pushed = world
+        .hub
+        .push("me/app", parent_branch, &[("more.txt", "more\n")]);
+    let pushed = pushed.await.unwrap();
+    assert!(
+        until_contains(world, "me/app", branch, &pushed).await,
+        "the child's branch did not take in its parent's new commit"
+    );
+}
+
+/// Pull request `pr` is open on `main`, with the ticket's own diff, and the
+/// integration branch of `branch` is gone.
+async fn ends_on_main(world: &World, pr: u64, branch: &str) {
+    assert_eq!(pr_base(world, pr), "main");
+    assert!(world.hub.item("me/app", pr).unwrap().open);
+    let upstream = world.hub.repo_path("me/app");
+    let integration = format!("{branch}-base");
+    let branches = git(&upstream, &["branch", "--list", &integration]).await;
+    assert_eq!(branches, "", "the integration branch is still there");
+    let range = format!("main...{branch}");
+    assert_eq!(
+        git(&upstream, &["diff", "--name-only", &range]).await,
+        "three.txt"
+    );
+}
+
+/// Issues 1 and 2, and a third that depends on both. The agent adds a file
+/// of its own for each, and `feature.txt` for the parents, the same in
+/// both so that they merge cleanly. Gives back their numbers.
+fn two_parents_and_a_child(world: &World) -> [u64; 3] {
+    let parent = |file: &str| json!({ "when": "implement", "files": { file: "parent\n", "feature.txt": "done\n" } });
+    let child = json!({ "when": "implement", "files": { "three.txt": "three\n" } });
+    world.scenario(&json!({ "turns": [parent("one.txt"), parent("two.txt"), child] }));
+    let first = world
+        .hub
+        .open_issue("me/app", issue("Add one", &["amaru"]))
+        .unwrap();
+    let second = world
+        .hub
+        .open_issue("me/app", issue("Add two", &["amaru"]))
+        .unwrap();
+    let third = Item {
+        body: format!("Depends on #{first}\nDepends on #{second}"),
+        ..issue("Add three", &["amaru"])
+    };
+    [
+        first,
+        second,
+        world.hub.open_issue("me/app", third).unwrap(),
+    ]
+}
+
+/// Pull request `pr` targets the integration branch of `branch`, and its
+/// diff is the ticket's own file.
+async fn on_its_integration_branch(world: &World, pr: u64, branch: &str) {
+    let integration = format!("{branch}-base");
+    assert_eq!(pr_base(world, pr), integration);
+    let upstream = world.hub.repo_path("me/app");
+    let range = format!("{integration}...{branch}");
+    assert_eq!(
+        git(&upstream, &["diff", "--name-only", &range]).await,
+        "three.txt"
+    );
+}
+
+/// Merge the pull request of the ticket `parent` for issue `number`.
+async fn merge(world: &World, parent: &Value, number: u64) {
+    let pr = parent["pr_number"].as_u64().unwrap();
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+}
+
+/// The base branch of pull request `pr` of `me/app` in simhub.
+fn pr_base(world: &World, pr: u64) -> String {
+    let item = world.hub.item("me/app", pr).unwrap();
+    item.pr.unwrap().base
+}
+
+/// Wait until the ticket for issue `number` satisfies `done`, and return it.
+async fn ticket_until(
+    world: &World,
+    number: u64,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..240 {
+        let tickets = world.tickets().await;
+        if let Some(t) = tickets.iter().find(|t| t["number"] == number && done(t)) {
+            return t.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "never: {what}: {:#?}\n--- daemon log ---\n{}",
+        world.tickets().await,
+        world.log()
+    );
 }
 
 /// Wait until `branch` on `repo` contains `commit`; false if it never does.

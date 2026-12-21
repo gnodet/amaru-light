@@ -18,7 +18,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     branch: 'amaru/4',
     base: 'main',
     push_to: 'bot/app',
-    stacked_on: null,
+    stacked_on: [],
     worktree: null,
     session_id: null,
     session_agent: null,

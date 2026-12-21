@@ -9,6 +9,20 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::Path;
 
+/// A stacked ticket's parents: those that merged, and the numbers and the
+/// branches of those left.
+struct Split {
+    merged: Vec<u64>,
+    numbers: Vec<u64>,
+    branches: Vec<String>,
+}
+
+/// `#1`, or `#1 and #2`, for the log and the events.
+fn names(numbers: &[u64]) -> String {
+    let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    all.join(" and ")
+}
+
 /// Turns the agent gets to rebase onto a base that moved, before the branch
 /// is pushed as it is and the conflict is left to the pull request.
 pub const MAX_REBASE_TURNS: u32 = 2;
@@ -20,9 +34,13 @@ impl Job<'_> {
     /// branch, so it goes through the checks instead of being pushed.
     pub(super) async fn freshen(&mut self) -> Result<bool> {
         let worktree = self.worktree()?;
-        // A stacked ticket whose parent merged retargets itself onto the base
-        // first, so the rest runs on the non-stacked path with a fork point.
-        self.retarget_if_parent_merged().await?;
+        // A stacked ticket drops its merged parents first. With none left it
+        // retargets itself onto the base, so the rest runs on the non-stacked
+        // path with a fork point; on an integration branch, the branch is
+        // rebuilt when a parent moved or merged, with its old tip as the fork
+        // point.
+        Box::pin(self.drop_merged_parents()).await?;
+        Box::pin(self.refresh_integration()).await?;
         let fork = self.live_fork_point(&worktree).await?;
         let base = self.freshen_base().await?;
         // With a fork point there is always a `--onto` to run, even when the
@@ -77,10 +95,10 @@ impl Job<'_> {
     }
 
     /// Fetch the ref the branch should sit on and return it: a stacked ticket's
-    /// parent branch from the push repository (read as `origin/<branch>`), or
-    /// the project base from `upstream`.
+    /// parent branch, or its integration branch, from the push repository
+    /// (read as `origin/<branch>`), or the project base from `upstream`.
     async fn freshen_base(&self) -> Result<String> {
-        if self.ticket.stacked_on.is_some() {
+        if self.ticket.is_stacked() {
             let branch = self
                 .ticket
                 .base
@@ -108,40 +126,94 @@ impl Job<'_> {
         }
     }
 
-    /// When the ticket this branch is stacked on has merged, retarget it onto
-    /// the project's base branch from its own job, so a parent job never
-    /// writes to a dependent that may be running. The fork point, the parent
-    /// branch's tip the branch's own commits sit on, is kept so the rebase
-    /// uses `--onto` and does not replay the parent's now-merged commits.
-    async fn retarget_if_parent_merged(&mut self) -> Result<()> {
-        let Some(parent) = self.ticket.stacked_on else {
+    /// Drop the parents this branch is stacked on that have merged, from the
+    /// ticket's own job, so a parent job never writes to a dependent that may
+    /// be running. With parents left on an integration branch, the shorter
+    /// list makes `refresh_integration` rebuild it from the base, which now
+    /// holds the merged parent's change, and the parents that remain. With
+    /// none left, the ticket retargets onto the project's base branch.
+    async fn drop_merged_parents(&mut self) -> Result<()> {
+        let Split {
+            merged,
+            numbers,
+            branches,
+        } = self.merged_parents()?;
+        if merged.is_empty() {
             return Ok(());
-        };
-        // Check the ticket this branch actually stacks on (the one that owns
-        // its base branch), not any DONE ticket for the parent's issue: a
-        // merged "Part of" PR leaves a DONE sibling while the issue is claimed
-        // again, and that must not count as this parent merging.
-        let parent_branch = self
+        }
+        if numbers.is_empty() {
+            return self.retarget_to_base(&merged).await;
+        }
+        self.log(&format!(
+            "{} merged; still stacked on {numbers:?}",
+            names(&merged)
+        ));
+        self.event(
+            "PARENT_MERGED",
+            &json!({ "merged": merged, "left": numbers }),
+        )?;
+        (self.ticket.stacked_on, self.ticket.stacked_branches) = (numbers, branches);
+        self.save()
+    }
+
+    /// The parents that merged, and the numbers and branches of those left.
+    fn merged_parents(&self) -> Result<Split> {
+        let mut merged = Vec::new();
+        let (mut numbers, mut branches) = (Vec::new(), Vec::new());
+        let parents = self
+            .ticket
+            .stacked_on
+            .iter()
+            .zip(self.ticket.parent_branches());
+        for (number, branch) in parents {
+            // Check the ticket this branch actually stacks on (the one that
+            // owns the parent branch), not any DONE ticket for the parent's
+            // issue: a merged "Part of" PR leaves a DONE sibling while the
+            // issue is claimed again, and that must not count as it merging.
+            if self.svc.store.branch_done(&self.ticket.repo, &branch)? {
+                merged.push(*number);
+            } else {
+                numbers.push(*number);
+                branches.push(branch);
+            }
+        }
+        Ok(Split {
+            merged,
+            numbers,
+            branches,
+        })
+    }
+
+    /// Every parent merged: retarget onto the project's base branch. The fork
+    /// point, the parent's tip (or the integration commit) the branch's own
+    /// commits sit on, is kept so the rebase uses `--onto` and does not replay
+    /// the parents' now-merged commits. An integration branch is deleted once
+    /// the pull request no longer targets it: GitHub closes a pull request
+    /// whose base branch is deleted.
+    async fn retarget_to_base(&mut self, merged: &[u64]) -> Result<()> {
+        let worktree = self.worktree()?;
+        let old_base = self
             .ticket
             .base
             .clone()
             .context("stacked ticket has no base")?;
-        if !self
-            .svc
-            .store
-            .branch_done(&self.ticket.repo, &parent_branch)?
-        {
-            return Ok(());
+        let integration = self.ticket.on_integration();
+        let kept = self.ticket.integration.as_ref().map(|i| i.tip.clone());
+        let fork = match kept {
+            Some(tip) if integration && self.svc.workspace.contains(&worktree, &tip).await? => tip,
+            _ => {
+                self.refresh_base(&old_base).await?;
+                let parent_ref = self.base_ref()?;
+                self.svc
+                    .workspace
+                    .merge_base(&worktree, "HEAD", &parent_ref)
+                    .await?
+            }
+        };
+        if self.record_retarget(merged, fork).await? && integration {
+            self.delete_integration(&old_base).await;
         }
-        let worktree = self.worktree()?;
-        self.refresh_base(&parent_branch).await?;
-        let parent_ref = self.base_ref()?;
-        let fork = self
-            .svc
-            .workspace
-            .merge_base(&worktree, "HEAD", &parent_ref)
-            .await?;
-        self.record_retarget(parent, fork).await
+        Ok(())
     }
 
     /// Refresh the parent's `origin/<branch>` tracking ref before retargeting:
@@ -165,11 +237,12 @@ impl Job<'_> {
 
     /// Point the ticket at the project's base branch, keeping `fork` as the
     /// point its own commits sit on for the `--onto` rebase, then move the
-    /// pull request's base to match.
-    async fn record_retarget(&mut self, parent: u64, fork: String) -> Result<()> {
+    /// pull request's base to match. True when the pull request no longer
+    /// targets the old base.
+    async fn record_retarget(&mut self, merged: &[u64], fork: String) -> Result<bool> {
         let base = self.project.base_branch.clone();
         let old = self.ticket.base.replace(base.clone());
-        self.ticket.stacked_on = None;
+        self.ticket.unstack();
         self.ticket.rebase_turns = 0;
         self.ticket.fork_point = Some(fork);
         let retargets = self.project.fork.is_none() || self.pr_in_fork();
@@ -179,21 +252,23 @@ impl Job<'_> {
             .clone()
             .filter(|_| self.ticket.has_pr() && retargets)
             .map(crate::ticket::BranchName::boxed);
+        let because = format!("{} merged", names(merged));
         self.log(&format!(
-            "#{parent} merged: retargeted from {} to {base}",
+            "{because}: retargeted from {} to {base}",
             old.as_deref().unwrap_or("(none)")
         ));
         self.event(
             "RETARGETED",
-            &json!({ "from": old, "to": base, "because": format!("#{parent} merged") }),
+            &json!({ "from": old, "to": base, "because": because }),
         )?;
         self.save()?;
-        self.retarget_pr(&base).await
+        self.retarget_pr(&base).await?;
+        Ok(self.ticket.retarget_pending.is_none())
     }
 
     /// Change the pull request's base on the forge to match the retarget.
     /// A forge that refuses must not stop the ticket: `retarget_pending`
-    /// stays, which keeps the parent's branch on the remote, and
+    /// stays, which keeps the old base branch on the remote, and
     /// `poll_review` tries again. Skipped for fork projects, whose pull
     /// requests already target the base branch, except a pull request
     /// inside the fork, which targets its parent's branch.
@@ -251,10 +326,10 @@ impl Job<'_> {
     /// over those commits. True when the branch changed, so it goes through
     /// the checks again.
     pub(super) async fn catch_up(&mut self, resolve: bool) -> Result<bool> {
-        // A stacked ticket keeps itself on its parent with its own `--onto`
+        // A stacked ticket keeps itself on its parents with its own `--onto`
         // rebase (`freshen`); its branch is the daemon's alone, so there is
         // nothing of someone else's to take in.
-        if self.ticket.stacked_on.is_some() {
+        if self.ticket.is_stacked() {
             return Ok(false);
         }
         self.ensure_remotes().await?;

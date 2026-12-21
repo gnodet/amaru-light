@@ -138,7 +138,7 @@ async fn stacks_once_the_dependency_has_a_pull_request() {
         [(1, State::AwaitingReview), (2, State::AwaitingReview)]
     );
     let second = open(&fake, 2).unwrap();
-    assert_eq!(second.stacked_on, Some(1));
+    assert_eq!(second.stacked_on, [1]);
 }
 
 #[tokio::test]
@@ -593,7 +593,7 @@ async fn a_ticket_waits_for_its_dependency_and_then_stacks_on_it() {
     settle(&scheduler).await;
     let second = open(&fake, 2).unwrap();
     assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
-    assert_eq!(second.stacked_on, Some(1));
+    assert_eq!(second.stacked_on, [1]);
     assert_eq!(second.reason, None);
 }
 
@@ -1504,7 +1504,7 @@ async fn a_stack_parent_gets_the_slot_before_older_work() {
     let (holder, slot) = hold_slot(&fake, &scheduler, 9).await;
     let unrelated = queue(&fake, &scheduler, 1, State::Implementing).await;
     let mut dependent = claim_in(&fake, 3, State::Waiting).await;
-    dependent.stacked_on = Some(2);
+    dependent.stacked_on = vec![2];
     fake.svc.store.save(&mut dependent).unwrap();
     let parent = queue(&fake, &scheduler, 2, State::Implementing).await;
     drop(slot);
@@ -1849,4 +1849,68 @@ async fn a_milestone_drain_leaves_the_fork_issues() {
     let unfinished = fake.svc.store.unfinished().unwrap();
     let kinds: Vec<_> = unfinished.iter().map(|t| t.kind.clone()).collect();
     assert_eq!(kinds, [Kind::GitHub]);
+}
+
+/// Issues 1 and 2 in review, the second's branch then changing the first's
+/// file to other content, and issue 3, which depends on both. Gives back the
+/// second parent's branch.
+async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> String {
+    fake.forge.update_issue(1, |_| {});
+    fake.forge.update_issue(2, |_| {});
+    fake.forge.update_issue(3, |i| i.blocked_by = vec![1, 2]);
+    fake.claim(1).await;
+    fake.claim(2).await;
+    for _ in 0..3 {
+        settle(scheduler).await;
+    }
+    assert_eq!(states(fake), [(1, State::AwaitingReview), (2, State::AwaitingReview)]);
+    let second = open(fake, 2).unwrap();
+    let second_branch = second.branch.clone().unwrap();
+    fake.push_commit(&second_branch, "feature.txt", "clash\n")
+        .await;
+    second_branch
+}
+
+#[tokio::test]
+async fn conflicting_parents_leave_a_ticket_waiting_until_one_moves() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let second_branch = two_conflicting_parents(&fake, &scheduler).await;
+    let comments = fake.forge.state().comments.len();
+    fake.claim(3).await;
+    settle(&scheduler).await;
+    let waiting = open(&fake, 3).unwrap();
+    assert_eq!(waiting.state, State::Waiting, "{:?}", waiting.stacked_on);
+    let reason = waiting.reason.clone().unwrap();
+    assert!(
+        reason.contains("me/app#1") && reason.contains("me/app#2") && reason.contains("conflict"),
+        "{reason}"
+    );
+    // Nothing said on the issue, and no event for every poll while the
+    // parents stay where they are.
+    assert_eq!(comments_on(&fake, 3), 0);
+    assert_eq!(fake.forge.state().comments.len(), comments);
+    let events = fake.svc.store.events(waiting.id, 0).unwrap().len();
+    settle(&scheduler).await;
+    let still = open(&fake, 3).unwrap();
+    assert_eq!(still.state, State::Waiting);
+    assert_eq!(fake.svc.store.events(still.id, 0).unwrap().len(), events);
+    // The second parent moves to the first's content: the ticket starts.
+    fake.push_commit(&second_branch, "feature.txt", "done\n")
+        .await;
+    for _ in 0..3 {
+        settle(&scheduler).await;
+    }
+    let third = open(&fake, 3).unwrap();
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert_eq!(third.stacked_on, [1, 2]);
+    assert!(third.stack_conflict.is_none());
+    // The work and the pull request announced.
+    assert_eq!(comments_on(&fake, 3), 2);
+}
+
+/// The comments posted on issue `number`.
+fn comments_on(fake: &Fake, number: u64) -> usize {
+    let state = fake.forge.state();
+    state.comments.iter().filter(|(n, _)| *n == number).count()
 }

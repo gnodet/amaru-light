@@ -20,6 +20,7 @@ mod risk;
 mod scope;
 mod screen;
 mod settle;
+mod stack;
 mod steps;
 mod turn;
 
@@ -59,6 +60,7 @@ pub use promote::parent_not_done;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
+pub use stack::{drop_integration, stack_conflict_holds};
 pub use steps::waiting_for;
 
 /// How long a remote host may stay silent during a call.

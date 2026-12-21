@@ -220,7 +220,7 @@ impl Scheduler {
     /// One rank more than its step when other tickets are stacked on the
     /// ticket, since each of them waits on it; none otherwise.
     fn stack_bonus(&self, ticket: &Ticket) -> u32 {
-        // `stacked_on` holds the parent's number among the tickets of its
+        // `stacked_on` holds the parents' numbers among the tickets of its
         // kind (`Kind::siblings`). A failed read only changes the order: the
         // ticket is ranked by its step.
         let parent = match self

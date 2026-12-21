@@ -1280,5 +1280,8 @@ async fn exclude_amaru(site: &dyn Site, mirror: &Path) -> Result<()> {
     Ok(())
 }
 
+mod integration;
+pub use integration::Merged;
+
 #[cfg(test)]
 mod tests;

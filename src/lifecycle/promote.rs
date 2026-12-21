@@ -61,7 +61,7 @@ fn conversation(feedback: &[Feedback]) -> String {
     items.join("\n")
 }
 
-/// Why a stacked ticket cannot be promoted yet: the parent it stacks on is
+/// Why a stacked ticket cannot be promoted yet: a parent it stacks on is
 /// not done, so its work is not upstream for this one to build on. `None`
 /// when nothing stands in the way.
 pub fn parent_not_done(
@@ -69,19 +69,17 @@ pub fn parent_not_done(
     project: &ProjectSettings,
     ticket: &Ticket,
 ) -> Result<Option<String>> {
-    let Some(parent) = ticket.stacked_on else {
-        return Ok(None);
-    };
-    let open = svc
-        .store
-        .open_ticket(&ticket.repo, &ticket.kind.siblings(project), parent)?;
-    Ok(open.map(|p| {
-        format!(
-            "this ticket builds on {}, which is {}: promote it once that one is done",
-            p.reference(),
-            p.state
-        )
-    }))
+    let kind = ticket.kind.siblings(project);
+    for &parent in &ticket.stacked_on {
+        if let Some(p) = svc.store.open_ticket(&ticket.repo, &kind, parent)? {
+            return Ok(Some(format!(
+                "this ticket builds on {}, which is {}: promote it once that one is done",
+                p.reference(),
+                p.state
+            )));
+        }
+    }
+    Ok(None)
 }
 
 impl Job<'_> {

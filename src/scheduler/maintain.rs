@@ -5,8 +5,8 @@ use crate::{
     db::CommentCursor,
     forge::IssueComment,
     lifecycle::{
-        BLOCKED_LABEL, finish, poll_review, sync_run, try_label, unblock, waiting_for,
-        waits_on_page,
+        BLOCKED_LABEL, drop_integration, finish, poll_review, stack_conflict_holds, sync_run,
+        try_label, unblock, waiting_for, waits_on_page,
     },
     settings::Retention,
     ticket::{State, Ticket},
@@ -153,6 +153,11 @@ impl Scheduler {
             }
             return Ok(());
         }
+        // Parents that conflict with each other: wait until one of their
+        // branches moves, with no event for every poll. Git only.
+        if stack_conflict_holds(&svc, project, &ticket, blocked_by).await? {
+            return Ok(());
+        }
         ticket.state = State::Queued;
         ticket.reason = None;
         log(&format!("{}: no longer waiting", ticket.reference()));
@@ -247,6 +252,7 @@ impl Scheduler {
         ticket.state = State::Cancelled;
         log(&format!("{} was closed; cancelled", ticket.reference()));
         self.svc().store.save(&mut ticket)?;
+        drop_integration(&self.svc(), &ticket).await;
         sync_run(&self.svc(), &ticket)
     }
 

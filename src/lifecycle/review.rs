@@ -276,8 +276,8 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket, head: &str) -> Result<(
     ticket.branch_to_delete = super::branch::to_delete(svc, ticket, head);
     svc.store
         .save_with_event(ticket, None, "STATE", &json!({ "to": State::Done }))?;
-    // Tickets stacked on this one retarget themselves, each from its own job
-    // (see `poll_review` and `Job::retarget_if_parent_merged`): a parent job
+    // Tickets stacked on this one drop it or retarget themselves, each from
+    // its own job (see `poll_review` and `Job::drop_merged_parents`): a parent job
     // must never write to a dependent that may be running. Queueing them for
     // maintenance only lets them notice the merge sooner. Its branch stays
     // until they have: a later poll deletes it (`branch::delete_owed`).
@@ -311,14 +311,15 @@ fn wake_dependents(svc: &Services, ticket: &Ticket) {
     }
 }
 
-/// Let go of a ticket whose work is over: the issue loses the working label
-/// and the worktree is deleted.
+/// Let go of a ticket whose work is over: the issue loses the working label,
+/// its integration branch and the worktree are deleted.
 pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     // The ticket's end is saved already; the worktree goes either way.
     super::try_unlabel(svc, ticket, WORKING_LABEL).await;
     if ticket.state == State::Done {
         close_fork_issue(svc, ticket).await;
     }
+    super::stack::drop_integration(svc, ticket).await;
     if let Some(worktree) = ticket.worktree.take() {
         // The ticket is let go either way: the sweep deletes a worktree
         // no unfinished ticket uses.
@@ -363,7 +364,7 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         finish(svc, &mut ticket, &pr.head_sha).await?;
     } else if !pr.open {
         cancel_closed(svc, &mut ticket).await?;
-    } else if ticket.stacked_on.is_some() && stacked_base_moved(svc, project, &ticket).await? {
+    } else if ticket.is_stacked() && stacked_base_moved(svc, project, &ticket).await? {
         republish_stacked(svc, &mut ticket)?;
     } else {
         retry_retarget(svc, &mut ticket).await?;
@@ -519,11 +520,13 @@ async fn stall(
     super::block(svc, project, ticket, &why, None).await
 }
 
-/// The base this branch is stacked on merged or advanced: publish again so
-/// `freshen` rebases (and retargets, when the parent merged) and pushes with a
-/// lease. Driving it through the real publish path keeps idle stacked pull
-/// requests up to date without a reviewer. In a workflow, the step that waits
-/// for the review does it (`Ticket::refresh`): the run stays where it is.
+/// A parent this branch is stacked on merged or advanced: publish again so
+/// `freshen` rebuilds the integration branch if there is one, rebases (and
+/// retargets, when the last parent merged) and pushes with a lease. Driving it
+/// through the real publish path keeps idle stacked pull requests up to date
+/// without a reviewer. The step that waits for the review does it
+/// (`Ticket::refresh`): the run stays where it is. A ticket that has no run
+/// yet starts one at its publish step.
 fn republish_stacked(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     if svc.store.active_run(ticket.id)?.is_some() {
         ticket.refresh = Owed::Due;
@@ -559,51 +562,110 @@ async fn handle_feedback(
     Ok(ticket)
 }
 
-/// Whether a stacked ticket's base moved since its branch last sat on it: the
-/// ticket it is stacked on merged, or that ticket's branch advanced past what
-/// this branch contains. Either way the branch needs rebasing. A branch
-/// advance is read from the project's push repository, with the worktree
+/// Whether a stacked ticket's base moved since its branch last sat on it: a
+/// ticket it is stacked on merged, or a parent's branch advanced past what
+/// this branch contains. Either way the branch needs rebasing (and an
+/// integration branch rebuilding). A branch advance is read from the
+/// project's push repository, one fetch per parent, with the worktree
 /// (recreated on demand) as the point of comparison; without one, only a
-/// merge is detected.
+/// merge is detected. No forge call.
 async fn stacked_base_moved(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &Ticket,
 ) -> Result<bool> {
-    if ticket.stacked_on.is_none() {
+    if !ticket.is_stacked() {
         return Ok(false);
     }
-    let Some(parent_branch) = ticket.base.clone() else {
-        return Ok(false);
-    };
-    // The parent this branch stacks on, identified by its branch rather than
-    // any DONE ticket for the issue, has merged: republish so it retargets.
-    if svc.store.branch_done(&ticket.repo, &parent_branch)? {
-        return Ok(true);
+    let branches = ticket.parent_branches();
+    // A parent this branch stacks on, identified by its branch rather than
+    // any DONE ticket for the issue, has merged: republish so it drops it.
+    for branch in &branches {
+        if svc.store.branch_done(&ticket.repo, branch)? {
+            return Ok(true);
+        }
     }
     let Some(worktree) = present_worktree(svc.workspace.site(), ticket).await? else {
         return Ok(false);
     };
-    // Read the parent's branch from the project's push repository, where the
-    // daemon pushes a ticket's own branch, not from the shared clone's
+    let Some(tips) = parent_tips(svc, project, ticket, &branches).await? else {
+        return Ok(false);
+    };
+    let mut moved = false;
+    for tip in &tips {
+        moved |= !svc.workspace.contains(&worktree, tip).await?;
+    }
+    if !moved
+        || ticket
+            .stack_conflict
+            .as_ref()
+            .is_some_and(|c| c.tips == tips)
+    {
+        // Nothing new, or the parents still conflict at these very tips: wait
+        // for one of them to move.
+        return Ok(false);
+    }
+    Ok(!given_up_on(svc, ticket, &worktree, &tips).await?)
+}
+
+/// Fetch each parent branch and return their tips as commit ids, or None
+/// when one cannot be fetched (see `fetched_tip`).
+async fn parent_tips(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &Ticket,
+    branches: &[String],
+) -> Result<Option<Vec<String>>> {
+    // Read the parents' branches from the project's push repository, where
+    // the daemon pushes a ticket's own branch, not from the shared clone's
     // `origin`, which a babysit may point at a contributor's repository.
     let target = Target {
         upstream: project.repo.clone(),
         fork: project.fork.clone(),
     };
-    // A failed fetch (the parent branch was deleted, or the network is down)
-    // must not stop review handling: `fetched_tip` logs it and returns None,
-    // so `poll_review` falls through to the feedback check.
-    let Some(tip) = fetched_tip(svc, ticket, &target, &parent_branch).await else {
+    let mirror = svc.workspace.mirror(&project.repo);
+    let mut tips = Vec::with_capacity(branches.len());
+    for branch in branches {
+        // A failed fetch (the parent branch was deleted, or the network is
+        // down) must not stop review handling: `poll_review` falls through to
+        // the feedback check.
+        let Some(tip) = fetched_tip(svc, ticket, &target, branch).await else {
+            return Ok(None);
+        };
+        tips.push(svc.workspace.resolve(&mirror, &tip).await?);
+    }
+    Ok(Some(tips))
+}
+
+/// Whether a rebase onto these parent tips was already given up on: it would
+/// only conflict the same way, so the ticket waits for a parent to move past
+/// them. One parent: its tip is the base given up on. An integration branch:
+/// the integration commit is, and it holds every parent's tip still.
+async fn given_up_on(
+    svc: &Services,
+    ticket: &Ticket,
+    worktree: &std::path::Path,
+    tips: &[String],
+) -> Result<bool> {
+    let Some(at) = ticket.rebase_given_up_at.as_deref() else {
         return Ok(false);
     };
-    if svc.workspace.contains(&worktree, &tip).await? {
+    let integration = ticket
+        .integration
+        .as_ref()
+        .filter(|_| ticket.on_integration());
+    let Some(integration) = integration else {
+        return Ok(tips.first().map(String::as_str) == Some(at));
+    };
+    if integration.tip != at {
         return Ok(false);
     }
-    // Do not republish for a parent tip a rebase was already given up on: it
-    // would only conflict the same way. Wait for the parent to move past it.
-    let tip_sha = svc.workspace.resolve(&worktree, &tip).await?;
-    Ok(ticket.rebase_given_up_at.as_deref() != Some(tip_sha.as_str()))
+    for tip in tips {
+        if !svc.workspace.is_ancestor(worktree, tip, at).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The ticket's worktree, when it exists. A host that is offline has none for
@@ -882,7 +944,7 @@ impl Job<'_> {
         // rejected lease the daemon forces over the branch's current tip, read
         // fresh each retry, rather than expecting a remembered commit a push
         // during the round made stale and never recovering from it.
-        if self.ticket.stacked_on.is_some() {
+        if self.ticket.is_stacked() {
             return Ok(self.ticket.lease.clone().unwrap_or_else(|| tip.to_owned()));
         }
         // What the daemon last knew was on the branch: the commit it
