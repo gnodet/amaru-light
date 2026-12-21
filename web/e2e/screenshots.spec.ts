@@ -8,6 +8,9 @@ import { ANSWERS, READS, NOW, Refused } from './fixtures'
 /** The screens to capture, as hash addresses. Add a screen a change adds or alters. */
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
+  // In the fork and upstream in a project you review; upstream for others.
+  { name: 'tickets-waiting-you', path: '/#/?waiting_on=you' },
+  { name: 'tickets-waiting-others', path: '/#/?waiting_on=others' },
   { name: 'ticket', path: '/#/tickets/1' },
   { name: 'ticket-fork-review', path: '/#/tickets/6' },
   { name: 'ticket-promotion-approval', path: '/#/tickets/7' },

@@ -96,6 +96,7 @@ const project: Project = {
       resolve_threads: true,
       reaction: 'eyes',
       rerequest: true,
+      by: 'others',
     },
     workspace: { keep_blocked: '7d' },
   },
@@ -126,7 +127,13 @@ const fileProject: Project = {
   repo: FILE_REPO,
   jira: `GADGET (${gadgetsJira.url})`,
   jira_token_set: true,
-  settings: { ...project.settings, repo: FILE_REPO, jira: gadgetsJira },
+  // Its pull requests are reviewed by you: awaiting review waits for you.
+  settings: {
+    ...project.settings,
+    repo: FILE_REPO,
+    jira: gadgetsJira,
+    review: { ...project.settings.review, by: 'me' },
+  },
   source: 'file',
   access: {
     checked_at: '2026-12-01T09:15:00Z',
@@ -269,6 +276,7 @@ function ticket(
       state === 'QUEUED' || state === 'WAITING'
         ? null
         : `it is ${state}: it changes only before it starts`,
+    waiting_on: null,
     ...extra,
   }
 }
@@ -278,6 +286,7 @@ const tickets: Ticket[] = [
     body: 'The settings page should let people choose light, dark or the system theme.',
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
+    waiting_on: 'others',
     pr_number: 210,
     pr_url: `https://github.com/${REPO}/pull/210`,
     complete: true,
@@ -305,6 +314,7 @@ const forkTickets: Ticket[] = [
     pr_url: `https://github.com/${FORK}/pull/14`,
     data: { goal: 'implement', fork_first: true },
     fork_first: true,
+    waiting_on: 'you',
     review_rounds: 1,
     self_reviewed: true,
     complete: true,
@@ -320,6 +330,7 @@ const forkTickets: Ticket[] = [
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(15),
     answer_on_page: true,
+    waiting_on: 'you',
     data: { goal: 'implement', fork_first: true },
     fork_first: true,
     promote_refusal: 'ticket 7 is BLOCKED: it can be promoted while it waits for review',
@@ -336,16 +347,38 @@ const forkTickets: Ticket[] = [
       promotion: { fork_pr: 12, upstream_pr: 230, fork_pr_closed: true },
     },
     fork_first: true,
+    waiting_on: 'others',
     review_rounds: 2,
     complete: true,
   }),
 ]
 
+// Awaiting review upstream in acme/gadgets, whose pull requests you review.
+const ownReview = ticket(9, 'AWAITING_REVIEW', 'Show the gadget firmware version', 55, {
+  repo: FILE_REPO,
+  kind: 'jira',
+  key: 'GADGET-109',
+  reference: 'GADGET-109',
+  issue_url: `${gadgetsJira.url}/browse/GADGET-109`,
+  pr_number: 64,
+  pr_url: `https://github.com/${FILE_REPO}/pull/64`,
+  waiting_on: 'you',
+  complete: true,
+})
+
+/** The tickets awaiting each side, as `waiting_on=you` and `waiting_on=others` list them. */
+const waitingOn = (side: string | null): TicketPage | null => {
+  const all = [...tickets, ...forkTickets, ownReview]
+  const found = all.filter((t) => t.waiting_on === side)
+  return side ? { tickets: found, total: found.length, page: 1, per_page: 50 } : null
+}
+
 const counts: TicketCounts = {
   by_state: { IMPLEMENTING: 1, AWAITING_REVIEW: 1, BLOCKED: 1, QUEUED: 1, DONE: 1 },
   total: tickets.length,
   by_agent: { claude: 4 },
-  waiting: 1,
+  waiting: 3,
+  waiting_others: 2,
 }
 
 const page: TicketPage = { tickets, total: tickets.length, page: 1, per_page: 50 }
@@ -1146,7 +1179,7 @@ export const READS: Record<string, unknown> = {
 export const ANSWERS: Record<string, Answer> = {
   '/api/info': info,
   '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
-  '/api/tickets': page,
+  '/api/tickets': (url: URL) => waitingOn(url.searchParams.get('waiting_on')) ?? page,
   '/api/tickets/counts': counts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
@@ -1197,7 +1230,7 @@ export const ANSWERS: Record<string, Answer> = {
   // Each ticket; its events only on the first fetch (limit without after),
   // polling fetches return an empty page.
   ...Object.fromEntries(
-    [...tickets, ...forkTickets].flatMap((t) => [
+    [...tickets, ...forkTickets, ownReview].flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
       [
