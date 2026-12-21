@@ -427,7 +427,9 @@ async fn retry(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketV
 
 async fn cancel(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
     load(&web, id)?;
-    actions::cancel(&web.svc, id).map_err(|e| ApiError::rejected(&e))?;
+    actions::cancel(&web.svc, id)
+        .await
+        .map_err(|e| ApiError::rejected(&e))?;
     Ok(Json(load(&web, id)?))
 }
 

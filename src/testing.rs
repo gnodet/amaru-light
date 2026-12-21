@@ -264,6 +264,8 @@ pub struct ForgeState {
     pub pr_labels_error: Option<String>,
     /// PRs retargeted to a new base, as `(pr_number, new_base)`.
     pub retargets: Vec<(u64, String)>,
+    /// The error `retarget_pr` fails with, as when GitHub refuses the base.
+    pub retarget_error: Option<String>,
 }
 
 /// A pull request the forge knows about, opened outside Amaru, with the title
@@ -679,9 +681,11 @@ impl Forge for FakeForge {
         Ok(())
     }
     async fn retarget_pr(&self, _: &str, pr_number: u64, new_base: &str) -> Result<()> {
-        self.state()
-            .retargets
-            .push((pr_number, new_base.to_owned()));
+        let mut state = self.state();
+        if let Some(error) = &state.retarget_error {
+            bail!("{error}");
+        }
+        state.retargets.push((pr_number, new_base.to_owned()));
         Ok(())
     }
     async fn prs_for_issue(&self, repo: &str, issue: &IssueRef) -> Result<Vec<PullRequest>> {

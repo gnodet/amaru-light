@@ -501,7 +501,9 @@ async fn cancel(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Run> {
     if !run.status.is_active() {
         return Err(conflict(format!("run {id} already ended")));
     }
-    actions::cancel(&web.svc, run.ticket_id).map_err(|e| ApiError::rejected(&e))?;
+    actions::cancel(&web.svc, run.ticket_id)
+        .await
+        .map_err(|e| ApiError::rejected(&e))?;
     Ok(Json(found_run(&web, id)?))
 }
 

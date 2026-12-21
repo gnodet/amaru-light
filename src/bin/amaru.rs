@@ -189,7 +189,7 @@ async fn operate(svc: &Services, command: Command) -> Result<()> {
         Command::Publish { ticket } => publish(svc, ticket).await,
         Command::Agent { ticket, agent } => switch_agent(svc, ticket, &agent),
         Command::DefaultAgent { repo, agent } => default_agent(svc, &repo, agent.as_deref()),
-        Command::Cancel { ticket } => cancel(svc, ticket),
+        Command::Cancel { ticket } => cancel(svc, ticket).await,
         _ => unreachable!("dispatch runs the other commands"),
     }
 }
@@ -459,8 +459,8 @@ async fn guide(
     Ok(())
 }
 
-fn cancel(svc: &Services, id: i64) -> Result<()> {
-    actions::cancel(svc, id)?;
+async fn cancel(svc: &Services, id: i64) -> Result<()> {
+    actions::cancel(svc, id).await?;
     println!("ticket {id} cancelled; a running daemon stops it at once");
     Ok(())
 }

@@ -11,10 +11,10 @@ use std::path::Path;
 
 /// A stacked ticket's parents: those that merged, and the numbers and the
 /// branches of those left.
-struct Split {
-    merged: Vec<u64>,
-    numbers: Vec<u64>,
-    branches: Vec<String>,
+pub(super) struct Split {
+    pub(super) merged: Vec<u64>,
+    pub(super) numbers: Vec<u64>,
+    pub(super) branches: Vec<String>,
 }
 
 /// `#1`, or `#1 and #2`, for the log and the events.
@@ -40,6 +40,7 @@ impl Job<'_> {
         // rebuilt when a parent moved or merged, with its old tip as the fork
         // point.
         Box::pin(self.drop_merged_parents()).await?;
+        Box::pin(self.finish_retarget()).await?;
         Box::pin(self.refresh_integration()).await?;
         let fork = self.live_fork_point(&worktree).await?;
         let base = self.freshen_base().await?;
@@ -77,6 +78,27 @@ impl Job<'_> {
         self.clear_given_up()?;
         self.log(&format!("rebased the branch onto {base}"));
         self.event("BRANCH_REBASED", &json!({ "onto": base, "by": "amaru" }))
+    }
+
+    /// Rebase a worktree made again from a branch that kept its old base (an
+    /// integration branch built again, or the project's base once every
+    /// parent merged) onto the new one at once, from the fork point, so the
+    /// turn that follows and its scope check see only the ticket's own
+    /// commits. A conflict is left for `freshen` to hand to the agent.
+    pub(super) async fn settle_on_base(&mut self) -> Result<()> {
+        let worktree = self.worktree()?;
+        let Some(fork) = self.live_fork_point(&worktree).await? else {
+            return Ok(());
+        };
+        let base = self.base_ref()?;
+        if self.svc.workspace.contains(&worktree, &base).await? {
+            return Ok(());
+        }
+        self.remember_lease().await?;
+        if self.rebase_or_onto(&worktree, &base, Some(&fork)).await? {
+            self.after_clean_rebase(&base).await?;
+        }
+        Ok(())
     }
 
     /// Drop a fork point the branch no longer descends from, and return the one
@@ -157,7 +179,7 @@ impl Job<'_> {
     }
 
     /// The parents that merged, and the numbers and branches of those left.
-    fn merged_parents(&self) -> Result<Split> {
+    pub(super) fn merged_parents(&self) -> Result<Split> {
         let mut merged = Vec::new();
         let (mut numbers, mut branches) = (Vec::new(), Vec::new());
         let parents = self
@@ -191,29 +213,49 @@ impl Job<'_> {
     /// the pull request no longer targets it: GitHub closes a pull request
     /// whose base branch is deleted.
     async fn retarget_to_base(&mut self, merged: &[u64]) -> Result<()> {
-        let worktree = self.worktree()?;
         let old_base = self
             .ticket
             .base
             .clone()
             .context("stacked ticket has no base")?;
-        let integration = self.ticket.on_integration();
-        let kept = self.ticket.integration.as_ref().map(|i| i.tip.clone());
-        let fork = match kept {
-            Some(tip) if integration && self.svc.workspace.contains(&worktree, &tip).await? => tip,
-            _ => {
-                self.refresh_base(&old_base).await;
-                let parent_ref = self.base_ref()?;
-                self.svc
-                    .workspace
-                    .merge_base(&worktree, "HEAD", &parent_ref)
-                    .await?
+        let fork = self.retarget_fork(&old_base).await?;
+        let integration = self.ticket.integration.clone();
+        if self.record_retarget(merged, fork).await? {
+            if integration.is_some() && !self.delete_integration(&old_base).await {
+                // Left on the push repository: the ticket's end tries again.
+                self.ticket.integration = integration;
+                self.save()?;
             }
-        };
-        if self.record_retarget(merged, fork).await? && integration {
-            self.delete_integration(&old_base).await;
+        } else if integration.is_some() {
+            // The pull request still targets the integration branch, so it
+            // stays; `finish_retarget` tries again at the next publish.
+            self.ticket.integration = integration;
+            self.save()?;
         }
         Ok(())
+    }
+
+    /// The commit the branch's own work sits on, for the `--onto` rebase
+    /// after a retarget: the fork point still in force (an earlier rebuild's
+    /// whose rebase did not finish), else the integration commit, else where
+    /// the branch leaves its old base.
+    async fn retarget_fork(&mut self, old_base: &str) -> Result<String> {
+        let worktree = self.worktree()?;
+        if let Some(fork) = self.live_fork_point(&worktree).await? {
+            return Ok(fork);
+        }
+        let kept = self.ticket.integration.as_ref().map(|i| i.tip.clone());
+        if let Some(tip) = kept
+            && self.svc.workspace.contains(&worktree, &tip).await?
+        {
+            return Ok(tip);
+        }
+        self.refresh_base(old_base).await;
+        let parent_ref = self.base_ref()?;
+        self.svc
+            .workspace
+            .merge_base(&worktree, "HEAD", &parent_ref)
+            .await
     }
 
     /// Refresh the parent's `origin/<branch>` tracking ref before retargeting.
@@ -257,7 +299,7 @@ impl Job<'_> {
     /// a person can fix; it must not stop the ticket. Skipped for fork
     /// projects, whose pull requests already target the base branch. True
     /// unless the forge refused.
-    async fn retarget_pr(&self, base: &str) -> bool {
+    pub(super) async fn retarget_pr(&self, base: &str) -> bool {
         let Some(pr) = self
             .ticket
             .pr_number
@@ -620,21 +662,40 @@ impl Job<'_> {
         Box::pin(self.finish_unfinished()).await?;
         let worktree = self.worktree()?;
         let base = self.base_ref()?;
-        if self.merges().await? == 0 {
+        // Count from the fork point when one is in force: the branch then
+        // still sits on an old integration commit, whose merges are the
+        // parents', not the ticket's.
+        let fork = self.live_fork_point(&worktree).await?;
+        if self.merges(fork.as_deref()).await? == 0 {
             return Ok(());
         }
         self.remember_lease().await?;
-        if self.svc.workspace.rebase(&worktree, &base).await? {
+        if self
+            .rebase_or_onto(&worktree, &base, fork.as_deref())
+            .await?
+        {
             self.log(&format!("rebased the merge commits away onto {base}"));
             self.event("BRANCH_REBASED", &json!({ "onto": base, "by": "amaru" }))?;
             return Ok(());
         }
+        Box::pin(self.merges_turn(&base, fork.as_deref())).await
+    }
+
+    /// The merge commits did not rebase cleanly: the agent gets a turn to
+    /// rebase them away, and the ticket blocks when some are left.
+    async fn merges_turn(&mut self, base: &str, fork: Option<&str>) -> Result<()> {
         let problem = "it has merge commits, and they do not rebase cleanly".to_owned();
+        let command = match fork {
+            Some(fork) => format!("git rebase --onto {base} {fork}"),
+            None => format!("git rebase {base}"),
+        };
         let fix = format!(
-            "rebase it onto `{base}` with `git rebase {base}`, resolving the conflicts, so that only your own commits sit on top of `{base}`"
+            "rebase it onto `{base}` with `{command}`, resolving the conflicts, so that only your own commits sit on top of `{base}`"
         );
         Box::pin(self.repair_turn(&problem, &fix)).await?;
-        let merges = self.merges().await?;
+        let worktree = self.worktree()?;
+        let fork = self.live_fork_point(&worktree).await?;
+        let merges = self.merges(fork.as_deref()).await?;
         if merges > 0 {
             return Err(blocked(format!(
                 "the branch has {merges} merge commit(s): rebase it onto {base} instead of merging"
@@ -663,11 +724,14 @@ impl Job<'_> {
         Ok(())
     }
 
-    async fn merges(&self) -> Result<u64> {
-        self.svc
-            .workspace
-            .merges(&self.worktree()?, &self.base_ref()?)
-            .await
+    /// Merge commits of the branch's own: since the fork point, when one is
+    /// in force, else since the base.
+    async fn merges(&self, fork: Option<&str>) -> Result<u64> {
+        let since = match fork {
+            Some(fork) => fork.to_owned(),
+            None => self.base_ref()?,
+        };
+        self.svc.workspace.merges(&self.worktree()?, &since).await
     }
 
     /// One agent turn to put the branch in order.

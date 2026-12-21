@@ -271,6 +271,9 @@ function ticket(
 const tickets: Ticket[] = [
   ticket(1, 'IMPLEMENTING', 'Add a dark mode toggle to the settings page', 2, {
     body: 'The settings page should let people choose light, dark or the system theme.',
+    // Stacked on two dependencies, through its integration branch.
+    base: 'amaru/101-base',
+    stacked_on: [104, 105],
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
     pr_number: 210,

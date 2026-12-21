@@ -215,8 +215,8 @@ impl Scheduler {
         }
         ticket.state = State::Cancelled;
         log(&format!("{} was closed; cancelled", ticket.reference()));
+        drop_integration(&self.svc(), &mut ticket).await;
         self.svc().store.save(&mut ticket)?;
-        drop_integration(&self.svc(), &ticket).await;
         sync_run(&self.svc(), &ticket)
     }
 

@@ -1135,7 +1135,7 @@ async fn cancelling_a_running_ticket_stops_its_job_cancelled() {
         while fake.svc.store.get(id).unwrap().unwrap().state != State::Implementing {
             tokio::task::yield_now().await;
         }
-        crate::actions::cancel(&fake.svc, id).unwrap();
+        crate::actions::cancel(&fake.svc, id).await.unwrap();
         let stored = fake.svc.store.get(id).unwrap().unwrap();
         Box::pin(scheduler.maintain(stored)).await.unwrap();
     };
@@ -1764,4 +1764,27 @@ async fn conflicting_parents_leave_a_ticket_waiting_until_one_moves() {
 fn comments_on(fake: &Fake, number: u64) -> usize {
     let state = fake.forge.state();
     state.comments.iter().filter(|(n, _)| *n == number).count()
+}
+
+#[tokio::test]
+async fn closing_the_issue_of_a_ticket_on_two_parents_deletes_its_integration_branch() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    fake.forge.update_issue(3, |i| i.blocked_by = vec![1, 2]);
+    for n in 1..=3 {
+        fake.claim(n).await;
+        for _ in 0..3 {
+            settle(&scheduler).await;
+        }
+    }
+    let third = open(&fake, 3).unwrap();
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    let integration = third.base.clone().unwrap();
+    assert!(integration.ends_with("-base") && fake.upstream_has(&integration).await);
+    fake.forge.update_issue(3, |i| i.open = false);
+    settle(&scheduler).await;
+    let closed = fake.svc.store.get(third.id).unwrap().unwrap();
+    assert_eq!(closed.state, State::Cancelled);
+    assert!(!fake.upstream_has(&integration).await);
+    assert!(closed.integration.is_none());
 }

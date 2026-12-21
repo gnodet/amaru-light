@@ -300,7 +300,7 @@ fn wake_dependents(svc: &Services, ticket: &Ticket) {
 pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     // The ticket's end is saved already; the worktree goes either way.
     super::try_unlabel(svc, ticket, WORKING_LABEL).await;
-    super::stack::drop_integration(svc, ticket).await;
+    let mut changed = super::stack::drop_integration(svc, ticket).await;
     if let Some(worktree) = ticket.worktree.take() {
         // The ticket is let go either way: the sweep deletes a worktree
         // no unfinished ticket uses.
@@ -308,6 +308,9 @@ pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
             svc.workspace.remove(&ticket.repo, &worktree).await,
             &format!("{}: cannot remove the worktree", ticket.reference()),
         );
+        changed = true;
+    }
+    if changed {
         svc.store.save(ticket)?;
     }
     Ok(())
@@ -395,8 +398,9 @@ async fn stall(
 
 /// A parent this branch is stacked on merged or advanced: publish again so
 /// `freshen` rebuilds the integration branch if there is one, rebases (and
-/// retargets, when the last parent merged) and pushes with a lease. Driving it through the real publish path keeps idle stacked pull
-/// requests up to date without a reviewer.
+/// retargets, when the last parent merged) and pushes with a lease. Driving
+/// it through the real publish path keeps idle stacked pull requests up to
+/// date without a reviewer.
 fn republish_stacked(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.state = State::Publishing;
     let to = json!({ "from": State::AwaitingReview, "to": State::Publishing });
