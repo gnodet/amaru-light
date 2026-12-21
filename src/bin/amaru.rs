@@ -138,7 +138,7 @@ enum Command {
         /// uncommitted work stay. It cannot see the jobs of a running daemon:
         /// it relies on the tickets' states alone, so prefer the Disk page
         /// while one runs.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "blocked")]
         build: bool,
         /// List what would be deleted or freed, and change nothing.
         #[arg(long)]

@@ -99,6 +99,15 @@ fn rank(issue: &Issue, priority: &[String]) -> (usize, String, String) {
     (level, due, issue.created_at.clone())
 }
 
+/// Holds `Scheduler::freeing` raised while a pass frees build output.
+struct Freeing(Arc<AtomicBool>);
+
+impl Drop for Freeing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn log_freed(all: &[crate::cleanup::Freed]) {
     for freed in all {
         let path = freed.path.display();
@@ -280,7 +289,11 @@ impl Scheduler {
             return;
         }
         let me = Arc::clone(self);
+        // Lowered when the task ends, a panic included, so a failed pass does
+        // not stop the next ones.
+        let pass = Freeing(Arc::clone(&self.freeing));
         tokio::spawn(async move {
+            let _pass = pass;
             let running = lock(&me.running).keys().copied().collect();
             let options = crate::cleanup::Free {
                 running,
@@ -290,7 +303,6 @@ impl Scheduler {
                 Ok(all) => log_freed(&all),
                 Err(e) => log(&format!("freeing build output failed: {e:#}")),
             }
-            me.freeing.store(false, Ordering::SeqCst);
         });
     }
 

@@ -794,6 +794,22 @@ async fn lists_and_cleans_worktrees() {
 }
 
 #[tokio::test]
+async fn a_dry_run_clean_deletes_nothing() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let mut ticket = fake.drive(fake.claim(1).await).await;
+    let worktree = ticket.worktree.clone().unwrap();
+    ticket.state = crate::ticket::State::Cancelled;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let dry = r#"{"dry_run":true}"#;
+    let (status, body) = call(&app, post("/api/worktrees/clean", dry)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!(body["dry_run"], true);
+    assert!(worktree.exists());
+}
+
+#[tokio::test]
 async fn frees_the_build_output_of_reviewed_worktrees() {
     let extra = "workspace:\n  clean: {run: \"rm -rf target\"}\n";
     let fake = Fake::with_project("", extra).await;
