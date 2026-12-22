@@ -8,8 +8,8 @@ use crate::{
     lifecycle::{
         BLOCKED_LABEL, ReviewEnd, Services, drop_integration, drop_unused_integration, end_review,
         end_with_pull, ended_pull, finish, go_on, is_bot_notice, keep_last_notes, label_blocked,
-        poll_build, poll_review, refresh_decision, resume_run, stack_conflict_holds, try_label,
-        unblock, unblocked_event, waiting_for, waits_on_page,
+        poll_build, poll_review, poll_review_with, refresh_decision, resume_run,
+        stack_conflict_holds, try_label, unblock, unblocked_event, waiting_for, waits_on_page,
     },
     settings::Retention,
     ticket::{Kind, State, Ticket},
@@ -72,7 +72,10 @@ impl Scheduler {
                 self.take_guidance(ticket.clone())
             }
             State::AwaitingReview => {
-                Box::pin(poll_review(&self.svc(), ticket.clone())).await?;
+                // The issue just read gives the dependencies a ticket on an
+                // integration branch follows, at no extra forge call.
+                let deps = Some(issue.blocked_by.as_slice());
+                Box::pin(poll_review_with(&self.svc(), ticket.clone(), deps)).await?;
                 Ok(())
             }
             _ => Box::pin(self.at_work(ticket)).await,

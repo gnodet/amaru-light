@@ -70,7 +70,7 @@ pub use notice::is_bot_notice;
 pub use pr_review::asked_again;
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
-pub use review::{end_with_pull, ended_pull, finish, new_reviews, poll_review};
+pub use review::{end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with};
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, parent_ticket,
     stack_conflict_holds,
