@@ -474,7 +474,19 @@ fn has_new_feedback(ticket: &Ticket, feedback: &[Feedback]) -> bool {
 /// Check a ticket waiting for review: merged, closed, or new feedback. One that
 /// reviews the pull request waits for new commits, or for a person to ask for
 /// another review, instead.
-pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
+pub async fn poll_review(svc: &Services, ticket: Ticket) -> Result<Ticket> {
+    Box::pin(poll_review_with(svc, ticket, None)).await
+}
+
+/// [`poll_review`], with the issue's dependencies as just read, `blocked_by`,
+/// for a ticket on an integration branch to follow (`dependencies_changed`).
+/// The caller passes those of the issue it already fetched, so following
+/// them costs no forge call.
+pub async fn poll_review_with(
+    svc: &Services,
+    mut ticket: Ticket,
+    blocked_by: Option<&[u64]>,
+) -> Result<Ticket> {
     let project = svc
         .settings
         .project(&ticket.repo)
@@ -494,7 +506,8 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         {
             start_addressing(svc, &mut ticket)?;
         }
-    } else if Box::pin(base_changed(svc, project, &mut ticket, &pr)).await
+    } else if dependencies_changed(svc, project, &mut ticket, blocked_by)?
+        || Box::pin(base_changed(svc, project, &mut ticket, &pr)).await
         || (ticket.is_stacked() && Box::pin(stacked_base_moved(svc, project, &ticket)).await?)
     {
         republish_stacked(svc, &mut ticket)?;
@@ -564,6 +577,37 @@ async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     }
 }
 
+/// Whether the parents of a ticket on an integration branch no longer match
+/// its issue's dependencies, `blocked_by` (see `stack::parents_wanted`): its
+/// own job then applies the new list (`Job::follow_dependencies`), which
+/// counts as its base having moved. The list is kept on the ticket either
+/// way, saved when it changed, so that a dependency without a pull request
+/// yet wakes the ticket when it publishes (`Store::dependents`). Store reads
+/// only; nothing for a ticket on one parent or none, a workflow-driven one,
+/// whose state belongs to its run, or a finished one.
+fn dependencies_changed(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+    blocked_by: Option<&[u64]>,
+) -> Result<bool> {
+    let Some(blocked_by) = blocked_by.filter(|_| ticket.on_integration() && ticket.is_stacked())
+    else {
+        return Ok(false);
+    };
+    if ticket.state.is_terminal() || svc.store.active_run(ticket.id)?.is_some() {
+        return Ok(false);
+    }
+    let changed = super::stack::parents_wanted(svc, project, ticket, blocked_by)?.is_some();
+    if ticket.dependencies.as_deref() != Some(blocked_by) {
+        ticket.dependencies = Some(blocked_by.to_vec());
+        if !changed {
+            svc.store.save(ticket)?;
+        }
+    }
+    Ok(changed)
+}
+
 /// The pull request was closed without merging: cancel the ticket and let go.
 async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.reason = Some("the pull request was closed without merging".into());
@@ -605,13 +649,13 @@ async fn stall(
     super::block(svc, project, ticket, &super::Why::anywhere(&reason), None).await
 }
 
-/// A parent this branch is stacked on merged or advanced, or the base of an
-/// adopted pull request changed: publish again so
-/// `freshen` rebuilds the integration branch if there is one, rebases (and
-/// retargets, when the last parent merged) and pushes with a lease. Driving it
-/// through the real publish path keeps idle stacked pull requests up to date
-/// without a reviewer. The step that waits for the review does it
-/// (`Ticket::refresh`): the run stays where it is.
+/// A parent this branch is stacked on merged or advanced, the issue's
+/// dependencies changed, or the base of an adopted pull request changed:
+/// publish again so `freshen` rebuilds the integration branch if there is
+/// one, rebases (and retargets, when the last parent merged or left) and
+/// pushes with a lease. Driving it through the real publish path keeps idle
+/// stacked pull requests up to date without a reviewer. The step that waits
+/// for the review does it (`Ticket::refresh`): the run stays where it is.
 fn republish_stacked(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.refresh = Owed::Due;
     ticket.state = State::Publishing;

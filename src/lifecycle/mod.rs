@@ -62,7 +62,7 @@ pub use mcp::McpChoice;
 pub use pr_review::asked_again;
 pub use resolve::Resolved;
 use review::release;
-pub use review::{finish, poll_review};
+pub use review::{finish, poll_review, poll_review_with};
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, stack_conflict_holds,
 };

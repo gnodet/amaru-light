@@ -822,12 +822,15 @@ impl Store {
     }
 
     /// Unfinished tickets stacked on a given issue number, as any of their
-    /// parents. `json_each` reads a row saved with one number as that number,
-    /// and one saved with null as no parent.
+    /// parents, or following it as a dependency of their integration branch
+    /// that is not a parent yet (`Ticket::dependencies`), so that its
+    /// publish wakes them. `json_each` reads a row saved with one number as
+    /// that number, and one saved with null as no parent.
     pub fn dependents(&self, repo: &str, number: u64) -> Result<Vec<Ticket>> {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
-             AND EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?2)
+             AND (EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?2)
+                  OR EXISTS (SELECT 1 FROM json_each(data, '$.dependencies') WHERE value = ?2))
              AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
@@ -1456,6 +1459,22 @@ mod tests {
         assert_eq!(found(1), [3]);
         assert_eq!(found(2), [3], "found through its second parent");
         assert!(found(3).is_empty());
+    }
+
+    #[test]
+    fn dependents_finds_a_ticket_through_a_pending_dependency() {
+        let (_dir, store) = store();
+        let mut both = store
+            .claim("me/app", 3, "Both", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        both.stacked_on = vec![1, 2];
+        both.dependencies = Some(vec![1, 2, 5]);
+        store.save(&mut both).unwrap();
+        let found = |n| store.dependents("me/app", n).unwrap().len();
+        assert_eq!(found(5), 1, "found through a dependency not stacked on yet");
+        assert_eq!(found(1), 1, "listed once when it is both");
+        assert_eq!(found(6), 0);
     }
 
     /// Set ticket 4's stored `stacked_on` to the JSON `value`, as rows saved

@@ -14,7 +14,7 @@ use crate::{
     contract::Status,
     forge::Target,
     settings::ProjectSettings,
-    ticket::{BranchName, Integration, Origin, StackConflict, Ticket},
+    ticket::{BranchName, Integration, Origin, PrTarget, StackConflict, Ticket},
     worktree::{Merged, Started},
 };
 use anyhow::Result;
@@ -60,6 +60,47 @@ pub(super) fn stackable_parents(
         }
     }
     Ok(parents)
+}
+
+/// Whether `parents` are these very `numbers` on these `branches`, in order.
+fn same_parents(numbers: &[u64], branches: &[String], parents: &[(u64, String)]) -> bool {
+    parents.iter().map(|(n, _)| n).eq(numbers.iter()) && parents.iter().map(|(_, b)| b).eq(branches)
+}
+
+/// For a ticket on an integration branch: the parents its issue's
+/// dependencies, `blocked_by`, now call for (`stackable_parents`, looked up
+/// with the project's own kind of issue), when they differ from the parents
+/// it has. Parents that merged are left out of the comparison:
+/// `Job::drop_merged_parents` takes them out, with an event of its own.
+/// None when nothing changed, or for any other ticket, which reads nothing.
+/// Store reads only.
+pub(super) fn parents_wanted(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &Ticket,
+    blocked_by: &[u64],
+) -> Result<Option<Vec<(u64, String)>>> {
+    if !ticket.on_integration() || !ticket.is_stacked() {
+        return Ok(None);
+    }
+    let (mut numbers, mut branches) = (Vec::new(), Vec::new());
+    for (number, branch) in ticket.stacked_on.iter().zip(ticket.parent_branches()) {
+        if svc
+            .store
+            .merged_parent(&ticket.repo, *number, &branch)?
+            .is_none()
+        {
+            numbers.push(*number);
+            branches.push(branch);
+        }
+    }
+    let wanted = stackable_parents(svc, project, blocked_by)?;
+    Ok((!same_parents(&numbers, &branches, &wanted)).then_some(wanted))
+}
+
+/// The numbers in `a` that are not in `b`.
+fn missing(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().filter(|n| !b.contains(n)).copied().collect()
 }
 
 /// The repository the ticket's branches, and so its parents' and its
@@ -118,15 +159,7 @@ pub async fn stack_conflict_holds(
         return Ok(false);
     };
     let parents = stackable_parents(svc, project, blocked_by)?;
-    let same = parents
-        .iter()
-        .map(|(n, _)| *n)
-        .eq(ticket.stacked_on.iter().copied())
-        && parents
-            .iter()
-            .map(|(_, b)| b)
-            .eq(ticket.stacked_branches.iter());
-    if !same {
+    if !same_parents(&ticket.stacked_on, &ticket.stacked_branches, &parents) {
         return Ok(false);
     }
     let target = project_target(project);
@@ -162,16 +195,23 @@ fn conflict_text(project: &ProjectSettings, conflict: &StackConflict) -> String 
 
 impl Job<'_> {
     /// Stack the ticket on `parents`: on the one parent's branch, or on an
-    /// integration branch built from several. When the parents conflict and
-    /// the agent's merge does not resolve it (`merge_all`), the reason the
-    /// ticket waits; it is tried again once one of them moves.
-    pub(super) async fn stack_on(&mut self, parents: Vec<(u64, String)>) -> Result<Option<String>> {
+    /// integration branch built from several, whose parents then follow the
+    /// issue's dependencies, `blocked_by`, as they change (see
+    /// `follow_dependencies`). When the parents conflict and the agent's
+    /// merge does not resolve it (`merge_all`), the reason the ticket waits;
+    /// it is tried again once one of them moves.
+    pub(super) async fn stack_on(
+        &mut self,
+        parents: Vec<(u64, String)>,
+        blocked_by: &[u64],
+    ) -> Result<Option<String>> {
         let several = parents.len() > 1;
         (self.ticket.stacked_on, self.ticket.stacked_branches) = parents.into_iter().unzip();
         if !several {
             self.ticket.base = self.ticket.stacked_branches.first().cloned();
             return Ok(None);
         }
+        self.ticket.dependencies = Some(blocked_by.to_vec());
         self.ticket.base = self.ticket.integration_branch();
         self.ensure_fork().await?;
         self.svc.workspace.sync(&self.target()).await?;
@@ -486,12 +526,58 @@ impl Job<'_> {
         }
     }
 
+    /// Make the ticket's parents those its issue's dependencies, as last
+    /// read (`Ticket::dependencies`), call for: a dependency added since,
+    /// with a pull request to stack on, joins; one removed from the issue,
+    /// or whose ticket was cancelled, leaves. Run after the merged parents
+    /// were dropped. A shorter, longer or other list makes
+    /// `refresh_integration` rebuild the integration branch from the base
+    /// and the new list, with the old tip as the fork point; a conflict it
+    /// recorded for the old list is cleared, so the new one is tried. With
+    /// no parent left, the ticket retargets onto the project's base. Store
+    /// reads only, and an event naming the parents added and removed.
+    pub(super) async fn follow_dependencies(&mut self) -> Result<()> {
+        let Some(wanted) = self.dependency_change()? else {
+            return Ok(());
+        };
+        if wanted.is_empty() {
+            return self.retarget_to_base(&[], "its dependencies left").await;
+        }
+        (self.ticket.stacked_on, self.ticket.stacked_branches) = wanted.into_iter().unzip();
+        self.ticket.stack_conflict = None;
+        self.save()
+    }
+
+    /// The parents the stored dependencies call for when they differ from
+    /// the ticket's, with a `PARENTS_CHANGED` event; None otherwise.
+    fn dependency_change(&self) -> Result<Option<Vec<(u64, String)>>> {
+        let Some(dependencies) = &self.ticket.dependencies else {
+            return Ok(None);
+        };
+        let Some(wanted) = parents_wanted(self.svc, self.project, &self.ticket, dependencies)?
+        else {
+            return Ok(None);
+        };
+        let numbers: Vec<u64> = wanted.iter().map(|(n, _)| *n).collect();
+        let added = missing(&numbers, &self.ticket.stacked_on);
+        let removed = missing(&self.ticket.stacked_on, &numbers);
+        self.log(&format!(
+            "the issue's dependencies changed: parents {numbers:?} (added {added:?}, removed {removed:?})"
+        ));
+        self.event(
+            "PARENTS_CHANGED",
+            &json!({ "added": added, "removed": removed, "parents": numbers }),
+        )?;
+        Ok(Some(wanted))
+    }
+
     /// Build the integration branch again before the worktree is made from
     /// it, for a ticket that comes back from a terminal state (guidance, a
     /// retry): the branch was deleted when the ticket ended, or is gone for
-    /// another reason. Parents that merged meanwhile leave the list; with
-    /// none left the ticket goes on from the project's base. Parents that now conflict block the ticket,
-    /// since a worktree cannot be made without its base.
+    /// another reason. Parents that merged meanwhile leave the list, and it
+    /// follows the dependencies the issue had when last read; with none left
+    /// the ticket goes on from the project's base. Parents that now conflict
+    /// block the ticket, since a worktree cannot be made without its base.
     pub(super) async fn restore_integration(&mut self) -> Result<()> {
         // The branch the ticket's commits sit on, still in its local branch:
         // the fork point for the `--onto` rebase onto the new base, when no
@@ -499,10 +585,14 @@ impl Job<'_> {
         if self.ticket.fork_point.is_none() {
             self.ticket.fork_point = self.ticket.integration.as_ref().map(|i| i.tip.clone());
         }
-        let split = self.merged_parents()?;
-        (self.ticket.stacked_on, self.ticket.stacked_branches) = (split.numbers, split.branches);
+        let merged = self.restore_parents()?;
         if !self.ticket.is_stacked() {
-            return self.unstack_onto_base(&split.merged).await;
+            let because = if merged.is_empty() {
+                "its dependencies left".to_owned()
+            } else {
+                format!("{} merged", super::history::names(&merged))
+            };
+            return self.unstack_onto_base(&because).await;
         }
         self.ensure_fork().await?;
         let target = self.target();
@@ -520,16 +610,29 @@ impl Job<'_> {
         self.save()
     }
 
-    /// Every parent of a ticket without a worktree merged: it goes on from
-    /// the project's base, from the fork point it kept, and its pull request
-    /// moves there too.
-    async fn unstack_onto_base(&mut self, merged: &[u64]) -> Result<()> {
+    /// The parents of a ticket coming back from a terminal state: those that
+    /// did not merge, as the dependencies last read call for. Gives back the
+    /// parents that merged.
+    fn restore_parents(&mut self) -> Result<Vec<u64>> {
+        let split = self.merged_parents()?;
+        (self.ticket.stacked_on, self.ticket.stacked_branches) = (split.numbers, split.branches);
+        if self.ticket.is_stacked()
+            && let Some(wanted) = self.dependency_change()?
+        {
+            (self.ticket.stacked_on, self.ticket.stacked_branches) = wanted.into_iter().unzip();
+        }
+        Ok(split.merged)
+    }
+
+    /// Every parent of a ticket without a worktree merged or left, as
+    /// `because` says: it goes on from the project's base, from the fork
+    /// point it kept, and its pull request moves there too.
+    async fn unstack_onto_base(&mut self, because: &str) -> Result<()> {
         let base = self.project.base_branch.clone();
         let old = self.ticket.base.replace(base.clone());
         self.ticket.unstack();
         self.ticket.rebase_turns = 0;
         self.ticket.retarget_pending = self.pending_retarget(old.clone());
-        let because = format!("{} merged", super::history::names(merged));
         self.log(&format!("{because}: retargeted to {base}"));
         self.event(
             "RETARGETED",
@@ -542,12 +645,14 @@ impl Job<'_> {
     /// The pull request still has `old` as its base on the forge until the
     /// retarget goes through (`Ticket::retarget_pending`), so that branch
     /// stays on the remote. None when there is no pull request to move: none
-    /// yet, only the one a takeover replaces, or in a fork project one that
-    /// targets the base already, as all but an adopted one do.
+    /// yet, only the one a takeover replaces, in a fork project one that
+    /// targets the base already, as all but an adopted one do, or one opened
+    /// on the project's base (`PrTarget::Base`).
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
         let t = &self.ticket;
         let own = t.pr_number.is_some() && t.pr_number != t.impl_data().and_then(|d| d.supersedes);
-        let on_parent = self.project.fork.is_none() || t.origin == Origin::Adopted;
+        let on_parent = (self.project.fork.is_none() || t.origin == Origin::Adopted)
+            && t.pr_target != PrTarget::Base;
         old.filter(|_| own && on_parent).map(BranchName::boxed)
     }
 

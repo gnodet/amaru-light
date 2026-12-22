@@ -3235,6 +3235,103 @@ async fn the_agent_merges_conflicting_parents_once() {
     check_invariants(&world);
 }
 
+/// Two issues, and a third that depends on both and whose agent changes
+/// nothing: its pull request opens on `main`, merges both parents, and says
+/// it is not meant to be merged. A fourth issue is added to its
+/// dependencies, and its change arrives; the first is removed, and its
+/// change goes.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_ticket_follows_the_dependencies_it_only_integrates() {
+    let mut world = World::new(&NO_FORK).await;
+    world.hub.grant("me/app", "bot").unwrap();
+    let [first, second, third] = two_parents_and_an_integration(&world);
+    world.start();
+    let ticket = world.wait_for(third, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["stacked_on"], json!([first, second]), "{ticket:#?}");
+    let branch = ticket["branch"].as_str().unwrap().to_owned();
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    assert_eq!(pr_base(&world, pr), "main");
+    let body = world.hub.item("me/app", pr).unwrap().body;
+    assert!(body.contains("It is not meant to be merged."), "{body}");
+    assert_eq!(files_on(&world, &branch).await, ["one.txt", "two.txt"]);
+
+    let fourth = world
+        .hub
+        .open_issue("me/app", issue("Add four", &["amaru"]));
+    let fourth = fourth.unwrap();
+    world.wait_for(fourth, "AWAITING_REVIEW").await;
+    follows(&world, third, &[first, second, fourth]).await;
+    let files = ["four.txt", "one.txt", "two.txt"];
+    assert_eq!(files_on(&world, &branch).await, files);
+
+    // The parents run in any order: the file left is the second's.
+    let kept = world.wait_for(second, "AWAITING_REVIEW").await;
+    let mut kept = files_on(&world, kept["branch"].as_str().unwrap()).await;
+    follows(&world, third, &[second, fourth]).await;
+    kept.insert(0, "four.txt".to_owned());
+    assert_eq!(files_on(&world, &branch).await, kept);
+    assert_eq!(pr_base(&world, pr), "main");
+    check_invariants(&world);
+}
+
+/// Issues 1 and 2, and a third that depends on both and whose agent commits
+/// nothing; a fourth issue, opened later, gets `four.txt`. Each parent's
+/// agent adds a file of its own, `one.txt` or `two.txt` in the order they
+/// run, and the same `feature.txt`. Gives back the
+/// first three numbers.
+fn two_parents_and_an_integration(world: &World) -> [u64; 3] {
+    let parent = |file: &str| json!({ "when": "implement", "files": { file: "parent\n", "feature.txt": "done\n" } });
+    let nothing = json!({ "when": "implement", "run": ["true"] });
+    let turns = [
+        parent("one.txt"),
+        parent("two.txt"),
+        nothing,
+        parent("four.txt"),
+    ];
+    world.scenario(&json!({ "turns": turns }));
+    let first = world.hub.open_issue("me/app", issue("Add one", &["amaru"]));
+    let second = world.hub.open_issue("me/app", issue("Add two", &["amaru"]));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let third = Item {
+        body: format!("Depends on #{first}\nDepends on #{second}"),
+        ..issue("Try them together", &["amaru"])
+    };
+    [
+        first,
+        second,
+        world.hub.open_issue("me/app", third).unwrap(),
+    ]
+}
+
+/// Make `parents` the dependencies of issue `number`, its body's "Depends
+/// on" lines, and wait until its ticket is back in review on them.
+async fn follows(world: &World, number: u64, parents: &[u64]) {
+    let lines: Vec<String> = parents.iter().map(|n| format!("Depends on #{n}")).collect();
+    let edited = world.hub.edit_body("me/app", number, &lines.join("\n"));
+    edited.unwrap();
+    let what = format!("it stacks on {parents:?}");
+    world
+        .ticket_where(number, &what, |t| {
+            t["stacked_on"] == json!(parents) && t["state"] == "AWAITING_REVIEW"
+        })
+        .await;
+}
+
+/// The parents' files on `branch` of `me/app`: the `.txt` files but
+/// `feature.txt`, sorted.
+async fn files_on(world: &World, branch: &str) -> Vec<String> {
+    let upstream = world.hub.repo_path("me/app");
+    let listed = git(&upstream, &["ls-tree", "--name-only", branch]).await;
+    let mut files: Vec<String> = listed
+        .lines()
+        .filter(|f| f.ends_with(".txt") && *f != "feature.txt")
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files
+}
+
 /// The branch `integration` holds both `parents`' branches, and `README`
 /// as the agent resolved it.
 async fn holds_both_parents(world: &World, integration: &str, parents: [&Value; 2]) {
