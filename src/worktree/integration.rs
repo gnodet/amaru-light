@@ -85,13 +85,12 @@ async fn conflicted(dir: &Path, a: &str, b: &str) -> Result<Vec<String>> {
         a,
         b,
     ];
-    let (clean, mut lines) = ask(dir, &args).await?;
+    let (clean, lines) = ask(dir, &args).await?;
     if clean {
         return Ok(Vec::new());
     }
     // The first line is the tree, with conflict markers in it.
-    lines.remove(0);
-    Ok(lines)
+    Ok(lines.into_iter().skip(1).collect())
 }
 
 /// The message of the merge that brings `branch` into the integration branch.
@@ -185,7 +184,9 @@ impl Workspace {
         if !left.is_empty() {
             return Ok(Started::Left(left));
         }
-        git(dir, &["commit", "--quiet", "--no-edit"]).await?;
+        // Strip the `# Conflicts:` lines Git adds to the merge message.
+        let commit = ["commit", "--quiet", "--no-edit", "--cleanup=strip"];
+        git(dir, &commit).await?;
         Ok(Started::Committed(self.head(dir).await?))
     }
 
@@ -221,25 +222,20 @@ impl Workspace {
     }
 
     /// The merge commit someone made in `dir` for the merge
-    /// [`Workspace::start_merge`] left: `None` unless the merge is finished,
-    /// `HEAD` is a merge of exactly `onto` and `parent`, and none of `files`
-    /// still holds conflict markers.
+    /// [`Workspace::start_merge`] left of `parent`, the tip of `branch`:
+    /// `None` unless the merge is finished, `HEAD` is a merge of exactly
+    /// `onto` and `parent`, and none of `files` still holds conflict markers.
+    /// It is given back as the same tree and parents under the daemon's own
+    /// message, whatever message was written for it (Git's `# Conflicts:`
+    /// lines included).
     pub async fn finished_merge(
         &self,
         dir: &Path,
         onto: &str,
-        parent: &str,
+        (branch, parent): (&str, &str),
         files: &[String],
     ) -> Result<Option<String>> {
-        if self.unfinished(dir).await?.is_some() {
-            return Ok(None);
-        }
-        let ids = super::lines(&git(dir, &["rev-list", "--parents", "-n", "1", "HEAD"]).await?);
-        let ids: Vec<&str> = ids.first().map_or(Vec::new(), |l| l.split(' ').collect());
-        let [head, first, second] = ids.as_slice() else {
-            return Ok(None);
-        };
-        if *first != onto || *second != parent {
+        if self.unfinished(dir).await?.is_some() || !self.merges_exactly(dir, onto, parent).await? {
             return Ok(None);
         }
         if !files.is_empty() {
@@ -249,7 +245,26 @@ impl Workspace {
                 return Ok(None);
             }
         }
-        Ok(Some((*head).to_owned()))
+        let message = merge_message(branch);
+        let args = [
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            onto,
+            "-p",
+            parent,
+            "-m",
+            &message,
+        ];
+        Ok(Some(git(dir, &args).await?.trim().to_owned()))
+    }
+
+    /// Whether `HEAD` in `dir` is a merge of exactly `onto` and `parent`, in
+    /// that order.
+    async fn merges_exactly(&self, dir: &Path, onto: &str, parent: &str) -> Result<bool> {
+        let out = git(dir, &["rev-list", "--parents", "-n", "1", "HEAD"]).await?;
+        let ids: Vec<&str> = out.split_whitespace().collect();
+        Ok(matches!(ids.as_slice(), [_, first, second] if *first == onto && *second == parent))
     }
 
     /// The files that conflict when `parent` is merged onto `onto`, in the
