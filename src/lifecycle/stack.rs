@@ -293,8 +293,19 @@ impl Job<'_> {
         // compiler's recursion limit.
         let turn: Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> =
             Box::pin(self.merge_turn(dir, &pairs[clash.with].0, branch, clash));
-        turn.await?;
-        let finished = ws.finished_merge(dir, &clash.onto, parent, &files);
+        if let Err(e) = turn.await {
+            // A turn that would block the ticket (it ran out of time, or
+            // wrote no result) leaves the merge unresolved instead: the
+            // conflict is recorded as when the agent does not finish, and a
+            // published ticket stays in review. Other errors (a cancel, a
+            // signed-out agent, a crash the scheduler retries) go on up.
+            let Some(why) = e.downcast_ref::<super::Blocked>() else {
+                return Err(e);
+            };
+            self.log(&format!("the merge turn stopped: {why}"));
+            self.note_event("MERGE_TURN_FAILED", &json!({ "reason": why.0 }));
+        }
+        let finished = ws.finished_merge(dir, &clash.onto, (branch, parent), &files);
         let Some(commit) = finished.await? else {
             self.log(&format!(
                 "the agent did not finish the merge of {branch}: it is left unresolved"
@@ -590,6 +601,7 @@ impl Job<'_> {
 /// project's pull request targets the base branch, so its integration
 /// branch, in the fork, always goes. True when the ticket changed.
 pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> bool {
+    drop_merge_dir(svc, ticket).await;
     let in_fork = svc
         .settings
         .project(&ticket.repo)
@@ -605,15 +617,37 @@ pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> boo
 /// branch is left.
 pub const MAX_DELETE_ATTEMPTS: u8 = 3;
 
+/// Remove the temporary worktree a merge of the ticket's parents left, as a
+/// daemon stopped during the merge turn does: nothing else would, since the
+/// sweep only lists the tickets' worktrees. Best-effort and logged.
+async fn drop_merge_dir(svc: &Services, ticket: &Ticket) {
+    let Some(branch) = ticket.integration_branch() else {
+        return;
+    };
+    let dir = svc.workspace.merge_dir(&ticket.repo, &branch);
+    if !dir.exists() {
+        return;
+    }
+    if let Err(e) = svc.workspace.remove(&ticket.repo, &dir).await {
+        crate::scheduler::log(&format!(
+            "{}: cannot remove the merge worktree {}: {e:#}",
+            ticket.reference(),
+            dir.display()
+        ));
+    }
+}
+
 /// Delete the integration branch of a ticket whose work is over, if the
-/// daemon pushed one (`Ticket::integration`). True when the ticket changed,
-/// for the caller to save. Once deleted, `integration` is cleared and its tip
-/// kept as the fork point, so that a ticket reopened later builds the branch
-/// again and rebases only its own commits onto it. A failure is logged and
+/// daemon pushed one (`Ticket::integration`), and any merge worktree it
+/// left. True when the ticket changed, for the caller to save. Once
+/// deleted, `integration` is cleared and its tip kept as the fork point, so
+/// that a ticket reopened later builds the branch again and rebases only its
+/// own commits onto it. A failure is logged and
 /// counted (`Integration::failures`), for [`delete_owed_integrations`] to try
 /// again. A plain git push, no forge call. Never rebuilds or pushes the
 /// ticket's own branch.
 pub async fn drop_integration(svc: &Services, ticket: &mut Ticket) -> bool {
+    drop_merge_dir(svc, ticket).await;
     let Some(integration) = ticket.integration.clone() else {
         return false;
     };

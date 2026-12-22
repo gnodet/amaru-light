@@ -632,7 +632,11 @@ impl Workspace {
         // than the Git 2.38 the project targets. Start the pick, then skip any
         // commit that becomes empty (already applied) so the range still
         // applies on older Git, where the pick stops on it instead.
-        let mut args: Vec<&str> = vec!["cherry-pick", &range];
+        // Without `rerere`: a remembered resolution staged by
+        // `rerere.autoUpdate` can leave the index clean, which would read as
+        // an empty commit and be skipped, where the pick must be given up.
+        const PICK: [&str; 3] = ["-c", "rerere.enabled=false", "cherry-pick"];
+        let mut args: Vec<&str> = [&PICK[..], &[&range[..]]].concat();
         loop {
             if git(worktree, &args).await.is_ok() {
                 return Ok(true);
@@ -643,7 +647,7 @@ impl Workspace {
                 self.abort_pick(worktree).await?;
                 return Ok(false);
             }
-            args = vec!["cherry-pick", "--skip"];
+            args = [&PICK[..], &["--skip"]].concat();
         }
     }
 

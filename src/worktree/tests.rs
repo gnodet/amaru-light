@@ -924,10 +924,10 @@ async fn a_merge_left_to_resolve_counts_once_it_is_committed() {
     let started = ws.start_merge(target, &dir, &onto, pair).await.unwrap();
     assert_eq!(started, Started::Left(vec!["same.txt".to_owned()]));
     // Unfinished, the merge does not count.
-    let finished = ws.finished_merge(&dir, &onto, pair.1, &files);
+    let finished = ws.finished_merge(&dir, &onto, pair, &files);
     assert_eq!(finished.await.unwrap(), None);
     resolve_by_hand(&dir).await;
-    let finished = ws.finished_merge(&dir, &onto, pair.1, &files);
+    let finished = ws.finished_merge(&dir, &onto, pair, &files);
     let commit = finished.await.unwrap().unwrap();
     // The sweep never lists it, and it goes with the rest of the clone's
     // worktrees.
@@ -950,8 +950,76 @@ async fn a_merge_with_markers_left_does_not_count() {
     // Committed as it is, conflict markers and all.
     run(&dir, &["commit", "--quiet", "--all", "--no-edit"]).await;
     let files = ["same.txt".to_owned()];
-    let finished = f.ws.finished_merge(&dir, &onto, pair.1, &files);
+    let finished = f.ws.finished_merge(&dir, &onto, pair, &files);
     assert_eq!(finished.await.unwrap(), None);
+}
+
+/// A merge of the second clashing parent left in progress at `dir`, with
+/// its branch and tip, and the commit it started from.
+async fn merge_left(f: &Fixture, dir: &Path) -> ((String, String), String) {
+    let (both, onto) = clashing_parents(f).await;
+    let pair = (both[1].0.as_str(), both[1].1.as_str());
+    let started = f.ws.start_merge(&f.target, dir, &onto, pair).await;
+    assert!(matches!(started.unwrap(), Started::Left(_)));
+    (both[1].clone(), onto)
+}
+
+#[tokio::test]
+async fn a_merge_redone_by_hand_does_not_count() {
+    let f = fixture().await;
+    let dir = f.ws.merge_dir("me/app", "amaru/3-c-base");
+    let ((branch, parent), onto) = merge_left(&f, &dir).await;
+    // Aborted, and the change made again as a plain commit.
+    run(&dir, &["merge", "--abort"]).await;
+    std::fs::write(dir.join("same.txt"), "a\nb\n").unwrap();
+    run(&dir, &["commit", "--quiet", "--all", "-m", "by hand"]).await;
+    let files = ["same.txt".to_owned()];
+    let finished = f.ws.finished_merge(&dir, &onto, (&branch, &parent), &files);
+    assert_eq!(finished.await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_merge_with_a_commit_on_top_does_not_count() {
+    let f = fixture().await;
+    let dir = f.ws.merge_dir("me/app", "amaru/3-c-base");
+    let ((branch, parent), onto) = merge_left(&f, &dir).await;
+    resolve_by_hand(&dir).await;
+    std::fs::write(dir.join("extra.txt"), "x\n").unwrap();
+    run(&dir, &["add", "extra.txt"]).await;
+    run(&dir, &["commit", "--quiet", "-m", "extra"]).await;
+    let files = ["same.txt".to_owned()];
+    let finished = f.ws.finished_merge(&dir, &onto, (&branch, &parent), &files);
+    assert_eq!(finished.await.unwrap(), None);
+    // Nor does a merge of another commit than the parent.
+    let other = f.ws.finished_merge(&dir, &onto, (&branch, &onto), &files);
+    assert_eq!(other.await.unwrap(), None);
+}
+
+/// The message of `commit` in the clone of `me/app`.
+async fn message(ws: &Workspace, commit: &str) -> String {
+    let mirror = ws.mirror("me/app");
+    run(&mirror, &["log", "-1", "--format=%B", commit]).await
+}
+
+#[tokio::test]
+async fn resolved_merges_carry_no_comment_lines() {
+    let f = fixture().await;
+    let dir = f.ws.merge_dir("me/app", "amaru/3-c-base");
+    let ((branch, parent), onto) = merge_left(&f, &dir).await;
+    resolve_by_hand(&dir).await;
+    let files = ["same.txt".to_owned()];
+    let finished = f.ws.finished_merge(&dir, &onto, (&branch, &parent), &files);
+    let by_hand = finished.await.unwrap().unwrap();
+    let expected = "Merge amaru/2-b into the integration branch";
+    assert_eq!(message(&f.ws, &by_hand).await.trim(), expected);
+    // Replayed from memory, the daemon's own commit is as clean.
+    f.ws.remove("me/app", &dir).await.unwrap();
+    let pair = (branch.as_str(), parent.as_str());
+    let started = f.ws.start_merge(&f.target, &dir, &onto, pair).await;
+    let Started::Committed(replayed) = started.unwrap() else {
+        unreachable!("the resolution was not replayed");
+    };
+    assert_eq!(message(&f.ws, &replayed).await.trim(), expected);
 }
 
 #[tokio::test]

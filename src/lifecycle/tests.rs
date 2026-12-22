@@ -5453,6 +5453,76 @@ async fn an_unfinished_merge_of_the_parents_leaves_the_ticket_waiting() {
 }
 
 #[tokio::test]
+async fn a_merge_the_agent_redoes_by_hand_leaves_the_ticket_waiting() {
+    let fake = Fake::new("").await;
+    let (_, third) = clashing_parents_and_a_child(&fake).await;
+    std::fs::write(fake.dir.path().join("agent/redo-merge"), "").unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::Waiting, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
+    assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [1, 2]);
+    assert!(merged_by(&fake, &third).is_empty());
+    assert!(!merge_dir(&fake, &third).exists());
+}
+
+#[tokio::test]
+async fn a_merge_turn_that_fails_leaves_a_published_ticket_in_review() {
+    let fake = Fake::new("").await;
+    let (_, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    let second_branch = second.branch.clone().unwrap();
+    fake.push_commit(&second_branch, "one.txt", "clash\n").await;
+    // The agent leaves the merge and writes no result: the turn would block.
+    for flag in ["leave-merge", "merge-no-result"] {
+        std::fs::write(fake.dir.path().join("agent").join(flag), "").unwrap();
+    }
+    let third = poll_review(&fake.svc, third).await.unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert!(has_event(&fake, &third, "MERGE_TURN_FAILED"));
+    assert!(has_event(&fake, &third, "STACK_CONFLICT"));
+    assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [1, 2]);
+    assert!(!merge_dir(&fake, &third).exists());
+}
+
+#[tokio::test]
+async fn a_ticket_back_from_cancelled_has_its_conflicting_parents_merged() {
+    let fake = Fake::new("").await;
+    let (_, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    crate::actions::cancel(&fake.svc, third.id).await.unwrap();
+    let worktree = third.worktree.clone().unwrap();
+    fake.svc
+        .workspace
+        .remove("me/app", &worktree)
+        .await
+        .unwrap();
+    // Meanwhile the parents start to conflict.
+    let second_branch = second.branch.clone().unwrap();
+    fake.push_commit(&second_branch, "one.txt", "clash\n").await;
+    let guided = crate::actions::guide(&fake.svc, third.id, "Add docs", "me").await;
+    assert_eq!(guided.unwrap().state, State::AddressingReview);
+    let third = fake.svc.store.get(third.id).unwrap().unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
+    assert_eq!(merged_by(&fake, &third), ["agent"]);
+    let worktree = third.worktree.clone().unwrap();
+    assert_eq!(file(&worktree, "one.txt"), "both\n");
+}
+
+#[tokio::test]
+async fn a_cancelled_ticket_loses_the_merge_worktree_it_left() {
+    let fake = Fake::new("").await;
+    let (_, third) = clashing_parents_and_a_child(&fake).await;
+    std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
+    let third = drive(&fake, third).await;
+    // As a daemon stopped during the merge turn would leave it.
+    let dir = merge_dir(&fake, &third);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::actions::cancel(&fake.svc, third.id).await.unwrap();
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
 async fn a_parent_that_conflicts_with_the_base_alone_waits_without_a_turn() {
     let fake = Fake::new("").await;
     drive(&fake, fake.claim(1).await).await;

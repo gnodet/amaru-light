@@ -595,7 +595,9 @@ impl<'a> Job<'a> {
         }
         self.ensure_fork().await?;
         let target = self.target();
-        let worktree = self.ticket.worktree.as_deref();
+        // A turn run elsewhere (`turn_in`) checks where it runs: the ticket's
+        // worktree may be gone, as for a ticket back from a terminal state.
+        let worktree = self.turn_dir.as_deref().or(self.ticket.worktree.as_deref());
         self.svc
             .workspace
             .ensure_remotes(&target, worktree)
