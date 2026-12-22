@@ -59012,35 +59012,6 @@
                                           ]
                                         },
                                         {
-                                          "type": "frame",
-                                          "id": "qSORkw",
-                                          "name": "ProjectCardMergedBranchesRow",
-                                          "gap": 6,
-                                          "alignItems": "center",
-                                          "children": [
-                                            {
-                                              "type": "icon",
-                                              "id": "hNeUS9",
-                                              "name": "ProjectCardMergedBranchesIcon",
-                                              "width": 14,
-                                              "height": 14,
-                                              "icon": "git-branch",
-                                              "library": "lucide",
-                                              "fill": "$muted-foreground"
-                                            },
-                                            {
-                                              "type": "text",
-                                              "id": "mjMvT",
-                                              "name": "ProjectCardMergedBranchesText",
-                                              "fill": "$muted-foreground",
-                                              "content": "Deletes merged branches once pull requests merge",
-                                              "fontFamily": "$font-sans",
-                                              "fontSize": 14,
-                                              "fontWeight": "normal"
-                                            }
-                                          ]
-                                        },
-                                        {
                                           "type": "text",
                                           "id": "bavWI",
                                           "name": "ProjectCardCountsText",
@@ -59143,32 +59114,81 @@
                                             "aNyUD": {
                                               "content": "REPOSITORY"
                                             },
-                                            "xIVLY/F5iHA": {
-                                              "content": "Base branch"
-                                            },
-                                            "xIVLY/et4gi": {
-                                              "content": "base_branch"
-                                            },
-                                            "xIVLY/h2vMHl": {
-                                              "content": "main"
-                                            },
-                                            "VVssF/F5iHA": {
-                                              "content": "Branch prefix"
-                                            },
-                                            "VVssF/et4gi": {
-                                              "content": "branch_prefix"
-                                            },
-                                            "VVssF/h2vMHl": {
-                                              "content": "amaru/"
-                                            },
-                                            "Qr3Gv/F5iHA": {
-                                              "content": "Tickets from"
-                                            },
-                                            "Qr3Gv/et4gi": {
-                                              "content": "tickets_from"
-                                            },
-                                            "Qr3Gv/h2vMHl": {
-                                              "content": "GitHub issues"
+                                            "R9CSoI": {
+                                              "children": [
+                                                {
+                                                  "id": "GBST8B",
+                                                  "type": "ref",
+                                                  "ref": "cG2ut",
+                                                  "name": "SettingsSectionRow",
+                                                  "width": "fill_container",
+                                                  "descendants": {
+                                                    "F5iHA": {
+                                                      "content": "Base branch"
+                                                    },
+                                                    "et4gi": {
+                                                      "content": "base_branch"
+                                                    },
+                                                    "h2vMHl": {
+                                                      "content": "main"
+                                                    }
+                                                  }
+                                                },
+                                                {
+                                                  "id": "MXfxK",
+                                                  "type": "ref",
+                                                  "ref": "cG2ut",
+                                                  "name": "SettingsSectionRow",
+                                                  "width": "fill_container",
+                                                  "descendants": {
+                                                    "F5iHA": {
+                                                      "content": "Branch prefix"
+                                                    },
+                                                    "et4gi": {
+                                                      "content": "branch_prefix"
+                                                    },
+                                                    "h2vMHl": {
+                                                      "content": "amaru/"
+                                                    }
+                                                  }
+                                                },
+                                                {
+                                                  "id": "Ooiqqy",
+                                                  "type": "ref",
+                                                  "ref": "cG2ut",
+                                                  "name": "SettingsSectionRow",
+                                                  "width": "fill_container",
+                                                  "descendants": {
+                                                    "F5iHA": {
+                                                      "content": "Tickets from"
+                                                    },
+                                                    "et4gi": {
+                                                      "content": "tickets_from"
+                                                    },
+                                                    "h2vMHl": {
+                                                      "content": "GitHub issues"
+                                                    }
+                                                  }
+                                                },
+                                                {
+                                                  "id": "UeY21F",
+                                                  "type": "ref",
+                                                  "ref": "cG2ut",
+                                                  "name": "SettingsSectionRow",
+                                                  "width": "fill_container",
+                                                  "descendants": {
+                                                    "F5iHA": {
+                                                      "content": "Merged branches"
+                                                    },
+                                                    "et4gi": {
+                                                      "content": "delete_merged_branches"
+                                                    },
+                                                    "h2vMHl": {
+                                                      "content": "Deleted once merged"
+                                                    }
+                                                  }
+                                                }
+                                              ]
                                             }
                                           }
                                         },
@@ -59359,7 +59379,7 @@
                                   "content": "features/projects/project-card.tsx"
                                 },
                                 "yu6sc": {
-                                  "content": "One repository on /projects (2 columns from xl). Header: folder-git-2 + mono repo link, “Jira KEY” info badge for Jira projects; “Pushes to the fork X” (git-fork) or “Pushes to the repository”; “Deletes merged branches once pull requests merge” or “Keeps merged branches” (git-branch); counts “3 in progress · 1 awaiting review · 1 need you · 12 finished” or “No tickets yet”. Body: SettingsSections Agent (editable AgentSelect → POST /api/projects/agent, “{agent} not signed in” warning badge), Repository, Jira, Intake, Checks, Review, Workspace. Only the default agent is editable."
+                                  "content": "One repository on /projects (2 columns from xl). Header: folder-git-2 + mono repo link, “Jira KEY” info badge for Jira projects; “Pushes to the fork X” (git-fork) or “Pushes to the repository”; counts “3 in progress · 1 awaiting review · 1 need you · 12 finished” or “No tickets yet”. Body: SettingsSections Agent (editable AgentSelect → POST /api/projects/agent, “{agent} not signed in” warning badge), Repository (Base branch, Branch prefix, Tickets from, Merged branches — “Deleted once merged” or “Kept”), Jira, Intake, Checks, Review, Workspace. Only the default agent is editable."
                                 }
                               }
                             }
@@ -88572,7 +88592,7 @@
                                                       "type": "ref",
                                                       "ref": "j3lPe0",
                                                       "variant": {
-                                                        "checked": "true"
+                                                        "checked": "false"
                                                       }
                                                     }
                                                   ]
