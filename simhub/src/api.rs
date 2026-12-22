@@ -847,20 +847,32 @@ pub async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         sha = git::pull_head(&hub.path(&repo.full_name), number).await?;
     }
     let mut mergeable = None;
+    let mut item = item;
     if item.open && !sha.is_empty() {
-        mergeable = Some(Box::pin(merges(hub, &repo.full_name, &pr, number)).await?);
+        // Like GitHub, close a pull request whose head was pushed with no
+        // commit ahead of its base.
+        match Box::pin(merges(hub, &repo.full_name, &pr, number)).await? {
+            Some(merges) => mergeable = Some(merges),
+            None => close_empty(hub, &repo.full_name, &mut item),
+        }
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
 }
 
 /// Whether the head of `pr`, fetched into `repo`, merges without a conflict.
-async fn merges(hub: &Hub, repo: &str, pr: &Pr, number: u64) -> Result<bool> {
+/// None when it has no commit ahead of its base.
+async fn merges(hub: &Hub, repo: &str, pr: &Pr, number: u64) -> Result<Option<bool>> {
     let base = hub.path(repo);
     let head = hub.path(&pr.head_repo);
     let _refs = hub.refs.lock().await;
     let fetched = git::fetch_head(&base, &head, &pr.head_ref, number).await?;
+    if git::ahead(&base, &pr.base, &fetched).await? == 0 {
+        return Ok(None);
+    }
     let base_ref = format!("refs/heads/{}", pr.base);
-    Ok(git::merge_tree(&base, &base_ref, &fetched).await?.is_some())
+    Ok(Some(
+        git::merge_tree(&base, &base_ref, &fetched).await?.is_some(),
+    ))
 }
 
 /// A file by its path or by its `sha`.
@@ -996,6 +1008,17 @@ async fn retarget(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answe
     })
 }
 
+/// Close `item`, a pull request with no commit ahead of its base, in the
+/// hub and in the copy being answered.
+fn close_empty(hub: &Hub, repo: &str, item: &mut Item) {
+    let mut state = hub.lock();
+    if let Some(stored) = state.repo_mut(repo).and_then(|r| r.item_mut(item.number)) {
+        stored.open = false;
+        stored.touch();
+        item.clone_from(stored);
+    }
+}
+
 /// `head` is `owner:branch`, or a bare branch of the repository itself.
 fn split_head(repo: &str, head: &str) -> (String, String) {
     match head.split_once(':') {
@@ -1065,7 +1088,8 @@ fn invalid(message: &str) -> Answer {
 }
 
 /// Open a pull request: like GitHub, refuse a head branch that does not
-/// exist and a second open pull request for the same head.
+/// exist, a base that does not or that the head has no commit ahead of, and
+/// a second open pull request for the same head.
 async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
     let (owner, branch) = split_head(repo, &req.field("head"));
     let Some(holder) = head_repo(&hub.lock(), repo, &owner) else {
@@ -1074,11 +1098,8 @@ async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
     if git::head_sha(&hub.path(&holder), &branch).await?.is_empty() {
         return Ok(invalid("Validation Failed: head"));
     }
-    if git::head_sha(&hub.path(repo), &req.field("base"))
-        .await?
-        .is_empty()
-    {
-        return Ok(invalid("Validation Failed: base"));
+    if let Some(refused) = refused_base(hub, repo, &holder, &branch, &req.field("base")).await? {
+        return Ok(refused);
     }
     let pr = Pr {
         head_repo: holder,
@@ -1094,6 +1115,31 @@ async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
         .await?
         .context("the pull request vanished")?;
     Ok((StatusCode::CREATED, value))
+}
+
+/// GitHub's refusal of a pull request on `base`: the branch does not exist,
+/// or the head, `branch` of `holder`, has no commit ahead of it. None when
+/// neither.
+async fn refused_base(
+    hub: &Hub,
+    repo: &str,
+    holder: &str,
+    branch: &str,
+    base: &str,
+) -> Result<Option<Answer>> {
+    if git::head_sha(&hub.path(repo), base).await?.is_empty() {
+        return Ok(Some(invalid("Validation Failed: base")));
+    }
+    // Fetched where no pull request lives, as GitHub compares the branches,
+    // under the lock that keeps fetches into the repository apart.
+    let _refs = hub.refs.lock().await;
+    let compare = git::fetch_head(&hub.path(repo), &hub.path(holder), branch, 0).await?;
+    if git::ahead(&hub.path(repo), base, &compare).await? > 0 {
+        return Ok(None);
+    }
+    Ok(Some(invalid(&format!(
+        "Validation Failed: No commits between {base} and {branch}"
+    ))))
 }
 
 /// Keep a new pull request, unless its head already has an open one.
