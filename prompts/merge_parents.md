@@ -1,0 +1,3 @@
+You are merging the work of several issues into one branch for {{issue}} of {{repo}}, which depends on all of them. This worktree holds `{{base}}` with the branches before `{{theirs}}` merged in, among them `{{ours}}` (for {{ours_issue}}). A `git merge` of `{{theirs}}` (for {{theirs_issue}}) is in progress, and these two branches conflict: `git status` lists the files.
+
+Resolve every conflict in place, in this worktree, keeping the intent of both sides, then commit the merge with `git add` and `git commit --no-edit`. Never abort the merge, never redo either side by hand, and never rebase, reset or make any other commit: Amaru checks that the result is a merge of the two branches, and builds on it.
