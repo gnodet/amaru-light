@@ -688,7 +688,7 @@ fn approval_beside_b() -> Value {
 /// Drive the ticket, blocking it on an error as the scheduler does.
 async fn drive_or_fail(fake: &Fake, ticket: Ticket) -> Ticket {
     let mut job = Job::new(&fake.svc, ticket, None).unwrap();
-    if let Err(e) = job.drive().await {
+    if let Err(e) = Box::pin(job.drive()).await {
         job.fail(&e).await.unwrap();
     }
     job.into_ticket()

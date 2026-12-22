@@ -3195,6 +3195,96 @@ async fn a_ticket_stacks_on_two_parents_through_an_integration_branch() {
     check_invariants(&world);
 }
 
+/// Two issues that change the same line, and a third that depends on both.
+/// The agent resolves the parents' merge once, in a turn of its own, and the
+/// third's pull request opens on an integration branch that holds both
+/// changes. A push to a parent rebuilds it with the resolution Git
+/// remembers, and no new agent turn.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn the_agent_merges_conflicting_parents_once() {
+    let mut world = World::new(&NO_FORK).await;
+    world.hub.grant("me/app", "bot").unwrap();
+    let [first, second, third] = two_clashing_parents_and_a_child(&world);
+    world.start();
+    let one = world.wait_for(first, "AWAITING_REVIEW").await;
+    let two = world.wait_for(second, "AWAITING_REVIEW").await;
+    let ticket = world.wait_for(third, "AWAITING_REVIEW").await;
+    assert_eq!(merge_turns(&world), 1, "{:?}", kinds(&world));
+    let branch = ticket["branch"].as_str().unwrap().to_owned();
+    let integration = format!("{branch}-base");
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    assert_eq!(pr_base(&world, pr), integration);
+    holds_both_parents(&world, &integration, [&one, &two]).await;
+    // An unrelated commit on the first parent: the base is rebuilt, and the
+    // merge resolved from memory.
+    let pushed = world.hub.push(
+        "me/app",
+        one["branch"].as_str().unwrap(),
+        &[("more.txt", "more\n")],
+    );
+    let pushed = pushed.await.unwrap();
+    assert!(
+        until_contains(&world, "me/app", &integration, &pushed).await,
+        "the integration branch was not rebuilt"
+    );
+    assert!(until_contains(&world, "me/app", &branch, &pushed).await);
+    world.wait_for(third, "AWAITING_REVIEW").await;
+    assert_eq!(merge_turns(&world), 1, "the rebuild spent an agent turn");
+    holds_both_parents(&world, &integration, [&one, &two]).await;
+    check_invariants(&world);
+}
+
+/// The branch `integration` holds both `parents`' branches, and `README`
+/// as the agent resolved it.
+async fn holds_both_parents(world: &World, integration: &str, parents: [&Value; 2]) {
+    let upstream = world.hub.repo_path("me/app");
+    for parent in parents {
+        let tip = parent["branch"].as_str().unwrap();
+        let args = ["merge-base", "--is-ancestor", tip, integration];
+        git(&upstream, &args).await;
+    }
+    let readme = format!("{integration}:README");
+    assert_eq!(git(&upstream, &["show", &readme]).await, "both");
+}
+
+/// How many turns the agent spent merging a ticket's parents.
+fn merge_turns(world: &World) -> usize {
+    kinds(world)
+        .iter()
+        .filter(|k| *k == "merge_parents")
+        .count()
+}
+
+/// Issues 1 and 2, whose agent changes the same line of `README` each its
+/// own way (and adds the same `feature.txt`, which the checks want), and a
+/// third that depends on both; the agent resolves the parents' merge with
+/// `README` saying `both`. Gives back their numbers.
+fn two_clashing_parents_and_a_child(world: &World) -> [u64; 3] {
+    let parent = |line: &str| json!({ "when": "implement", "files": { "README": line, "feature.txt": "done\n" } });
+    let child = json!({ "when": "implement", "files": { "three.txt": "three\n" } });
+    let merge = json!({ "when": "merge_parents", "files": { "README": "both\n" } });
+    let turns = [parent("one\n"), parent("two\n"), child, merge];
+    world.scenario(&json!({ "turns": turns }));
+    let first = world
+        .hub
+        .open_issue("me/app", issue("Say one", &["amaru"]))
+        .unwrap();
+    let second = world
+        .hub
+        .open_issue("me/app", issue("Say two", &["amaru"]))
+        .unwrap();
+    let third = Item {
+        body: format!("Depends on #{first}\nDepends on #{second}"),
+        ..issue("Say three", &["amaru"])
+    };
+    [
+        first,
+        second,
+        world.hub.open_issue("me/app", third).unwrap(),
+    ]
+}
+
 /// A project the bot pushes to itself, with no fork.
 const NO_FORK: Setup = Setup {
     fork: "",

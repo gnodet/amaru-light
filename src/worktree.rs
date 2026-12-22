@@ -142,6 +142,7 @@ impl Workspace {
         git(&mirror, &["fetch", "--quiet", "--prune", UPSTREAM_REMOTE]).await?;
         ensure_identity(&mirror).await?;
         ensure_comment_char(&mirror).await?;
+        ensure_rerere(&mirror).await?;
         Ok(mirror)
     }
 
@@ -582,7 +583,9 @@ impl Workspace {
 
     /// Rebase the worktree's branch onto `base_ref`, which also drops merge
     /// commits; true when it applied cleanly. A rebase that stops, on
-    /// conflicts or anything else, is aborted: the branch is as it was.
+    /// conflicts or anything else, is aborted: the branch is as it was. That
+    /// includes conflicts Git resolved from memory (`rerere`): it still
+    /// stops on them, and the daemon never continues it.
     pub async fn rebase(&self, worktree: &Path, base_ref: &str) -> Result<bool> {
         if git(worktree, &["rebase", "--quiet", base_ref])
             .await
@@ -597,7 +600,8 @@ impl Workspace {
     /// Rebase only the commits since `fork` onto `base_ref` (`git rebase
     /// --onto`), so commits already in `base_ref` under new ids, as after a
     /// squash or rebase merge of the branch this one was stacked on, are not
-    /// replayed. True when it applied cleanly; a rebase that stops is aborted.
+    /// replayed. True when it applied cleanly; a rebase that stops is
+    /// aborted, even on conflicts Git resolved from memory.
     pub async fn rebase_onto(&self, worktree: &Path, base_ref: &str, fork: &str) -> Result<bool> {
         if git(worktree, &["rebase", "--quiet", "--onto", base_ref, fork])
             .await
@@ -776,8 +780,9 @@ impl Workspace {
         Ok(rows)
     }
 
-    /// Delete a ticket's worktree with everything in it, build output
-    /// included, and make the clone forget it. The branch stays. A worktree
+    /// Delete a ticket's worktree, or the temporary worktree of a merge of
+    /// parents, with everything in it, build output included, and make the
+    /// clone forget it. The branch stays. A worktree
     /// that is already gone, or that git no longer knows, is not an error.
     pub async fn remove(&self, repo: &str, worktree: &Path) -> Result<()> {
         let climbs = worktree
@@ -1053,6 +1058,26 @@ async fn ensure_comment_char(mirror: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long, in days, the clone keeps a recorded conflict resolution.
+const RERERE_DAYS: &str = "365";
+
+/// Have Git record how each conflict was resolved, and replay it when the
+/// same conflict comes back (`git rerere`), for the clone and every worktree
+/// of it, which share its cache. A replayed resolution is staged
+/// (`rerere.autoUpdate`), but Git still stops: a rebase or merge is never
+/// continued for the daemon. Kept for a year rather than Git's 60 days, so
+/// that an integration branch rebuilt months later still finds it.
+async fn ensure_rerere(mirror: &Path) -> Result<()> {
+    let kept = git(mirror, &["config", "--get", "gc.rerereResolved"]).await;
+    if kept.is_ok_and(|days| days.trim() == RERERE_DAYS) {
+        return Ok(());
+    }
+    git(mirror, &["config", "rerere.enabled", "true"]).await?;
+    git(mirror, &["config", "rerere.autoUpdate", "true"]).await?;
+    git(mirror, &["config", "gc.rerereResolved", RERERE_DAYS]).await?;
+    Ok(())
+}
+
 /// Keep the agent's result file out of commits in every worktree.
 async fn exclude_amaru(mirror: &Path) -> Result<()> {
     let file = mirror.join(".git/info/exclude");
@@ -1073,7 +1098,7 @@ async fn exclude_amaru(mirror: &Path) -> Result<()> {
 }
 
 mod integration;
-pub use integration::Merged;
+pub use integration::{Merged, Started};
 
 #[cfg(test)]
 mod tests;

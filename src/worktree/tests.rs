@@ -795,12 +795,10 @@ async fn built(ws: &Workspace, target: &Target, parents: &[(String, String)]) ->
         .merge_parents(target, "upstream/main", parents)
         .await
         .unwrap();
-    assert!(matches!(merged, Merged::Built(_)), "{merged:?}");
-    match merged {
-        Merged::Built(tip) => Some(tip),
-        Merged::Conflict(_) => None,
-    }
-    .unwrap()
+    let Merged::Built(tip) = merged else {
+        unreachable!("{merged:?}");
+    };
+    tip
 }
 
 #[tokio::test]
@@ -856,7 +854,15 @@ async fn names_the_parents_that_conflict() {
         .merge_parents(&target, "upstream/main", &three)
         .await
         .unwrap();
-    assert_eq!(merged, Merged::Conflict(vec![1, 2]));
+    let Merged::Clash { at, with, onto } = merged else {
+        unreachable!("{merged:?}");
+    };
+    assert_eq!((at, with), (2, 1));
+    // Where it stopped: main with the first two parents merged in.
+    let mirror = ws.mirror("me/app");
+    for ancestor in [&three[0].1, &three[1].1] {
+        assert!(ws.is_ancestor(&mirror, ancestor, &onto).await.unwrap());
+    }
 }
 
 #[tokio::test]
@@ -878,7 +884,161 @@ async fn names_a_parent_that_conflicts_with_the_base_alone() {
         .merge_parents(&target, "upstream/main", &two)
         .await
         .unwrap();
-    assert_eq!(merged, Merged::Conflict(vec![1]));
+    assert_eq!(merged, Merged::Base(1));
+}
+
+/// Two parents that change `same.txt` each their own way, and where their
+/// merge stops: on main with the first merged in.
+async fn clashing_parents(f: &Fixture) -> (Vec<(String, String)>, String) {
+    fork_branch(f.dir.path(), "amaru/1-a", "same.txt", "a\n").await;
+    fork_branch(f.dir.path(), "amaru/2-b", "same.txt", "b\n").await;
+    let both = parents(&f.ws, &f.target, &["amaru/1-a", "amaru/2-b"]).await;
+    let merged = f.ws.merge_parents(&f.target, "upstream/main", &both);
+    let Merged::Clash {
+        at: 1,
+        with: 0,
+        onto,
+    } = merged.await.unwrap()
+    else {
+        unreachable!("the parents do not clash");
+    };
+    (both, onto)
+}
+
+/// Resolve the merge left in `dir` with `same.txt` holding both sides.
+async fn resolve_by_hand(dir: &Path) {
+    std::fs::write(dir.join("same.txt"), "a\nb\n").unwrap();
+    run(dir, &["add", "same.txt"]).await;
+    run(dir, &["commit", "--quiet", "--no-edit"]).await;
+}
+
+#[tokio::test]
+async fn a_merge_left_to_resolve_counts_once_it_is_committed() {
+    let f = fixture().await;
+    let (both, onto) = clashing_parents(&f).await;
+    let (ws, target) = (&f.ws, &f.target);
+    let dir = ws.merge_dir("me/app", "amaru/3-c-base");
+    let pair = (both[1].0.as_str(), both[1].1.as_str());
+    let files = ws.conflicting_files(target, &onto, pair.1).await.unwrap();
+    assert_eq!(files, ["same.txt"]);
+    let started = ws.start_merge(target, &dir, &onto, pair).await.unwrap();
+    assert_eq!(started, Started::Left(vec!["same.txt".to_owned()]));
+    // Unfinished, the merge does not count.
+    let finished = ws.finished_merge(&dir, &onto, pair.1, &files);
+    assert_eq!(finished.await.unwrap(), None);
+    resolve_by_hand(&dir).await;
+    let finished = ws.finished_merge(&dir, &onto, pair.1, &files);
+    let commit = finished.await.unwrap().unwrap();
+    // The sweep never lists it, and it goes with the rest of the clone's
+    // worktrees.
+    assert!(ws.worktrees().unwrap().iter().all(|(_, p)| p != &dir));
+    ws.remove("me/app", &dir).await.unwrap();
+    assert!(!dir.exists());
+    let mirror = ws.mirror("me/app");
+    let shown = run(&mirror, &["show", &format!("{commit}:same.txt")]).await;
+    assert_eq!(shown, "a\nb\n");
+}
+
+#[tokio::test]
+async fn a_merge_with_markers_left_does_not_count() {
+    let f = fixture().await;
+    let (both, onto) = clashing_parents(&f).await;
+    let dir = f.ws.merge_dir("me/app", "amaru/3-c-base");
+    let pair = (both[1].0.as_str(), both[1].1.as_str());
+    let started = f.ws.start_merge(&f.target, &dir, &onto, pair).await;
+    assert!(matches!(started.unwrap(), Started::Left(_)));
+    // Committed as it is, conflict markers and all.
+    run(&dir, &["commit", "--quiet", "--all", "--no-edit"]).await;
+    let files = ["same.txt".to_owned()];
+    let finished = f.ws.finished_merge(&dir, &onto, pair.1, &files);
+    assert_eq!(finished.await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_resolution_is_replayed_at_the_next_build() {
+    let f = fixture().await;
+    let (both, onto) = clashing_parents(&f).await;
+    let (ws, target) = (&f.ws, &f.target);
+    let dir = ws.merge_dir("me/app", "amaru/3-c-base");
+    let pair = (both[1].0.as_str(), both[1].1.as_str());
+    ws.start_merge(target, &dir, &onto, pair).await.unwrap();
+    resolve_by_hand(&dir).await;
+    ws.remove("me/app", &dir).await.unwrap();
+    // The second parent gains an unrelated commit; the build starts again.
+    add_to_fork_branch(f.dir.path(), "amaru/2-b", "other.txt").await;
+    let both = parents(ws, target, &["amaru/1-a", "amaru/2-b"]).await;
+    let merged = ws.merge_parents(target, "upstream/main", &both).await;
+    let Merged::Clash { onto, .. } = merged.unwrap() else {
+        unreachable!("the parents no longer clash");
+    };
+    let pair = (both[1].0.as_str(), both[1].1.as_str());
+    let started = ws.start_merge(target, &dir, &onto, pair).await.unwrap();
+    let Started::Committed(commit) = started else {
+        unreachable!("the resolution was not replayed: {started:?}");
+    };
+    let mirror = ws.mirror("me/app");
+    let shown = run(&mirror, &["show", &format!("{commit}:same.txt")]).await;
+    assert_eq!(shown, "a\nb\n");
+    let second = run(&mirror, &["rev-parse", &format!("{commit}^2")]).await;
+    assert_eq!(second.trim(), both[1].1);
+    ws.remove("me/app", &dir).await.unwrap();
+}
+
+/// Add a commit with a new `file` to `branch` on the fork.
+async fn add_to_fork_branch(dir: &Path, branch: &str, file: &str) {
+    let seed = dir.join("seed");
+    run(&seed, &["checkout", "--quiet", branch]).await;
+    std::fs::write(seed.join(file), "more\n").unwrap();
+    run(&seed, &["add", file]).await;
+    let commit = [&ID[..], &["commit", "--quiet", "-m", file]].concat();
+    run(&seed, &commit).await;
+    let fork = dir.join("remotes/bot/app.git");
+    run(&seed, &["push", "--quiet", &fork.to_string_lossy(), branch]).await;
+}
+
+/// A branch whose commit `x.txt` conflicts with the branch `side`, rebased
+/// onto it once with the conflict resolved by hand, then put back: Git has
+/// recorded the resolution. Gives back the worktree and the branch's commit.
+async fn rebase_resolved_once(ws: &Workspace, target: &Target) -> (PathBuf, String) {
+    let wt = new_branch(ws, target).await;
+    std::fs::write(wt.join("x.txt"), "mine\n").unwrap();
+    assert!(commit_everything(ws, &wt, "mine").await);
+    let mine = ws.head(&wt).await.unwrap();
+    run(&wt, &["checkout", "--quiet", "-b", "side", "upstream/main"]).await;
+    std::fs::write(wt.join("x.txt"), "theirs\n").unwrap();
+    assert!(commit_everything(ws, &wt, "theirs").await);
+    run(&wt, &["checkout", "--quiet", "amaru/1-fix"]).await;
+    assert!(git(&wt, &["rebase", "--quiet", "side"]).await.is_err());
+    std::fs::write(wt.join("x.txt"), "both\n").unwrap();
+    run(&wt, &["add", "x.txt"]).await;
+    let resume = ["-c", "core.editor=true", "rebase", "--continue"];
+    run(&wt, &resume).await;
+    run(&wt, &["reset", "--quiet", "--hard", &mine]).await;
+    (wt, mine)
+}
+
+#[tokio::test]
+async fn a_rebase_resolved_from_memory_still_reports_the_conflict() {
+    let Fixture {
+        dir: _d,
+        ws,
+        target,
+    } = fixture().await;
+    let mirror = ws.mirror("me/app");
+    for (key, value) in [("rerere.enabled", "true"), ("rerere.autoUpdate", "true")] {
+        assert_eq!(run(&mirror, &["config", key]).await.trim(), value);
+    }
+    let (wt, mine) = rebase_resolved_once(&ws, &target).await;
+    // Replayed from memory, the rebase still stops, and is given up.
+    assert!(!ws.rebase(&wt, "side").await.unwrap());
+    assert_eq!(ws.head(&wt).await.unwrap(), mine);
+    let fork = format!("{mine}~1");
+    assert!(!ws.rebase_onto(&wt, "side", &fork).await.unwrap());
+    assert_eq!(ws.head(&wt).await.unwrap(), mine);
+    assert_eq!(ws.unfinished(&wt).await.unwrap(), None);
+    let cache = run(&mirror, &["rev-parse", "--git-path", "rr-cache"]).await;
+    let cache = mirror.join(cache.trim());
+    assert!(std::fs::read_dir(cache).unwrap().next().is_some());
 }
 
 /// Git creates `.git` at the start of a clone: a second job waits for the end.

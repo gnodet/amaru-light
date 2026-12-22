@@ -477,6 +477,9 @@ pub struct Job<'a> {
     delivered: Vec<i64>,
     /// Files written to `.amaru/context/` by the last `prepare_agent_input()`.
     context_files: Vec<String>,
+    /// Where the agent's turn runs instead of the ticket's worktree: the
+    /// temporary worktree of a merge of the ticket's parents (`turn_in`).
+    turn_dir: Option<PathBuf>,
 }
 
 /// The role text and resource versions a profile's turn used.
@@ -503,6 +506,7 @@ impl<'a> Job<'a> {
             timeout: None,
             delivered: Vec::new(),
             context_files: Vec::new(),
+            turn_dir: None,
         })
     }
 
