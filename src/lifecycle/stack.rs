@@ -70,10 +70,14 @@ fn same_parents(numbers: &[u64], branches: &[String], parents: &[(u64, String)])
 /// For a ticket on an integration branch: the parents its issue's
 /// dependencies, `blocked_by`, now call for (`stackable_parents`, looked up
 /// with the project's own kind of issue), when they differ from the parents
-/// it has. Parents that merged are left out of the comparison:
+/// it has, in any order: reordering the dependencies alone rebuilds
+/// nothing. Parents that merged are left out of the comparison:
 /// `Job::drop_merged_parents` takes them out, with an event of its own.
 /// None when nothing changed, or for any other ticket, which reads nothing.
-/// Store reads only.
+/// None too when no parent would be left but a dependency still waits for
+/// its pull request (`pending`): the parents stay until it has one, since a
+/// ticket that left its integration branch never comes back to it. Store
+/// reads only.
 pub(super) fn parents_wanted(
     svc: &Services,
     project: &ProjectSettings,
@@ -83,19 +87,44 @@ pub(super) fn parents_wanted(
     if !ticket.on_integration() || !ticket.is_stacked() {
         return Ok(None);
     }
-    let (mut numbers, mut branches) = (Vec::new(), Vec::new());
+    let mut kept = Vec::new();
     for (number, branch) in ticket.stacked_on.iter().zip(ticket.parent_branches()) {
         if svc
             .store
             .merged_parent(&ticket.repo, *number, &branch)?
             .is_none()
         {
-            numbers.push(*number);
-            branches.push(branch);
+            kept.push((*number, branch));
         }
     }
     let wanted = stackable_parents(svc, project, blocked_by)?;
-    Ok((!same_parents(&numbers, &branches, &wanted)).then_some(wanted))
+    let (mut a, mut b) = (kept, wanted.clone());
+    a.sort();
+    b.sort();
+    if a == b || (wanted.is_empty() && pending(svc, project, blocked_by)?) {
+        return Ok(None);
+    }
+    Ok(Some(wanted))
+}
+
+/// Whether one of `blocked_by` waits for its pull request: its ticket is
+/// open without one, or it has no ticket yet and none that merged or was
+/// cancelled.
+fn pending(svc: &Services, project: &ProjectSettings, blocked_by: &[u64]) -> Result<bool> {
+    let (repo, kind) = (&project.repo, Kind::issues_of(project));
+    for &dependency in blocked_by {
+        let waits = match svc.store.open_ticket(repo, &kind, dependency)? {
+            Some(ticket) => ticket.pr_number.is_none(),
+            None => {
+                !svc.store.was_done(repo, &kind, dependency)?
+                    && !svc.store.was_cancelled(repo, &kind, dependency)?
+            }
+        };
+        if waits {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The numbers in `a` that are not in `b`.
@@ -549,11 +578,16 @@ impl Job<'_> {
     }
 
     /// The parents the stored dependencies call for when they differ from
-    /// the ticket's, with a `PARENTS_CHANGED` event; None otherwise.
+    /// the ticket's, with a `PARENTS_CHANGED` event; None otherwise. Only in
+    /// the built-in pipeline: a workflow-driven ticket keeps the parents it
+    /// was prepared with, as its review poll does not read them again.
     fn dependency_change(&self) -> Result<Option<Vec<(u64, String)>>> {
         let Some(dependencies) = &self.ticket.dependencies else {
             return Ok(None);
         };
+        if self.svc.store.active_run(self.ticket.id)?.is_some() {
+            return Ok(None);
+        }
         let Some(wanted) = parents_wanted(self.svc, self.project, &self.ticket, dependencies)?
         else {
             return Ok(None);

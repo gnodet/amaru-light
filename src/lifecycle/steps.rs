@@ -545,6 +545,28 @@ impl Job<'_> {
         self.svc.workspace.ahead(&worktree, &self.base_ref()?).await
     }
 
+    /// Refuse to push the branch of a ticket that only integrated its
+    /// parents once none is left (they merged, or left its dependencies):
+    /// it is then the project's base, and GitHub closes a pull request whose
+    /// head has no commit ahead of its base. The ticket blocks instead, with
+    /// its pull request and branch as they were, for a person to close the
+    /// issue or give it work of its own; it never ends by itself.
+    async fn nothing_left_to_integrate(&self) -> Result<()> {
+        let t = &self.ticket;
+        let Some(pr) = t.pr_number.filter(|_| t.pr_target == PrTarget::Base) else {
+            return Ok(());
+        };
+        if t.is_stacked() || self.own_commits().await? > 0 {
+            return Ok(());
+        }
+        Err(blocked(format!(
+            "nothing is left to integrate: every pull request this issue depended on merged \
+             or left its dependencies, and the branch has no commit of its own. Pushing it \
+             would leave PR #{pr} with no commits, which GitHub closes. Close the issue to end \
+             the ticket, or guide it to a change of its own"
+        )))
+    }
+
     /// Before the pull request is first opened: a ticket on an integration
     /// branch with no commit of its own opens it on the project's base, for
     /// good, since GitHub refuses one with no commits against the
@@ -1085,6 +1107,7 @@ impl Job<'_> {
         if Box::pin(self.ready_to_push()).await? {
             return Ok(StepEnd::Changed);
         }
+        self.nothing_left_to_integrate().await?;
         self.require_adopt_mode()?;
         let target = self.target();
         let branch = self.ticket.branch.clone().context("ticket has no branch")?;

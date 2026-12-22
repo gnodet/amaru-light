@@ -6763,22 +6763,61 @@ async fn a_fix_commit_survives_a_change_of_the_list() {
 }
 
 #[tokio::test]
-async fn a_ticket_whose_dependencies_all_leave_goes_to_the_base_and_stays_in_review() {
+async fn a_ticket_with_nothing_left_to_integrate_blocks_without_pushing_an_empty_branch() {
     let fake = Fake::new("").await;
     let third = Box::pin(an_integrating_ticket(&fake)).await;
-    let integration = third.base.clone().unwrap();
+    let branch = third.branch.clone().unwrap();
+    let before = tip(&fake, &branch).await;
     fake.forge.set_blocked_by(3, vec![]);
-    let third = Box::pin(republished(&fake, third)).await;
-    assert!(third.stacked_on.is_empty());
-    assert!(third.dependencies.is_none());
-    assert_eq!(third.base.as_deref(), Some("main"));
-    assert!(has_event(&fake, &third, "RETARGETED"));
-    assert!(!fake.upstream_has(&integration).await);
-    // Its pull request was on main already: nothing to retarget.
-    assert!(fake.forge.state().retargets.is_empty());
-    assert!(!branch_has(&fake, &third, "one.txt").await);
     let third = poll(&fake, third).await;
-    assert_eq!(third.state, State::AwaitingReview, "never DONE by itself");
+    assert_eq!(third.state, State::Publishing);
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::Blocked, "never DONE by itself");
+    let reason = third.reason.clone().unwrap_or_default();
+    assert!(reason.contains("nothing is left to integrate"), "{reason}");
+    assert!(third.stacked_on.is_empty());
+    assert_eq!(third.base.as_deref(), Some("main"));
+    // GitHub would close a pull request whose head is its base: the branch
+    // is not pushed, and the pull request, on main already, is not moved.
+    assert_eq!(
+        tip(&fake, &branch).await,
+        before,
+        "an empty branch was pushed"
+    );
+    assert!(fake.forge.state().retargets.is_empty());
+}
+
+#[tokio::test]
+async fn dependencies_without_a_pull_request_alone_keep_the_parents_until_one_has_one() {
+    let fake = Fake::new("").await;
+    let third = Box::pin(an_integrating_ticket(&fake)).await;
+    fake.forge.set_blocked_by(3, vec![5]);
+    let third = poll(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview);
+    assert_eq!(
+        third.stacked_on,
+        [1, 2],
+        "it stays on its integration branch"
+    );
+    assert_eq!(third.dependencies, Some(vec![5]));
+    let woken = fake.svc.store.dependents("me/app", 5).unwrap();
+    assert_eq!(woken.iter().map(|t| t.number).collect::<Vec<_>>(), [3]);
+    parent_with(&fake, 5, "five.txt").await;
+    let third = Box::pin(republished(&fake, third)).await;
+    assert_eq!(third.stacked_on, [5]);
+    assert!(branch_has(&fake, &third, "five.txt").await);
+    assert!(!branch_has(&fake, &third, "one.txt").await);
+}
+
+#[tokio::test]
+async fn reordered_dependencies_rebuild_nothing() {
+    let fake = Fake::new("").await;
+    let third = Box::pin(an_integrating_ticket(&fake)).await;
+    fake.forge.set_blocked_by(3, vec![2, 1]);
+    let third = poll(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview);
+    assert_eq!(third.stacked_on, [1, 2]);
+    assert!(!has_event(&fake, &third, "PARENTS_CHANGED"));
 }
 
 #[tokio::test]

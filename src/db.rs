@@ -845,11 +845,20 @@ impl Store {
     /// Whether a ticket for the item reached DONE: its pull request merged.
     /// An unsettled ticket matches any kind, as in [`Store::open_ticket`].
     pub fn was_done(&self, repo: &str, kind: &Kind, number: u64) -> Result<bool> {
+        self.ended_in(repo, kind, number, State::Done)
+    }
+
+    /// Whether a ticket for the item was cancelled, as [`Store::was_done`].
+    pub fn was_cancelled(&self, repo: &str, kind: &Kind, number: u64) -> Result<bool> {
+        self.ended_in(repo, kind, number, State::Cancelled)
+    }
+
+    fn ended_in(&self, repo: &str, kind: &Kind, number: u64, state: State) -> Result<bool> {
         self.with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE
                  AND (kind = ?2 OR kind IS NULL) AND number = ?3 AND state = ?4)",
-                params![repo, kind.name(), number, State::Done.as_str()],
+                params![repo, kind.name(), number, state.as_str()],
                 |r| r.get(0),
             )?)
         })

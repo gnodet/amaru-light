@@ -5,7 +5,7 @@ use crate::{
     db::Note,
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
-    ticket::{Goal, Owed, ReviewRound, State, Ticket},
+    ticket::{Goal, Owed, PrTarget, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -243,7 +243,15 @@ fn resolving_threads(round: &ReviewRound) -> Vec<&str> {
 /// differently. Once a poll has recorded the conflict (its id is in
 /// `addressing_feedback`), honour it through that window: a null read on the
 /// same head commit does not undo the addressing round the poll started.
+///
+/// None for a pull request opened on the project's base by a ticket on an
+/// integration branch (`PrTarget::Base`): the branch is rebuilt from the
+/// base and its parents, so a conflict with the base is a parent's, for its
+/// own ticket to rebase, and a rebase of this branch would not help.
 fn conflict(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> Option<Feedback> {
+    if ticket.pr_target == PrTarget::Base && ticket.on_integration() {
+        return None;
+    }
     let id = format!("conflict-{}", pr.head_sha);
     let conflicts = pr.mergeable == Some(false)
         || (pr.mergeable.is_none() && ticket.addressing_feedback.contains(&id));
@@ -1325,6 +1333,36 @@ mod tests {
                 .collect(),
             assumptions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_pull_request_on_the_base_of_an_integration_ticket_has_no_conflict_to_rebase() {
+        let pr = PullRequest {
+            number: 7,
+            url: String::new(),
+            open: true,
+            merged: false,
+            author: String::new(),
+            head_sha: "abc".into(),
+            head_ref: String::new(),
+            head_repo: String::new(),
+            maintainer_can_modify: false,
+            mergeable: Some(false),
+            updated_at: String::new(),
+            review_comments: 0,
+        };
+        let mut ticket = Ticket {
+            branch: Some("b".into()),
+            base: Some("b-base".into()),
+            stacked_on: vec![1, 2],
+            ..Ticket::default()
+        };
+        assert!(
+            conflict(&ticket, "main", &pr).is_some(),
+            "its own pull request"
+        );
+        ticket.pr_target = PrTarget::Base;
+        assert!(conflict(&ticket, "main", &pr).is_none());
     }
 
     #[test]

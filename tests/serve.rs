@@ -3272,6 +3272,7 @@ async fn a_ticket_follows_the_dependencies_it_only_integrates() {
     kept.insert(0, "four.txt".to_owned());
     assert_eq!(files_on(&world, &branch).await, kept);
     assert_eq!(pr_base(&world, pr), "main");
+    nothing_left_to_integrate(&world, third, pr).await;
     check_invariants(&world);
 }
 
@@ -3302,6 +3303,20 @@ fn two_parents_and_an_integration(world: &World) -> [u64; 3] {
         second,
         world.hub.open_issue("me/app", third).unwrap(),
     ]
+}
+
+/// Every dependency leaves issue `number`: its ticket, whose branch would
+/// be `main` with nothing ahead, blocks instead of pushing it, and its pull
+/// request `pr`, which simhub would close as GitHub does, stays open.
+async fn nothing_left_to_integrate(world: &World, number: u64, pr: u64) {
+    world
+        .hub
+        .edit_body("me/app", number, "Try nothing")
+        .unwrap();
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("nothing is left to integrate"), "{reason}");
+    assert!(world.hub.item("me/app", pr).unwrap().open);
 }
 
 /// Make `parents` the dependencies of issue `number`, its body's "Depends
