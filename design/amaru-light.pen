@@ -59012,6 +59012,35 @@
                                           ]
                                         },
                                         {
+                                          "type": "frame",
+                                          "id": "qSORkw",
+                                          "name": "ProjectCardMergedBranchesRow",
+                                          "gap": 6,
+                                          "alignItems": "center",
+                                          "children": [
+                                            {
+                                              "type": "icon",
+                                              "id": "hNeUS9",
+                                              "name": "ProjectCardMergedBranchesIcon",
+                                              "width": 14,
+                                              "height": 14,
+                                              "icon": "git-branch",
+                                              "library": "lucide",
+                                              "fill": "$muted-foreground"
+                                            },
+                                            {
+                                              "type": "text",
+                                              "id": "mjMvT",
+                                              "name": "ProjectCardMergedBranchesText",
+                                              "fill": "$muted-foreground",
+                                              "content": "Deletes merged branches once pull requests merge",
+                                              "fontFamily": "$font-sans",
+                                              "fontSize": 14,
+                                              "fontWeight": "normal"
+                                            }
+                                          ]
+                                        },
+                                        {
                                           "type": "text",
                                           "id": "bavWI",
                                           "name": "ProjectCardCountsText",
@@ -59330,7 +59359,7 @@
                                   "content": "features/projects/project-card.tsx"
                                 },
                                 "yu6sc": {
-                                  "content": "One repository on /projects (2 columns from xl). Header: folder-git-2 + mono repo link, “Jira KEY” info badge for Jira projects; “Pushes to the fork X” (git-fork) or “Pushes to the repository”; counts “3 in progress · 1 awaiting review · 1 need you · 12 finished” or “No tickets yet”. Body: SettingsSections Agent (editable AgentSelect → POST /api/projects/agent, “{agent} not signed in” warning badge), Repository, Jira, Intake, Checks, Review, Workspace. Only the default agent is editable."
+                                  "content": "One repository on /projects (2 columns from xl). Header: folder-git-2 + mono repo link, “Jira KEY” info badge for Jira projects; “Pushes to the fork X” (git-fork) or “Pushes to the repository”; “Deletes merged branches once pull requests merge” or “Keeps merged branches” (git-branch); counts “3 in progress · 1 awaiting review · 1 need you · 12 finished” or “No tickets yet”. Body: SettingsSections Agent (editable AgentSelect → POST /api/projects/agent, “{agent} not signed in” warning badge), Repository, Jira, Intake, Checks, Review, Workspace. Only the default agent is editable."
                                 }
                               }
                             }
@@ -85704,6 +85733,53 @@
                                                       }
                                                     }
                                                   ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "Bu7Wz",
+                                                  "name": "SwitchDeletemergedbranches",
+                                                  "width": "fill_container",
+                                                  "gap": 12,
+                                                  "alignItems": "center",
+                                                  "children": [
+                                                    {
+                                                      "type": "frame",
+                                                      "id": "Ti5bR",
+                                                      "width": "fill_container",
+                                                      "layout": "vertical",
+                                                      "gap": 2,
+                                                      "children": [
+                                                        {
+                                                          "type": "text",
+                                                          "id": "MfeiD2",
+                                                          "fill": "$foreground",
+                                                          "content": "Delete merged branches",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 13,
+                                                          "fontWeight": "500"
+                                                        },
+                                                        {
+                                                          "type": "text",
+                                                          "id": "ictnw8",
+                                                          "fill": "$muted-foreground",
+                                                          "textGrowth": "fixed-width",
+                                                          "width": "fill_container",
+                                                          "content": "Once a pull request merges, delete the branch Amaru pushed. Adopted pull requests keep theirs.",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 12,
+                                                          "fontWeight": "normal"
+                                                        }
+                                                      ]
+                                                    },
+                                                    {
+                                                      "id": "yFTX2",
+                                                      "type": "ref",
+                                                      "ref": "j3lPe0",
+                                                      "variant": {
+                                                        "checked": "true"
+                                                      }
+                                                    }
+                                                  ]
                                                 }
                                               ]
                                             },
@@ -88450,6 +88526,53 @@
                                                         "q5SnxY": {
                                                           "content": "Optional: push here, open pull requests upstream."
                                                         }
+                                                      }
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "R6SwW",
+                                                  "name": "SwitchDeletemergedbranches",
+                                                  "width": "fill_container",
+                                                  "gap": 12,
+                                                  "alignItems": "center",
+                                                  "children": [
+                                                    {
+                                                      "type": "frame",
+                                                      "id": "zrRJ6",
+                                                      "width": "fill_container",
+                                                      "layout": "vertical",
+                                                      "gap": 2,
+                                                      "children": [
+                                                        {
+                                                          "type": "text",
+                                                          "id": "ph04m",
+                                                          "fill": "$foreground",
+                                                          "content": "Delete merged branches",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 13,
+                                                          "fontWeight": "500"
+                                                        },
+                                                        {
+                                                          "type": "text",
+                                                          "id": "U52iPB",
+                                                          "fill": "$muted-foreground",
+                                                          "textGrowth": "fixed-width",
+                                                          "width": "fill_container",
+                                                          "content": "Once a pull request merges, delete the branch Amaru pushed. Adopted pull requests keep theirs.",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 12,
+                                                          "fontWeight": "normal"
+                                                        }
+                                                      ]
+                                                    },
+                                                    {
+                                                      "id": "oxpGVK",
+                                                      "type": "ref",
+                                                      "ref": "j3lPe0",
+                                                      "variant": {
+                                                        "checked": "true"
                                                       }
                                                     }
                                                   ]
@@ -91283,6 +91406,53 @@
                                                         "q5SnxY": {
                                                           "content": "Optional: push here, open pull requests upstream."
                                                         }
+                                                      }
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "oiWKFS",
+                                                  "name": "SwitchDeletemergedbranches",
+                                                  "width": "fill_container",
+                                                  "gap": 12,
+                                                  "alignItems": "center",
+                                                  "children": [
+                                                    {
+                                                      "type": "frame",
+                                                      "id": "uaYg5O",
+                                                      "width": "fill_container",
+                                                      "layout": "vertical",
+                                                      "gap": 2,
+                                                      "children": [
+                                                        {
+                                                          "type": "text",
+                                                          "id": "OzWHa",
+                                                          "fill": "$foreground",
+                                                          "content": "Delete merged branches",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 13,
+                                                          "fontWeight": "500"
+                                                        },
+                                                        {
+                                                          "type": "text",
+                                                          "id": "QYnrp",
+                                                          "fill": "$muted-foreground",
+                                                          "textGrowth": "fixed-width",
+                                                          "width": "fill_container",
+                                                          "content": "Once a pull request merges, delete the branch Amaru pushed. Adopted pull requests keep theirs.",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 12,
+                                                          "fontWeight": "normal"
+                                                        }
+                                                      ]
+                                                    },
+                                                    {
+                                                      "id": "OOet6",
+                                                      "type": "ref",
+                                                      "ref": "j3lPe0",
+                                                      "variant": {
+                                                        "checked": "true"
                                                       }
                                                     }
                                                   ]
