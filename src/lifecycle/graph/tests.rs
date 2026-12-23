@@ -1879,11 +1879,9 @@ async fn publishes_the_committed_work_of_a_blocked_workflow_ticket() {
     assert!(pushed(&fake, &ticket, "feature.txt").await.is_some());
     assert!(!ticket.complete, "the agent did not call the work complete");
     assert_eq!(last_run(&fake, &ticket).id, run.id);
-    let done = &fake.svc.store.steps(run.id).unwrap()[0];
-    assert_eq!(
-        (done.node.as_str(), done.status),
-        ("implement", StepStatus::Done)
-    );
+    let steps = fake.svc.store.steps(run.id).unwrap();
+    let done = steps.iter().find(|s| s.node == "implement").unwrap();
+    assert_eq!(done.status, StepStatus::Done);
     assert_eq!(done.outcome.as_ref().unwrap().summary, "Stuck");
     let open = fake.svc.store.interventions(None, Some(run.id), true);
     assert!(open.unwrap().is_empty());

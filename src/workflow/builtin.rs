@@ -410,7 +410,7 @@ pub fn contributor_graph() -> Graph {
         edge("promote", "await_review", None),
     ]);
     Graph {
-        start: "implement".into(),
+        start: "plan".into(),
         nodes: contributor_nodes(),
         edges,
     }
