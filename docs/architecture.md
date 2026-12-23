@@ -712,7 +712,11 @@ at publish rather than failing a run into the default branch.
   built-in pipeline records its own, so skipping the checks works on both.
   An approval or a form with required fields is answered only there: guidance, a reviewer's
   comment, `amaru unblock` or removing the label never approve it, and
-  guidance given meanwhile waits for the next agent step. This holds while
+  guidance given meanwhile waits for the next agent step; the block's
+  comment on the issue says so. How far the reviewers' comments were read
+  is kept apart from the ticket (`Store::comment_cursor`), so taking one
+  moves neither `blocked_at` (the worktree retention clock) nor the
+  ticket's version. This holds while
   the run is suspended for such requests only; a ticket blocked for
   another reason (an error) unblocks as usual and the approval stays
   open. A question, a stopped step or a form with nothing required also

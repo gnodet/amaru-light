@@ -292,12 +292,21 @@ const tickets: Ticket[] = [
     pr_url: `https://github.com/${REPO}/pull/198`,
     complete: true,
   }),
+  // Its workflow waits for an approval on this page: no Unblock, no Publish,
+  // and guidance waits for the answer.
+  ticket(6, 'BLOCKED', 'Ship the new onboarding flow', 30, {
+    reason:
+      'the workflow waits for an approval: Ship it? Approve or reject it on the web page: guidance, comments and unblocking do not answer it.',
+    blocked_from: 'IMPLEMENTING',
+    blocked_at: at(30),
+    answer_on_page: true,
+  }),
 ]
 
 const counts: TicketCounts = {
-  by_state: { IMPLEMENTING: 1, AWAITING_REVIEW: 1, BLOCKED: 1, QUEUED: 1, DONE: 1 },
+  by_state: { IMPLEMENTING: 1, AWAITING_REVIEW: 1, BLOCKED: 2, QUEUED: 1, DONE: 1 },
   total: tickets.length,
-  by_agent: { claude: 4 },
+  by_agent: { claude: 5 },
   waiting: 1,
 }
 

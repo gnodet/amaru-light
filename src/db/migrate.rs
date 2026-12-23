@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
 /// that shipped: add another.
-const MIGRATIONS: &[&str] = &[
+pub(super) const MIGRATIONS: &[&str] = &[
     WORKFLOWS,
     CONFIGURATION,
     SESSION_COSTS,
@@ -20,6 +20,7 @@ const MIGRATIONS: &[&str] = &[
     MCP_SERVERS,
     PROFILE_REASONING,
     SESSION_TOTALS,
+    COMMENT_CURSORS,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -242,6 +243,22 @@ ALTER TABLE session_costs ADD COLUMN session_id TEXT;
 ALTER TABLE session_costs ADD COLUMN session_cost_usd REAL;
 ALTER TABLE session_costs ADD COLUMN session_api_ms INTEGER;
 CREATE INDEX session_costs_session ON session_costs (session_id);
+";
+
+/// How far a blocked ticket has read its reviewers' comments on the issue
+/// (`Store::comment_cursor`), kept apart from the ticket row: taking a
+/// comment must neither move the ticket's `blocked_at`, which is the
+/// worktree retention clock, nor count up its version. A cursor counts only
+/// for the block it was written in (`blocked_at`); `at` is the newest
+/// comment taken and `ids` (a JSON array) the comments taken at that time,
+/// since several can share the same second.
+const COMMENT_CURSORS: &str = "
+CREATE TABLE comment_cursors (
+    ticket_id INTEGER PRIMARY KEY REFERENCES tickets (id),
+    blocked_at TEXT NOT NULL,
+    at TEXT NOT NULL,
+    ids TEXT NOT NULL
+);
 ";
 
 /// Bring the schema up to date.

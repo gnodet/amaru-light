@@ -625,8 +625,10 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
 }
 
 /// Give the ticket's agent directions in its own session. A blocked ticket
-/// continues at once, unless its workflow waits for an approval or a
-/// required form; a running agent is stopped and resumed with the
+/// continues at once, unless its workflow waits for an answer on the web
+/// page (an approval, a required form): guidance does not answer it, so the
+/// ticket stays blocked and the guidance waits for the next agent step. A
+/// running agent is stopped and resumed with the
 /// guidance; a ticket waiting for review runs a turn for it and pushes.
 /// The daemon acts on it at its next poll.
 pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Ticket> {
@@ -641,9 +643,9 @@ pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Tick
     if ticket.state.is_terminal() {
         reopen_terminal(svc, &mut ticket, by)?;
     }
-    let stopped = (ticket.state == State::Blocked)
-        .then(|| ticket.reason.clone())
-        .flatten();
+    let on_page = ticket.state == State::Blocked
+        && crate::lifecycle::waits_on_page(svc, ticket.id)?.is_some();
+    let stopped = stopped_for(&ticket, on_page);
     svc.store.add_guidance(id, by, text, stopped.as_deref())?;
     svc.store.event(
         id,
@@ -651,19 +653,30 @@ pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Tick
         &serde_json::json!({ "by": by, "text": text, "state": ticket.state }),
     )?;
     if ticket.state == State::Blocked {
-        return Box::pin(guide_blocked(svc, ticket)).await;
+        return Box::pin(guide_blocked(svc, ticket, on_page)).await;
     }
     clear_review_guard(svc, &mut ticket)?;
     svc.queue_wake(id);
     Ok(ticket)
 }
 
+/// Why the ticket was stopped, recorded with the guidance for the agent: a
+/// blocked ticket's reason, unless its workflow waits for an answer on the
+/// web page (`on_page`). The guidance then goes to the step after the
+/// answer, and the block reason (the approval asked for) is no longer why
+/// the agent stopped.
+fn stopped_for(ticket: &Ticket, on_page: bool) -> Option<String> {
+    (ticket.state == State::Blocked && !on_page)
+        .then(|| ticket.reason.clone())
+        .flatten()
+}
+
 /// A blocked ticket continues with the guidance, unless its workflow waits
-/// for an answer on the web page (an approval, a required form): guidance
-/// does not answer it, so the ticket stays blocked and the guidance waits
-/// for the next agent step.
-async fn guide_blocked(svc: &Services, ticket: Ticket) -> Result<Ticket> {
-    if crate::lifecycle::waits_on_page(svc, ticket.id)?.is_some() {
+/// for an answer on the web page (`on_page`): guidance does not answer it,
+/// so the ticket stays blocked and the guidance waits for the next agent
+/// step.
+async fn guide_blocked(svc: &Services, ticket: Ticket, on_page: bool) -> Result<Ticket> {
+    if on_page {
         return Ok(ticket);
     }
     // `reopen` -> `unblock` clears the guard on this path.
@@ -1204,11 +1217,15 @@ mod tests {
         let mut blocked = ticket.clone();
         blocked.state = State::Blocked;
         blocked.blocked_from = Some(State::Implementing);
+        blocked.reason = Some("the checks fail".into());
         fake.svc.store.save(&mut blocked).unwrap();
         let t = guide(&fake.svc, ticket.id, "try again", "op")
             .await
             .unwrap();
         assert_eq!(t.state, State::Implementing);
+        // The agent is told why it stopped: no workflow waits on the page.
+        let pending = fake.svc.store.pending_guidance(ticket.id).unwrap();
+        assert_eq!(pending[0].stopped.as_deref(), Some("the checks fail"));
         let ids = drain_wake_ids(&fake.svc);
         assert!(
             ids.is_empty(),

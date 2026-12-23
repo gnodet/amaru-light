@@ -2,6 +2,7 @@
 
 use super::{Scheduler, has_label, lock, log};
 use crate::{
+    db::CommentCursor,
     forge::IssueComment,
     lifecycle::{
         BLOCKED_LABEL, finish, poll_review, sync_run, try_label, unblock, waiting_for,
@@ -146,13 +147,14 @@ impl Scheduler {
     }
 
     /// Resume a blocked ticket that one of the project's reviewers answered
-    /// on its issue: their comments since it stopped become guidance for the
-    /// agent (`actions::guide`, which keeps a ticket whose workflow waits
-    /// for an answer on the web page blocked). Comments by anyone else, by
-    /// the bot, and the daemon's own comments (which start with "Amaru"),
-    /// are ignored. True when it took comments.
+    /// on its issue: their comments since it stopped, or since the newest
+    /// one taken during this block (`Store::comment_cursor`), become
+    /// guidance for the agent (`actions::guide`, which keeps a ticket whose
+    /// workflow waits for an answer on the web page blocked). Comments by
+    /// anyone else, by the bot, and the daemon's own comments (which start
+    /// with "Amaru"), are ignored. True when it took comments.
     async fn answered(&self, ticket: &Ticket) -> Result<bool> {
-        let Some(since) = ticket.blocked_at.as_deref() else {
+        let Some(blocked_at) = ticket.blocked_at.as_deref() else {
             return Ok(false);
         };
         let svc = self.svc();
@@ -164,34 +166,46 @@ impl Scheduler {
         if reviewers.is_empty() {
             return Ok(false);
         }
+        let cursor = svc.store.comment_cursor(ticket.id, blocked_at)?;
+        let since = cursor.as_ref().map_or(blocked_at, |c| c.at.as_str());
         let bot = svc.settings.daemon.bot_login.as_deref();
         let comments = svc
             .source
             .comments_since(&ticket.repo, ticket.number, since)
             .await?;
-        let replies = answers(comments, reviewers, bot, since.parse()?);
-        let Some(first) = replies.first() else {
+        let replies = answers(comments, reviewers, bot, blocked_at, cursor.as_ref())?;
+        let Some((by, text)) = guidance_of(&replies) else {
             return Ok(false);
         };
-        let by = format!("{} on the issue", first.author);
-        let text: Vec<&str> = replies.iter().map(|c| c.body.trim()).collect();
-        let text = cut(&text.join("\n\n"), crate::actions::MAX_GUIDANCE);
         let guided = crate::actions::guide(&self.svc(), ticket.id, &text, &by).await?;
         log(&format!("{}: guidance from {by}", ticket.reference()));
-        self.taken(guided, &replies)?;
+        // The cursor moves only after the guidance is kept: if writing it
+        // fails, the next poll takes the same comments again, which is
+        // better than losing them.
+        self.taken(&guided, blocked_at, cursor, &replies)?;
         Ok(true)
     }
 
     /// A ticket still blocked after its reviewers' comments became guidance
-    /// (its workflow waits for an answer on the web page) reads comments
-    /// after the newest one taken at the next poll, so that it does not take
-    /// these again.
-    fn taken(&self, mut guided: Ticket, replies: &[IssueComment]) -> Result<()> {
+    /// (its workflow waits for an answer on the web page) reads only the
+    /// comments after these at the next poll, so that it does not take them
+    /// again. The cursor is kept apart from the ticket: the ticket row, its
+    /// `blocked_at` (the worktree retention clock) and its version stay as
+    /// they are, so a concurrent save of the ticket is not refused.
+    fn taken(
+        &self,
+        guided: &Ticket,
+        blocked_at: &str,
+        cursor: Option<CommentCursor>,
+        replies: &[IssueComment],
+    ) -> Result<()> {
         if guided.state != State::Blocked {
             return Ok(());
         }
-        guided.blocked_at = replies.iter().map(|c| c.created_at.clone()).max();
-        self.svc().store.save(&mut guided)
+        let next = advance(cursor, replies)?;
+        self.svc()
+            .store
+            .set_comment_cursor(guided.id, blocked_at, &next)
     }
 
     /// A closed issue ends its ticket. Merging a pull request that says
@@ -312,6 +326,16 @@ impl Scheduler {
     }
 }
 
+/// Who gave the guidance the replies make, and its text: the replies one
+/// after the other, cut to the size guidance may have.
+fn guidance_of(replies: &[IssueComment]) -> Option<(String, String)> {
+    let first = replies.first()?;
+    let by = format!("{} on the issue", first.author);
+    let text: Vec<&str> = replies.iter().map(|c| c.body.trim()).collect();
+    let text = cut(&text.join("\n\n"), crate::actions::MAX_GUIDANCE);
+    Some((by, text))
+}
+
 /// The first `limit` bytes of `text`, cut on a character boundary.
 fn cut(text: &str, limit: usize) -> String {
     let end = (0..=limit.min(text.len()))
@@ -321,23 +345,53 @@ fn cut(text: &str, limit: usize) -> String {
     text[..end].to_owned()
 }
 
-/// The comments made after `stopped` by one of `reviewers`, leaving out the
-/// bot's and the daemon's own (which start with "Amaru").
+/// The comments by one of `reviewers` not taken yet, leaving out the bot's
+/// and the daemon's own (which start with "Amaru"): those made after the
+/// block (`blocked_at`), or, once some were taken during it, after the
+/// cursor's time or at that time but not among its ids.
 fn answers(
     comments: Vec<IssueComment>,
     reviewers: &[String],
     bot: Option<&str>,
-    stopped: DateTime<Utc>,
-) -> Vec<IssueComment> {
-    comments
+    blocked_at: &str,
+    cursor: Option<&CommentCursor>,
+) -> Result<Vec<IssueComment>> {
+    let at: DateTime<Utc> = cursor.map_or(blocked_at, |c| c.at.as_str()).parse()?;
+    let taken = cursor.map_or(&[][..], |c| c.ids.as_slice());
+    Ok(comments
         .into_iter()
         .filter(|c| reviewers.iter().any(|r| r.eq_ignore_ascii_case(&c.author)))
         .filter(|c| bot.is_none_or(|b| !b.eq_ignore_ascii_case(&c.author)))
         .filter(|c| !c.body.trim_start().starts_with("Amaru "))
-        .filter(|c| {
-            c.created_at
-                .parse::<DateTime<Utc>>()
-                .is_ok_and(|t| t > stopped)
+        .filter(|c| match c.created_at.parse::<DateTime<Utc>>() {
+            Ok(t) => t > at || (t == at && cursor.is_some() && !taken.contains(&c.id)),
+            Err(_) => false,
         })
-        .collect()
+        .collect())
+}
+
+/// The cursor after taking `replies`: their newest time, with the ids of
+/// the replies made at that time, and those already taken at that time.
+fn advance(cursor: Option<CommentCursor>, replies: &[IssueComment]) -> Result<CommentCursor> {
+    let times = replies
+        .iter()
+        .map(|c| Ok((c.created_at.parse::<DateTime<Utc>>()?, c)))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(&(newest, last)) = times.iter().max_by_key(|(t, _)| *t) else {
+        return Ok(cursor.unwrap_or_default());
+    };
+    let same = |at: &str| at.parse::<DateTime<Utc>>().is_ok_and(|t| t == newest);
+    let mut ids = cursor
+        .filter(|c| same(&c.at))
+        .map(|c| c.ids)
+        .unwrap_or_default();
+    for (t, c) in &times {
+        if *t == newest && !ids.contains(&c.id) {
+            ids.push(c.id.clone());
+        }
+    }
+    Ok(CommentCursor {
+        at: last.created_at.clone(),
+        ids,
+    })
 }

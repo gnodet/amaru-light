@@ -172,8 +172,10 @@ pub(super) fn blocking(open: &[Intervention]) -> Option<(&Intervention, Answer)>
 
 /// The request a ticket waits for when it is blocked only for requests
 /// that need an answer on the web page: unblocking it would only block it
-/// again. A run is suspended only while it waits for its requests
-/// (`Job::rest`); a ticket blocked for another reason (an error, a step
+/// again. A run is suspended only while it waits for its requests: when
+/// its job rests (`Job::rest`), or when an advance suspends it (`apply` in
+/// `src/db/workflows.rs`), which always opens an Unblock or Question
+/// request, neither of which needs the page. A ticket blocked for another reason (an error, a step
 /// out of retries) while a parallel branch waits for an approval has a run
 /// still running, and unblocking it is safe: `resume` leaves the approval
 /// open.

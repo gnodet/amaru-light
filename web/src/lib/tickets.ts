@@ -137,6 +137,16 @@ export function guideHint(t: Pick<Ticket, 'state' | 'pr_number' | 'answer_on_pag
   }
 }
 
+/**
+ * When guidance sent now reaches an agent: at the daemon's next poll, or,
+ * while the workflow waits for an answer on this page, after that answer.
+ */
+export function guideDelivery(t: Pick<Ticket, 'state' | 'answer_on_page'>): string {
+  if (t.state === 'BLOCKED' && t.answer_on_page)
+    return 'Your directions wait until the workflow request is answered on this page.'
+  return 'The daemon picks them up at its next poll.'
+}
+
 /** `SameAgent` from the daemon reads as "same agent". */
 export function selfReviewLabel(value: SelfReview): string {
   return { off: 'off', same_agent: 'same agent', other_agent: 'another agent' }[value]

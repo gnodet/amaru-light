@@ -2982,19 +2982,20 @@ fn step_turns(world: &World) -> Vec<Value> {
 }
 
 /// Wait until ticket `id` recorded guidance.
-async fn wait_for_guidance(world: &World, id: &Value) {
+async fn wait_for_guidance(world: &World, id: &Value, count: usize) {
     let events = format!("/api/tickets/{id}/events");
     for _ in 0..240 {
         let (_, page) = call(world, "GET", &events, &Value::Null).await;
         let guided = page["events"]
             .as_array()
-            .is_some_and(|e| e.iter().any(|e| e["kind"] == "GUIDANCE"));
-        if guided {
+            .map_or(0, |e| e.iter().filter(|e| e["kind"] == "GUIDANCE").count());
+        assert!(guided <= count, "more guidance than {count}: {page:#}");
+        if guided == count {
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("never: guidance for ticket {id}\n{}", world.log());
+    panic!("never: {count} guidance for ticket {id}\n{}", world.log());
 }
 
 /// The one open request, still unanswered: the approval.
@@ -3027,6 +3028,34 @@ async fn asked_for_approval(world: &World, number: u64) {
     assert_eq!(step_turns(world).len(), 1);
 }
 
+/// One of the project's reviewers comments twice on an issue blocked on an
+/// approval, the second time likely in the same second as the first: each
+/// comment becomes guidance once, and the ticket stays blocked. The block
+/// said beforehand what such a comment does. The comments' texts.
+async fn reviewer_comments(world: &World, number: u64, id: &Value) -> (&'static str, &'static str) {
+    let item = world.hub.item("me/app", number).unwrap();
+    let kept = "kept as directions for the next agent step";
+    assert!(bot_comments(&item).any(|c| c.contains(kept)), "{item:#?}");
+    // GitHub's times are to the second: answer in a later one than the
+    // block, as a person does, or the comment reads as older than it.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let reply = "Not yet: rename this first";
+    world
+        .hub
+        .add_comment("me/app", number, "me", reply)
+        .unwrap();
+    wait_for_guidance(world, id, 1).await;
+    let more = "And fix the docs";
+    world.hub.add_comment("me/app", number, "me", more).unwrap();
+    wait_for_guidance(world, id, 2).await;
+    // A few more polls: the ticket stays blocked and no comment is taken
+    // twice.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    world.wait_for(number, "BLOCKED").await;
+    wait_for_guidance(world, id, 2).await;
+    (reply, more)
+}
+
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_reviewer_comment_does_not_approve_a_workflow_step() {
@@ -3037,20 +3066,9 @@ async fn a_reviewer_comment_does_not_approve_a_workflow_step() {
     let number = world.hub.open_issue("me/app", labelled).unwrap();
     let ticket = world.wait_for(number, "BLOCKED").await;
     asked_for_approval(&world, number).await;
-
-    // The reviewer answers on the issue: that is guidance, not an approval.
-    // GitHub's times are to the second: answer in a later one than the
-    // block, as a person does, or the comment reads as older than it.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let reply = "Not yet: rename this first";
-    world
-        .hub
-        .add_comment("me/app", number, "me", reply)
-        .unwrap();
-    wait_for_guidance(&world, &ticket["id"]).await;
-    // A few more polls: the ticket stays blocked, and `b` does not run.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    world.wait_for(number, "BLOCKED").await;
+    // The reviewer answers on the issue: that is guidance, not an approval,
+    // and `b` does not run.
+    let (reply, more) = reviewer_comments(&world, number, &ticket["id"]).await;
     assert_eq!(step_turns(&world).len(), 1, "{:#?}", world.turns());
     let approval = open_approval(&world).await;
 
@@ -3065,7 +3083,10 @@ async fn a_reviewer_comment_does_not_approve_a_workflow_step() {
     world.wait_for(number, "DONE").await;
     let steps = step_turns(&world);
     assert_eq!(steps.len(), 2, "{steps:#?}");
-    assert!(steps[1]["prompt"].as_str().unwrap().contains(reply));
+    let prompt = steps[1]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(reply) && prompt.contains(more), "{prompt}");
+    // The approval was answered: it is not why `b` was stopped.
+    assert!(!prompt.contains("Amaru had stopped the work"), "{prompt}");
     check_invariants(&world);
 }
 

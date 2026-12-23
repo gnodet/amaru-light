@@ -140,6 +140,16 @@ pub struct Guidance {
     pub stopped: Option<String>,
 }
 
+/// How far a blocked ticket has read its reviewers' comments on the issue:
+/// the time of the newest comment taken, and the ids of the comments taken
+/// at that time. Comments can share a second, so a comment is new when it
+/// is later than `at`, or made at `at` and not in `ids`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentCursor {
+    pub at: String,
+    pub ids: Vec<String>,
+}
+
 /// A request to skip a ticket's next checks, not used yet.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CheckSkip {
@@ -772,6 +782,48 @@ impl Store {
         })
     }
 
+    /// How far the ticket has read its reviewers' comments during the block
+    /// that started at `blocked_at`. A cursor written during an earlier
+    /// block does not count. Kept apart from the ticket row so that taking
+    /// a comment neither moves `blocked_at` nor counts up the version.
+    pub fn comment_cursor(&self, ticket: i64, blocked_at: &str) -> Result<Option<CommentCursor>> {
+        let row: Option<(String, String)> = self.with(|c| {
+            Ok(c.query_row(
+                "SELECT at, ids FROM comment_cursors WHERE ticket_id = ?1 AND blocked_at = ?2",
+                params![ticket, blocked_at],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        row.map(|(at, ids)| {
+            Ok(CommentCursor {
+                at,
+                ids: serde_json::from_str(&ids)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Record how far the ticket has read its reviewers' comments during
+    /// the block that started at `blocked_at`.
+    pub fn set_comment_cursor(
+        &self,
+        ticket: i64,
+        blocked_at: &str,
+        cursor: &CommentCursor,
+    ) -> Result<()> {
+        let ids = serde_json::to_string(&cursor.ids)?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO comment_cursors (ticket_id, blocked_at, at, ids)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (ticket_id) DO UPDATE SET blocked_at = ?2, at = ?3, ids = ?4",
+                params![ticket, blocked_at, cursor.at, ids],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Ask for the ticket's next checks to be skipped, kept apart from the
     /// ticket row for the same reason as guidance.
     pub fn add_check_skip(&self, ticket: i64, by: &str) -> Result<()> {
@@ -1289,6 +1341,61 @@ mod tests {
         assert!(open(&Kind::PullRequest, 7) && !open(&Kind::GitHub, 7));
         assert!(open(&Kind::GitHub, 3) && open(&Kind::GitHub, 8));
         assert!(store.open_ticket("me/tests", &tests, 4).unwrap().is_some());
+    }
+
+    /// A cursor belongs to one block: a later block of the ticket does not
+    /// read it.
+    #[test]
+    fn keeps_a_comment_cursor_per_block() {
+        let (_dir, store) = store();
+        let ticket = store
+            .claim("me/demo", 1, "T", Origin::Milestone)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.comment_cursor(ticket.id, "t1").unwrap(), None);
+        let cursor = CommentCursor {
+            at: "2026-01-01T00:00:05Z".into(),
+            ids: vec!["1".into(), "2".into()],
+        };
+        store.set_comment_cursor(ticket.id, "t1", &cursor).unwrap();
+        assert_eq!(store.comment_cursor(ticket.id, "t1").unwrap(), Some(cursor));
+        assert_eq!(store.comment_cursor(ticket.id, "t2").unwrap(), None);
+        let later = CommentCursor {
+            at: "2026-01-02T00:00:00Z".into(),
+            ids: vec!["3".into()],
+        };
+        store.set_comment_cursor(ticket.id, "t2", &later).unwrap();
+        assert_eq!(store.comment_cursor(ticket.id, "t1").unwrap(), None);
+        assert_eq!(store.comment_cursor(ticket.id, "t2").unwrap(), Some(later));
+    }
+
+    /// A database from before the cursors (migration 9) gets their table,
+    /// and its blocked tickets have no cursor: they read from `blocked_at`.
+    #[test]
+    fn migration_adds_comment_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amaru.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            for sql in &migrate::MIGRATIONS[..9] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 9;").unwrap();
+        }
+        database_before_kinds(&path, &[("me/app", 7, json!({"state": "BLOCKED"}))]);
+        let store = Store::open(&path).unwrap();
+        let version: usize = store
+            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, migrate::latest());
+        assert_eq!(store.comment_cursor(1, "t").unwrap(), None);
+        let cursor = CommentCursor {
+            at: "t".into(),
+            ids: vec![],
+        };
+        store.set_comment_cursor(1, "t", &cursor).unwrap();
+        assert_eq!(store.comment_cursor(1, "t").unwrap(), Some(cursor));
     }
 
     #[test]

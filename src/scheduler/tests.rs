@@ -740,22 +740,53 @@ async fn a_reviewer_reply_does_not_approve_a_workflow_step() {
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::Blocked)]);
-    let mut reply = comment("1", "me", "Not yet: rename this first");
-    reply.1.created_at = chrono::Utc::now().to_rfc3339();
-    let created_at = reply.1.created_at.clone();
+    let blocked = open(&fake, 1).unwrap();
+    let reply = comment("1", "me", "Not yet: rename this first");
     fake.forge.state().issue_comments.push(reply);
     settle(&scheduler).await;
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::Blocked)]);
     assert_eq!(fake.prompts().len(), 1, "b never ran");
     let ticket = open(&fake, 1).unwrap();
-    assert_eq!(
-        ticket.blocked_at,
-        Some(created_at),
-        "the comment is taken once"
-    );
+    // Taking the comment leaves the ticket row alone: the retention clock
+    // still counts from the block, and a save made from a copy read before
+    // the poll (as the approval's unblock does) is not refused.
+    assert_eq!(ticket.blocked_at, blocked.blocked_at);
+    assert_eq!(ticket.version, blocked.version);
     let pending = fake.svc.store.pending_guidance(ticket.id).unwrap();
-    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending.len(), 1, "the comment is taken once: {pending:?}");
+    // The block's reason is the approval, which is not why the agent will
+    // have stopped by the time it reads the guidance.
+    assert_eq!(pending[0].stopped, None);
+}
+
+/// GitHub times have whole seconds: a second reply made in the same second
+/// as one already taken is taken too, and neither is taken twice.
+#[tokio::test]
+async fn replies_in_the_same_second_are_each_taken_once() {
+    let fake = Fake::new("").await;
+    approval_workflow(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let first = comment("1", "me", "Rename this first");
+    let mut second = comment("2", "me", "And fix the docs");
+    second.1.created_at = first.1.created_at.clone();
+    fake.forge.state().issue_comments.push(first);
+    settle(&scheduler).await;
+    let id = open(&fake, 1).unwrap().id;
+    let texts = || -> Vec<String> {
+        let pending = fake.svc.store.pending_guidance(id).unwrap();
+        pending.into_iter().map(|g| g.text).collect()
+    };
+    assert_eq!(texts(), ["Rename this first"]);
+    fake.forge.state().issue_comments.push(second);
+    settle(&scheduler).await;
+    assert_eq!(texts(), ["Rename this first", "And fix the docs"]);
+    settle(&scheduler).await;
+    assert_eq!(texts(), ["Rename this first", "And fix the docs"]);
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
 }
 
 #[tokio::test]
