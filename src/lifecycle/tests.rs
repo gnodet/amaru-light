@@ -6842,28 +6842,6 @@ async fn a_parent_leaving_while_it_conflicts_lets_the_rebuild_be_tried() {
 }
 
 #[tokio::test]
-async fn a_workflow_driven_ticket_does_not_reread_its_dependencies() {
-    use crate::workflow::{builtin, plan};
-    let fake = Fake::new("").await;
-    let third = Box::pin(an_integrating_ticket(&fake)).await;
-    let graph = builtin::default_graph();
-    fake.svc
-        .store
-        .start_run(
-            third.id,
-            builtin::DEFAULT_ID,
-            1,
-            &plan::start_at(&graph, &graph.start),
-        )
-        .unwrap();
-    fake.forge.set_blocked_by(3, vec![2]);
-    let third = poll(&fake, third).await;
-    assert_eq!(third.state, State::AwaitingReview);
-    assert_eq!(third.stacked_on, [1, 2]);
-    assert_eq!(third.dependencies(), Some(&[1, 2][..]));
-}
-
-#[tokio::test]
 async fn a_ticket_on_one_parent_does_not_follow_its_dependencies() {
     let fake = Fake::new("").await;
     let first = parent_with(&fake, 1, "one.txt").await;

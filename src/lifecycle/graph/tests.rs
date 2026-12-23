@@ -4103,7 +4103,7 @@ async fn a_workflow_driven_ticket_that_commits_nothing_opens_its_pull_request_on
 }
 
 #[tokio::test]
-async fn a_workflow_driven_ticket_keeps_its_parents_when_it_publishes() {
+async fn a_workflow_driven_ticket_drops_a_cancelled_parent_when_it_publishes() {
     let fake = Fake::new("").await;
     let third = Box::pin(a_workflow_ticket_on_two_parents(&fake, false)).await;
     let first = fake
@@ -4113,12 +4113,12 @@ async fn a_workflow_driven_ticket_keeps_its_parents_when_it_publishes() {
     actions::cancel(&fake.svc, first.unwrap().unwrap().id)
         .await
         .unwrap();
-    // The publish preparation of its run: a cancelled parent would leave a
-    // classic ticket's list here.
+    // The publish preparation of its run follows the dependencies, as the
+    // built-in pipeline does: the cancelled parent leaves.
     let mut job = Box::new(Job::new(&fake.svc, third, None).unwrap());
     Box::pin(job.freshen()).await.unwrap();
     let third = job.into_ticket();
-    assert_eq!(third.stacked_on, [1, 2]);
+    assert_eq!(third.stacked_on, [2]);
     let events = fake.svc.store.events(third.id, 0).unwrap();
-    assert!(!events.iter().any(|e| e.kind == "PARENTS_CHANGED"));
+    assert!(events.iter().any(|e| e.kind == "PARENTS_CHANGED"));
 }

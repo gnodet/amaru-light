@@ -578,16 +578,11 @@ impl Job<'_> {
     }
 
     /// The parents the stored dependencies call for when they differ from
-    /// the ticket's, with a `PARENTS_CHANGED` event; None otherwise. Only in
-    /// the built-in pipeline: a workflow-driven ticket keeps the parents it
-    /// was prepared with, as its review poll does not read them again.
+    /// the ticket's, with a `PARENTS_CHANGED` event; None otherwise.
     fn dependency_change(&self) -> Result<Option<Vec<(u64, String)>>> {
         let Some(dependencies) = self.ticket.dependencies() else {
             return Ok(None);
         };
-        if self.svc.store.active_run(self.ticket.id)?.is_some() {
-            return Ok(None);
-        }
         let Some(wanted) = parents_wanted(self.svc, self.project, &self.ticket, dependencies)?
         else {
             return Ok(None);

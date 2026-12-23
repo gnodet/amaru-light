@@ -591,8 +591,9 @@ async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
 /// counts as its base having moved. The list is kept on the ticket either
 /// way, saved when it changed, so that a dependency without a pull request
 /// yet wakes the ticket when it publishes (`Store::dependents`). Store reads
-/// only; nothing for a ticket on one parent or none, a workflow-driven one,
-/// whose state belongs to its run, or a finished one.
+/// only; nothing for a ticket on one parent or none, or a finished one. A
+/// workflow-driven ticket follows them too: `republish_stacked` has the step
+/// that waits for its review refresh it.
 fn dependencies_changed(
     svc: &Services,
     project: &ProjectSettings,
@@ -603,7 +604,7 @@ fn dependencies_changed(
     else {
         return Ok(false);
     };
-    if ticket.state.is_terminal() || svc.store.active_run(ticket.id)?.is_some() {
+    if ticket.state.is_terminal() {
         return Ok(false);
     }
     let changed = super::stack::parents_wanted(svc, project, ticket, blocked_by)?.is_some();
