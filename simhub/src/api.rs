@@ -846,8 +846,8 @@ pub async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         // branch moves on.
         sha = git::pull_head(&hub.path(&repo.full_name), number).await?;
     }
-    let mut mergeable = None;
     let mut item = item;
+    let mut mergeable = None;
     if item.open && !sha.is_empty() {
         // Like GitHub, close a pull request whose head was pushed with no
         // commit ahead of its base.
