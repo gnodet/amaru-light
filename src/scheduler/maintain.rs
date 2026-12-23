@@ -5,8 +5,8 @@ use crate::{
     db::CommentCursor,
     forge::IssueComment,
     lifecycle::{
-        BLOCKED_LABEL, drop_integration, finish, poll_review, stack_conflict_holds, sync_run,
-        try_label, unblock, waiting_for, waits_on_page,
+        BLOCKED_LABEL, drop_integration, drop_unused_integration, finish, poll_review,
+        stack_conflict_holds, sync_run, try_label, unblock, waiting_for, waits_on_page,
     },
     settings::Retention,
     ticket::{State, Ticket},
@@ -238,7 +238,7 @@ impl Scheduler {
             Some(pr) => Some(self.svc().forge.pr(&pr.repo, pr.number).await?),
             None => None,
         };
-        if let Some(pr) = pr.filter(|pr| pr.merged && !ticket.fork_first_unpromoted()) {
+        if let Some(pr) = pr.as_ref().filter(|pr| pr.merged && !ticket.fork_first_unpromoted()) {
             let svc = self.svc_for(&ticket);
             let stale = ticket.clone();
             let finishing = Box::pin(finish(&svc, &mut ticket, &pr.head_sha));
@@ -251,7 +251,13 @@ impl Scheduler {
         }
         ticket.state = State::Cancelled;
         log(&format!("{} was closed; cancelled", ticket.reference()));
-        drop_integration(&self.svc(), &mut ticket).await;
+        // A pull request closed with the issue is no longer a base GitHub
+        // would close; an open one keeps its integration branch.
+        if pr.is_some_and(|pr| !pr.open) {
+            drop_integration(&self.svc(), &mut ticket).await;
+        } else {
+            drop_unused_integration(&self.svc(), &mut ticket).await;
+        }
         self.svc().store.save(&mut ticket)?;
         sync_run(&self.svc(), &ticket)
     }

@@ -473,11 +473,16 @@ the integration branch from the base and the parents that remain (even one:
 the base then holds the merged parent's change), and rebases
 `--onto <new tip> <old tip>`. When no parent remains, the ticket retargets
 onto the base branch and the integration branch is deleted, after the pull
-request no longer targets it (a refused retarget keeps it, and is tried
-again at the next publish); it is deleted too when the ticket reaches a
-terminal state, an operator's cancel included. A ticket that comes back
-from a terminal state builds it again before its worktree is made, and
-rebases its branch `--onto` the new tip from the old one at once. Parents that conflict with each other leave a ticket without
+request no longer targets it (a refused retarget keeps it in
+`Ticket::retarget_pending`, tried again on each poll and publish). It is
+deleted too when the ticket ends: merged, or with its pull request closed.
+A cancel (by an operator, or with the issue closed) that leaves the pull
+request open keeps it, since deleting a pull request's base closes it; a
+fork project's pull request targets the base branch, so there it always
+goes. A ticket that comes back from a terminal state builds it again if it
+is gone before its worktree is made, and rebases its branch `--onto` the
+new tip from the old one at once. Parents that conflict with each other
+leave a ticket without
 a worktree `WAITING`, and a published one with its pull request as it is and
 a `STACK_CONFLICT` event; neither is tried again until one of their tips
 moves, and no agent turn is spent on such a conflict. The refresh in review

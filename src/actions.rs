@@ -1141,15 +1141,15 @@ pub async fn drop_pr(svc: &Services, repo: &str, pr_number: u64) -> Result<Ticke
 }
 
 /// Stop working on a ticket; a running daemon stops its agent at once. Its
-/// integration branch, if it has one, is deleted here: a ticket no job holds
-/// (waiting for review, waiting, blocked) is never released by one. A job
-/// that holds it deletes it again at its end, which finds it gone.
+/// integration branch, if it has one, is deleted here unless its open pull
+/// request targets it (`drop_unused_integration`): a ticket no job holds
+/// (waiting for review, waiting, blocked) is never released by one.
 pub async fn cancel(svc: &Services, id: i64) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
     if ticket.state.is_terminal() {
         bail!("ticket {id} is already {}", ticket.state);
     }
-    crate::lifecycle::drop_integration(svc, &mut ticket).await;
+    crate::lifecycle::drop_unused_integration(svc, &mut ticket).await;
     ticket.state = State::Cancelled;
     let cancelled = serde_json::json!({ "by": "operator" });
     svc.store

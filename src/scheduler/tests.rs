@@ -1919,21 +1919,44 @@ fn comments_on(fake: &Fake, number: u64) -> usize {
 async fn closing_the_issue_of_a_ticket_on_two_parents_deletes_its_integration_branch() {
     let fake = Fake::new("").await;
     let scheduler = scheduler(&fake, Intake::Manual);
+    let (id, integration) = Box::pin(third_on_two_parents(&fake, &scheduler)).await;
+    // Its pull request closed with the issue: nothing targets the branch.
+    fake.forge.close();
+    fake.forge.update_issue(3, |i| i.open = false);
+    settle(&scheduler).await;
+    let closed = fake.svc.store.get(id).unwrap().unwrap();
+    assert_eq!(closed.state, State::Cancelled);
+    assert!(!fake.upstream_has(&integration).await);
+    assert!(closed.integration.is_none());
+}
+
+#[tokio::test]
+async fn closing_the_issue_keeps_the_integration_branch_its_open_pull_request_targets() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let (id, integration) = Box::pin(third_on_two_parents(&fake, &scheduler)).await;
+    fake.forge.update_issue(3, |i| i.open = false);
+    settle(&scheduler).await;
+    let closed = fake.svc.store.get(id).unwrap().unwrap();
+    assert_eq!(closed.state, State::Cancelled);
+    // Deleting it would make GitHub close the pull request left open.
+    assert!(fake.upstream_has(&integration).await);
+    assert!(closed.integration.is_some());
+}
+
+/// Issues 1 and 2 in review, and issue 3, which depends on both, in review
+/// on its integration branch. Gives back its id and the branch's name.
+async fn third_on_two_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> (i64, String) {
     fake.forge.update_issue(3, |i| i.blocked_by = vec![1, 2]);
     for n in 1..=3 {
         fake.claim(n).await;
         for _ in 0..3 {
-            settle(&scheduler).await;
+            settle(scheduler).await;
         }
     }
-    let third = open(&fake, 3).unwrap();
+    let third = open(fake, 3).unwrap();
     assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
     let integration = third.base.clone().unwrap();
     assert!(integration.ends_with("-base") && fake.upstream_has(&integration).await);
-    fake.forge.update_issue(3, |i| i.open = false);
-    settle(&scheduler).await;
-    let closed = fake.svc.store.get(third.id).unwrap().unwrap();
-    assert_eq!(closed.state, State::Cancelled);
-    assert!(!fake.upstream_has(&integration).await);
-    assert!(closed.integration.is_none());
+    (third.id, integration)
 }

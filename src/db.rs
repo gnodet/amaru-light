@@ -1274,13 +1274,13 @@ mod tests {
         assert!(!in_use(&store));
         child.branch = Some("amaru/2-more".into());
         child.base = Some(branch.into());
-        child.stacked_on = Some(1);
+        child.stacked_on = vec![1];
         child.set_pr(101);
         store.save(&mut child).unwrap();
         assert!(in_use(&store));
         // Retargeted onto main, but the forge has not moved the pull request.
         child.base = Some("main".into());
-        child.stacked_on = None;
+        child.stacked_on = Vec::new();
         child.retarget_pending = Some(crate::ticket::BranchName::boxed(branch));
         store.save(&mut child).unwrap();
         assert!(in_use(&store));

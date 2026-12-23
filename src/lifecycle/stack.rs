@@ -282,11 +282,17 @@ impl Job<'_> {
 
     /// Build the integration branch again before the worktree is made from
     /// it, for a ticket that comes back from a terminal state (guidance, a
-    /// retry): the branch was deleted when the ticket ended. Parents that
-    /// merged meanwhile leave the list; with none left the ticket goes on
-    /// from the project's base. Parents that now conflict block the ticket,
+    /// retry): the branch was deleted when the ticket ended, or is gone for
+    /// another reason. Parents that merged meanwhile leave the list; with
+    /// none left the ticket goes on from the project's base. Parents that now conflict block the ticket,
     /// since a worktree cannot be made without its base.
     pub(super) async fn restore_integration(&mut self) -> Result<()> {
+        // The branch the ticket's commits sit on, still in its local branch:
+        // the fork point for the `--onto` rebase onto the new base, when no
+        // other is in force.
+        if self.ticket.fork_point.is_none() {
+            self.ticket.fork_point = self.ticket.integration.as_ref().map(|i| i.tip.clone());
+        }
         let split = self.merged_parents()?;
         (self.ticket.stacked_on, self.ticket.stacked_branches) = (split.numbers, split.branches);
         if !self.ticket.is_stacked() {
@@ -377,6 +383,23 @@ impl Job<'_> {
             }
         }
     }
+}
+
+/// Delete the integration branch of a ticket cancelled with its pull request
+/// left open, unless that pull request targets it: deleting a pull request's
+/// base makes GitHub close it, and cancelling leaves it open on purpose, as
+/// `Store::branch_in_use` keeps a cancelled ticket's parent branch. A fork
+/// project's pull request targets the base branch, so its integration
+/// branch, in the fork, always goes. True when the ticket changed.
+pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> bool {
+    let in_fork = svc
+        .settings
+        .project(&ticket.repo)
+        .is_some_and(|p| p.fork.is_some());
+    if ticket.pr_number.is_some() && !in_fork && ticket.on_integration() {
+        return false;
+    }
+    drop_integration(svc, ticket).await
 }
 
 /// Delete the integration branch of a ticket whose work is over, if the

@@ -301,7 +301,7 @@ async fn a_cancelled_stacked_ticket_keeps_the_branch_its_pull_request_targets() 
     let fake = Fake::new("").await;
     let (first, second) = Box::pin(stacked_parent_merged(&fake)).await;
     // Cancelling leaves the child's pull request open, still on the branch.
-    crate::actions::cancel(&fake.svc, second.id).unwrap();
+    crate::actions::cancel(&fake.svc, second.id).await.unwrap();
     delete_owed(&fake.svc, &[]).await.unwrap();
     assert!(deleted(&fake).is_empty());
     assert_eq!(owed(&fake, &first).as_deref(), Some(BRANCH));
@@ -315,7 +315,7 @@ async fn a_cancelled_claim_on_the_same_branch_keeps_its_work() {
     let mut again = fake.claim(1).await;
     again.branch = Some(BRANCH.into());
     fake.svc.store.save(&mut again).unwrap();
-    crate::actions::cancel(&fake.svc, again.id).unwrap();
+    crate::actions::cancel(&fake.svc, again.id).await.unwrap();
     // The stacked child no longer holds it, the cancelled claim does.
     retargeted(&fake, child).await;
     delete_owed(&fake.svc, &[]).await.unwrap();
@@ -357,7 +357,7 @@ async fn a_cancelled_stacked_ticket_does_not_keep_a_fork_branch() {
     let fake = Fake::with_project("", "fork: bot/app\n").await;
     let (first, second) = Box::pin(stacked_parent_merged(&fake)).await;
     // Its pull request is based on upstream main, not on the fork branch.
-    crate::actions::cancel(&fake.svc, second.id).unwrap();
+    crate::actions::cancel(&fake.svc, second.id).await.unwrap();
     delete_owed(&fake.svc, &[]).await.unwrap();
     assert_eq!(deleted(&fake), pair("bot/app", BRANCH));
     assert_eq!(owed(&fake, &first), None);

@@ -5276,7 +5276,7 @@ async fn tip(fake: &Fake, branch: &str) -> String {
 #[tokio::test]
 async fn stacks_on_two_dependencies_through_an_integration_branch() {
     let fake = Fake::new("").await;
-    let (_, _, third) = two_parents_and_a_child(&fake).await;
+    let (_, _, third) = Box::pin(two_parents_and_a_child(&fake)).await;
     assert_eq!(third.stacked_on, [1, 2]);
     let integration = format!("{}-base", third.branch.as_deref().unwrap());
     assert_eq!(third.base.as_deref(), Some(integration.as_str()));
@@ -5299,7 +5299,7 @@ async fn stacks_on_two_dependencies_through_an_integration_branch() {
 #[tokio::test]
 async fn a_parent_that_advances_is_picked_up_through_the_integration_branch() {
     let fake = Fake::new("").await;
-    let (first, _, third) = two_parents_and_a_child(&fake).await;
+    let (first, _, third) = Box::pin(two_parents_and_a_child(&fake)).await;
     let first_branch = first.branch.clone().unwrap();
     fake.push_commit(&first_branch, "one.txt", "one again\n")
         .await;
@@ -5321,7 +5321,7 @@ async fn a_parent_that_advances_is_picked_up_through_the_integration_branch() {
 #[tokio::test]
 async fn a_rebased_parent_does_not_duplicate_its_commits() {
     let fake = Fake::new("").await;
-    let (first, _, third) = two_parents_and_a_child(&fake).await;
+    let (first, _, third) = Box::pin(two_parents_and_a_child(&fake)).await;
     let first_branch = first.branch.clone().unwrap();
     let old = tip(&fake, &first_branch).await;
     // Rewrite the parent's last commit, as a rebase or an amend does: the
@@ -5356,7 +5356,7 @@ async fn a_rebased_parent_does_not_duplicate_its_commits() {
 /// commits land on main under a new id. Gives back the second parent, the
 /// child once it is in review again, and the first parent's old tip.
 async fn squash_merge_the_first_parent(fake: &Fake) -> (Ticket, Ticket, String) {
-    let (first, second, third) = two_parents_and_a_child(fake).await;
+    let (first, second, third) = Box::pin(two_parents_and_a_child(fake)).await;
     let old = tip(fake, first.branch.as_deref().unwrap()).await;
     fake.forge.squash_merge_at(0).await;
     assert_eq!(
@@ -5417,7 +5417,7 @@ async fn the_last_merged_parent_retargets_to_main_and_deletes_the_integration_br
 #[tokio::test]
 async fn parents_that_start_to_conflict_leave_the_pull_request_as_it_is() {
     let fake = Fake::new("").await;
-    let (_, second, third) = two_parents_and_a_child(&fake).await;
+    let (_, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
     let second_branch = second.branch.clone().unwrap();
     let third_branch = third.branch.clone().unwrap();
     let before = tip(&fake, &third_branch).await;
@@ -5450,33 +5450,41 @@ async fn parents_that_start_to_conflict_leave_the_pull_request_as_it_is() {
 #[tokio::test]
 async fn a_done_ticket_deletes_its_integration_branch() {
     let fake = Fake::new("").await;
-    let (_, _, third) = two_parents_and_a_child(&fake).await;
+    let (_, _, third) = Box::pin(two_parents_and_a_child(&fake)).await;
     let integration = third.base.clone().unwrap();
     let third_branch = third.branch.clone().unwrap();
-    let before = tip(&fake, &third_branch).await;
     fake.forge.merge_at(2).await;
     let third = poll_review(&fake.svc, third).await.unwrap();
     assert_eq!(third.state, State::Done);
     assert!(!fake.upstream_has(&integration).await);
-    assert_eq!(tip(&fake, &third_branch).await, before, "pushed after DONE");
+    // The merged branch is deleted only while it still points at the head
+    // that merged: gone, it was not pushed to after DONE.
+    assert!(!fake.upstream_has(&third_branch).await, "pushed after DONE");
 }
 
-#[tokio::test]
-async fn a_cancelled_ticket_on_two_parents_builds_its_integration_branch_again_for_guidance() {
-    let fake = Fake::new("").await;
-    let (first, second, third) = two_parents_and_a_child(&fake).await;
-    let integration = third.base.clone().unwrap();
-    // An operator cancels the idle ticket: its integration branch goes.
-    let cancelled = crate::actions::cancel(&fake.svc, third.id).await.unwrap();
-    assert!(!fake.upstream_has(&integration).await);
-    assert!(cancelled.integration.is_none());
-    // The sweep then deletes its worktree, as it does for a cancelled ticket.
-    let worktree = third.worktree.clone().unwrap();
+/// Someone deletes `branch` on the remote, and the sweep then deletes the
+/// worktree of the cancelled `ticket`, as it does for a cancelled ticket.
+async fn lose_branch_and_worktree(fake: &Fake, branch: &str, ticket: &Ticket) {
+    fake.upstream_git(&["branch", "-D", branch]).await.unwrap();
+    let worktree = ticket.worktree.clone().unwrap();
     fake.svc
         .workspace
         .remove("me/app", &worktree)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_ticket_whose_integration_branch_went_builds_it_again_for_guidance() {
+    let fake = Fake::new("").await;
+    let (first, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    let integration = third.base.clone().unwrap();
+    // An operator cancels the idle ticket: its pull request stays open, and
+    // so does the integration branch it targets.
+    let cancelled = crate::actions::cancel(&fake.svc, third.id).await.unwrap();
+    assert!(fake.upstream_has(&integration).await);
+    assert!(cancelled.integration.is_some());
+    lose_branch_and_worktree(&fake, &integration, &third).await;
     let guided = crate::actions::guide(&fake.svc, third.id, "Add docs", "me").await;
     assert_eq!(guided.unwrap().state, State::AddressingReview);
     let third = fake.svc.store.get(third.id).unwrap().unwrap();
@@ -5513,13 +5521,15 @@ async fn a_refused_retarget_keeps_the_integration_branch_until_it_goes_through()
     // The pull request still targets the integration branch, so it stays.
     assert!(fake.upstream_has(&integration).await);
     assert!(third.integration.is_some());
-    // The next publish retargets the pull request and deletes the branch.
+    assert_eq!(
+        third.retarget_pending.as_deref().map(|b| b.0.as_str()),
+        Some(integration.as_str())
+    );
+    // The next poll retargets the pull request and deletes the branch.
     fake.forge.state().retarget_error = None;
-    fake.forge.add_feedback(feedback("line-7", "me"));
     let third = poll_review(&fake.svc, third).await.unwrap();
-    assert_eq!(third.state, State::AddressingReview);
-    let third = drive(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert!(third.retarget_pending.is_none());
     let retargets = fake.forge.state().retargets.clone();
     assert_eq!(retargets, [(third.pr_number.unwrap(), "main".to_owned())]);
     assert!(!fake.upstream_has(&integration).await);
