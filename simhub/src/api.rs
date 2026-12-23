@@ -332,13 +332,12 @@ fn user(hub: &Hub, login: &str) -> Answer {
 
 /// Routes under `/repos/{owner}/{name}`.
 async fn repos(hub: &Hub, req: &Req, repo: &str, rest: &[&str]) -> Result<Option<Answer>> {
-    let get = req.method == Method::GET;
+    let (get, post) = (req.method == Method::GET, req.method == Method::POST);
     let number = rest.get(1).and_then(|n| n.parse::<u64>().ok());
     let answer = match (rest, number) {
-        ([], _) if get => with_repo(hub, repo, |s, r| {
-            (StatusCode::OK, model::repo_json(s, r, &req.login))
-        }),
-        (["forks"], _) if req.method == Method::POST => fork(hub, req, repo).await?,
+        ([], _) if get => repository(hub, req, repo),
+        (["forks"], _) if post => fork(hub, req, repo).await?,
+        (["merge-upstream"], _) if post => merge_upstream(hub, req, repo).await?,
         (["milestones"], _) if get => (StatusCode::OK, json!([])),
         (["commits", sha, "check-runs"], _) if get => check_runs(hub, req, repo, sha),
         (["actions", "runs"], _) if get => list_runs(hub, req, repo),
@@ -360,6 +359,13 @@ async fn repos(hub: &Hub, req: &Req, repo: &str, rest: &[&str]) -> Result<Option
         _ => return Ok(None),
     };
     Ok(Some(answer))
+}
+
+/// `GET /repos/{owner}/{name}`, as the caller sees it.
+fn repository(hub: &Hub, req: &Req, repo: &str) -> Answer {
+    with_repo(hub, repo, |s, r| {
+        (StatusCode::OK, model::repo_json(s, r, &req.login))
+    })
 }
 
 /// Routes under `/repos/{owner}/{name}/issues`.
@@ -403,7 +409,12 @@ async fn pulls(
     Ok(Some(match (rest, number) {
         ([], _) if get => list_pulls(hub, req, repo).await?,
         ([], _) if post => open_pull(hub, req, repo).await?,
-        ([_], Some(n)) if req.method == Method::PATCH => retarget(hub, req, repo, n).await?,
+        // A new base goes through `retarget`, with its own rules; a state,
+        // title or body through `update_pull`.
+        ([_], Some(n)) if req.method == Method::PATCH && !req.field("base").is_empty() => {
+            retarget(hub, req, repo, n).await?
+        }
+        ([_], Some(n)) if req.method == Method::PATCH => update_pull(hub, req, repo, n).await?,
         ([_], Some(n)) if get => shown_pull(hub, repo, n).await?,
         ([_, "commits"], Some(n)) if get => commits(hub, req, repo, n).await?,
         ([_, "reviews"], Some(n)) if get => reviews(hub, req, repo, n, |p| (&p.reviews, "PRR")),
@@ -622,7 +633,8 @@ fn list_issues(hub: &Hub, req: &Req, repo: &str) -> Answer {
 }
 
 /// Open an issue as the caller. Like GitHub, take one from anybody who can read
-/// the repository, and refuse one without a title.
+/// the repository, refuse one without a title, and answer 410 when the
+/// repository has its issues turned off.
 fn create_issue(hub: &Hub, req: &Req, repo: &str) -> Answer {
     let title = req.field("title");
     if title.is_empty() {
@@ -632,6 +644,9 @@ fn create_issue(hub: &Hub, req: &Req, repo: &str) -> Answer {
     let Some(repo) = state.repo_mut(repo) else {
         return not_found();
     };
+    if !repo.has_issues {
+        return fail(StatusCode::GONE, "Issues are disabled for this repo");
+    }
     let item = Item {
         number: repo.next_number(),
         title,
@@ -693,6 +708,111 @@ fn add_comment(hub: &Hub, req: &Req, repo: &str, number: u64) -> Answer {
     item.comments.push(comment);
     item.touch();
     (StatusCode::CREATED, value)
+}
+
+/// Whether the caller may edit `item`: its author, or a login with write
+/// access to the repository, as GitHub allows.
+fn may_edit(repo: &Repo, item: &Item, login: &str) -> bool {
+    item.user.eq_ignore_ascii_case(login) || repo.can_push(login)
+}
+
+/// Apply the `state`, `title` and `body` fields of an edit to `item`.
+fn edit(item: &mut Item, req: &Req) {
+    match req.field("state").as_str() {
+        "closed" => item.open = false,
+        "open" => item.open = true,
+        _ => {}
+    }
+    for (key, value) in [("title", &mut item.title), ("body", &mut item.body)] {
+        if let Some(text) = req.body[key].as_str() {
+            text.clone_into(value);
+        }
+    }
+    item.touch();
+}
+
+/// Edit a pull request: close or reopen it, change its title or body (a new
+/// base goes to [`retarget`]). Like GitHub, a merged pull request cannot
+/// change state.
+async fn update_pull(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer> {
+    if let Err(refused) = edit_pull(hub, req, repo, number) {
+        return Ok(refused);
+    }
+    let value = pull(hub, repo, number).await?;
+    Ok(value.map_or_else(not_found, |v| (StatusCode::OK, v)))
+}
+
+/// Apply an edit to a stored pull request, or the answer refusing it.
+fn edit_pull(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<(), Answer> {
+    let mut state = hub.lock();
+    let r = state.repo_mut(repo).ok_or_else(not_found)?;
+    let item = r
+        .item(number)
+        .filter(|i| i.pr.is_some())
+        .ok_or_else(not_found)?;
+    if !may_edit(r, item, &req.login) {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Must have admin rights to Repository.",
+        ));
+    }
+    let merged = item.pr.as_ref().is_some_and(|p| p.merged);
+    if merged && !req.field("state").is_empty() {
+        return Err(invalid(
+            "Validation Failed: state cannot be changed. The pull request has been merged.",
+        ));
+    }
+    edit(r.item_mut(number).ok_or_else(not_found)?, req);
+    Ok(())
+}
+
+/// Bring a branch of a fork up to its upstream, as GitHub's `merge-upstream`
+/// does: a fast-forward when it can, a merge commit (`merge_type: merge`)
+/// when the fork's branch has its own commits and merges cleanly, and 409
+/// when the merge conflicts.
+async fn merge_upstream(hub: &Hub, req: &Req, fork: &str) -> Result<Answer> {
+    let branch = req.field("branch");
+    let parent = {
+        let state = hub.lock();
+        let Some(r) = state.repo(fork) else {
+            return Ok(not_found());
+        };
+        if !r.can_push(&req.login) {
+            return Ok(fail(
+                StatusCode::FORBIDDEN,
+                "Resource not accessible by integration",
+            ));
+        }
+        let Some(parent) = r.parent.clone() else {
+            return Ok(invalid("This repository is not a fork"));
+        };
+        parent
+    };
+    if branch.is_empty() {
+        return Ok(invalid("Validation Failed: branch"));
+    }
+    let synced = git::sync_branch(&hub.path(fork), &hub.path(&parent), &branch).await?;
+    Ok(merged_upstream(&parent, &branch, &synced))
+}
+
+/// The answer of `merge-upstream` for what the sync did.
+fn merged_upstream(parent: &str, branch: &str, synced: &git::Sync) -> Answer {
+    let owner = parent.split('/').next().unwrap_or_default();
+    let base = format!("{owner}:{branch}");
+    let (kind, message) = match synced {
+        git::Sync::UpToDate => ("none", "This branch is not behind the upstream".to_owned()),
+        git::Sync::FastForwarded => (
+            "fast-forward",
+            format!("Successfully fetched and fast-forwarded from upstream {base}."),
+        ),
+        git::Sync::Merged => (
+            "merge",
+            format!("Successfully fetched and merged from upstream {base}."),
+        ),
+        git::Sync::Conflict => return fail(StatusCode::CONFLICT, "There are merge conflicts"),
+    };
+    let value = json!({ "message": message, "merge_type": kind, "base_branch": base });
+    (StatusCode::OK, value)
 }
 
 fn may_triage(state: &State, req: &Req, repo: &str) -> bool {
@@ -787,6 +907,8 @@ pub(crate) async fn clone_fork(hub: &Hub, upstream: &str, full_name: &str) -> Re
     let entry = Repo {
         full_name: full_name.to_owned(),
         parent: Some(upstream.to_owned()),
+        // GitHub makes a fork without issues; its owner turns them on.
+        has_issues: false,
         ..Repo::default()
     };
     hub.lock().repos.insert(full_name.to_lowercase(), entry);
@@ -1690,6 +1812,7 @@ pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Simhub;
     use axum::http::HeaderValue;
 
     #[test]
@@ -1702,5 +1825,195 @@ mod tests {
         let bot = Some(("bot".to_owned(), "s3cret".to_owned()));
         assert_eq!(with("Basic Ym90OnMzY3JldA=="), bot);
         assert_eq!(with("Bearer x"), None);
+    }
+
+    /// Answer a request as `login`, through the same routing the server uses.
+    async fn ask(sim: &Simhub, login: &str, method: Method, path: &str, body: Value) -> Answer {
+        let uri: Uri = path.parse().unwrap();
+        let bytes = Bytes::from(body.to_string());
+        let req = read(method, &uri, &bytes, login.to_owned());
+        // The route's future is too large to keep on the stack of every test.
+        Box::pin(route(
+            &sim.hub,
+            &req,
+            false,
+            format!("{} {path}", req.method),
+        ))
+        .await
+    }
+
+    async fn post(sim: &Simhub, login: &str, path: &str, body: Value) -> Answer {
+        ask(sim, login, Method::POST, path, body).await
+    }
+
+    async fn patch(sim: &Simhub, login: &str, path: &str, body: Value) -> Answer {
+        ask(sim, login, Method::PATCH, path, body).await
+    }
+
+    async fn get(sim: &Simhub, path: &str) -> Answer {
+        ask(sim, "bot", Method::GET, path, Value::Null).await
+    }
+
+    /// A simhub with `org/app` and the bot's fork `bot/app`.
+    async fn hub() -> (tempfile::TempDir, Simhub) {
+        let dir = tempfile::tempdir().unwrap();
+        let sim = Simhub::start(dir.path()).await.unwrap();
+        let readme = [("README", "hi\n")];
+        sim.create_repo("org/app", &readme).await.unwrap();
+        sim.fork("org/app", "bot").await.unwrap();
+        (dir, sim)
+    }
+
+    fn by(user: &str) -> Item {
+        Item {
+            title: "Title".into(),
+            user: user.into(),
+            ..Item::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_issues_but_not_on_a_fork_until_they_are_turned_on() {
+        let (_dir, sim) = hub().await;
+        let body = json!({ "title": "Bug", "body": "It breaks" });
+        let (status, value) = post(&sim, "bot", "/repos/org/app/issues", body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created = (value["number"].as_u64(), value["state"].as_str());
+        assert_eq!(created, (Some(1), Some("open")));
+        assert_eq!(sim.item("org/app", 1).unwrap().user, "bot");
+        let (status, _) = post(&sim, "bot", "/repos/bot/app/issues", body.clone()).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(get(&sim, "/repos/bot/app").await.1["has_issues"], false);
+        sim.enable_issues("bot/app").unwrap();
+        let (status, _) = post(&sim, "bot", "/repos/bot/app/issues", body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(get(&sim, "/repos/org/app").await.1["has_issues"], true);
+        sim.check_no_unknown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn closes_a_pull_request_but_not_a_merged_one() {
+        let (_dir, sim) = hub().await;
+        let (one, two) = (("bot/app", "one"), ("bot/app", "two"));
+        let open = sim
+            .open_pull("org/app", one, by("bot"), &[("a", "a\n")])
+            .await;
+        let close = json!({ "state": "closed" });
+        let path = format!("/repos/org/app/pulls/{}", open.unwrap());
+        let (status, value) = patch(&sim, "bot", &path, close.clone()).await;
+        assert_eq!(
+            (status, value["state"].as_str()),
+            (StatusCode::OK, Some("closed"))
+        );
+        assert_eq!(value["merged"], false);
+        let merged = sim
+            .open_pull("org/app", two, by("bot"), &[("b", "b\n")])
+            .await;
+        let merged = merged.unwrap();
+        sim.merge("org/app", merged).await.unwrap();
+        let path = format!("/repos/org/app/pulls/{merged}");
+        let (status, _) = patch(&sim, "bot", &path, close.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let issue = sim.open_issue("org/app", by("org")).unwrap();
+        let path = format!("/repos/org/app/pulls/{issue}");
+        let (status, _) = patch(&sim, "org", &path, close).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an issue is not a pull request"
+        );
+        sim.check_no_unknown().unwrap();
+    }
+
+    async fn sync(sim: &Simhub, login: &str, repo: &str) -> Answer {
+        let path = format!("/repos/{repo}/merge-upstream");
+        post(sim, login, &path, json!({ "branch": "main" })).await
+    }
+
+    async fn fork_main(sim: &Simhub) -> String {
+        git::head_sha(&sim.repo_path("bot/app"), "main")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_upstream_fast_forwards_a_fork() {
+        let (_dir, sim) = hub().await;
+        let (status, value) = sync(&sim, "bot", "bot/app").await;
+        assert_eq!(
+            (status, value["merge_type"].as_str()),
+            (StatusCode::OK, Some("none"))
+        );
+        let upstream = sim.push("org/app", "main", &[("new", "new\n")]).await;
+        let (status, value) = sync(&sim, "bot", "bot/app").await;
+        let kind = value["merge_type"].as_str();
+        assert_eq!((status, kind), (StatusCode::OK, Some("fast-forward")));
+        assert_eq!(fork_main(&sim).await, upstream.unwrap());
+        // Only who can push to the fork may sync it, and only a fork syncs.
+        assert_eq!(sync(&sim, "org", "bot/app").await.0, StatusCode::FORBIDDEN);
+        let not_a_fork = sync(&sim, "org", "org/app").await.0;
+        assert_eq!(not_a_fork, StatusCode::UNPROCESSABLE_ENTITY);
+        sim.check_no_unknown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn merge_upstream_merges_a_diverged_fork_that_merges_cleanly() {
+        let (_dir, sim) = hub().await;
+        let ours = sim.push("bot/app", "main", &[("mine", "mine\n")]).await;
+        // Ahead but not behind: nothing to merge.
+        let (status, value) = sync(&sim, "bot", "bot/app").await;
+        assert_eq!(
+            (status, value["merge_type"].as_str()),
+            (StatusCode::OK, Some("none"))
+        );
+        let theirs = sim.push("org/app", "main", &[("later", "later\n")]).await;
+        let (status, value) = sync(&sim, "bot", "bot/app").await;
+        assert_eq!(
+            (status, value["merge_type"].as_str()),
+            (StatusCode::OK, Some("merge"))
+        );
+        let fork = sim.repo_path("bot/app");
+        let parents = git::git(&fork, &["rev-parse", "main^1", "main^2"])
+            .await
+            .unwrap();
+        assert_eq!(parents, format!("{}\n{}", ours.unwrap(), theirs.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn merge_upstream_refuses_a_conflicting_fork_and_keeps_its_commit() {
+        let (_dir, sim) = hub().await;
+        let ours = sim.push("bot/app", "main", &[("README", "fork\n")]).await;
+        sim.push("org/app", "main", &[("README", "upstream\n")])
+            .await
+            .unwrap();
+        let (status, _) = sync(&sim, "bot", "bot/app").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(fork_main(&sim).await, ours.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retargets_a_pull_request_to_an_existing_branch() {
+        let (_dir, sim) = hub().await;
+        sim.push("org/app", "main", &[("x", "x\n")]).await.unwrap();
+        let open = sim.open_pull("org/app", ("bot/app", "one"), by("bot"), &[("a", "a\n")]);
+        let path = format!("/repos/org/app/pulls/{}", open.await.unwrap());
+        let (status, _) = patch(&sim, "org", &path, json!({ "base": "nowhere" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        sim.push("org/app", "main", &[("y", "y\n")]).await.unwrap();
+        let repo = sim.repo_path("org/app");
+        git::git(&repo, &["branch", "release", "main"])
+            .await
+            .unwrap();
+        let (status, value) = patch(&sim, "org", &path, json!({ "base": "release" })).await;
+        assert_eq!(
+            (status, value["base"]["ref"].as_str()),
+            (StatusCode::OK, Some("release"))
+        );
+        let number = path.rsplit('/').next().unwrap().parse().unwrap();
+        assert_eq!(
+            sim.item("org/app", number).unwrap().pr.unwrap().base,
+            "release"
+        );
+        sim.check_no_unknown().unwrap();
     }
 }

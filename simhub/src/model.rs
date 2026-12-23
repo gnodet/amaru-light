@@ -144,7 +144,7 @@ pub struct Fault {
     pub times: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Repo {
     pub full_name: String,
     /// The repository this one is a fork of.
@@ -158,6 +158,24 @@ pub struct Repo {
     pub runs: BTreeMap<u64, ActionsRun>,
     /// Branch protection dismisses approvals of older commits at each push.
     pub dismisses_stale: bool,
+    /// Whether the repository takes issues: on for a new repository, off
+    /// for a fork, as GitHub makes them.
+    pub has_issues: bool,
+}
+
+impl Default for Repo {
+    fn default() -> Self {
+        Self {
+            full_name: String::new(),
+            parent: None,
+            writers: Vec::new(),
+            items: Vec::new(),
+            checks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            dismisses_stale: false,
+            has_issues: true,
+        }
+    }
 }
 
 impl Repo {
@@ -352,6 +370,7 @@ pub fn repo_json(state: &State, repo: &Repo, login: &str) -> Value {
         "owner": { "login": repo.owner() },
         "fork": repo.parent.is_some(),
         "default_branch": "main",
+        "has_issues": repo.has_issues,
         "permissions": { "pull": true, "triage": repo.can_push(login), "push": repo.can_push(login), "admin": repo.owner().eq_ignore_ascii_case(login) },
     });
     if let Some(parent) = repo.parent.as_deref().and_then(|p| state.repo(p)) {
