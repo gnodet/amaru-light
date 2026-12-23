@@ -1,6 +1,7 @@
 import { describe as group, expect, it } from 'vitest'
 import type { StateInfo, Ticket } from './api/types'
 import {
+  badgeLabel,
   canPublish,
   canSetEffort,
   canSkipChecks,
@@ -17,11 +18,15 @@ import {
 import { rangeText } from './pagination'
 import { ticketSearch } from './ticket-search'
 
+/** The query string `ticketParams` sends for `f`. */
+const asked = (f: Parameters<typeof ticketParams>[0]) => new URLSearchParams(ticketParams(f))
+
 function ticket(over: Partial<Ticket> = {}): Ticket {
   return {
     id: 1,
     repo: 'me/app',
     number: 4,
+    kind: 'github',
     key: null,
     title: 'Fix the login',
     body: '',
@@ -36,7 +41,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     session_id: null,
     session_agent: null,
     pr_number: null,
-    adopt_mode: null,
+    data: { goal: 'implement' },
     fix_rounds: 0,
     review_rounds: 0,
     blocked_at: null,
@@ -57,6 +62,10 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     branch_url: null,
     agent: 'claude',
     answer_on_page: false,
+    fork_first: false,
+    promote_refusal: null,
+    fork_first_refusal: null,
+    waiting_on: null,
     ...over,
   }
 }
@@ -183,11 +192,36 @@ group('ticket pages', () => {
     )
   })
   it('keeps the waiting filter in the address and asks the daemon for it', () => {
-    expect(ticketSearch({ waiting: 'true' }).waiting).toBe(true)
-    expect(ticketSearch({ waiting: true }).waiting).toBe(true)
-    expect(ticketSearch({ waiting: 'yes' }).waiting).toBeUndefined()
-    expect(new URLSearchParams(ticketParams({ waiting: true })).get('waiting')).toBe('true')
-    expect(new URLSearchParams(ticketParams({})).has('waiting')).toBe(false)
+    expect(ticketSearch({ waiting_on: 'you' }).waiting_on).toBe('you')
+    expect(ticketSearch({ waiting_on: 'others' }).waiting_on).toBe('others')
+    expect(ticketSearch({ waiting_on: 'team' }).waiting_on).toBeUndefined()
+    expect(asked({ waiting_on: 'you' }).get('waiting_on')).toBe('you')
+    expect(asked({ waiting_on: 'others' }).get('waiting_on')).toBe('others')
+    expect(asked({}).has('waiting_on')).toBe(false)
+    expect(asked({ waiting_on: 'you' }).has('waiting')).toBe(false)
+  })
+  it('opens the older waiting address as waiting for you', () => {
+    expect(ticketSearch({ waiting: 'true' }).waiting_on).toBe('you')
+    expect(ticketSearch({ waiting: true }).waiting_on).toBe('you')
+    expect(ticketSearch({ waiting: 'yes' }).waiting_on).toBeUndefined()
+    expect(ticketSearch({ waiting: 'true', waiting_on: 'others' }).waiting_on).toBe('others')
+  })
+  it('says a review in the fork on the state badge', () => {
+    const awaiting = { state: 'AWAITING_REVIEW' as const, fork_first: true }
+    const inFork = ticket({ ...awaiting, data: { goal: 'implement', promotion: { fork_pr: 7 } } })
+    expect(badgeLabel(inFork)).toBe('review in fork')
+    expect(badgeLabel(ticket({ ...awaiting, data: { goal: 'implement' } }))).toBe('review in fork')
+    const promoted = ticket({
+      ...awaiting,
+      data: { goal: 'implement', promotion: { fork_pr: 7, upstream_pr: 30 } },
+    })
+    expect(badgeLabel(promoted)).toBe('awaiting review')
+    expect(badgeLabel(ticket({ state: 'AWAITING_REVIEW', fork_first: false }))).toBe(
+      'awaiting review',
+    )
+    expect(badgeLabel(ticket({ ...awaiting, state: 'ADDRESSING_REVIEW' }))).toBe(
+      'addressing review',
+    )
   })
   it('says which rows a page shows', () => {
     expect(rangeText(2, 25, 112)).toBe('Showing 26–50 of 112')

@@ -2,6 +2,7 @@
 repo: my-user/my-project
 base_branch: main
 # fork: my-bot/my-project   # push to a fork and open pull requests upstream
+# promote: on_ready         # with a fork: work in a pull request inside the fork, open the upstream one once promoted and approved
 branch_prefix: amaru/
 delete_merged_branches: true  # delete the pushed branch once its pull request merges
 # tickets_from: my-user/my-issues  # take tickets from the issues and pull requests of another repository
@@ -12,6 +13,7 @@ intake:
   assignee: amaru-bot      # and/or issues assigned to the bot (it needs access to the repo)
   skip_labels: [amaru:hold, needs-human]
   priority_labels: [priority:high, priority:medium]
+  # fork_issues: true      # with a fork: also take the fork's issues; promoting one opens the upstream issue too
 
 agent: claude
 step_timeout: 45m
@@ -35,6 +37,7 @@ review:
   resolve_threads: false   # offer again the line comments the agent left unanswered, until their threads are resolved
   reaction: thumbs_up      # emoji on each comment picked up; off for none
   rerequest: true          # re-request a review from people whose feedback was addressed
+  by: others               # me | others: who reviews pull requests in the project's repository; only changes what the page lists as waiting for you
 
 workspace:
   keep_blocked: 7d         # e.g. 0, 7d or forever

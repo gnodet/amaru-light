@@ -48,6 +48,8 @@ export const NOW = new Date('2026-12-01T12:00:00Z')
 const at = (minutesAgo: number) => new Date(NOW.getTime() - minutesAgo * 60_000).toISOString()
 
 const REPO = 'acme/widgets'
+/** The project's fork: it works on upstream issues there first, and takes the fork's issues. */
+const FORK = 'octo-bot/widgets'
 
 const agent: AgentOption = {
   key: 'claude',
@@ -67,7 +69,7 @@ const effort: EffortSettings = {
 
 const project: Project = {
   repo: REPO,
-  fork: null,
+  fork: FORK,
   jira: null,
   tickets_from: null,
   base_branch: 'main',
@@ -88,7 +90,8 @@ const project: Project = {
   settings: {
     repo: REPO,
     base_branch: 'main',
-    fork: null,
+    fork: FORK,
+    promote: 'on_ready',
     branch_prefix: 'amaru/',
     delete_merged_branches: true,
     jira: null,
@@ -99,6 +102,7 @@ const project: Project = {
       skip_labels: [],
       priority_labels: [],
       analyze_label: null,
+      fork_issues: true,
     },
     agent: 'claude',
     step_timeout: '45m',
@@ -115,6 +119,7 @@ const project: Project = {
       resolve_threads: true,
       reaction: 'eyes',
       rerequest: true,
+      by: 'others',
     },
     plan: 'adaptive',
     effort,
@@ -150,7 +155,13 @@ const fileProject: Project = {
   repo: FILE_REPO,
   jira: `GADGET (${gadgetsJira.url})`,
   jira_token_set: true,
-  settings: { ...project.settings, repo: FILE_REPO, jira: gadgetsJira },
+  // Its pull requests are reviewed by you: awaiting review waits for you.
+  settings: {
+    ...project.settings,
+    repo: FILE_REPO,
+    jira: gadgetsJira,
+    review: { ...project.settings.review, by: 'me' },
+  },
   source: 'file',
   access: {
     checked_at: '2026-12-01T09:15:00Z',
@@ -250,6 +261,7 @@ function ticket(
     id,
     repo: REPO,
     number,
+    kind: 'github',
     key: null,
     title,
     body: '',
@@ -264,7 +276,7 @@ function ticket(
     session_id: null,
     session_agent: 'claude',
     pr_number: null,
-    adopt_mode: null,
+    data: { goal: 'implement' },
     fix_rounds: 0,
     review_rounds: 0,
     blocked_at: null,
@@ -285,6 +297,14 @@ function ticket(
     branch_url: null,
     agent: 'claude',
     answer_on_page: false,
+    fork_first: false,
+    promote_refusal: null,
+    // As `actions::fork_first_refusal`: only a ticket that did not start can switch.
+    fork_first_refusal:
+      state === 'QUEUED' || state === 'WAITING'
+        ? null
+        : `it is ${state}: it changes only before it starts`,
+    waiting_on: null,
     ...extra,
   }
 }
@@ -329,6 +349,7 @@ const tickets: Ticket[] = [
     effort: assessed,
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
+    waiting_on: 'others',
     pr_number: 210,
     pr_url: `https://github.com/${REPO}/pull/210`,
     complete: true,
@@ -347,24 +368,93 @@ const tickets: Ticket[] = [
   }),
   // Its workflow waits for an approval on this page: no Unblock, no Publish,
   // and guidance waits for the answer.
-  ticket(6, 'BLOCKED', 'Ship the new onboarding flow', 30, {
+  ticket(9, 'BLOCKED', 'Ship the new onboarding flow', 30, {
     reason:
       'the workflow waits for an approval: Ship it? Approve or reject it on the web page: guidance, comments and unblocking do not answer it.',
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(30),
     answer_on_page: true,
   }),
-  ticket(7, 'IMPLEMENTING', 'Harden the webhook signature check', 8, {
+  ticket(10, 'IMPLEMENTING', 'Harden the webhook signature check', 8, {
     body: 'The HMAC check should be constant-time and cover the timestamp.',
     effort: escalated,
   }),
 ]
 
+// Fork-first tickets, opened from their own pages only: one in review on the
+// fork with Promote, one whose upstream drafts wait for approval, one promoted.
+const forkTickets: Ticket[] = [
+  ticket(6, 'AWAITING_REVIEW', 'Cache the parsed widget manifests', 25, {
+    push_to: FORK,
+    pr_number: 14,
+    pr_url: `https://github.com/${FORK}/pull/14`,
+    data: { goal: 'implement', fork_first: true },
+    fork_first: true,
+    waiting_on: 'you',
+    review_rounds: 1,
+    self_reviewed: true,
+    complete: true,
+  }),
+  ticket(7, 'BLOCKED', 'Explain the widget sizes in the README', 15, {
+    kind: `fork:${FORK}`,
+    reference: `${FORK}#107`,
+    issue_url: `https://github.com/${FORK}/issues/107`,
+    push_to: FORK,
+    pr_number: 15,
+    pr_url: `https://github.com/${FORK}/pull/15`,
+    reason: 'Approve upstream text: waiting for your approval',
+    blocked_from: 'IMPLEMENTING',
+    blocked_at: at(15),
+    answer_on_page: true,
+    waiting_on: 'you',
+    data: { goal: 'implement', fork_first: true },
+    fork_first: true,
+    promote_refusal: 'ticket 7 is BLOCKED: it can be promoted while it waits for review',
+    fork_first_refusal: `an issue of ${FORK} always works on the fork first`,
+    complete: true,
+  }),
+  ticket(8, 'AWAITING_REVIEW', 'Keep the widget order after a reload', 300, {
+    push_to: FORK,
+    pr_number: 230,
+    pr_url: `https://github.com/${REPO}/pull/230`,
+    data: {
+      goal: 'implement',
+      fork_first: true,
+      promotion: { fork_pr: 12, upstream_pr: 230, fork_pr_closed: true },
+    },
+    fork_first: true,
+    waiting_on: 'others',
+    review_rounds: 2,
+    complete: true,
+  }),
+]
+
+// Awaiting review upstream in acme/gadgets, whose pull requests you review.
+const ownReview = ticket(9, 'AWAITING_REVIEW', 'Show the gadget firmware version', 55, {
+  repo: FILE_REPO,
+  kind: 'jira',
+  key: 'GADGET-109',
+  reference: 'GADGET-109',
+  issue_url: `${gadgetsJira.url}/browse/GADGET-109`,
+  pr_number: 64,
+  pr_url: `https://github.com/${FILE_REPO}/pull/64`,
+  waiting_on: 'you',
+  complete: true,
+})
+
+/** The tickets awaiting each side, as `waiting_on=you` and `waiting_on=others` list them. */
+const waitingOn = (side: string | null): TicketPage | null => {
+  const all = [...tickets, ...forkTickets, ownReview]
+  const found = all.filter((t) => t.waiting_on === side)
+  return side ? { tickets: found, total: found.length, page: 1, per_page: 50 } : null
+}
+
 const counts: TicketCounts = {
   by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 1, BLOCKED: 2, QUEUED: 1, DONE: 1 },
   total: tickets.length,
   by_agent: { claude: 5 },
-  waiting: 1,
+  waiting: 3,
+  waiting_others: 2,
 }
 
 const page: TicketPage = { tickets, total: tickets.length, page: 1, per_page: 50 }
@@ -602,6 +692,90 @@ const runDetail: RunDetail = {
       responded_at: null,
     },
   ],
+}
+
+// Ticket 7 runs the Contributor workflow: its upstream drafts wait for approval.
+const promotionRun: Run = {
+  ...run,
+  id: 9,
+  ticket_id: 7,
+  number: 107,
+  title: 'Explain the widget sizes in the README',
+  workflow_id: 'contributor',
+  workflow_name: 'Contributor',
+  version: 1,
+  started_at: at(80),
+  updated_at: at(15),
+  current: 'approve_promotion',
+}
+
+const promotionStep = (
+  id: number,
+  node: string,
+  status: 'done' | 'waiting',
+  minutesAgo: number,
+) => ({
+  ...step(id, node, status, minutesAgo),
+  run_id: promotionRun.id,
+})
+
+const promotionDetail: RunDetail = {
+  run: promotionRun,
+  graph: {
+    start: 'prepare_upstream',
+    nodes: [
+      { id: 'prepare_upstream', name: 'Prepare upstream', kind: 'agent' },
+      {
+        id: 'approve_promotion',
+        name: 'Approve upstream text',
+        kind: 'human',
+        request: 'approval',
+        show: [
+          'prepare_upstream.pr_body',
+          'prepare_upstream.upstream_title',
+          'prepare_upstream.upstream_body',
+        ],
+      },
+    ],
+    edges: [{ id: 'e1', from: 'prepare_upstream', to: 'approve_promotion' }],
+  },
+  steps: [
+    promotionStep(21, 'prepare_upstream', 'done', 25),
+    promotionStep(22, 'approve_promotion', 'waiting', 15),
+  ],
+  interventions: [
+    {
+      id: 11,
+      run_id: promotionRun.id,
+      step_id: 22,
+      ticket_id: 7,
+      repo: REPO,
+      number: 107,
+      node: 'approve_promotion',
+      kind: 'approval',
+      request: {
+        prompt:
+          'Read the upstream drafts. Approve to open them upstream; reject with a comment to go back to the fork.',
+        shown: {
+          'prepare_upstream.pr_body':
+            'Adds a **Sizes** section to the README: what `small`, `medium` and `large` mean in pixels, and how a widget picks one.',
+          'prepare_upstream.upstream_body':
+            'The README names the widget sizes but never says what they are. People guess, and pick `large` to be safe.',
+          'prepare_upstream.upstream_title': 'Document what the widget sizes mean',
+        },
+      },
+      status: 'open',
+      response: null,
+      responded_by: null,
+      created_at: at(15),
+      responded_at: null,
+    },
+  ],
+}
+
+const runsOf: Record<number, Run[]> = {
+  [run.ticket_id]: [run],
+  [promotionRun.ticket_id]: [promotionRun],
 }
 
 const worktrees: Worktrees = {
@@ -1218,10 +1392,11 @@ export const READS: Record<string, unknown> = {
 export const ANSWERS: Record<string, Answer> = {
   '/api/info': info,
   '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
-  '/api/tickets': page,
+  '/api/tickets': (url: URL) => waitingOn(url.searchParams.get('waiting_on')) ?? page,
   '/api/tickets/counts': counts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
+  [`/api/runs/${promotionRun.id}`]: promotionDetail,
   [`/api/runs/${run.id}/steps/1`]: {
     step: planStep,
     attempts: [planStep],
@@ -1272,7 +1447,7 @@ export const ANSWERS: Record<string, Answer> = {
   // Each ticket; its events only on the first fetch (limit without after),
   // polling fetches return an empty page.
   ...Object.fromEntries(
-    tickets.flatMap((t) => [
+    [...tickets, ...forkTickets, ownReview].flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
       [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? PLAN_MD : null }],
@@ -1284,7 +1459,7 @@ export const ANSWERS: Record<string, Answer> = {
         },
       ],
       [`/api/costs/tickets/${t.id}`, costs],
-      [`/api/tickets/${t.id}/runs`, t.id === run.ticket_id ? [run] : []],
+      [`/api/tickets/${t.id}/runs`, runsOf[t.id] ?? []],
     ]),
   ),
 }

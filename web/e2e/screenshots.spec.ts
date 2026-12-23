@@ -9,15 +9,22 @@ import { mockApi } from './mock-api'
 /** The screens to capture, as hash addresses. Add a screen a change adds or alters. */
 const SCREENS: Screen[] = [
   { name: 'tickets', path: '/' },
+  // In the fork and upstream in a project you review; upstream for others.
+  { name: 'tickets-waiting-you', path: '/#/?waiting_on=you' },
+  { name: 'tickets-waiting-others', path: '/#/?waiting_on=others' },
   { name: 'ticket', path: '/#/tickets/1' },
   // Blocked until a workflow approval is answered on the page.
-  { name: 'ticket-approval', path: '/#/tickets/6' },
+  { name: 'ticket-approval', path: '/#/tickets/9' },
   {
     name: 'ticket-plan',
     path: '/#/tickets/1',
     setup: (page) => page.getByRole('button', { name: 'Plan', exact: true }).click(),
   },
-  { name: 'ticket-escalated', path: '/#/tickets/7' },
+  { name: 'ticket-escalated', path: '/#/tickets/10' },
+  { name: 'ticket-fork-review', path: '/#/tickets/6' },
+  { name: 'ticket-promotion-approval', path: '/#/tickets/7' },
+  { name: 'ticket-promoted', path: '/#/tickets/8' },
+  { name: 'ticket-fork-first-switch', path: '/#/tickets/4' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },

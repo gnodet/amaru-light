@@ -71,6 +71,14 @@ enum Command {
         /// Do not plan before implementing (used from #29).
         #[arg(long, conflicts_with = "plan")]
         no_plan: bool,
+        /// Work on the project's fork first, and open the upstream pull
+        /// request once promoted and approved.
+        #[arg(long, conflicts_with = "no_promote")]
+        promote: bool,
+        /// Open the pull request upstream directly, whatever the project's
+        /// `promote` says.
+        #[arg(long)]
+        no_promote: bool,
     },
     /// Work through the open issues of a milestone, then stop.
     Drain {
@@ -350,6 +358,8 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         effort,
         plan,
         no_plan,
+        promote,
+        no_promote,
     } = cmd
     else {
         unreachable!("run_claim gets a claim command");
@@ -360,6 +370,7 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         adopt_mode: adopt_mode(babysit, takeover),
         effort,
         plan: plan.then_some(true).or(no_plan.then_some(false)),
+        promote: (promote || no_promote).then_some(promote),
     };
     claim(live, &issue, now, opts).await
 }
@@ -401,7 +412,10 @@ fn default_agent(svc: &Services, repo: &str, agent: Option<&str>) -> Result<()> 
 fn status(svc: &Services, ticket: Option<i64>) -> Result<()> {
     let Some(id) = ticket else {
         for t in svc.store.recent(30)? {
-            let pr = t.pr_number.map(|n| format!(" PR #{n}")).unwrap_or_default();
+            let pr = t
+                .pr()
+                .map(|p| format!(" PR #{}", p.number))
+                .unwrap_or_default();
             let reason = t
                 .reason
                 .as_deref()
@@ -540,7 +554,7 @@ async fn doctor(config: Option<&std::path::Path>) -> Result<()> {
     let file = svc.settings.sources.file.as_ref();
     let from = file.map_or_else(|| "no daemon file".to_owned(), |f| f.display().to_string());
     println!("ok    settings: {from}");
-    let checks = diagnostics::run(&svc.settings).await;
+    let checks = diagnostics::run(&svc.settings, svc.forge.as_ref()).await;
     for check in &checks {
         let mark = match check.status {
             Status::Ok => "ok  ",

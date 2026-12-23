@@ -86,28 +86,65 @@ export interface ReviewRound {
   replies: Reply[]
 }
 
+/** Fields only a `Goal::Implement` ticket carries, as `ImplementationData`
+ * in src/ticket.rs. */
+export interface ImplementationData {
+  goal: 'implement'
+  adopt_mode?: AdoptMode | null
+  awaiting_mode?: number | null
+  supersedes?: number | null
+  /** Work on the fork first and be promoted upstream; fixed once the workflow starts. */
+  fork_first?: boolean
+  /** How far promoting the work upstream got, from the first Promote attempt. */
+  promotion?: Promotion | null
+}
+
+/** As `Promotion` in src/ticket.rs: each number is saved as soon as it exists. */
+export interface Promotion {
+  /** The pull request inside the fork that the upstream one replaces. */
+  fork_pr: number
+  /** The upstream issue created for a ticket from a fork issue. */
+  upstream_issue?: number | null
+  upstream_pr?: number | null
+  fork_pr_closed?: boolean
+}
+
+/** A `Goal::Analyze` ticket carries no extra fields. */
+export interface AnalyzeData {
+  goal: 'analyze'
+}
+
+/** The goal-specific payload, as `TicketData` in src/ticket.rs. */
+export type TicketData = ImplementationData | AnalyzeData
+
 /** A ticket with links, as `TicketView` in src/web/api.rs. */
 export interface Ticket {
   id: number
   repo: string
   number: number
+  /** What `number` names, as `Kind` in src/ticket.rs: `github`, `jira`,
+   * `pull_request`, `external:owner/name` or `fork:owner/name`. */
+  kind: string
   key: string | null
   title: string
   body: string
   origin: Origin
+  /** `Ticket::goal()`, which the view adds: the ticket stores it once, as
+   * `data.goal`. */
   goal: Goal
   state: TicketState
   reason: string | null
   branch: string | null
   base: string | null
+  /** The repository the branch is pushed to when not the project's fork; the
+   * pinned fork of a fork-first ticket. */
+  push_to?: string | null
   stacked_on: number | null
   worktree: string | null
   session_id: string | null
   session_agent: string | null
   pr_number: number | null
-  adopt_mode: AdoptMode | null
-  awaiting_mode?: number | null
-  supersedes?: number | null
+  data: TicketData
   fix_rounds: number
   review_rounds: number
   blocked_at: string | null
@@ -131,7 +168,22 @@ export interface Ticket {
   agent: string | null
   /** Blocked for a workflow approval or required form, answered only on the page. */
   answer_on_page: boolean
+  /** Works on the fork first and is promoted upstream (always, for a fork issue). */
+  fork_first: boolean
+  /** Why Promote cannot send the ticket on now; null when it can, or does not apply. */
+  promote_refusal: string | null
+  /** Why the ticket cannot switch between the fork and upstream now. */
+  fork_first_refusal: string | null
+  /** Whose move the ticket is, as `Ticket::waiting_on` in src/ticket.rs. */
+  waiting_on: WaitingOn | null
 }
+
+/** As `ReviewBy` in src/settings.rs. */
+export type ReviewBy = 'me' | 'others'
+
+/** Whose move a ticket is: a request is open for you, or its pull request
+ * waits for your review (in the fork, or `review.by: me`) or for others'. */
+export type WaitingOn = 'you' | 'others'
 
 export interface TicketEvent {
   id: number
@@ -251,10 +303,15 @@ export interface JiraSettings {
 }
 
 /** A project file, with every default filled in (`ProjectSettings`). */
+/** When fork-first work is promoted upstream, as `PromoteMode` in src/settings.rs. */
+export type PromoteMode = 'on_ready'
+
 export interface ProjectSettings {
   repo: string
   base_branch: string
   fork: string | null
+  /** Work on upstream issues inside the fork first, promoted once approved. Needs `fork`. */
+  promote?: PromoteMode | null
   branch_prefix: string
   /** Delete the pushed branch once its pull request merges. */
   delete_merged_branches: boolean
@@ -268,6 +325,8 @@ export interface ProjectSettings {
     skip_labels: string[]
     priority_labels: string[]
     analyze_label: string | null
+    /** Also take tickets from the fork's issues. Needs `fork`. */
+    fork_issues?: boolean
   }
   agent: string
   step_timeout: string
@@ -286,6 +345,9 @@ export interface ProjectSettings {
     resolve_threads: boolean
     reaction: Reaction
     rerequest: boolean
+    /** Who reviews the pull requests in the project's repository: only
+     * changes what the page lists as waiting for you. */
+    by: ReviewBy
   }
   /** Whether a ticket plans before it implements; absent falls back to the default. */
   plan?: Adaptive
@@ -794,8 +856,10 @@ export interface TicketCounts {
   by_state: Partial<Record<TicketState, number>>
   total: number
   by_agent: Record<string, number>
-  /** Tickets whose workflow run waits for a person's answer. */
+  /** Tickets whose move is yours (`waiting_on=you`). */
   waiting: number
+  /** Tickets awaiting someone else's review (`waiting_on=others`). */
+  waiting_others: number
 }
 
 /** An event of one of a project's tickets. */

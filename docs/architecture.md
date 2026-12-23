@@ -421,18 +421,18 @@ with their own `--onto` rebase (`freshen`); a push to such a branch is not
 caught up: after one rejected push, the daemon forces over it.
 
 Takeover works on a bot-owned branch and opens its own pull request. Its
-body supersedes the original (`Ticket::supersedes`); a takeover that came
-from an issue also closes the issue, as the pull request it continues
-claimed to. While the original stays open, its unresolved review is
+body supersedes the original (`ImplementationData::supersedes`); a takeover
+that came from an issue also closes the issue, as the pull request it
+continues claimed to. While the original stays open, its unresolved review is
 carried over to the new pull request, and the answers go back to the
 original, where the review was left.
 
 The daemon never chooses a mode for external work itself. A ticket whose
 issue already has an open pull request from someone else, claimed by a
 person or picked up by label or milestone, blocks and names the pull
-request (`Ticket::awaiting_mode`). Claiming it again with a mode, from the
-claim dialog or with `amaru claim … --babysit` / `--takeover`, settles the
-choice and lets it go on. The claim dialog is the exception for the
+request (`ImplementationData::awaiting_mode`). Claiming it again with a mode,
+from the claim dialog or with `amaru claim … --babysit` / `--takeover`,
+settles the choice and lets it go on. The claim dialog is the exception for the
 daemon's own work — a pull request it authored, or an issue whose open
 pull requests are all on its own repository: it hides the choice and
 babysits implicitly, since the daemon can always push to its own branch.
@@ -447,6 +447,121 @@ after the access check, takeover records what it supersedes. The files the
 adopted pull request already changes count as part of the change, so the
 agent is not asked whether to keep its author's work.
 
+### Fork-first work and promotion
+
+A project with a `fork` and `promote: on_ready` works on its upstream GitHub
+issues inside the fork first (`ImplementationData::fork_first`, set when the
+ticket is claimed, or with `amaru claim --promote` / `--no-promote`, and fixed
+once the ticket starts). Until then the ticket page's "Work on the fork first"
+switch changes it: `POST /api/tickets/{id}/fork-first` with
+`actions::set_fork_first`, which refuses it once the ticket left `QUEUED` or
+`WAITING`, ran a workflow or opened a pull request, for a ticket claimed to
+adopt a pull request, and for anything but a GitHub issue of the project. A job
+that read the ticket before the switch starts no run for the old choice: a run
+starts only while the ticket's row is at the version its job read
+(`Store::start_run_at`), so the job gives way and keeps the switch
+(`Job::give_way`), and the next job starts the workflow the switch calls for.
+The fork itself is pinned in `Ticket::push_to` at claim, so a
+later change of the project's `fork` does not move the ticket. Jira, `tickets_from` and adopted tickets refuse it, and an issue
+that already has an open pull request is adopted as usual and loses
+`fork_first`. Such a ticket always runs a workflow with a Promote step: the one
+its labels map to when it has one (else it blocks and says why), or the
+built-in Contributor workflow; never the classic pipeline, which blocks it.
+
+```text
+implement -> checks -> publish (a pull request inside the fork, "Refs owner/name#N")
+  -> await review <-> address review          (feedback and checks on the fork PR)
+  -> Promote button -> prepare upstream (agent drafts the texts)
+  -> approve promotion (a person; rejecting goes back to the fork, the comment as guidance)
+  -> promote (the upstream pull request, "Fixes #N", the fork PR closed)
+  -> await review <-> address review -> DONE  (the upstream merge)
+```
+
+Publishing a fork-first ticket brings the fork's base branch up to upstream
+first (`Forge::sync_fork`), then opens the pull request inside the fork
+(`Job::pr_target`); merging it there closes nothing, and the ticket is not
+done: it keeps waiting for Promote. The Promote button (`POST
+/api/tickets/{id}/promote`, `actions::promote`) ends the review wait with
+`promote`; it is refused for a ticket that is not fork-first or is promoted
+already, one that is not waiting for review, one stacked on a parent that is
+not `DONE`, and one whose workflow has no Promote step or no branch for the
+`promote` review result (`Graph::branches_on`). The ticket view carries
+all these reasons (`actions::promote_refusal`, with
+`lifecycle::promotion_blocked` for the workflow's) (`promote_refusal`, and `fork_first_refusal` for the switch), so
+the page disables the button and the switch and says why; it also shows the
+fork issue, fork pull request, upstream issue and upstream pull request, each
+a link once it exists, and the approval card shows the drafts (`shown`) as
+read-only text above Approve and Reject. The Promote step (`src/lifecycle/promote.rs`) pushes the branch
+from the worktree's `HEAD`, opens the upstream pull request from the same fork
+branch with the approved description, closes the fork one, comments on the
+issue and records `PROMOTED`. Each forge call is followed by a save of what it
+made (`Promotion`), so a daemon that stops halfway opens one upstream pull
+request, closes the fork one once and comments on the issue once (the step run
+again after a restart finishes what is missing); a fork pull request left open
+is closed at the next review poll, and a close that keeps failing is recorded
+once (`FORK_PR_NOT_CLOSED`). Review rounds count afresh on the upstream pull
+request, and the drafting step's summary does not replace the work's. A human step the run reaches again says
+which round its request is in the issue notice.
+
+### Contributor flow: tickets from the fork's issues
+
+A contributor who keeps notes and experiments in their own fork sets two
+things on the project: `promote: on_ready` (above) for upstream issues, and
+`intake.fork_issues: true` to take tickets from the fork's issues too (both
+need `fork`; neither works with `jira` or `tickets_from`). The autonomous
+intake then runs its selector against the fork as well (one more `eligible`
+call per poll: on GitHub, one issue list per intake label and one for the
+assignee, then the blockers of each issue found) and claims those issues as `Kind::Fork` tickets; a person can
+claim one with `owner/fork#N` on the command line or the web page, but not a
+pull request inside the fork. The fork cannot also be a configured project:
+its issues would then be tickets of both. Milestone intake stays upstream only. Such a
+ticket is always fork-first, whatever `promote` says, and nothing clears it:
+an open pull request inside the fork that already closes the fork issue
+blocks it instead of being adopted. Its comments and labels go on the fork
+issue (`Ticket::forge_item`), its branch is `amaru/fork-N-…` so that it
+never meets upstream `#N`'s, and its `Depends on #M` names fork issue `#M`:
+dependencies and stacking look the parent up with the child's kind
+(`Kind::siblings`, `Store::dependents`).
+
+Promoting a fork ticket also opens the upstream issue, from the drafts'
+`upstream_title` and `upstream_body`, which it requires until that issue
+exists (drafting again after it was opened leaves them out). The issue's
+body carries a marker, `<!-- amaru:promoted-from owner/fork#N -->`; the
+marker is saved before the issue is asked for, so an attempt after a crash
+looks for it (`find_issue`, the search API) instead of opening a second one,
+and only such an attempt searches. The upstream pull request fixes the new
+issue, and the fork issue is told where the work went. When the upstream pull
+request merges, the ticket closes the fork issue with a link to it
+(`Kind::stays_open`: no pull request closes it); when it is closed without
+merging, the fork issue is told and stays open. `amaru doctor` warns when a
+fork whose issues are taken has them turned off, as GitHub does on a new fork.
+
+### Whose move a ticket is
+
+The ticket list says whose move each ticket is: `Ticket::waiting_on`, computed
+for the page and never stored (no state is added for it). The first rule that
+matches wins:
+
+| # | Situation | `waiting_on` |
+| --- | --- | --- |
+| 1 | The ticket ended (`State::is_terminal`) | none |
+| 2 | Its workflow run has a request open for a person | `you` |
+| 3 | `AWAITING_REVIEW` with its pull request still inside the fork (`Ticket::fork_first_unpromoted`) | `you` |
+| 4 | `AWAITING_REVIEW`, any other ticket | the project's `review.by` |
+| 5 | Anything else, `BLOCKED` and `ADDRESSING_REVIEW` included | none |
+
+`review.by` (`me` or `others`, by default `others`) says who reviews the
+project's pull requests once they are in its repository; it only changes what
+the page lists as waiting for you, never what the daemon does with a review. A
+ticket whose project is gone counts as reviewed by others. A project without a
+fork, a Jira project and a `tickets_from` project only reach rows 1, 2, 4 and 5.
+The list filters with `waiting_on=you|others` (`waiting=true` still means
+`you`), `Store::tickets_page` expresses the same rule in SQL, and
+`GET /api/tickets/counts` gives `waiting` (for you) and `waiting_others`.
+The page's "Waiting for you" and "Waiting for others" buttons use them, and
+the state badge of a ticket awaiting review inside the fork reads "review in
+fork". Everything comes from the store and the settings: no forge call.
+
 ### Ticket origins
 
 A ticket enters the queue through one of four origins (`Origin` in
@@ -456,7 +571,7 @@ A ticket enters the queue through one of four origins (`Origin` in
 | --- | --- |
 | `Manual` | Claimed by a person from the CLI or the web page |
 | `Milestone` | Picked up from a GitHub milestone |
-| `Autonomous` | Picked up by label (`intake.label`) |
+| `Autonomous` | Picked up by label (`intake.labels`), from the fork's issues too with `intake.fork_issues` |
 | `Adopted` | An existing pull request the daemon takes over |
 
 When an issue already has an open PR that addresses it, its ticket adopts
@@ -468,9 +583,12 @@ silence. Analysis tickets change no code and ignore the pull request.
 The search for that PR (`Forge::prs_for_issue`, matched by `pr_addresses` in
 `src/forge/mod.rs`) respects the issue's kind: a GitHub issue is found by a
 closing keyword and `#N` of its own repository, a `tickets_from` issue by
-`Tests for owner/name#N` or a closing keyword and `owner/name#N`, and a Jira issue by its key in the pull request's
-title or after a closing keyword — never by a bare `#N`, which would be an
-unrelated GitHub issue. Adopting a pull request directly (a PR reference in
+`Tests for owner/name#N` or a closing keyword and `owner/name#N`, a fork issue
+by a closing keyword in a pull request inside the fork (`IssueRef::pr_repo`),
+and a Jira issue by its key in the pull request's title or after a closing
+keyword — never by a bare `#N`, which would be an unrelated GitHub issue. A
+fork issue's ticket blocks instead of adopting what it finds (see the
+contributor flow above). Adopting a pull request directly (a PR reference in
 the claim dialog or on the CLI) stays a GitHub-only feature: for a Jira or
 `tickets_from` project the preview and the claim both refuse it.
 
@@ -478,8 +596,9 @@ the claim dialog or on the CLI) stays a GitHub-only feature: for a Jira or
 
 A ticket's `number` names what its `kind` says (`Kind` in
 `src/ticket.rs`): a GitHub issue of the project, a Jira issue (with its key
-in `key`), an issue or pull request of the `tickets_from` repository, or an
-adopted pull request. `Ticket::subject()` turns the two into a `Subject`,
+in `key`), an issue or pull request of the `tickets_from` repository, an
+issue of the project's fork (`fork:owner/name`, with `intake.fork_issues`),
+or an adopted pull request. `Ticket::subject()` turns the two into a `Subject`,
 which names the item in logs and prompts, links it, and says how the pull
 request refers to it (`Closes`, `Fixes`, `Tests for` or `Part of`).
 
@@ -495,11 +614,29 @@ another repository on merge), and a ticket that ends when its issue
 closes. `ProjectSettings::tests_for` gives the tested repository, and only
 for `tests`. The
 store keeps the kind in a column too: there is at most one unfinished
-ticket per repository, kind and number, so an adopted pull request and an
-issue with the same number are two tickets. An issue ticket that took over
+ticket per repository, kind and number, whatever its goal, so an adopted
+pull request and an issue with the same number are two tickets, while an
+analysis and an implementation of one issue are not (they would share a
+branch and a worktree). A unique index (`tickets_open_item`) holds this
+even when two claims race: the one that loses is told the item is already
+claimed. An issue ticket that took over
 an existing pull request keeps the issue's number and kind. Tickets from
 before kinds get theirs when the settings load (`Store::settle_kinds`);
-until then they match any kind.
+until then they match any kind, and settling them cancels all but the
+newest unfinished ticket of an item.
+
+A ticket's goal (implement or analyze) is stored once, as the tag of its
+payload (`TicketData`), which holds the fields only that goal uses:
+`ImplementationData` keeps the adoption mode, the pull request awaiting a
+mode, the one a takeover supersedes, and whether the ticket works on the fork
+first and how far its promotion got. `Ticket::goal()` reads it.
+
+A ticket's pull request is read through `Ticket::pr`, which gives its number
+with the repository it lives in (`Ticket::pr_repo`): the fork pinned at claim
+while a fork-first ticket is not promoted (none if it has no pinned fork, never
+the upstream repository), the ticket's repository otherwise. The
+number changes meaning at promotion, from the fork pull request to the
+upstream one, so it is never read without that repository.
 
 An issue claimed for analysis (`intake.analyze_label` or `--analyze`) takes
 `PREPARING -> ANALYZING -> DONE`: the agent writes `.amaru/analysis.md`,
@@ -704,7 +841,8 @@ agent owns the implementation.
 A workflow is a graph of steps (`src/workflow/model.rs`): agent steps,
 human steps (an approval or a form), system steps that wrap the built-in
 pipeline's work (plan, run checks, self review, publish, await and address
-the review, post an analysis), conditions, parallel splits and joins, and ends.
+the review, post an analysis, promote fork-first work upstream), conditions,
+parallel splits and joins, and ends.
 Connections follow an outcome: `completed`, `failed`, `blocked`,
 `needs_input` or `handover`. A condition's connections carry a condition
 over earlier steps' outputs: either a declarative predicate
@@ -762,7 +900,13 @@ at publish rather than failing a run into the default branch.
   web page. The built-in Default workflow (`src/workflow/builtin.rs`)
   reproduces that pipeline as a graph. The built-in Adopt workflow does the
   same for adopted PRs: it runs `run_checks`, review and publish steps,
-  skipping `implement` and `self_review` since the code already exists.
+  skipping `implement` and `self_review` since the code already exists. The
+  built-in Contributor workflow runs fork-first tickets: the Default pipeline
+  inside the fork, and from its review (`await_review.result` is `promote`) a
+  Prepare upstream agent step, an approval that shows its drafts and the
+  Promote system step, back into the same review loop (see "Fork-first work
+  and promotion"). Built-in workflows are added at each start when missing,
+  so a new one reaches existing databases without a migration.
 - **The engine decides.** `src/workflow/plan.rs` computes, as pure
   functions, which steps follow a step that ended. `src/lifecycle/graph.rs`
   runs them in the ticket's job, so steps on parallel branches run one at
@@ -794,6 +938,10 @@ at publish rather than failing a run into the default branch.
   also reference an earlier agent step's named output by field, written
   `{{node_id.field}}` (for example `{{analyze.plan}}`), taking the latest
   run of that step when it ran more than once. The agent
+  An objective that holds `{{promotion}}` gets the `promote` prompt there,
+  with what the project's reviewers (`review.reviewers`, not the bot) said on
+  the fork pull request, screened by the guard; a rejected comment is only left
+  out there, not answered, since the step runs again on every draft. The agent
   plans, implements, tests and fixes on its own, then writes a result with
   `"contract": 2` (`src/contract.rs`). The engine checks the outputs and
   any handover target against the step, and asks again
@@ -804,7 +952,11 @@ at publish rather than failing a run into the default branch.
   resumes the run (`src/lifecycle/graph/human.rs`). The blocked
   ticket records the state of the step that waits (`blocked_from`), as the
   built-in pipeline records its own, so skipping the checks works on both.
-  An approval or a form with required fields is answered only there: guidance, a reviewer's
+  A human step's `show`
+  lists earlier outputs (`node.output`) the request carries under `shown`,
+  read-only; a rejection's comment becomes guidance for the steps the
+  `failed` connection leads to. An approval or a form
+  with required fields is answered only there: guidance, a reviewer's
   comment, `amaru unblock` or removing the label never approve it, and
   guidance given meanwhile waits for the next agent step; the block's
   comment on the issue says so. How far the reviewers' comments were read

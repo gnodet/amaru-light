@@ -6,7 +6,7 @@ use crate::{
     db::Guidance,
     forge::{Feedback, FeedbackKind},
     settings::GuardInput,
-    ticket::{Owed, State},
+    ticket::{Owed, PrRef, State},
 };
 use anyhow::Result;
 use serde_json::json;
@@ -115,8 +115,8 @@ impl Job<'_> {
                 )
             })
             .unwrap_or_default();
-        let rebase = match (self.ticket.pr_number, self.base_ref()) {
-            (Some(_), Ok(base)) => format!(
+        let rebase = match (self.ticket.has_pr(), self.base_ref()) {
+            (true, Ok(base)) => format!(
                 "\n\nThe pull request is open. If you rebase, rebase onto `{base}`, which was just fetched, and finish the rebase; never merge `{base}` into the branch. Amaru pushes the rebased branch for you."
             ),
             _ => String::new(),
@@ -129,11 +129,14 @@ impl Job<'_> {
     /// review round, the guidance turn does not act on it, so it gets no
     /// reply here.
     async fn prepare_guidance_context(&mut self) -> Result<()> {
-        let Some(pr_number) = self.ticket.pr_number else {
+        let Some(PrRef {
+            repo,
+            number: pr_number,
+        }) = self.ticket.pr()
+        else {
             return Box::pin(self.prepare_input(None)).await;
         };
         self.refresh().await?;
-        let repo = self.ticket.repo.clone();
         let pr = match self.svc.forge.pr(&repo, pr_number).await {
             Ok(pr) => pr,
             Err(e) => {

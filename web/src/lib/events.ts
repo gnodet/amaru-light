@@ -118,6 +118,20 @@ export function describe(e: TicketEvent): EventView {
       )
     case 'SKIP_CHECKS':
       return v('operator', `Asked to skip the checks${by(p)}`)
+    case 'FORK_FIRST_CHANGED':
+      return v(
+        'operator',
+        p.fork_first
+          ? `Set to work on ${str(p.fork) || 'the fork'} first${by(p)}`
+          : `Set to work upstream${by(p)}`,
+      )
+    case 'PROMOTE_REQUESTED':
+      return v('operator', `Asked to promote the work upstream${by(p)}: the agent drafts the text`)
+    case 'PROMOTED':
+      return v(
+        'state',
+        `Promoted upstream: pull request #${str(p.upstream_pr)} replaces the fork's #${str(p.fork_pr)}${p.upstream_issue != null ? `, for issue #${str(p.upstream_issue)}` : ''}`,
+      )
     case 'WAITING_FOR_SLOT': {
       if (typeof p.position === 'number' && typeof p.waiting === 'number') {
         const holders = Array.isArray(p.holders) ? p.holders.map(str) : []

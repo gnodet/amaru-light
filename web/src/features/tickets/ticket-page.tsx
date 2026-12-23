@@ -17,7 +17,7 @@ import { Callout, EmptyState, ErrorState, PageHeader } from '@/components/app/pa
 import { StateBadge } from '@/components/app/state-badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { relative, stamp } from '@/lib/format'
-import { stateLabel } from '@/lib/tickets'
+import { badgeLabel, stateLabel } from '@/lib/tickets'
 import { TicketRunCard } from '@/features/workflows/ticket-run-card'
 import { EffortBlock } from './effort-block'
 import { FeedbackPanel } from './feedback-panel'
@@ -90,7 +90,7 @@ export function TicketPage({ id }: { id: number }) {
         description={
           <span className="flex flex-wrap items-center gap-2">
             <code className="font-mono text-code text-foreground">{t.reference}</code>
-            <StateBadge state={t.state} />
+            <StateBadge state={t.state} label={badgeLabel(t)} />
             {t.goal === 'analyze' ? <span className="text-label">analyze only</span> : null}
             <span className="text-label" title={stamp(t.updated_at)}>
               updated {relative(t.updated_at)}

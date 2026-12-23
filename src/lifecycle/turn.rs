@@ -472,7 +472,7 @@ impl Job<'_> {
         );
         if self.step.is_none()
             && mode == Session::Ticket
-            && self.ticket.goal == Goal::Implement
+            && self.ticket.goal() == Goal::Implement
             && matches!(self.ticket.state, State::Implementing | State::Checking)
         {
             struggle(message)
@@ -590,7 +590,7 @@ impl Job<'_> {
     /// what it owns and decides, and what Amaru does for it. Analysis and
     /// independent reviews are not the ticket's engineer, and get none.
     fn with_role(&self, prompt: &str, mode: Session) -> String {
-        if mode != Session::Ticket || self.ticket.goal != Goal::Implement {
+        if mode != Session::Ticket || self.ticket.goal() != Goal::Implement {
             return prompt.to_owned();
         }
         let role = self.svc.prompts.text("role", &as_refs(&self.issue_vars()));

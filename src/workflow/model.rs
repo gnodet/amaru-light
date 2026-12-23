@@ -28,6 +28,27 @@ impl Graph {
         self.edges.iter().filter(move |e| e.from == id)
     }
 
+    /// Whether a run of the graph can promote fork-first work upstream.
+    pub fn promotes(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(&n.kind, NodeKind::System(s) if s.action == SystemAction::Promote))
+    }
+
+    /// Whether some condition edge is taken when `node` reports `field` as
+    /// `value`, and only then: a branch for that value, not a default or a
+    /// test any value passes.
+    pub fn branches_on(&self, node: &str, field: &str, value: &serde_json::Value) -> bool {
+        let with = |v: serde_json::Value| {
+            move |n: &str, f: &str| (n == node && f == field).then(|| v.clone())
+        };
+        let (this, other) = (with(value.clone()), with(serde_json::json!({})));
+        self.edges
+            .iter()
+            .filter_map(|e| e.when.as_ref())
+            .any(|p| p.holds(&this) && !p.holds(&other))
+    }
+
     /// The edges that enter a node.
     pub fn incoming<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> + 'a {
         self.edges.iter().filter(move |e| e.to == id)
@@ -210,6 +231,9 @@ pub struct HumanStep {
     /// What the person is asked, shown on the page and the issue.
     pub prompt: String,
     pub fields: Vec<Field>,
+    /// Outputs of earlier steps to show the person, read-only, as
+    /// `node.output` paths: the request carries them under `shown`.
+    pub show: Vec<String>,
 }
 
 /// The daemon's own work, as the built-in pipeline does it.
@@ -227,12 +251,16 @@ pub enum SystemAction {
     /// Push the branch and open or update the pull request.
     Publish,
     /// Wait for review feedback, a merge or a close. Outputs `result`:
-    /// `changes`, `merged` or `closed`.
+    /// `changes`, `merged`, `closed`, or `promote` when a person pressed
+    /// Promote on a fork-first ticket.
     AwaitReview,
     /// Answer the review feedback in the ticket's session.
     AddressReview,
     /// Post the agent's analysis on the issue.
     PostAnalysis,
+    /// Open the upstream pull request for work done on the fork, after the
+    /// user approved it. Outputs `pull_request`.
+    Promote,
 }
 
 impl SystemAction {
@@ -242,6 +270,7 @@ impl SystemAction {
             Self::Plan => &["level", "plan_needed", "plan"],
             Self::RunChecks => &["passed"],
             Self::AwaitReview => &["result"],
+            Self::Promote => &["pull_request"],
             _ => &[],
         }
     }
@@ -250,7 +279,7 @@ impl SystemAction {
     pub const fn is_exclusive(self) -> bool {
         matches!(
             self,
-            Self::Publish | Self::AwaitReview | Self::AddressReview
+            Self::Publish | Self::AwaitReview | Self::AddressReview | Self::Promote
         )
     }
 }

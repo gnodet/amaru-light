@@ -772,6 +772,12 @@ pub struct IntakeSettings {
     /// Not set: no issue is analyzed because of a label.
     #[serde(default)]
     pub analyze_label: Option<String>,
+    /// Also take tickets from the issues of the project's fork, picked with
+    /// the same `labels` and `assignee`; promoting one opens the upstream
+    /// issue too. Needs `fork`; not with `jira` or `tickets_from`. Milestone
+    /// intake stays upstream only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_issues: bool,
 }
 
 impl Default for IntakeSettings {
@@ -782,6 +788,7 @@ impl Default for IntakeSettings {
             skip_labels: default_skip_labels(),
             priority_labels: Vec::new(),
             analyze_label: None,
+            fork_issues: false,
         }
     }
 }
@@ -879,6 +886,23 @@ pub struct ReviewSettings {
     /// comment to a review request.
     #[serde(default = "yes")]
     pub rerequest: bool,
+    /// Who reviews the project's pull requests once they are in the
+    /// project's repository. It only changes what the page shows as waiting
+    /// for you, never what the daemon does with a review.
+    #[serde(default)]
+    pub by: ReviewBy,
+}
+
+/// Who reviews a project's pull requests in the project's repository: see
+/// `ReviewSettings::by` and `Ticket::waiting_on`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBy {
+    /// The user: a ticket awaiting review waits for them.
+    Me,
+    /// Someone else: a ticket awaiting review waits for others.
+    #[default]
+    Others,
 }
 
 impl Default for ReviewSettings {
@@ -893,6 +917,7 @@ impl Default for ReviewSettings {
             resolve_threads: false,
             reaction: Reaction::default(),
             rerequest: true,
+            by: ReviewBy::Others,
         }
     }
 }
@@ -1195,6 +1220,14 @@ impl Default for EffortSettings {
     }
 }
 
+/// When fork-first work is promoted upstream.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromoteMode {
+    /// Once a person presses Promote and approves the upstream drafts.
+    OnReady,
+}
+
 /// Settings for one repository.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1206,6 +1239,11 @@ pub struct ProjectSettings {
     /// Push branches to this fork and open pull requests upstream.
     #[serde(default)]
     pub fork: Option<String>,
+    /// Work on upstream issues inside the fork first, and open the upstream
+    /// pull request only once a person promotes and approves the work. Needs
+    /// `fork`; not with `jira` or `tickets_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote: Option<PromoteMode>,
     #[serde(default = "default_prefix")]
     pub branch_prefix: String,
     /// Delete the branch Amaru pushed once its pull request merges, from the
@@ -1464,6 +1502,40 @@ fn validate_repos(project: &ProjectSettings) -> Result<()> {
     if project.tickets_from.is_none() && project.tickets_work != TicketsWork::default() {
         bail!("{repo}: tickets_work needs tickets_from");
     }
+    validate_promote(project)?;
+    validate_fork_issues(project)
+}
+
+/// Tickets from fork issues come from the fork, next to the project's own
+/// GitHub issues.
+fn validate_fork_issues(project: &ProjectSettings) -> Result<()> {
+    let repo = &project.repo;
+    if !project.intake.fork_issues {
+        return Ok(());
+    }
+    if project.fork.is_none() {
+        bail!("{repo}: intake.fork_issues needs a fork to take issues from");
+    }
+    if project.jira.is_some() || project.tickets_from.is_some() {
+        bail!("{repo}: intake.fork_issues is not for projects with jira or tickets_from");
+    }
+    Ok(())
+}
+
+/// Promotion works on upstream GitHub issues only, through the fork.
+fn validate_promote(project: &ProjectSettings) -> Result<()> {
+    let repo = &project.repo;
+    if project.promote.is_none() {
+        return Ok(());
+    }
+    if project.fork.is_none() {
+        bail!("{repo}: promote needs a fork to work on first");
+    }
+    if project.jira.is_some() || project.tickets_from.is_some() {
+        bail!(
+            "{repo}: promote works on GitHub issues of the project only, not with jira or tickets_from"
+        );
+    }
     Ok(())
 }
 
@@ -1591,6 +1663,17 @@ impl Settings {
         })
     }
 
+    /// The project whose fork is `repo` and takes tickets from its issues
+    /// (`intake.fork_issues`).
+    pub fn fork_of(&self, repo: &str) -> Option<&ProjectSettings> {
+        self.projects.iter().find(|p| {
+            p.intake.fork_issues
+                && p.fork
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(repo))
+        })
+    }
+
     /// The project and issue number of a Jira key or browse URL.
     pub fn jira_issue(&self, text: &str) -> Option<(&ProjectSettings, u64)> {
         self.projects.iter().find_map(|p| {
@@ -1669,12 +1752,33 @@ impl Settings {
         Ok(())
     }
 
+    /// A fork that gives its issues (`intake.fork_issues`) is not a project
+    /// too: its issues would be tickets of both, claimed twice.
+    fn validate_fork_project(&self, project: &ProjectSettings) -> Result<()> {
+        let repo = &project.repo;
+        let fork = project
+            .fork
+            .as_deref()
+            .filter(|_| project.intake.fork_issues);
+        if let Some(fork) = fork.filter(|f| self.project(f).is_some()) {
+            bail!("{repo}: intake.fork_issues takes the issues of {fork}, which is a project too");
+        }
+        if let Some(upstream) = self.fork_of(repo) {
+            let upstream = &upstream.repo;
+            bail!(
+                "{repo}: {upstream} takes this repository's issues as its fork (intake.fork_issues)"
+            );
+        }
+        Ok(())
+    }
+
     /// Check a project against these settings' runtimes. A profile is left
     /// for the store to check, as `effort_agents` are (see
     /// `validate_effort`): these settings cannot read it.
     pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         let repo = &project.repo;
         validate_repos(project)?;
+        self.validate_fork_project(project)?;
         if !project.agent.starts_with(crate::agents::PROFILE_PREFIX) {
             self.agent(&project.agent)?;
         }
@@ -2015,6 +2119,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_who_reviews() {
+        let by = |project: &str| load(DAEMON, project).map(|s| s.projects[0].review.by);
+        assert_eq!(by(PROJECT).unwrap(), ReviewBy::Others);
+        let me = format!("{PROJECT}review:\n  by: me\n");
+        assert_eq!(by(&me).unwrap(), ReviewBy::Me);
+        let others = format!("{PROJECT}review:\n  by: others\n");
+        assert_eq!(by(&others).unwrap(), ReviewBy::Others);
+        let error = by(&format!("{PROJECT}review:\n  by: team\n")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unknown variant"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn rejects_unknown_keys() {
         let err = load(DAEMON, &format!("{PROJECT}chekcs: []\n")).unwrap_err();
         assert!(format!("{err:#}").contains("unknown field"));
@@ -2031,10 +2150,8 @@ mod tests {
     fn checks_take_a_worker_slot_unless_all_run_elsewhere() {
         let checking = |checks: &str, failed: bool| {
             let settings = load(DAEMON, &format!("{PROJECT}{checks}")).unwrap();
-            let mut ticket = Ticket {
-                state: State::Checking,
-                ..Ticket::default()
-            };
+            let mut ticket = Ticket::default();
+            ticket.state = State::Checking;
             if failed {
                 let mut progress = crate::checks::Progress::new("abc");
                 progress.failure = Some(crate::checks::Failure::default());
@@ -2055,9 +2172,10 @@ mod tests {
     #[test]
     fn other_states_take_a_worker_slot_as_they_say() {
         let settings = load(DAEMON, PROJECT).unwrap();
-        let in_state = |state| Ticket {
-            state,
-            ..Ticket::default()
+        let in_state = |state| {
+            let mut ticket = Ticket::default();
+            ticket.state = state;
+            ticket
         };
         let project = &settings.projects[0];
         assert!(!project.ticket_uses_worker(&in_state(State::AwaitingReview)));
@@ -2122,6 +2240,68 @@ mod tests {
         assert!(load(DAEMON, own).is_err());
         assert!(load(DAEMON, &format!("{tests}tickets_work: review\n")).is_err());
         assert!(load(DAEMON, &tests.replace("org/lib\n", "org/lib-tests\n")).is_err());
+    }
+
+    #[test]
+    fn promote_needs_a_fork_and_github_issues() {
+        let base = "repo: me/app\nagent: claude\nintake: {labels: [a]}\n";
+        let fork = format!("{base}fork: bot/app\n");
+        let promoted = load(DAEMON, &format!("{fork}promote: on_ready\n")).unwrap();
+        assert_eq!(promoted.projects[0].promote, Some(PromoteMode::OnReady));
+        assert_eq!(load(DAEMON, &fork).unwrap().projects[0].promote, None);
+        assert!(load(DAEMON, &format!("{base}promote: on_ready\n")).is_err());
+        assert!(load(DAEMON, &format!("{fork}promote: draft\n")).is_err());
+        let from = format!("{fork}tickets_from: org/lib\npromote: on_ready\n");
+        assert!(load(DAEMON, &from).is_err());
+        let jira = format!(
+            "{fork}promote: on_ready\njira:\n  url: https://issues.example.org/\n  project: APP\n"
+        );
+        assert!(load(DAEMON, &jira).is_err());
+    }
+
+    /// The fork whose issues a project takes cannot be a project as well,
+    /// whichever of the two comes first.
+    #[test]
+    fn refuses_a_fork_that_gives_its_issues_and_is_a_project_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = "agents:\n  claude:\n    driver: claude\n    command: claude\nprojects: [a.yaml, b.yaml]\n";
+        std::fs::write(dir.path().join("daemon.yaml"), daemon).unwrap();
+        let upstream = "repo: me/app\nagent: claude\nfork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+        let fork = "repo: bot/app\nagent: claude\nintake: {labels: [a]}\n";
+        for (a, b) in [(upstream, fork), (fork, upstream)] {
+            std::fs::write(dir.path().join("a.yaml"), a).unwrap();
+            std::fs::write(dir.path().join("b.yaml"), b).unwrap();
+            let err = Settings::load(&dir.path().join("daemon.yaml")).unwrap_err();
+            assert!(format!("{err:#}").contains("fork_issues"), "{err:#}");
+        }
+        // Without fork_issues, the fork may be a project of its own.
+        let plain = upstream.replace(", fork_issues: true", "");
+        std::fs::write(dir.path().join("a.yaml"), plain).unwrap();
+        std::fs::write(dir.path().join("b.yaml"), fork).unwrap();
+        assert!(Settings::load(&dir.path().join("daemon.yaml")).is_ok());
+    }
+
+    #[test]
+    fn fork_issues_need_a_fork_and_github_issues() {
+        let base = "repo: me/app\nagent: claude\n";
+        let on = "intake: {labels: [a], fork_issues: true}\n";
+        let settings = load(DAEMON, &format!("{base}fork: Bot/App\n{on}")).unwrap();
+        assert!(settings.projects[0].intake.fork_issues);
+        assert_eq!(settings.fork_of("bot/app").unwrap().repo, "me/app");
+        assert!(settings.fork_of("me/app").is_none());
+        let off = load(
+            DAEMON,
+            &format!("{base}fork: bot/app\nintake: {{labels: [a]}}\n"),
+        )
+        .unwrap();
+        assert!(off.fork_of("bot/app").is_none());
+        assert!(load(DAEMON, &format!("{base}{on}")).is_err());
+        let from = format!("{base}fork: bot/app\ntickets_from: org/lib\n{on}");
+        assert!(load(DAEMON, &from).is_err());
+        let jira = format!(
+            "{base}fork: bot/app\n{on}jira:\n  url: https://issues.example.org/\n  project: APP\n"
+        );
+        assert!(load(DAEMON, &jira).is_err());
     }
 
     #[test]

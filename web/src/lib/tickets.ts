@@ -8,6 +8,7 @@ import type {
   StateInfo,
   Ticket,
   TicketState,
+  WaitingOn,
 } from './api/types'
 
 export type Group = 'active' | 'review' | 'blocked' | 'done' | 'cancelled'
@@ -45,6 +46,22 @@ export function groupOf(state: TicketState, states?: StateInfo[]): Group {
 /** `SELF_REVIEW` reads as "self review". */
 export function stateLabel(state: string): string {
   return state.toLowerCase().replace(/_/g, ' ')
+}
+
+/** Whether the ticket awaits review while its pull request is still inside
+ * the fork: `Ticket::fork_first_unpromoted` in src/ticket.rs. */
+export function reviewInFork(t: Pick<Ticket, 'state' | 'fork_first' | 'data'>): boolean {
+  return (
+    t.state === 'AWAITING_REVIEW' &&
+    t.fork_first &&
+    !(t.data.goal === 'implement' && t.data.promotion?.upstream_pr != null)
+  )
+}
+
+/** What a ticket's state badge reads: `review in fork` while it awaits your
+ * review in the fork, else the state. */
+export function badgeLabel(t: Pick<Ticket, 'state' | 'fork_first' | 'data'>): string {
+  return reviewInFork(t) ? 'review in fork' : stateLabel(t.state)
 }
 
 export function isOpen(t: Pick<Ticket, 'state'>): boolean {
@@ -196,8 +213,8 @@ export interface TicketFilters {
   agent?: string
   origin?: Ticket['origin']
   goal?: Ticket['goal']
-  /** Only tickets whose workflow run waits for your answer. */
-  waiting?: boolean
+  /** Only the tickets whose move is yours, or others'. */
+  waiting_on?: WaitingOn
   page?: number
   per_page?: number
   sort?: SortKey
@@ -229,7 +246,7 @@ export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
     const value = f[key]?.trim()
     if (value) params.set(key, value)
   }
-  if (f.waiting) params.set('waiting', 'true')
+  if (f.waiting_on) params.set('waiting_on', f.waiting_on)
   return params.toString()
 }
 
