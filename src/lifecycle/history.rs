@@ -18,7 +18,7 @@ pub(super) struct Split {
 }
 
 /// `#1`, or `#1 and #2`, for the log and the events.
-fn names(numbers: &[u64]) -> String {
+pub(super) fn names(numbers: &[u64]) -> String {
     let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
     all.join(" and ")
 }
@@ -167,8 +167,9 @@ impl Job<'_> {
             return self.retarget_to_base(&merged).await;
         }
         self.log(&format!(
-            "{} merged; still stacked on {numbers:?}",
-            names(&merged)
+            "{} merged; still stacked on {}",
+            names(&merged),
+            names(&numbers)
         ));
         self.event(
             "PARENT_MERGED",

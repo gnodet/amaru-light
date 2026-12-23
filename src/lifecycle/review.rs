@@ -312,14 +312,22 @@ fn wake_dependents(svc: &Services, ticket: &Ticket) {
 }
 
 /// Let go of a ticket whose work is over: the issue loses the working label,
-/// its integration branch and the worktree are deleted.
+/// and the worktree is deleted, with the integration branch unless an open
+/// pull request still targets it.
 pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     // The ticket's end is saved already; the worktree goes either way.
     super::try_unlabel(svc, ticket, WORKING_LABEL).await;
     if ticket.state == State::Done {
         close_fork_issue(svc, ticket).await;
     }
-    let mut changed = super::stack::drop_integration(svc, ticket).await;
+    // A merged ticket's integration branch goes; a cancelled one's stays
+    // while its open pull request targets it (`cancel_closed` deletes it
+    // first when the pull request closed).
+    let mut changed = if ticket.state == State::Cancelled {
+        super::stack::drop_unused_integration(svc, ticket).await
+    } else {
+        super::stack::drop_integration(svc, ticket).await
+    };
     if let Some(worktree) = ticket.worktree.take() {
         // The ticket is let go either way: the sweep deletes a worktree
         // no unfinished ticket uses.
@@ -460,6 +468,10 @@ async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         &json!({ "from": State::AwaitingReview, "to": State::Cancelled, "why": "pull request closed" }),
     )?;
     tell_fork_issue_closed(svc, ticket).await;
+    // Nothing targets the integration branch any more: it goes.
+    if super::stack::drop_integration(svc, ticket).await {
+        svc.store.save(ticket)?;
+    }
     release(svc, ticket).await
 }
 

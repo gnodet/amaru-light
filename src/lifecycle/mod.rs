@@ -60,7 +60,9 @@ pub use promote::parent_not_done;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
-pub use stack::{drop_integration, drop_unused_integration, stack_conflict_holds};
+pub use stack::{
+    delete_owed_integrations, drop_integration, drop_unused_integration, stack_conflict_holds,
+};
 pub use steps::waiting_for;
 
 /// How long a remote host may stay silent during a call.

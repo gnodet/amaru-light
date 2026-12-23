@@ -615,6 +615,11 @@ pub struct Integration {
     pub tip: String,
     /// The parents merged into it, by issue number, in order.
     pub parents: Vec<u64>,
+    /// Failed attempts to delete it once the ticket ended; later polls try
+    /// again up to `lifecycle::stack::MAX_DELETE_ATTEMPTS` in all
+    /// (`lifecycle::delete_owed_integrations`).
+    #[serde(default)]
+    pub failures: u8,
 }
 
 /// Parents of a stacked ticket that could not be merged together.

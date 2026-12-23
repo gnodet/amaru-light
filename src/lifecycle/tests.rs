@@ -5359,10 +5359,14 @@ async fn squash_merge_the_first_parent(fake: &Fake) -> (Ticket, Ticket, String) 
     let (first, second, third) = Box::pin(two_parents_and_a_child(fake)).await;
     let old = tip(fake, first.branch.as_deref().unwrap()).await;
     fake.forge.squash_merge_at(0).await;
+    let first_branch = first.branch.clone().unwrap();
     assert_eq!(
         poll_review(&fake.svc, first).await.unwrap().state,
         State::Done
     );
+    // The merged parent's branch goes at once: the child's pull request
+    // targets its integration branch, not the parent's branch.
+    assert!(!fake.upstream_has(&first_branch).await);
     let third = poll_review(&fake.svc, third).await.unwrap();
     assert_eq!(third.state, State::Publishing);
     let third = drive(fake, third).await;
@@ -5410,6 +5414,7 @@ async fn the_last_merged_parent_retargets_to_main_and_deletes_the_integration_br
     assert!(has_event(&fake, &third, "RETARGETED"));
     let retargets = fake.forge.state().retargets.clone();
     assert_eq!(retargets, [(third.pr_number.unwrap(), "main".to_owned())]);
+    assert_eq!(pr_base(&fake, &third), "main");
     assert!(!fake.upstream_has(&integration).await);
     assert_eq!(own_commits(&fake, &third).await, 1);
 }
@@ -5532,6 +5537,7 @@ async fn a_refused_retarget_keeps_the_integration_branch_until_it_goes_through()
     assert!(third.retarget_pending.is_none());
     let retargets = fake.forge.state().retargets.clone();
     assert_eq!(retargets, [(third.pr_number.unwrap(), "main".to_owned())]);
+    assert_eq!(pr_base(&fake, &third), "main");
     assert!(!fake.upstream_has(&integration).await);
     assert!(third.integration.is_none());
 }
@@ -5557,4 +5563,77 @@ async fn a_fork_project_pushes_the_integration_branch_to_the_fork_and_targets_th
         "{body}"
     );
     assert!(body.contains("this one targets `main`"), "{body}");
+}
+
+/// Install `script` as the test remote's `pre-receive` hook, which runs on
+/// every push to it, deletes included.
+fn remote_hook(fake: &Fake, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = fake.dir.path().join("remotes/me/app.git/hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_delete_of_the_integration_branch_is_tried_again_by_a_later_poll() {
+    let fake = Fake::new("").await;
+    let (_, _, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    let integration = third.base.clone().unwrap();
+    remote_hook(&fake, "exit 1");
+    // The pull request is closed: nothing targets the branch, but the
+    // remote refuses the delete.
+    fake.forge.close();
+    let third = poll_review(&fake.svc, third).await.unwrap();
+    assert_eq!(third.state, State::Cancelled);
+    assert!(fake.upstream_has(&integration).await);
+    assert_eq!(third.integration.as_ref().unwrap().failures, 1);
+    remote_hook(&fake, "exit 0");
+    crate::lifecycle::delete_owed_integrations(&fake.svc, &[])
+        .await
+        .unwrap();
+    assert!(!fake.upstream_has(&integration).await);
+    let third = fake.svc.store.get(third.id).unwrap().unwrap();
+    assert!(third.integration.is_none());
+}
+
+#[tokio::test]
+async fn a_cancel_stands_when_the_ticket_is_saved_during_the_delete() {
+    let fake = Fake::new("").await;
+    let (_, _, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    // No pull request to keep it: the cancel deletes the branch, and the
+    // delete waits until the test lets it go.
+    let mut stored = fake.svc.store.get(third.id).unwrap().unwrap();
+    stored.pr_number = None;
+    fake.svc.store.save(&mut stored).unwrap();
+    let (marker, go) = (fake.dir.path().join("pushing"), fake.dir.path().join("go"));
+    let wait = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+        marker.display(),
+        go.display()
+    );
+    remote_hook(&fake, &wait);
+    let svc = fake.svc.clone();
+    let cancel = tokio::spawn(async move { crate::actions::cancel(&svc, third.id).await });
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(marker.exists(), "the delete never reached the remote");
+    // A job saves the ticket while the delete is in flight.
+    let mut job_copy = fake.svc.store.get(third.id).unwrap().unwrap();
+    fake.svc.store.save(&mut job_copy).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let cancelled = cancel.await.unwrap().unwrap();
+    assert_eq!(cancelled.state, State::Cancelled);
+    let stored = fake.svc.store.get(third.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::Cancelled);
+}
+
+/// The base the ticket's pull request has on the forge.
+fn pr_base(fake: &Fake, ticket: &Ticket) -> String {
+    let index = usize::try_from(ticket.pr_number.unwrap() - 100).unwrap();
+    fake.forge.state().prs[index].base.clone()
 }

@@ -163,7 +163,11 @@ impl Job<'_> {
                     .push_integration(&target, &tip, &branch)
                     .await?;
                 let parents = self.ticket.stacked_on.clone();
-                self.ticket.integration = Some(Box::new(Integration { tip, parents }));
+                self.ticket.integration = Some(Box::new(Integration {
+                    tip,
+                    parents,
+                    failures: 0,
+                }));
                 self.ticket.stack_conflict = None;
                 Ok(None)
             }
@@ -323,7 +327,7 @@ impl Job<'_> {
         self.ticket.unstack();
         self.ticket.rebase_turns = 0;
         self.ticket.retarget_pending = self.pending_retarget(old.clone());
-        let because = format!("{merged:?} merged");
+        let because = format!("{} merged", super::history::names(merged));
         self.log(&format!("{because}: retargeted to {base}"));
         self.event(
             "RETARGETED",
@@ -402,12 +406,19 @@ pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> boo
     drop_integration(svc, ticket).await
 }
 
+/// How many times deleting an ended ticket's integration branch is tried in
+/// all, the first at the ticket's end and the rest one per poll, before the
+/// branch is left.
+pub const MAX_DELETE_ATTEMPTS: u8 = 3;
+
 /// Delete the integration branch of a ticket whose work is over, if the
 /// daemon pushed one (`Ticket::integration`). True when the ticket changed,
-/// for the caller to save: `integration` is cleared, and its tip kept as the
-/// fork point, so that a ticket reopened later builds the branch again and
-/// rebases only its own commits onto it. Best-effort and logged; a plain git
-/// push, no forge call. Never rebuilds or pushes the ticket's own branch.
+/// for the caller to save. Once deleted, `integration` is cleared and its tip
+/// kept as the fork point, so that a ticket reopened later builds the branch
+/// again and rebases only its own commits onto it. A failure is logged and
+/// counted (`Integration::failures`), for [`delete_owed_integrations`] to try
+/// again. A plain git push, no forge call. Never rebuilds or pushes the
+/// ticket's own branch.
 pub async fn drop_integration(svc: &Services, ticket: &mut Ticket) -> bool {
     let Some(integration) = ticket.integration.clone() else {
         return false;
@@ -420,15 +431,54 @@ pub async fn drop_integration(svc: &Services, ticket: &mut Ticket) -> bool {
     };
     let target = project_target(project);
     if let Err(e) = svc.workspace.delete_remote_branch(&target, &branch).await {
-        crate::scheduler::log(&format!(
-            "{}: cannot delete the integration branch {branch}: {e:#}",
-            ticket.reference()
-        ));
-        return false;
+        count_failure(ticket, &branch, &e);
+        return true;
     }
     ticket.integration = None;
     if ticket.on_integration() && ticket.fork_point.is_none() {
         ticket.fork_point = Some(integration.tip);
     }
     true
+}
+
+/// Log a failed delete of `branch` and count it on the ticket's integration.
+fn count_failure(ticket: &mut Ticket, branch: &str, e: &anyhow::Error) {
+    let reference = ticket.reference();
+    let Some(integration) = ticket.integration.as_mut() else {
+        return;
+    };
+    integration.failures = integration.failures.saturating_add(1);
+    let then = if integration.failures < MAX_DELETE_ATTEMPTS {
+        "will retry"
+    } else {
+        "giving up"
+    };
+    crate::scheduler::log(&format!(
+        "{reference}: cannot delete the integration branch {branch} ({then}): {e:#}"
+    ));
+}
+
+/// Try again to delete the integration branches that ended tickets could not
+/// delete, up to [`MAX_DELETE_ATTEMPTS`] in all. Run on every poll: it reads
+/// the store, and runs one git push per such branch, no forge call. Tickets
+/// with a job running are left to it.
+pub async fn delete_owed_integrations(svc: &Services, running: &[i64]) -> Result<()> {
+    for mut ticket in svc.store.integrations_to_delete()? {
+        let given_up = ticket
+            .integration
+            .as_ref()
+            .is_some_and(|i| i.failures >= MAX_DELETE_ATTEMPTS);
+        if given_up || running.contains(&ticket.id) {
+            continue;
+        }
+        if drop_integration(svc, &mut ticket).await {
+            // One ticket that cannot be saved (it changed since it was read)
+            // must not stop the others: it is tried on the next poll.
+            crate::scheduler::log_err(
+                svc.store.save(&mut ticket),
+                &format!("{}: cannot save the ticket", ticket.reference()),
+            );
+        }
+    }
+    Ok(())
 }

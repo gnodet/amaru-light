@@ -1140,22 +1140,31 @@ pub async fn drop_pr(svc: &Services, repo: &str, pr_number: u64) -> Result<Ticke
     cancel(svc, ticket.id).await
 }
 
-/// Stop working on a ticket; a running daemon stops its agent at once. Its
-/// integration branch, if it has one, is deleted here unless its open pull
-/// request targets it (`drop_unused_integration`): a ticket no job holds
-/// (waiting for review, waiting, blocked) is never released by one.
+/// Stop working on a ticket; a running daemon stops its agent at once. The
+/// cancel is saved first; then its integration branch, if it has one, is
+/// deleted unless its open pull request targets it
+/// (`drop_unused_integration`), since a ticket no job holds (waiting for
+/// review, waiting, blocked) is never released by one.
 pub async fn cancel(svc: &Services, id: i64) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
     if ticket.state.is_terminal() {
         bail!("ticket {id} is already {}", ticket.state);
     }
-    crate::lifecycle::drop_unused_integration(svc, &mut ticket).await;
     ticket.state = State::Cancelled;
     let cancelled = serde_json::json!({ "by": "operator" });
     svc.store
         .save_with_event(&mut ticket, None, "CANCELLED", &cancelled)?;
     crate::lifecycle::sync_run(svc, &ticket)?;
     svc.wake.notify_one();
+    if crate::lifecycle::drop_unused_integration(svc, &mut ticket).await {
+        // The cancel stands either way. A job that saved the ticket over it
+        // meanwhile deletes the branch at its end, and a failed delete is
+        // tried again by later polls.
+        crate::scheduler::log_err(
+            svc.store.save(&mut ticket),
+            &format!("{}: cannot save the cancelled ticket", ticket.reference()),
+        );
+    }
     Ok(ticket)
 }
 

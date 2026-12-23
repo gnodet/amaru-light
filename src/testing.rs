@@ -990,6 +990,13 @@ impl Forge for FakeForge {
             bail!("{error}");
         }
         state.retargets.push((pr_number, new_base.to_owned()));
+        // Pull request `100 + i` is `prs[i]`: its base moves, as on GitHub.
+        let index = pr_number
+            .checked_sub(100)
+            .and_then(|i| usize::try_from(i).ok());
+        if let Some(pr) = index.and_then(|i| state.prs.get_mut(i)) {
+            pr.base = new_base.to_owned();
+        }
         Ok(())
     }
     async fn branch_head(&self, repo: &str, branch: &str) -> Result<Option<String>> {

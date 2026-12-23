@@ -738,6 +738,17 @@ impl Store {
         self.query(&sql, i64::MAX)
     }
 
+    /// Ended tickets whose integration branch could not be deleted, for a
+    /// later poll to try again (`Integration::failures`).
+    pub fn integrations_to_delete(&self) -> Result<Vec<Ticket>> {
+        let sql = format!(
+            "SELECT data, version FROM tickets WHERE state IN ({})
+             AND json_extract(data, '$.integration.failures') > 0 ORDER BY id LIMIT ?1",
+            terminal_states()
+        );
+        self.query(&sql, i64::MAX)
+    }
+
     fn query(&self, sql: &str, limit: i64) -> Result<Vec<Ticket>> {
         let rows: Vec<(String, i64)> = self.with(|c| {
             let mut stmt = c.prepare(sql)?;

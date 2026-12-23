@@ -251,15 +251,21 @@ impl Scheduler {
         }
         ticket.state = State::Cancelled;
         log(&format!("{} was closed; cancelled", ticket.reference()));
-        // A pull request closed with the issue is no longer a base GitHub
-        // would close; an open one keeps its integration branch.
-        if pr.is_some_and(|pr| !pr.open) {
-            drop_integration(&self.svc(), &mut ticket).await;
-        } else {
-            drop_unused_integration(&self.svc(), &mut ticket).await;
-        }
         self.svc().store.save(&mut ticket)?;
-        sync_run(&self.svc(), &ticket)
+        sync_run(&self.svc(), &ticket)?;
+        // Saved first, so the delete below never holds a stale copy. A pull
+        // request closed with the issue is no longer a base GitHub would
+        // close; an open one keeps its integration branch.
+        let svc = self.svc();
+        let changed = if pr.is_some_and(|pr| !pr.open) {
+            drop_integration(&svc, &mut ticket).await
+        } else {
+            drop_unused_integration(&svc, &mut ticket).await
+        };
+        if changed {
+            svc.store.save(&mut ticket)?;
+        }
+        Ok(())
     }
 
     /// Tests written for another repository's issue or pull request
