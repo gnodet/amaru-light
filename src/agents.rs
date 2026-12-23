@@ -424,6 +424,7 @@ pub const fn provider(driver: DriverKind) -> &'static str {
         DriverKind::Codex => "OpenAI",
         DriverKind::Bob => "IBM",
         DriverKind::OpenCode => "OpenCode",
+        DriverKind::Omp => "oh-my-pi",
     }
 }
 
@@ -443,6 +444,9 @@ pub const fn account_variable(driver: DriverKind) -> &'static str {
         // Bob keeps everything under its home directory; so does OpenCode,
         // whose credentials and config sit under ~/.local and ~/.config.
         DriverKind::Bob | DriverKind::OpenCode => "HOME",
+        // omp keeps its settings, credentials (agent.db) and sessions under
+        // this directory, so an account is one such directory.
+        DriverKind::Omp => "PI_CODING_AGENT_DIR",
     }
 }
 

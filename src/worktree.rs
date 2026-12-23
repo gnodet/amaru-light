@@ -834,21 +834,32 @@ async fn ensure_identity(mirror: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep the agent's result file out of commits in every worktree.
+/// Paths Amaru writes into a worktree that must never land in a commit: the
+/// agent's result directory, and omp's MCP file, which sits in the worktree
+/// (not under `.amaru/`) and is written and removed around each omp turn.
+/// Not all of `.omp/`, since a repository may track its own omp config.
+const EXCLUDED: [&str; 2] = [".amaru/", ".omp/mcp.json"];
+
+/// Keep Amaru's own files out of commits in every worktree.
 async fn exclude_amaru(mirror: &Path) -> Result<()> {
     let file = mirror.join(".git/info/exclude");
     // Only a missing file starts empty: one that cannot be read must not
-    // be overwritten with `.amaru/` alone.
+    // be overwritten with the excludes alone.
     let current = match tokio::fs::read_to_string(&file).await {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
     };
-    if !current.lines().any(|l| l.trim() == ".amaru/") {
+    let missing: Vec<&str> = EXCLUDED
+        .iter()
+        .copied()
+        .filter(|entry| !current.lines().any(|l| l.trim() == *entry))
+        .collect();
+    if !missing.is_empty() {
         if let Some(dir) = file.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
-        tokio::fs::write(&file, format!("{current}\n.amaru/\n")).await?;
+        tokio::fs::write(&file, format!("{current}\n{}\n", missing.join("\n"))).await?;
     }
     Ok(())
 }

@@ -146,6 +146,12 @@ fn defaults_follow_the_driver() {
     assert!(agent.login_args().is_empty());
     assert!(agent.key_login_args().is_empty());
     assert!(agent.status_args().is_empty());
+    // omp signs in with a terminal provider login; it reads its API key from
+    // `env`, and has no safe exit-code status command (see `status_args`).
+    agent.driver = DriverKind::Omp;
+    assert_eq!(agent.login_args(), ["login", "anthropic"]);
+    assert!(agent.key_login_args().is_empty());
+    assert!(agent.status_args().is_empty());
 }
 
 #[test]

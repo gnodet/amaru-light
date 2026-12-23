@@ -6,6 +6,9 @@
 //! (by default `npm install --global <package>`) as the user that runs the
 //! daemon. npm installs into `~/.local` unless a prefix is already set, so
 //! the CLI lands in the home directory, on the container's home volume.
+//!
+//! oh-my-pi is the exception: its npm bin runs through bun, so it installs
+//! with `bun install --global` into `~/.bun` (`BUN_INSTALL`) instead.
 
 use crate::{
     login::{self, Login, LoginView, Logins, Then},
@@ -22,6 +25,17 @@ use std::{
 
 /// Where npm installs when nothing else sets its prefix, under `HOME`.
 pub const PREFIX: &str = ".local";
+/// Where bun installs global packages when `BUN_INSTALL` is unset, under `HOME`.
+pub const BUN_PREFIX: &str = ".bun";
+
+/// The environment variable that moves where the driver's package manager
+/// installs: `BUN_INSTALL` for oh-my-pi (bun), else npm's `NPM_CONFIG_PREFIX`.
+const fn prefix_var(agent: &AgentSettings) -> &'static str {
+    match agent.driver {
+        DriverKind::Omp => "BUN_INSTALL",
+        _ => "NPM_CONFIG_PREFIX",
+    }
+}
 
 /// Start installing `name`, stopping an install already running for it.
 /// Once the install has finished well, the agent's setup runs too (its
@@ -40,8 +54,8 @@ pub fn start(
     };
     let mut cmd = login::program(program, args, &agent.env);
     cmd.stdin(Stdio::null());
-    if let Some(prefix) = npm_prefix(agent) {
-        cmd.env("NPM_CONFIG_PREFIX", prefix);
+    if let Some(prefix) = install_prefix(agent) {
+        cmd.env(prefix_var(agent), prefix);
     }
     let then = set_up_after(base_dir, name, agent);
     Ok(installs.run_then(name, &mut cmd, Some(then))?.view())
@@ -67,16 +81,18 @@ fn set_up_after(base_dir: &Path, name: &str, agent: &AgentSettings) -> Then {
     })
 }
 
-/// `~/.local`, unless the agent's `env` or the daemon's environment already
-/// gives npm a prefix, or there is no home directory.
-fn npm_prefix(agent: &AgentSettings) -> Option<PathBuf> {
-    let set = ["NPM_CONFIG_PREFIX", "npm_config_prefix"]
-        .iter()
-        .any(|v| variable(agent, v).is_some());
-    if set {
+/// The prefix the package manager installs into, under `HOME`: `~/.local`
+/// for npm, `~/.bun` for bun. `None` when the agent's `env` or the daemon's
+/// environment already sets a prefix, or there is no home directory.
+fn install_prefix(agent: &AgentSettings) -> Option<PathBuf> {
+    let (vars, under): (&[&str], &str) = match agent.driver {
+        DriverKind::Omp => (&["BUN_INSTALL"], BUN_PREFIX),
+        _ => (&["NPM_CONFIG_PREFIX", "npm_config_prefix"], PREFIX),
+    };
+    if vars.iter().any(|v| variable(agent, v).is_some()) {
         return None;
     }
-    variable(agent, "HOME").map(|home| PathBuf::from(home).join(PREFIX))
+    variable(agent, "HOME").map(|home| PathBuf::from(home).join(under))
 }
 
 /// A non-empty variable as the CLI sees it: the agent's `env` first.
@@ -102,7 +118,8 @@ pub const fn notice(agent: &AgentSettings) -> Option<&'static str> {
             "Claude Code is Anthropic's software; its use is subject to Anthropic's terms \
              (https://code.claude.com/docs/en/legal-and-compliance).",
         ),
-        DriverKind::Codex | DriverKind::OpenCode => None,
+        // Codex, OpenCode and oh-my-pi (MIT) are plainly open source.
+        DriverKind::Codex | DriverKind::OpenCode | DriverKind::Omp => None,
     }
 }
 
@@ -155,8 +172,8 @@ pub fn uninstall(installs: &Logins, name: &str, agent: &AgentSettings) -> Result
     };
     let mut cmd = login::program(program, args, &agent.env);
     cmd.stdin(Stdio::null());
-    if let Some(prefix) = npm_prefix(agent) {
-        cmd.env("NPM_CONFIG_PREFIX", prefix);
+    if let Some(prefix) = install_prefix(agent) {
+        cmd.env(prefix_var(agent), prefix);
     }
     Ok(installs.run(name, &mut cmd)?.view())
 }
@@ -164,7 +181,8 @@ pub fn uninstall(installs: &Logins, name: &str, agent: &AgentSettings) -> Result
 /// What went wrong with an install, and what to do about it.
 #[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
 pub struct Diagnosis {
-    /// `permission`, `network`, `npm_missing`, `not_on_path` or `failed`.
+    /// `permission`, `network`, `npm_missing`, `bun_missing`, `not_on_path`
+    /// or `failed`.
     pub kind: &'static str,
     pub summary: String,
     pub hint: String,
@@ -206,17 +224,18 @@ fn classify(agent: &AgentSettings, log: &str, exit: &str) -> Diagnosis {
     }
 }
 
-/// npm could not write: an installation problem, never a sign-in one.
+/// The installer could not write: an installation problem, never a sign-in one.
 fn denied(agent: &AgentSettings) -> Diagnosis {
-    let prefix = npm_prefix(agent).map_or_else(
-        || "the npm prefix that is set".to_owned(),
+    let prefix = install_prefix(agent).map_or_else(
+        || "the prefix that is set".to_owned(),
         |p| p.display().to_string(),
     );
     Diagnosis {
         kind: "permission",
-        summary: "npm could not write where it installs: this is an installation problem, not a sign-in problem.".to_owned(),
+        summary: "the installer could not write where it installs: this is an installation problem, not a sign-in problem.".to_owned(),
         hint: format!(
-            "Let the user that runs the daemon write to {prefix}, or set NPM_CONFIG_PREFIX in the runtime's env to a directory it owns, then install again."
+            "Let the user that runs the daemon write to {prefix}, or set {} in the runtime's env to a directory it owns, then install again.",
+            prefix_var(agent)
         ),
     }
 }
@@ -229,21 +248,27 @@ fn not_on_path(agent: &AgentSettings) -> Diagnosis {
             agent.command
         ),
         hint: format!(
-            "Add npm's bin directory ({}/bin) to PATH, or set the runtime's command to the full path.",
-            npm_prefix(agent)
-                .map_or_else(|| "the npm prefix".to_owned(), |p| p.display().to_string())
+            "Add the installer's bin directory ({}/bin) to PATH, or set the runtime's command to the full path.",
+            install_prefix(agent).map_or_else(
+                || "the install prefix".to_owned(),
+                |p| p.display().to_string()
+            )
         ),
     }
 }
 
-/// When the install command could not even start, such as npm missing.
+/// When the install command could not even start, such as npm or bun missing.
 pub fn diagnose_start(agent: &AgentSettings, error: &anyhow::Error) -> Diagnosis {
     let program = agent.install_command().first().cloned().unwrap_or_default();
+    let (kind, tool) = match agent.driver {
+        DriverKind::Omp => ("bun_missing", "bun (https://bun.sh)"),
+        _ => ("npm_missing", "npm (Node.js)"),
+    };
     Diagnosis {
-        kind: "npm_missing",
+        kind,
         summary: format!("{program} could not run: {error:#}."),
         hint: format!(
-            "Install {program} (Node.js) for the daemon's user, or set the runtime's install command in the daemon file."
+            "Install {tool} for the daemon's user, or set the runtime's install command in the daemon file."
         ),
     }
 }
@@ -311,6 +336,28 @@ mod tests {
         assert_eq!(notice(&a), None);
     }
 
+    /// oh-my-pi installs with bun, not npm, into `~/.bun` (`BUN_INSTALL`).
+    #[test]
+    fn omp_installs_with_bun() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), None);
+        a.driver = DriverKind::Omp;
+        assert_eq!(a.install_command()[..3], ["bun", "install", "--global"]);
+        assert_eq!(
+            a.install_command().last().map(String::as_str),
+            Some("@oh-my-pi/pi-coding-agent")
+        );
+        assert_eq!(a.uninstall_command()[..3], ["bun", "remove", "--global"]);
+        assert_eq!(notice(&a), None);
+        assert_eq!(install_prefix(&a), Some(dir.path().join(".bun")));
+        a.env.insert("BUN_INSTALL".into(), "/opt/bun".into());
+        assert_eq!(install_prefix(&a), None);
+        let missing = diagnose_start(&a, &anyhow::anyhow!("No such file"));
+        assert_eq!(missing.kind, "bun_missing");
+        assert!(missing.hint.contains("bun"));
+        assert!(denied(&a).hint.contains("BUN_INSTALL"));
+    }
+
     #[tokio::test]
     async fn installs_into_the_home_prefix_and_then_finds_the_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -345,9 +392,9 @@ mod tests {
         let off = agent(dir.path(), Some(vec![]));
         assert!(start(&Logins::default(), dir.path(), "bob", &off).is_err());
         let mut a = agent(dir.path(), None);
-        assert_eq!(npm_prefix(&a), Some(dir.path().join(".local")));
+        assert_eq!(install_prefix(&a), Some(dir.path().join(".local")));
         a.env.insert("NPM_CONFIG_PREFIX".into(), "/opt/npm".into());
-        assert_eq!(npm_prefix(&a), None);
+        assert_eq!(install_prefix(&a), None);
     }
 
     fn view(output: &str, exit: &str) -> LoginView {
