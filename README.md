@@ -164,6 +164,7 @@ make image-check    # build the base image and smoke-test it (podman or docker)
 | [Contributing](CONTRIBUTING.md) | How to propose a change, commits and pull requests. |
 | [Development](docs/development.md) | Building, testing, linting and CI. |
 | [Architecture](docs/architecture.md) | Principles, components, modules and the ticket lifecycle in the code. |
+| [Distributed execution](docs/distributed-execution.md) | Target design for Podman-first local containers and optional remote Environment Workers. |
 | [Releasing](docs/releasing.md) | Nightly builds, versions and making a release. |
 | [Engineering skills](.claude/skills/README.md) | Procedures for coding agents that work on this repository. |
 | [The coding bot](docs/coding-bot.md) | Amaru Light's own bot, built from `coding-bot/`. |

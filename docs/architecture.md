@@ -2,7 +2,9 @@
 
 How Amaru Light is built: its principles, components, modules and the
 ticket lifecycle in the code. For using and operating it, see the
-[documentation](../README.md#documentation).
+[documentation](../README.md#documentation). For the target Runtime deployment/execution model, see
+[distributed execution](distributed-execution.md); cross-product ownership and ADR reconciliation are being tracked in
+[Amaru PR #587](https://github.com/amaru-oss/amaru/pull/587) until that work is merged.
 
 Amaru Light is one Rust binary, `amaru`, plus the separate `amaru-guard`
 crate. It is a long-running daemon for one person: it claims GitHub or Jira
@@ -20,10 +22,13 @@ Goals:
   stop on the ticket.
 - Runs unattended for days on a laptop, a home server or a cloud VM.
 
-Non-goals: team features (multi-tenancy, RBAC), auto-merge, agent SDKs, a
-general-purpose workflow engine. Projects can shape how their tickets run
-with [project workflows](#project-workflows), but those run on the same
-lifecycle, one ticket at a time.
+Non-goals for the standalone product remain team features (multi-tenancy,
+RBAC), auto-merge, agent SDKs and a general-purpose workflow engine. The
+separate target Runtime deployment model may integrate optionally with
+Platform for cross-Runtime governance; this does not make Platform or team
+features prerequisites for standalone operation. Projects can shape how
+their tickets run with [project workflows](#project-workflows), but those
+run on the same lifecycle, one ticket at a time.
 
 ## Principles
 
@@ -114,6 +119,12 @@ page, stored in SQLite and applied at once: a change rebuilds the services
 snapshot (`Live`), which the scheduler and requests take afresh while a
 running job keeps the one it started with. `SIGHUP` reads the file again. See
 [configuration-architecture.md](configuration-architecture.md).
+
+### Distributed execution (target)
+
+The current daemon spawns agent CLI child processes locally; the target keeps Runtime as the coordinator and migrates each Assignment to container execution, extending the same provider/strategy contract to optional remote Environment Workers. Podman is preferred and Docker is supported as an alternative. A container is an execution strategy, not a Host. Remote Workers are added only when a workload needs capabilities unavailable locally; they do not own scheduling or ticket lifecycle. This is a target architecture, not a claim that distributed Workers are already shipped. See [distributed execution](distributed-execution.md) and [Epic #270](https://github.com/amaru-oss/amaru-light/issues/270).
+
+Terminology: the existing configuration/schema field `runtime` refers to an agent CLI/backend; call that an **Agent Runtime** or **Agent Driver** in architecture prose. The `amaru-bot` setting `runtime = podman|docker` refers to the **container runtime/provider**. Reserve **Amaru Runtime** / **Runtime** for the daemon/execution product. Existing persisted names and API fields remain unchanged until an explicit compatibility migration is approved.
 
 ### Agent drivers
 
