@@ -477,6 +477,13 @@ impl Workspace {
         out.trim().parse().context("unexpected rev-list output")
     }
 
+    /// Whether the branch has commits on top of `base_ref`, or changes to
+    /// tracked files that are not committed yet.
+    pub async fn has_work(&self, worktree: &Path, base_ref: &str) -> Result<bool> {
+        let uncommitted = git(&*self.site, worktree, &["diff", "--name-only", "HEAD"]).await?;
+        Ok(!uncommitted.trim().is_empty() || self.ahead(worktree, base_ref).await? > 0)
+    }
+
     /// Commit what the agent left uncommitted that belongs to the change:
     /// every change to a file git tracks, and the new files `belongs`
     /// accepts. Other new files, such as build output, logs or scratch
@@ -1064,7 +1071,28 @@ impl Workspace {
     }
 }
 
-/// Bytes the files under `path` take, not following symbolic links.
+/// Bytes the files under `path` take, not following symbolic links, or the
+/// first error met: a missing root (`NotFound`), or an entry that cannot be
+/// read. Unlike [`disk_usage`] it never passes off a partial figure as the
+/// size. An entry deleted during the walk (a build running in the worktree)
+/// counts as 0.
+pub fn measure_usage(path: &Path) -> std::io::Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(path)? {
+        bytes += match measure_usage(&entry?.path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            other => other?,
+        };
+    }
+    Ok(bytes)
+}
+
+/// Bytes the files under `path` take, not following symbolic links. Best
+/// effort: what cannot be read counts as 0 (see [`measure_usage`]).
 pub fn disk_usage(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;

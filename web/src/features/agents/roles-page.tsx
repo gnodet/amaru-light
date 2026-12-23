@@ -18,26 +18,39 @@ function plural(n: number, word: string): string {
 
 function RoleCard({ role, profiles }: { role: Role; profiles: Profile[] }) {
   const used = profiles.filter((p) => p.role === role.id).length
+  // The card is one link to the role, stretched over the card from its
+  // title, so that the profiles badge can be a link of its own, to the
+  // Profiles tab: a link cannot hold another.
   return (
-    <Link
-      to="/agents/roles/$id"
-      params={{ id: role.id }}
-      className="rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-    >
-      <Card className="flex h-full flex-col gap-2 p-4 transition-colors hover:bg-secondary/50">
-        <h2 className="flex flex-wrap items-center gap-2 text-control">
+    <Card className="relative flex h-full flex-col gap-2 p-4 transition-colors hover:bg-secondary/50">
+      <h2 className="flex flex-wrap items-center gap-2 text-control">
+        <Link
+          to="/agents/roles/$id"
+          params={{ id: role.id }}
+          className="after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-ring"
+        >
           {role.name}
-          {role.builtin ? <Badge tone="muted">Built-in</Badge> : null}
-        </h2>
-        <p className="flex-1 text-body-sm text-muted-foreground">
-          {role.description || 'No description yet.'}
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <Badge tone="neutral">{plural(role.resources.length, 'resource')}</Badge>
-          <Badge tone={used ? 'primary' : 'neutral'}>{plural(used, 'profile')}</Badge>
-        </div>
-      </Card>
-    </Link>
+        </Link>
+        {role.builtin ? <Badge tone="muted">Built-in</Badge> : null}
+      </h2>
+      <p className="flex-1 text-body-sm text-muted-foreground">
+        {role.description || 'No description yet.'}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Badge tone="neutral">{plural(role.resources.length, 'resource')}</Badge>
+        <Link
+          to="/agents/roles/$id"
+          params={{ id: role.id }}
+          search={{ tab: 'profiles' }}
+          aria-label={`${plural(used, 'profile')} of ${role.name}`}
+          className="relative inline-flex rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <Badge tone={used ? 'primary' : 'neutral'} className="transition-colors hover:underline">
+            {plural(used, 'profile')}
+          </Badge>
+        </Link>
+      </div>
+    </Card>
   )
 }
 

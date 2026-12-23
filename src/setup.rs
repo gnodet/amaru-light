@@ -135,7 +135,7 @@ pub fn instructions_path(agent: &AgentSettings) -> Result<PathBuf> {
 }
 
 /// The home directory the CLI sees.
-fn home(agent: &AgentSettings) -> Option<PathBuf> {
+pub(crate) fn home(agent: &AgentSettings) -> Option<PathBuf> {
     variable_of(agent, "HOME")
 }
 

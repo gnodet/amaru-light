@@ -24,7 +24,10 @@ rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-cel = { version = "0.16", default-features = false, features = ["json"] }
+# `regex` enables CEL's `matches`; `regex` is already in the tree, so it adds
+# no crate. `chrono` stays off, so `timestamp`/`duration` are rejected at
+# publish (see CEL_OFF_FUNCTIONS in src/workflow/validate.rs).
+cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "signal", "fs"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 

@@ -115,9 +115,10 @@ it changes this.
 
 ### Tabs
 
-- **File:** `web/src/components/ui/tabs.tsx` (Radix Tabs). Uses: 1 (project tabs).
-- **Style:** underline tabs. List `border-b border-border overflow-x-auto` with hidden scrollbar. Trigger `h-10 px-3 text-control text-muted-foreground border-b-2 border-transparent`, active `border-primary text-foreground`.
+- **File:** `web/src/components/ui/tabs.tsx` (Radix Tabs). Uses: the Agents, Project and Role pages, and the workflow step drawers.
+- **Style:** underline tabs. List `overflow-x-auto` with hidden scrollbar, in a frame with `border-b border-border`. Trigger `h-10 px-3 text-control text-muted-foreground border-b-2 border-transparent`, active `border-primary text-foreground`.
 - **Focus:** its own inset outline `focus-visible:outline-offset-[-2px]`, so the ring is not clipped by the scrolling list.
+- **Overflow:** when the tabs do not fit, an edge that hides tabs shows a chevron over a fade (`from-background`, or `--tabs-edge` where the surface differs: a side Sheet sets it to `--color-popover`); clicking it scrolls most of a view. The chevrons are mouse-only (`aria-hidden`, `tabIndex={-1}`): keyboard users move with the arrow keys and the browser scrolls the focused tab into view. The selected tab is scrolled into view at mount, when the selection changes, when the list narrows and when the selected tab grows (a count badge arriving), so a tab opened from the address (`?tab=profiles`) is not left off-screen; a tab already in view keeps the position the user scrolled to. Each list has a `data-scroll-restoration-id` used only once, which keeps it out of the router's scroll restoration: otherwise the router would put one page's list position onto the next page's list.
 - **Composition:** in Light, tab triggers are router `Link`s (`asChild`), so every tab has its own URL. See [navigation](navigation.md#secondary-navigation-project-tabs).
 
 ### Dialog

@@ -120,7 +120,8 @@ function sourceText(p: ProjectSettings): string {
   const source = sourceOf(p)
   const labels = p.intake.labels.length ? `, label ${p.intake.labels.join(', ')}` : ''
   if (source === 'jira') return `Tickets: Jira ${p.jira?.project ?? ''}${labels}`
-  if (source === 'other') return `Tickets: issues of ${p.tickets_from ?? ''}${labels}`
+  if (source === 'other')
+    return `Tickets: issues of ${p.tickets_from ?? ''}${p.tickets_work === 'implement' ? ', implemented here' : ', tests here'}${labels}`
   return `Tickets: its issues${labels}`
 }
 

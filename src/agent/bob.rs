@@ -116,13 +116,10 @@ impl Driver for Bob {
             .collect()
     }
 
-    /// Bob reads MCP servers only from its own settings files, which hold
-    /// the values in plain text: Amaru does not write secrets there.
+    /// Bob reads MCP servers only from its own settings files: it gets
+    /// Wanaku's gateway there, and no other server.
     fn mcp(&self, set: &McpSet) -> McpArgs {
-        super::mcp::unsupported(
-            &set.launches,
-            "IBM Bob reads MCP servers only from its own settings files",
-        )
+        super::mcp::bob(set)
     }
 
     fn parse(&self, line: &str, result: &mut TurnResult) -> Vec<AgentEvent> {

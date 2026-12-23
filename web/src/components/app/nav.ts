@@ -9,6 +9,8 @@ import {
   ShieldCheck,
   type LucideIcon,
 } from 'lucide-react'
+import type { WanakuUi } from '@/lib/api/types'
+import { wanakuUiUrl } from '@/lib/mcp'
 
 interface NavBase {
   label: string
@@ -64,10 +66,10 @@ export const NAV: NavPage[] = [
  * The pages, with the links the daemon reports after them: Wanaku's Admin
  * UI while Wanaku is on.
  */
-export function navItems(wanaku: { ui_url: string } | null | undefined): NavItem[] {
+export function navItems(wanaku: WanakuUi | null | undefined): NavItem[] {
   if (!wanaku) return NAV
   const link: NavLink = {
-    href: wanaku.ui_url,
+    href: wanakuUiUrl(wanaku),
     label: 'Wanaku',
     icon: ShieldCheck,
     description: 'MCP gateway and audit log, in a new tab',

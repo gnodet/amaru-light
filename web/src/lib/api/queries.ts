@@ -13,6 +13,7 @@ import { limiter } from '@/lib/limit'
 import type {
   Account,
   Claimed,
+  BuildFreed,
   Cleaned,
   CronJob,
   CronJobSpec,
@@ -292,10 +293,17 @@ export const mcpCatalogQuery = queryOptions({
   queryFn: () => api.get<McpCatalogEntry[]>('/api/mcp-catalog'),
 })
 
-/** The worktrees on disk, without their sizes: quick. */
+/**
+ * The worktrees on disk, without their sizes: quick, so it polls like the
+ * other lists. The daemon deletes left-over worktrees on every poll and
+ * frees space by itself; a page left open has to show that, not the state
+ * it was opened on. The sizes below do not follow: measuring walks every
+ * file.
+ */
 export const worktreesQuery = queryOptions({
   queryKey: [...keys.worktrees, 'list'] as const,
   queryFn: () => api.get<Worktrees>('/api/worktrees'),
+  refetchInterval: POLL.list,
 })
 
 /**
@@ -675,6 +683,16 @@ export function useClean() {
   const client = useQueryClient()
   return useMutation({
     mutationFn: (blocked: boolean) => api.post<Cleaned>('/api/worktrees/clean', { blocked }),
+    onSettled: () => client.invalidateQueries({ queryKey: keys.worktrees }),
+  })
+}
+
+/** Free the build output of the worktrees kept for review or blocked. */
+export function useFreeBuild() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.post<BuildFreed>('/api/worktrees/clean', { build: true }),
+    // The sizes are under `keys.worktrees` too: they are measured again.
     onSettled: () => client.invalidateQueries({ queryKey: keys.worktrees }),
   })
 }

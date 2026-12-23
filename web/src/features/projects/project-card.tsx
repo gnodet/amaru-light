@@ -128,7 +128,8 @@ function General({ project: p }: { project: Project }) {
           'Jira (below)'
         ) : s.tickets_from ? (
           <>
-            Issues and pull requests of <Mono value={s.tickets_from} />; writes their tests here
+            Issues and pull requests of <Mono value={s.tickets_from} />;{' '}
+            {s.tickets_work === 'implement' ? 'implements them here' : 'writes their tests here'}
           </>
         ) : (
           'GitHub issues of this repository'
@@ -375,10 +376,21 @@ function Implementation({ project: p }: { project: Project }) {
 
 function Workspace({ project: p }: { project: Project }) {
   const keep = p.settings.workspace.keep_blocked
+  const clean = p.settings.workspace.clean
   return (
     <Section title="Workspace">
       <Setting name="Blocked worktrees" yaml="workspace.keep_blocked">
         {keep === 'forever' ? 'Kept until the ticket ends' : `Kept for ${spanLabel(keep)}`}
+      </Setting>
+      <Setting name="Build output" yaml="workspace.clean">
+        {clean ? (
+          <>
+            <code className="font-mono text-code">{clean.run}</code>, after {spanLabel(clean.after)}{' '}
+            untouched
+          </>
+        ) : (
+          'Kept'
+        )}
       </Setting>
     </Section>
   )

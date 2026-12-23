@@ -3,6 +3,7 @@
 
 import type { EffortSource, TicketEvent } from './api/types'
 import { effortSourceLabel } from './effort'
+import { size } from './format'
 import { stateLabel } from './tickets'
 
 export type EventTone =
@@ -80,6 +81,10 @@ export function describe(e: TicketEvent): EventView {
       return v('state', `Unblocked, continues from ${stateLabel(str(p.to))}`)
     case 'CANCELLED':
       return v('bad', 'Cancelled by the operator')
+    case 'REJECTED':
+      return v('bad', `Approval rejected${by(p)}, the workflow stops`, {
+        detail: str(p.comment) || undefined,
+      })
     case 'GUIDANCE':
       return v('operator', `Guidance for the agent${by(p)}`, {
         detail: str(p.text),
@@ -251,10 +256,17 @@ export function describe(e: TicketEvent): EventView {
         'quiet',
         `Kept merged branch \`${str(p.branch)}\` on ${str(p.repo)}: a ticket still uses it`,
       )
+    case 'BRANCH_DELETE_SKIPPED':
+      return v(
+        'quiet',
+        `Kept merged branch \`${str(p.branch)}\` on ${str(p.repo)}: it has commits added since the merge`,
+      )
     case 'BRANCH_DELETE_FAILED':
       return v(
         'quiet',
-        `Could not delete merged branch \`${str(p.branch)}\` from ${str(p.repo)}; left it there`,
+        p.will_retry
+          ? `Could not delete merged branch \`${str(p.branch)}\` from ${str(p.repo)}; will try again`
+          : `Could not delete merged branch \`${str(p.branch)}\` from ${str(p.repo)}; left it there`,
         { detail: str(p.error) || undefined },
       )
     case 'EFFORT_ASSESSED': {
@@ -306,6 +318,12 @@ export function describe(e: TicketEvent): EventView {
           detail: str(p.error) || undefined,
         },
       )
+    case 'BUILD_CLEANED':
+      return v('quiet', `Freed the build output of the worktree (${size(Number(p.bytes) || 0)})`)
+    case 'BUILD_CLEAN_FAILED':
+      return v('bad', 'Could not free the build output of the worktree', {
+        detail: str(p.error) || undefined,
+      })
     case 'CONTEXT_SKIPPED':
       return v('quiet', `Left ${str(p.what)} out of the agent's context`, {
         detail: str(p.error) || undefined,

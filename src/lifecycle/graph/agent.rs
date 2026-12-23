@@ -299,7 +299,7 @@ impl Job<'_> {
         agent: &str,
         mut report: StepReport,
     ) -> Result<(StepReport, Option<String>)> {
-        let tests_for = self.project.tickets_from.clone();
+        let tests_for = self.project.tests_for().map(str::to_owned);
         for round in 1..=MAX_CHALLENGES + 1 {
             let why = step_error(t.graph, t.node, t.spec, &report)
                 .or_else(|| objection(&report.legacy(), tests_for.as_deref()));

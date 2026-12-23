@@ -28,8 +28,6 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(TICKET_VERSION),
     Step::Sql(ACCOUNT_PROJECTS),
     Step::Sql(MCP_SERVERS),
-    // Shipped as migration 9 before the typed payload: it keeps its place,
-    // and the payload steps append after it.
     Step::Sql(PROFILE_REASONING),
     Step::Sql(TICKET_DATA),
     Step::OpenItemIndex,
@@ -37,6 +35,7 @@ const MIGRATIONS: &[Step] = &[
     // left stores this branch cannot read: see `reconcile_legacy_dev`.
     Step::ReconcileLegacyDev,
     Step::Sql(SESSION_TOTALS),
+    Step::Sql(COMMENT_CURSORS),
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -251,6 +250,32 @@ const PROFILE_REASONING: &str = "
 ALTER TABLE profiles ADD COLUMN reasoning_effort TEXT;
 ";
 
+/// The session a cost row belongs to and the running totals the CLI
+/// reported for it, so that a resumed turn records only its own share.
+/// Rows saved before this have no session.
+const SESSION_TOTALS: &str = "
+ALTER TABLE session_costs ADD COLUMN session_id TEXT;
+ALTER TABLE session_costs ADD COLUMN session_cost_usd REAL;
+ALTER TABLE session_costs ADD COLUMN session_api_ms INTEGER;
+CREATE INDEX session_costs_session ON session_costs (session_id);
+";
+
+/// How far a blocked ticket has read its reviewers' comments on the issue
+/// (`Store::comment_cursor`), kept apart from the ticket row: taking a
+/// comment must neither move the ticket's `blocked_at`, which is the
+/// worktree retention clock, nor count up its version. A cursor counts only
+/// for the block it was written in (`blocked_at`); `at` is the newest
+/// comment taken and `ids` (a JSON array) the comments taken at that time,
+/// since several can share the same second.
+const COMMENT_CURSORS: &str = "
+CREATE TABLE comment_cursors (
+    ticket_id INTEGER PRIMARY KEY REFERENCES tickets (id),
+    blocked_at TEXT NOT NULL,
+    at TEXT NOT NULL,
+    ids TEXT NOT NULL
+);
+";
+
 /// Move the goal-specific flat fields into a typed `data` sub-object, so
 /// each goal carries only its own payload (see `ticket::TicketData`), and
 /// store the goal once, as the tag of that payload: the flat `goal` key goes.
@@ -279,23 +304,13 @@ WHERE json_extract(data, '$.data') IS NULL
 UPDATE tickets SET data = json_remove(data, '$.goal');
 ";
 
-/// The session a cost row belongs to and the running totals the CLI
-/// reported for it, so that a resumed turn records only its own share.
-/// Rows saved before this have no session.
-const SESSION_TOTALS: &str = "
-ALTER TABLE session_costs ADD COLUMN session_id TEXT;
-ALTER TABLE session_costs ADD COLUMN session_cost_usd REAL;
-ALTER TABLE session_costs ADD COLUMN session_api_ms INTEGER;
-CREATE INDEX session_costs_session ON session_costs (session_id);
-";
-
 /// Bring the schema up to date.
 pub fn migrate(conn: &Connection) -> Result<()> {
     migrate_to(conn, MIGRATIONS.len())
 }
 
 /// Apply the migrations up to version `last`.
-fn migrate_to(conn: &Connection, last: usize) -> Result<()> {
+pub(super) fn migrate_to(conn: &Connection, last: usize) -> Result<()> {
     let applied: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (index, step) in MIGRATIONS.iter().enumerate().take(last).skip(applied) {
         let version = index + 1;
@@ -630,6 +645,52 @@ pub const fn latest() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Store;
+    use crate::ticket::{AdoptMode, Goal, State, Ticket, TicketData};
+
+    /// The version just before the session totals.
+    const BEFORE_SESSION_TOTALS: usize = 12;
+
+    /// A database at that version with one ticket and one cost row.
+    fn before_session_totals(path: &std::path::Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        assert!(matches!(
+            MIGRATIONS[BEFORE_SESSION_TOTALS],
+            Step::Sql(SESSION_TOTALS)
+        ));
+        migrate_to(&conn, BEFORE_SESSION_TOTALS).unwrap();
+        conn.execute(
+            "INSERT INTO tickets (repo, number, state, data, created_at, updated_at)
+             VALUES ('me/a', 1, 'QUEUED', ?1, 'x', 'x')",
+            params![old_row(1, r#""number":1,"kind":"issue""#)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_costs (ticket_id, repo, runtime, cost_usd,
+                                        duration_secs, created_at)
+             VALUES (1, 'me/a', 'claude', 0.5, 12, 'x')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn keeps_cost_rows_from_before_session_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        before_session_totals(&path);
+        let store = Store::open(&path).unwrap();
+        let costs = store.ticket_costs(1).unwrap();
+        assert_eq!(
+            costs.iter().map(|c| c.cost_usd).collect::<Vec<_>>(),
+            [Some(0.5)]
+        );
+        let session: Option<String> = store
+            .with(|c| Ok(c.query_row("SELECT session_id FROM session_costs", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(session, None);
+    }
 
     /// A database with just the two tables the plan-step migration touches,
     /// and the built-in Default workflow row.
@@ -732,11 +793,6 @@ mod tests {
         add_default_plan_step(&c).unwrap();
         assert!(published(&c).is_empty());
     }
-
-    use super::migrate;
-    use crate::db::Store;
-    use crate::ticket::{AdoptMode, Goal, State, Ticket, TicketData};
-    use rusqlite::Connection;
 
     /// The fields every stored ticket has, besides the ones a test varies.
     const COMMON: &str = r#""reason":null,"branch":null,"base":null,"stacked_on":null,
@@ -845,13 +901,13 @@ mod tests {
     }
 
     /// Two unfinished adopted-PR tickets on me/app#5 in a store from before
-    /// this change (migration 8), the older one waiting in a workflow run.
+    /// this change (migration 9), the older one waiting in a workflow run.
     fn duplicated(path: &std::path::Path) {
         let row = r#""number":5,"kind":"pull_request","origin":"adopted","goal":"implement",
             "pr_number":5,"adopt_mode":"babysit","fix_rounds":0"#;
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(crate::db::SCHEMA).unwrap();
-        super::migrate_to(&conn, 8).unwrap();
+        super::migrate_to(&conn, 9).unwrap();
         for id in [1, 2] {
             conn.execute(
                 "INSERT INTO tickets (id, repo, number, kind, state, data, created_at, updated_at)
@@ -1093,41 +1149,5 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, super::latest());
-    }
-
-    /// A store written before the session totals keeps its cost rows, which
-    /// have no session: the migration only adds the columns.
-    #[test]
-    fn keeps_cost_rows_from_before_session_totals() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(crate::db::SCHEMA).unwrap();
-        super::migrate_to(&conn, super::latest() - 1).unwrap();
-        conn.execute(
-            "INSERT INTO tickets (repo, number, state, data, created_at, updated_at)
-             VALUES ('me/a', 1, 'QUEUED', ?1, 'x', 'x')",
-            rusqlite::params![old_row(1, r#""number":1,"kind":"issue""#)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO session_costs (ticket_id, repo, runtime, cost_usd,
-                                        duration_secs, created_at)
-             VALUES (1, 'me/a', 'claude', 0.5, 12, 'x')",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = Store::open(&path).unwrap();
-        let costs = store.ticket_costs(1).unwrap();
-        assert_eq!(
-            costs.iter().map(|c| c.cost_usd).collect::<Vec<_>>(),
-            [Some(0.5)]
-        );
-        let session: Option<String> = store
-            .with(|c| Ok(c.query_row("SELECT session_id FROM session_costs", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(session, None);
     }
 }

@@ -9,7 +9,8 @@ export function SizeValue({ path, sizes }: { path: string; sizes: Sizes }) {
   if (sizes.failed.has(path) && !again) {
     return (
       <span className="text-muted-foreground" title="Could not measure this worktree">
-        —
+        <span aria-hidden="true">—</span>
+        <span className="sr-only">Could not measure this worktree</span>
       </span>
     )
   }
@@ -22,5 +23,11 @@ export function SizeValue({ path, sizes }: { path: string; sizes: Sizes }) {
       </span>
     )
   }
-  return <Skeleton className="ml-auto inline-block h-4 w-14 align-middle" aria-label="Measuring" />
+  // The skeleton is hidden from screen readers: they read the text instead.
+  return (
+    <>
+      <Skeleton className="ml-auto inline-block h-4 w-14 align-middle" />
+      <span className="sr-only">Measuring</span>
+    </>
+  )
 }

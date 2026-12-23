@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::{
+    forge::Forge,
     lifecycle::{poll_review, sync_run},
     testing::Fake,
     ticket::{BranchName, State},
@@ -31,7 +32,7 @@ fn event(fake: &Fake, ticket: &Ticket, kind: &str) -> Option<serde_json::Value> 
 /// The branch the ticket still owes a delete, as stored.
 fn owed(fake: &Fake, ticket: &Ticket) -> Option<String> {
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
-    stored.branch_to_delete.map(|b| b.0)
+    stored.branch_to_delete.map(|b| b.branch)
 }
 
 /// Drive issue #`number` to its pull request, merge it, and poll it.
@@ -91,17 +92,38 @@ async fn keeps_the_branch_when_the_project_says_so() {
 }
 
 #[tokio::test]
-async fn a_failed_delete_is_recorded_and_the_ticket_is_done() {
+async fn a_failed_delete_is_tried_again_on_the_next_poll() {
     let fake = Fake::new("").await;
-    fake.forge.state().delete_branch_error = Some("Bad Gateway (HTTP 502)".into());
+    fake.forge.state().delete_branch_errors = vec!["Bad Gateway (HTTP 502)".into()];
     let ticket = merged(&fake, 1).await;
     let payload = event(&fake, &ticket, "BRANCH_DELETE_FAILED").unwrap();
     assert!(payload["error"].as_str().unwrap().contains("HTTP 502"));
+    assert_eq!(payload["will_retry"], true);
     assert!(ticket.worktree.is_none(), "the ticket was let go");
-    // Best effort: one attempt, not one per poll.
-    fake.forge.state().delete_branch_error = None;
+    assert_eq!(owed(&fake, &ticket).as_deref(), Some(BRANCH));
     delete_owed(&fake.svc, &[]).await.unwrap();
-    assert!(deleted(&fake).is_empty());
+    assert_eq!(deleted(&fake), pair("me/app", BRANCH));
+    assert_eq!(owed(&fake, &ticket), None);
+}
+
+#[tokio::test]
+async fn a_delete_that_keeps_failing_is_given_up() {
+    let fake = Fake::new("").await;
+    let error = "Resource not accessible by integration (HTTP 403)".to_owned();
+    fake.forge.state().delete_branch_errors = vec![error; 4];
+    let ticket = merged(&fake, 1).await;
+    for _ in 0..3 {
+        delete_owed(&fake.svc, &[]).await.unwrap();
+    }
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "BRANCH_DELETE_FAILED")
+        .map(|e| e.payload["will_retry"].clone())
+        .collect();
+    assert_eq!(failures, [true, true, false], "tried {MAX_ATTEMPTS} times");
+    assert_eq!(owed(&fake, &ticket), None);
+    assert_eq!(fake.forge.state().delete_branch_errors.len(), 1);
 }
 
 #[tokio::test]
@@ -307,4 +329,36 @@ async fn a_tickets_from_ticket_deletes_its_branch_too() {
     let ticket = merged(&fake, 1).await;
     let branch = ticket.branch.clone().unwrap();
     assert_eq!(deleted(&fake), pair("me/app", &branch));
+}
+
+#[tokio::test]
+async fn keeps_a_branch_a_stacked_pull_request_merged_into() {
+    let fake = Fake::new("").await;
+    let (first, second) = Box::pin(stacked_parent_merged(&fake)).await;
+    // The child's pull request merges too before it retargets: it lands on
+    // the parent's branch, not on main.
+    fake.forge.merge_at(1).await;
+    let second = Box::pin(poll_review(&fake.svc, second)).await.unwrap();
+    assert_eq!(second.state, State::Done);
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    let child_branch = second.branch.clone().unwrap();
+    assert_eq!(deleted(&fake), pair("me/app", &child_branch));
+    let payload = event(&fake, &first, "BRANCH_DELETE_SKIPPED").unwrap();
+    assert_eq!(payload["branch"], BRANCH);
+    assert_ne!(payload["tip"], payload["head"]);
+    assert_eq!(owed(&fake, &first), None, "kept for good, not retried");
+    // The branch, with the child's change, is still on the remote.
+    let tip = fake.forge.branch_head("me/app", BRANCH).await.unwrap();
+    assert_eq!(tip.as_deref(), payload["tip"].as_str());
+}
+
+#[tokio::test]
+async fn a_cancelled_stacked_ticket_does_not_keep_a_fork_branch() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    let (first, second) = Box::pin(stacked_parent_merged(&fake)).await;
+    // Its pull request is based on upstream main, not on the fork branch.
+    crate::actions::cancel(&fake.svc, second.id).unwrap();
+    delete_owed(&fake.svc, &[]).await.unwrap();
+    assert_eq!(deleted(&fake), pair("bot/app", BRANCH));
+    assert_eq!(owed(&fake, &first), None);
 }

@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     actions,
     db::RunQuery,
-    lifecycle::{poll_review, unblock},
+    lifecycle::{StepEnd, poll_review, unblock},
     testing::Fake,
     ticket::Ticket,
     workflow::{
@@ -524,9 +524,11 @@ async fn guidance_does_not_approve() {
 /// An approval on the web page lets the run go on, with the guidance kept
 /// for the next agent step.
 async fn approve_with_guidance_kept(fake: &Fake, request: i64) {
-    let ticket = answer(&fake.svc, request, &json!({"approved": true}), "me")
+    answer(&fake.svc, request, &json!({"approved": true}), "me")
         .await
         .unwrap();
+    let asked = fake.svc.store.intervention(request).unwrap().unwrap();
+    let ticket = fake.svc.store.get(asked.ticket_id).unwrap().unwrap();
     let ticket = fake.drive(ticket).await;
     assert_eq!(ticket.state, State::Done);
     let prompts = fake.prompts();
@@ -695,13 +697,15 @@ async fn a_rejection_without_a_failed_edge_cancels_the_run() {
     let run = last_run(&fake, &ticket);
     let request = open_request(&fake, &run);
     let response = json!({"approved": false, "comment": "Not this way"});
-    let ticket = answer(&fake.svc, request.id, &response, "me")
+    answer(&fake.svc, request.id, &response, "me")
         .await
         .unwrap();
+    let ticket = fake.svc.store.get(run.ticket_id).unwrap().unwrap();
     fake.drive(ticket).await;
     let run = fake.svc.store.run(run.id).unwrap().unwrap();
     assert_eq!(run.status, RunStatus::Cancelled);
-    assert_eq!(run.error.as_deref(), Some("rejected by a person"));
+    let why = "the approval was rejected: Not this way";
+    assert_eq!(run.error.as_deref(), Some(why));
     assert!(!ran(&fake, &run, "b"));
 }
 
@@ -726,6 +730,150 @@ async fn cancelling_the_ticket_cancels_its_run() {
         .filter(|s| s.1.is_active())
         .count();
     assert_eq!(active, 0);
+}
+
+/// Reject the approval of `approve_then_b`'s run, as `me`, with `comment`.
+async fn reject(fake: &Fake, run: &Run) -> Ticket {
+    let response = json!({"approved": false, "comment": "Not this way"});
+    answer(&fake.svc, open_request(fake, run).id, &response, "me")
+        .await
+        .unwrap();
+    fake.svc.store.get(run.ticket_id).unwrap().unwrap()
+}
+
+fn commented(fake: &Fake, text: &str) -> bool {
+    let state = fake.forge.state();
+    state.comments.iter().any(|(_, body)| body.contains(text))
+}
+
+#[tokio::test]
+async fn a_rejection_without_a_failed_edge_does_not_restart_the_workflow() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    let ticket = reject(&fake, &run).await;
+    // The ticket stays blocked, for the rejection...
+    assert_eq!(ticket.state, State::Blocked);
+    let reason = ticket.reason.clone().unwrap();
+    assert!(
+        reason.contains("the approval was rejected: Not this way"),
+        "{reason}"
+    );
+    assert!(has_event(&fake, &ticket, "REJECTED"));
+    assert!(commented(&fake, "Not this way"));
+    // ...and its run is cancelled.
+    let rejected = fake.svc.store.run(run.id).unwrap().unwrap();
+    assert_eq!(rejected.status, RunStatus::Cancelled);
+    assert_eq!(rejected.error.as_deref(), Some(reason.as_str()));
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(
+        last_run(&fake, &ticket).id,
+        run.id,
+        "the workflow restarted"
+    );
+    assert_eq!(fake.prompts().len(), 1, "agent `a` ran again");
+}
+
+#[tokio::test]
+async fn guiding_a_rejected_ticket_starts_the_workflow_again() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    let ticket = reject(&fake, &run).await;
+    let guided = actions::guide(&fake.svc, ticket.id, "Try another way", "me")
+        .await
+        .unwrap();
+    let ticket = fake.drive(guided).await;
+    let again = last_run(&fake, &ticket);
+    assert_ne!(again.id, run.id);
+    let prompts = fake.prompts();
+    assert_eq!(prompts.len(), 2, "agent `a` runs again");
+    assert!(prompts[1].contains("Try another way"));
+    // The new run asks for the approval again.
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(open_request(&fake, &again).kind, InterventionKind::Approval);
+}
+
+#[tokio::test]
+async fn retrying_a_cancelled_workflow_ticket_starts_a_new_run() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    actions::cancel(&fake.svc, ticket.id).unwrap();
+    let retried = actions::retry(&fake.svc, ticket.id).unwrap();
+    let ticket = fake.drive(retried).await;
+    assert_ne!(last_run(&fake, &ticket).id, run.id);
+    assert_eq!(fake.prompts().len(), 2);
+    assert_eq!(ticket.state, State::Blocked);
+}
+
+/// The ticket is not blocked when the person rejects: it was unblocked
+/// and waits for its next job, which must stop it rather than start the
+/// workflow over.
+#[tokio::test]
+async fn a_rejection_while_the_ticket_is_not_blocked_stops_it_at_the_next_drive() {
+    let fake = Fake::new("").await;
+    let mut ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    unblock(&mut ticket);
+    fake.svc.store.save(&mut ticket).unwrap();
+    let answered = reject(&fake, &run).await;
+    assert_eq!(answered.state, State::Implementing, "left to the job");
+    let stored = fake.drive(answered).await;
+    assert_eq!(stored.state, State::Blocked);
+    let reason = stored.reason.clone().unwrap();
+    assert!(
+        reason.contains("the approval was rejected: Not this way"),
+        "{reason}"
+    );
+    assert!(has_event(&fake, &stored, "REJECTED"));
+    assert!(stored.worktree.is_some(), "the worktree stays");
+    assert_eq!(runs(&fake, &stored).len(), 1, "the workflow restarted");
+    assert_eq!(fake.prompts().len(), 1, "agent `a` ran again");
+    assert!(commented(&fake, "Not this way"));
+    // Once a person lets it go on, a new run starts.
+    let mut stopped = stored;
+    unblock(&mut stopped);
+    fake.svc.store.save(&mut stopped).unwrap();
+    let again = fake.drive(stopped).await;
+    assert_eq!(runs(&fake, &again).len(), 2);
+    assert_eq!(fake.prompts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_that_ends_on_a_cancelled_step_cancels_the_ticket() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), end("stop", "cancelled")],
+        "edges": [edge("a", "stop")]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    assert_eq!(last_run(&fake, &ticket).status, RunStatus::Cancelled);
+}
+
+/// The author modelled "no means stop" with a `failed` edge to a
+/// `cancelled` end step: the ticket ends, and the workflow does not start
+/// over.
+#[tokio::test]
+async fn a_rejection_down_a_failed_edge_to_a_cancelled_end_cancels_the_ticket() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), approval("approve"), agent("b", &json!({})),
+                  end("done", "success"), end("stop", "cancelled")],
+        "edges": [edge("a", "approve"), edge("approve", "b"), edge("b", "done"),
+                  {"id": "no", "from": "approve", "to": "stop", "on": "failed"}]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    let run = last_run(&fake, &ticket);
+    let answered = reject(&fake, &run).await;
+    let ticket = fake.drive(answered).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    assert_eq!(runs(&fake, &ticket).len(), 1, "the workflow restarted");
+    assert_eq!(fake.prompts().len(), 1);
 }
 
 #[tokio::test]
@@ -1195,7 +1343,8 @@ async fn babysits_an_upstream_branch_in_a_fork_project() {
 
 #[tokio::test]
 async fn a_merged_workflow_ticket_is_never_reopened() {
-    let fake = Fake::new("").await;
+    // The branch stays after the merge, so a push to it would show.
+    let fake = Fake::with_project("", "delete_merged_branches: false\n").await;
     map(&fake, "", DEFAULT_ID);
     let ticket = fake.drive(fake.claim(1).await).await;
     let branch = ticket.branch.clone().unwrap();
@@ -1418,6 +1567,36 @@ async fn the_default_workflow_forces_max_on_a_risky_path() {
 }
 
 #[tokio::test]
+async fn a_workflow_step_records_its_own_profile_with_its_cost() {
+    let fake = Fake::new("").await;
+    let spec = crate::agents::ProfileSpec {
+        name: "Reviewer".into(),
+        role: "senior-software-engineer".into(),
+        runtime: "claude".into(),
+        model: None,
+        reasoning_effort: None,
+        account: None,
+        resources: vec![],
+        mcp_servers: vec![],
+    };
+    let reviewer = fake.svc.store.create_profile(&spec).unwrap();
+    // The project's default agent is the bare `claude` runtime; step `b`
+    // runs as the profile.
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), agent("b", &json!({"agent": reviewer.key})),
+                  end("done", "success")],
+        "edges": [edge("a", "b"), edge("b", "done")]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Done);
+    let costs = fake.svc.store.ticket_costs(ticket.id).unwrap();
+    let profiles: Vec<_> = costs.iter().map(|c| c.agent_profile.as_deref()).collect();
+    assert_eq!(profiles, [None, Some("profile:reviewer")]);
+    assert!(costs.iter().all(|c| c.runtime == "claude"));
+}
+
+#[tokio::test]
 async fn a_workflow_keeps_an_explicit_agent_and_maps_an_empty_one() {
     let extra = "effort:\n  agents:\n    implement: {balanced: other}\n";
     let fake = Fake::with_project("", extra).await;
@@ -1437,6 +1616,802 @@ async fn a_workflow_keeps_an_explicit_agent_and_maps_an_empty_one() {
     assert!(turns[0].starts_with("other"), "{turns:?}");
     // The node that names its agent keeps it.
     assert!(turns[1].starts_with("claude"), "{turns:?}");
+}
+
+/// Drive issue #1 through agent `a`, an approval and the system steps in
+/// `actions`, with guidance given while the approval waits: the first system
+/// step is the next one that hands it to the agent.
+async fn guided_at(fake: &Fake, actions: &[&str]) -> Ticket {
+    let mut nodes = vec![agent("a", &json!({})), approval("approve")];
+    let mut edges = vec![edge("a", "approve")];
+    let mut last = "approve";
+    for action in actions {
+        nodes.push(json!({"id": action, "name": action, "kind": "system", "action": action}));
+        edges.push(edge(last, action));
+        last = action;
+    }
+    nodes.push(end("done", "success"));
+    edges.push(edge(last, "done"));
+    let graph = json!({"start": "a", "nodes": nodes, "edges": edges});
+    let ticket = run_flow(fake, &graph).await;
+    actions::guide(&fake.svc, ticket.id, "Add guided.txt", "web")
+        .await
+        .unwrap();
+    let request = open_request(fake, &last_run(fake, &ticket));
+    answer(&fake.svc, request.id, &json!({"approved": true}), "me")
+        .await
+        .unwrap();
+    fake.svc.store.get(ticket.id).unwrap().unwrap()
+}
+
+/// Fails once guidance changed the branch, until the agent fixes it.
+const GUIDED_NEEDS_FIX: &str = "test ! -f guided.txt || test -f fixed.txt";
+
+#[tokio::test]
+async fn guidance_before_publishing_goes_through_the_checks() {
+    let fake = Fake::new(GUIDED_NEEDS_FIX).await;
+    let ticket = guided_at(&fake, &["publish", "await_review"]).await;
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed(&fake, &ticket, "guided.txt").await.is_some());
+    assert!(pushed(&fake, &ticket, "fixed.txt").await.is_some());
+    assert!(!ticket.recheck.is_due());
+}
+
+#[tokio::test]
+async fn guidance_before_a_self_review_goes_through_the_checks() {
+    // The project's self review is off: the step has only the checks to run.
+    let fake = Fake::new(GUIDED_NEEDS_FIX).await;
+    let ticket = guided_at(&fake, &["self_review", "publish", "await_review"]).await;
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed(&fake, &ticket, "fixed.txt").await.is_some());
+    let run = last_run(&fake, &ticket);
+    let outcomes = fake.svc.store.steps(run.id).unwrap();
+    let review = outcomes.iter().find(|s| s.node == "self_review").unwrap();
+    let outputs = &review.outcome.as_ref().unwrap().outputs;
+    assert_eq!(outputs["changed"], json!(true));
+}
+
+#[tokio::test]
+async fn unblocking_a_publish_step_does_not_skip_its_failing_checks() {
+    // Nothing the agent does gets this check to pass after the guidance.
+    let fake = Fake::new("test ! -f guided.txt").await;
+    let ticket = guided_at(&fake, &["publish", "await_review"]).await;
+    let mut ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    unblock(&mut ticket);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
+    assert!(ticket.reason.unwrap().contains("still fails"));
+    assert!(fake.forge.state().prs.is_empty());
+}
+
+/// The ticket as a restarted daemon finds it.
+fn stored(fake: &Fake, id: i64) -> Ticket {
+    fake.svc.store.get(id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_delivered_guidance_turn_always_owes_the_checks() {
+    let fake = Fake::new(GUIDED_NEEDS_FIX).await;
+    let mut ticket = guided_at(&fake, &["publish", "await_review"]).await;
+    let id = ticket.id;
+    ticket.state = State::Publishing;
+    // The guidance turn itself records it, whatever its caller read before;
+    // the daemon stops right after the turn.
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    Box::pin(job.guide()).await.unwrap().unwrap();
+    drop(job);
+    assert!(fake.svc.store.pending_guidance(id).unwrap().is_empty());
+    assert!(stored(&fake, id).recheck.is_due());
+}
+
+#[tokio::test]
+async fn a_restart_after_a_catch_up_checks_the_branch_before_the_push() {
+    let fake = Fake::new("test ! -f other.txt || test -f fixed.txt").await;
+    let ticket = adopt_babysit(&fake).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let id = ticket.id;
+    fake.push_commit("fix-branch", "other.txt", "theirs\n")
+        .await;
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    let end = Box::pin(job.publish()).await.unwrap();
+    assert_eq!(end, StepEnd::Changed);
+    // The daemon stops here: only what was saved survives.
+    drop(job);
+    let mut job = crate::lifecycle::Job::new(&fake.svc, stored(&fake, id), None).unwrap();
+    let exec = Box::pin(job.system_step(SystemAction::Publish))
+        .await
+        .unwrap();
+    assert!(matches!(exec, Exec::Ended(_)), "the publish step ends");
+    let ticket = job.into_ticket();
+    assert!(pushed(&fake, &ticket, "fixed.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn a_self_review_whose_findings_were_not_addressed_runs_again() {
+    let review = "review: {reviewers: [me], self: same_agent}\n";
+    let fake = Fake::with_project("", review).await;
+    map(&fake, "", DEFAULT_ID);
+    let agent = fake.dir.path().join("agent");
+    std::fs::write(agent.join("findings"), "").unwrap();
+    std::fs::write(agent.join("fail-address"), "").unwrap();
+    let ticket = fake.claim(1).await;
+    let id = ticket.id;
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    Box::pin(job.drive()).await.unwrap_err();
+    drop(job);
+    let ticket = stored(&fake, id);
+    assert!(!ticket.self_reviewed);
+    assert!(ticket.recheck.is_due());
+    // The next review finds the same problem, and the agent fixes it.
+    std::fs::write(agent.join("findings"), "").unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.self_reviewed);
+    assert!(pushed(&fake, &ticket, "second.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn unblocking_after_the_last_review_round_gives_fresh_rounds() {
+    let review = "review: {reviewers: [me], max_rounds: 1}\n";
+    let fake = Fake::with_project("", review).await;
+    map(&fake, "", DEFAULT_ID);
+    let mut ticket = fake.drive(fake.claim(1).await).await;
+    // The one round the project allows is used up.
+    ticket.review_rounds = 1;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let mut ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.blocked_from, Some(State::AddressingReview));
+    // Tickets blocked by an older daemon recorded this state instead.
+    ticket.blocked_from = Some(State::Implementing);
+    unblock(&mut ticket);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.review_rounds, 1);
+    let renamed = pushed(&fake, &ticket, "feature.txt").await;
+    assert_eq!(renamed.as_deref(), Some("renamed\n"));
+}
+
+#[tokio::test]
+async fn skips_the_checks_a_workflow_ticket_is_blocked_on() {
+    let fake = Fake::new("false").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.blocked_from, Some(State::Checking));
+    let turns = fake.prompts().len();
+    let ticket = actions::skip_checks(&fake.svc, ticket.id, "web")
+        .await
+        .unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(fake.prompts().len(), turns, "no agent turn was needed");
+    assert!(pushed(&fake, &ticket, "feature.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn skips_the_checks_a_publish_step_is_blocked_on() {
+    let fake = Fake::new("test ! -f guided.txt").await;
+    let ticket = guided_at(&fake, &["publish", "await_review"]).await;
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.blocked_from, Some(State::Checking));
+    let ticket = actions::skip_checks(&fake.svc, ticket.id, "web")
+        .await
+        .unwrap();
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed(&fake, &ticket, "guided.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn a_publish_step_the_agent_blocked_did_not_stop_on_its_checks() {
+    let fake = Fake::new(GUIDED_NEEDS_FIX).await;
+    let ticket = guided_at(&fake, &["publish", "await_review"]).await;
+    let report = r#"{"status":"blocked","summary":"Stuck","blocker":{"kind":"access","detail":"Add the token"}}"#;
+    std::fs::write(fake.dir.path().join("agent/guided-result"), report).unwrap();
+    let mut ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(ticket.reason.clone().unwrap().contains("Add the token"));
+    assert_eq!(ticket.blocked_from, Some(State::Publishing));
+    // Nothing offers to skip the checks, and unblocking runs them.
+    let skipped = actions::skip_checks(&fake.svc, ticket.id, "web").await;
+    assert!(skipped.is_err());
+    unblock(&mut ticket);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed(&fake, &ticket, "fixed.txt").await.is_some());
+}
+
+const STUCK: &str = r#"{"contract":2,"outcome":"blocked","summary":"Stuck","blocker":{"kind":"access","detail":"Add the token"}}"#;
+
+/// Publish the ticket from the web page and drive it.
+async fn publish_work(fake: &Fake, ticket: &Ticket) -> Ticket {
+    let ticket = actions::publish(&fake.svc, ticket.id, "web").await.unwrap();
+    assert!(has_event(fake, &ticket, "PUBLISH"));
+    fake.drive(ticket).await
+}
+
+/// Publishing is refused with `why`, and the ticket and its run stay as they
+/// were.
+async fn refuses_to_publish(fake: &Fake, ticket: &Ticket, why: &str) {
+    let run = last_run(fake, ticket);
+    let before = steps(fake, &run);
+    let refused = actions::publish(&fake.svc, ticket.id, "web").await;
+    let error = format!("{:#}", refused.unwrap_err());
+    assert!(error.contains(why), "{error}");
+    assert_eq!(stored(fake, ticket.id).state, State::Blocked);
+    assert_eq!(steps(fake, &run), before);
+    assert_eq!(last_run(fake, ticket).status, run.status);
+}
+
+/// `nodes` in a line, then a successful end.
+fn chain(mut nodes: Vec<Value>) -> Value {
+    nodes.push(end("done", "success"));
+    let id = |n: &Value| n["id"].as_str().unwrap().to_owned();
+    let edges: Vec<Value> = nodes
+        .windows(2)
+        .map(|pair| edge(&id(&pair[0]), &id(&pair[1])))
+        .collect();
+    json!({"start": nodes[0]["id"], "nodes": nodes, "edges": edges})
+}
+
+fn system(action: &str) -> Value {
+    json!({"id": action, "name": action, "kind": "system", "action": action})
+}
+
+#[tokio::test]
+async fn publishes_the_committed_work_of_a_blocked_workflow_ticket() {
+    let fake = Fake::with_project("", "review: {self: same_agent}\n").await;
+    map(&fake, "", DEFAULT_ID);
+    fake.step_results(&[STUCK]);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(ticket.blocked_from, Some(State::Implementing));
+    let turns = fake.prompts().len();
+    let run = last_run(&fake, &ticket);
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(fake.prompts().len(), turns, "no agent turn");
+    assert!(pushed(&fake, &ticket, "feature.txt").await.is_some());
+    assert!(!ticket.complete, "the agent did not call the work complete");
+    assert_eq!(last_run(&fake, &ticket).id, run.id);
+    let steps = fake.svc.store.steps(run.id).unwrap();
+    let done = steps.iter().find(|s| s.node == "implement").unwrap();
+    assert_eq!(done.status, StepStatus::Done);
+    assert_eq!(done.outcome.as_ref().unwrap().summary, "Stuck");
+    let open = fake.svc.store.interventions(None, Some(run.id), true);
+    assert!(open.unwrap().is_empty());
+    assert!(actions::publish(&fake.svc, ticket.id, "web").await.is_err());
+}
+
+#[tokio::test]
+async fn publishes_the_work_of_a_step_that_never_reported() {
+    let fake = Fake::new("").await;
+    map(&fake, "", DEFAULT_ID);
+    fake.step_results(&[STUCK]);
+    let mut ticket = fake.drive(fake.claim(1).await).await;
+    // The next attempt ends with an error the scheduler gives up on: its
+    // step stays in the queue, with no request.
+    unblock(&mut ticket);
+    std::fs::write(fake.dir.path().join("agent/fail"), "").unwrap();
+    let mut ticket = drive_or_fail(&fake, ticket).await;
+    ticket.state = State::Blocked;
+    ticket.blocked_from = Some(State::Implementing);
+    fake.svc.store.save(&mut ticket).unwrap();
+    let run = last_run(&fake, &ticket);
+    assert_eq!(steps(&fake, &run).last().unwrap().1, StepStatus::Pending);
+    let turns = fake.prompts().len();
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(fake.prompts().len(), turns, "no agent turn");
+}
+
+#[tokio::test]
+async fn publishing_from_the_checks_leaves_out_the_self_review() {
+    let fake = Fake::with_project("test -f ../ok", "review: {self: same_agent}\n").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.blocked_from, Some(State::Checking));
+    let worktree = ticket.worktree.clone().unwrap();
+    std::fs::write(worktree.parent().unwrap().join("ok"), "").unwrap();
+    let turns = fake.prompts().len();
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(fake.prompts().len(), turns, "no agent turn");
+}
+
+#[tokio::test]
+async fn a_published_step_owes_the_checks_its_workflow_does_not_run() {
+    let fake = Fake::new("test -f fixed.txt").await;
+    fake.step_results(&[STUCK]);
+    let flow = chain(vec![
+        agent("a", &json!({})),
+        system("publish"),
+        system("await_review"),
+    ]);
+    let ticket = run_flow(&fake, &flow).await;
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed(&fake, &ticket, "fixed.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn publishing_keeps_an_approval_on_the_way() {
+    let fake = Fake::new("").await;
+    fake.step_results(&[STUCK]);
+    let flow = chain(vec![
+        agent("a", &json!({})),
+        approval("approve"),
+        system("publish"),
+        system("await_review"),
+    ]);
+    let ticket = run_flow(&fake, &flow).await;
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(fake.forge.state().prs.is_empty());
+    let request = open_request(&fake, &last_run(&fake, &ticket));
+    assert_eq!(request.kind, InterventionKind::Approval);
+    answer(&fake.svc, request.id, &json!({"approved": true}), "me")
+        .await
+        .unwrap();
+    let ticket = fake.drive(stored(&fake, ticket.id)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(fake.prompts().len(), 1, "no agent turn");
+}
+
+#[tokio::test]
+async fn refuses_to_publish_when_another_agent_step_comes_first() {
+    for between in [vec![], vec![system("run_checks")]] {
+        let fake = Fake::new("").await;
+        fake.step_results(&[STUCK]);
+        let mut nodes = vec![agent("a", &json!({}))];
+        let why = if between.is_empty() {
+            "goes on with agent step b after step a"
+        } else {
+            "reaches no publish step after step a without another agent step"
+        };
+        nodes.extend(between);
+        nodes.extend([agent("b", &json!({})), system("publish")]);
+        let ticket = run_flow(&fake, &chain(nodes)).await;
+        refuses_to_publish(&fake, &ticket, why).await;
+    }
+}
+
+#[tokio::test]
+async fn refuses_to_publish_in_a_workflow_without_a_publish_step() {
+    let fake = Fake::new("").await;
+    fake.step_results(&[STUCK]);
+    let ticket = run_flow(&fake, &line()).await;
+    refuses_to_publish(&fake, &ticket, "nothing to publish after step a").await;
+}
+
+#[tokio::test]
+async fn refuses_to_publish_beside_an_unfinished_branch() {
+    let fake = Fake::new("").await;
+    fake.step_results(&[STUCK]);
+    let ticket = run_flow(&fake, &approval_beside_b()).await;
+    refuses_to_publish(&fake, &ticket, "not finished with steps approve, b").await;
+}
+
+#[tokio::test]
+async fn refuses_to_publish_after_the_run_failed() {
+    let fake = Fake::new("").await;
+    let failed = r#"{"contract":2,"outcome":"failed","summary":"Cannot build it"}"#;
+    fake.step_results(&[failed]);
+    let mut flow = chain(vec![agent("a", &json!({})), system("publish")]);
+    flow["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(end("no", "failure"));
+    let to_no = json!({"id": "a-no", "from": "a", "to": "no", "on": "failed"});
+    flow["edges"].as_array_mut().unwrap().push(to_no);
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(last_run(&fake, &ticket).status, RunStatus::Failed);
+    refuses_to_publish(&fake, &ticket, "has ended").await;
+}
+
+#[tokio::test]
+async fn publishing_asks_for_an_optional_form_on_the_way() {
+    let fake = Fake::new("").await;
+    fake.step_results(&[STUCK]);
+    let mut ask = form("ask");
+    ask["fields"][0]["required"] = json!(false);
+    let flow = chain(vec![
+        agent("a", &json!({})),
+        ask,
+        system("publish"),
+        system("await_review"),
+    ]);
+    let ticket = run_flow(&fake, &flow).await;
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert!(ticket.reason.clone().unwrap().contains("Which name?"));
+    let request = open_request(&fake, &last_run(&fake, &ticket));
+    assert_eq!(request.kind, InterventionKind::Input);
+}
+
+#[tokio::test]
+async fn a_restart_while_publishing_still_owes_the_checks() {
+    let fake = Fake::new("test -f fixed.txt").await;
+    fake.step_results(&[STUCK]);
+    let flow = chain(vec![
+        agent("a", &json!({})),
+        system("publish"),
+        system("await_review"),
+    ]);
+    let mut ticket = run_flow(&fake, &flow).await;
+    // The daemon stops after the run moved on, before the action saves the
+    // ticket: a person unblocks the ticket it finds.
+    publish_stopped(&fake.svc, &mut ticket, "web")
+        .await
+        .unwrap();
+    let mut ticket = stored(&fake, ticket.id);
+    assert_eq!(ticket.state, State::Blocked);
+    unblock(&mut ticket);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed(&fake, &ticket, "fixed.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn refuses_to_publish_a_step_that_changed_nothing() {
+    let fake = Fake::new("").await;
+    map(&fake, "", DEFAULT_ID);
+    let fail = fake.dir.path().join("agent/fail");
+    std::fs::write(&fail, "").unwrap();
+    let mut ticket = drive_or_fail(&fake, fake.claim(1).await).await;
+    ticket.state = State::Blocked;
+    ticket.blocked_from = Some(State::Implementing);
+    fake.svc.store.save(&mut ticket).unwrap();
+    refuses_to_publish(&fake, &ticket, "nothing to publish").await;
+    // Unblocking still gives the agent its turn.
+    std::fs::remove_file(&fail).unwrap();
+    let mut ticket = stored(&fake, ticket.id);
+    unblock(&mut ticket);
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+}
+
+/// Agent `a`, whose `risk` output decides whether a person approves.
+fn approved_when_risky(condition: &Value) -> Value {
+    let risk = json!({"outputs": [{"name": "risk", "type": "text", "required": true}]});
+    let mut risky = edge("check", "approve");
+    risky
+        .as_object_mut()
+        .unwrap()
+        .extend(condition.as_object().unwrap().clone());
+    json!({
+        "start": "a",
+        "nodes": [agent("a", &risk), system("run_checks"),
+                  {"id": "check", "name": "check", "kind": "condition"},
+                  approval("approve"), system("publish"), end("done", "success")],
+        "edges": [edge("a", "run_checks"), edge("run_checks", "check"), risky,
+                  edge("check", "publish"), edge("approve", "publish"), edge("publish", "done")]
+    })
+}
+
+#[tokio::test]
+async fn refuses_to_publish_when_a_condition_reads_an_output_the_step_left_out() {
+    let by_test = json!({"when": {"test": {"path": "a.risk", "op": "eq", "value": "high"}}});
+    let by_cel = json!({"cel": "a.risk == \"high\""});
+    for condition in [by_test, by_cel] {
+        let fake = Fake::new("").await;
+        fake.step_results(&[STUCK]);
+        let ticket = run_flow(&fake, &approved_when_risky(&condition)).await;
+        refuses_to_publish(&fake, &ticket, "before it reported risk").await;
+    }
+}
+
+/// A fork into `first` and `second`, joined before the pull request, after
+/// the steps in `before`.
+fn forked(before: &Value, first: &Value, second: &Value) -> Value {
+    let (start, one, two) = (&before["id"], &first["id"], &second["id"]);
+    json!({
+        "start": start,
+        "nodes": [before, {"id": "f", "name": "f", "kind": "fork"}, first, second,
+                  {"id": "j", "name": "j", "kind": "join", "policy": "all"},
+                  system("publish"), system("await_review"), end("done", "success")],
+        "edges": [{"id": "s", "from": start, "to": "f"}, {"id": "f1", "from": "f", "to": one},
+                  {"id": "f2", "from": "f", "to": two}, {"id": "j1", "from": one, "to": "j"},
+                  {"id": "j2", "from": two, "to": "j"}, edge("j", "publish"),
+                  edge("publish", "await_review"), edge("await_review", "done")]
+    })
+}
+
+#[tokio::test]
+async fn publishing_the_last_branch_completes_its_join() {
+    let fake = Fake::new("").await;
+    let done = r#"{"contract":2,"outcome":"completed","summary":"Did it"}"#;
+    fake.step_results(&[done, done, STUCK]);
+    let [s, a, b] = ["s", "a", "b"].map(|id| agent(id, &json!({})));
+    let ticket = run_flow(&fake, &forked(&s, &a, &b)).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let ticket = publish_work(&fake, &ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(fake.prompts().len(), 3, "no agent turn");
+}
+
+#[tokio::test]
+async fn refuses_to_publish_from_checks_that_fork_to_an_agent() {
+    let fake = Fake::new("false").await;
+    let mut flow = forked(
+        &system("run_checks"),
+        &approval("approve"),
+        &agent("b", &json!({})),
+    );
+    flow["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(agent("a", &json!({})));
+    flow["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(edge("a", "run_checks"));
+    flow["start"] = json!("a");
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.blocked_from, Some(State::Checking));
+    refuses_to_publish(&fake, &ticket, "without another agent step").await;
+}
+
+/// Issues #1 and #2 in review on the Default workflow, #2 stacked on #1.
+async fn stacked_pair(fake: &Fake) -> (Ticket, Ticket) {
+    map(fake, "", DEFAULT_ID);
+    let first = fake.drive(fake.claim(1).await).await;
+    fake.forge.set_blocked_by(2, vec![1]);
+    let second = fake.drive(fake.claim(2).await).await;
+    assert_eq!(second.stacked_on, Some(1));
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    (first, second)
+}
+
+/// Poll the review of `ticket`, whose base moved, as the scheduler does.
+async fn poll_moved(fake: &Fake, ticket: Ticket) -> Ticket {
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    sync_run(&fake.svc, &ticket).unwrap();
+    assert_eq!(ticket.state, State::Publishing);
+    ticket
+}
+
+/// The ticket is back at the one review step of its run.
+fn waits_for_review(fake: &Fake, ticket: &Ticket) {
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(!ticket.refresh.is_due());
+    let run = last_run(fake, ticket);
+    assert_eq!(run.status, RunStatus::Running);
+    let steps = steps(fake, &run);
+    let active: Vec<_> = steps.iter().filter(|s| s.1.is_active()).collect();
+    assert_eq!(active, [&("await_review".into(), StepStatus::Waiting)]);
+    assert!(!steps.iter().any(|s| s.0 == "address_review"), "{steps:?}");
+}
+
+#[tokio::test]
+async fn a_stacked_ticket_follows_its_base_during_the_review_wait() {
+    let fake = Fake::new("").await;
+    let (first, second) = stacked_pair(&fake).await;
+    let run = last_run(&fake, &second);
+    let before = names(&fake, &run);
+    let turns = fake.prompts().len();
+    let base = first.branch.unwrap();
+    fake.push_commit(&base, "parent.txt", "parent\n").await;
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    let second = fake.drive(second).await;
+    waits_for_review(&fake, &second);
+    assert_eq!(names(&fake, &run), before, "no new step");
+    assert_eq!(fake.prompts().len(), turns, "no agent turn");
+    let parent = pushed(&fake, &second, "parent.txt").await;
+    assert_eq!(parent.as_deref(), Some("parent\n"));
+    // Nothing moved since: the next poll leaves it alone.
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    assert_eq!(second.state, State::AwaitingReview);
+}
+
+#[tokio::test]
+async fn a_stacked_ticket_retargets_during_the_review_wait() {
+    let fake = Fake::new("").await;
+    let (first, second) = stacked_pair(&fake).await;
+    fake.forge.merge_at(0).await;
+    let first = poll_review(&fake.svc, first).await.unwrap();
+    assert_eq!(first.state, State::Done);
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    let second = fake.drive(second).await;
+    waits_for_review(&fake, &second);
+    assert!(second.stacked_on.is_none());
+    assert_eq!(second.base.as_deref(), Some("main"));
+    let retargeted = (second.pr_number().unwrap(), "main".to_owned());
+    assert_eq!(fake.forge.state().retargets, [retargeted]);
+    // The review still ends the run.
+    fake.forge.merge().await;
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    sync_run(&fake.svc, &second).unwrap();
+    assert_eq!(second.state, State::Done);
+    assert_eq!(last_run(&fake, &second).status, RunStatus::Succeeded);
+}
+
+/// #2's base got a commit that conflicts with it, and `check` fails on what
+/// the agent makes of the conflict: the refresh stops on its checks.
+async fn refresh_stopped_on_checks(fake: &Fake) -> Ticket {
+    let (first, second) = stacked_pair(fake).await;
+    let base = first.branch.unwrap();
+    fake.push_commit(&base, "feature.txt", "parent\n").await;
+    let second = Box::pin(poll_moved(fake, second)).await;
+    let second = fake.drive(second).await;
+    assert_eq!(second.state, State::Blocked);
+    assert_eq!(second.blocked_from, Some(State::Checking));
+    let head = pushed(fake, &second, "feature.txt").await;
+    assert_ne!(head.as_deref(), Some("both\n"), "pushed unchecked");
+    second
+}
+
+/// Fails on the branch once the agent resolved a conflict, unless `ok` is
+/// there.
+const RESOLVED_FAILS: &str = "test -f ../ok || ! grep -q both feature.txt";
+
+#[tokio::test]
+async fn a_stopped_refresh_goes_on_when_the_ticket_is_unblocked() {
+    let fake = Fake::new(RESOLVED_FAILS).await;
+    let mut second = Box::pin(refresh_stopped_on_checks(&fake)).await;
+    // Still failing: it stops again rather than go to an address step.
+    unblock(&mut second);
+    let mut second = fake.drive(second).await;
+    assert_eq!(second.state, State::Blocked);
+    let ok = second.worktree.as_ref().unwrap().parent().unwrap();
+    std::fs::write(ok.join("ok"), "").unwrap();
+    unblock(&mut second);
+    let second = fake.drive(second).await;
+    waits_for_review(&fake, &second);
+    let resolved = pushed(&fake, &second, "feature.txt").await;
+    assert_eq!(resolved.as_deref(), Some("both\n"));
+}
+
+#[tokio::test]
+async fn a_stopped_refresh_skips_its_checks_or_publishes() {
+    for skip in [true, false] {
+        let fake = Fake::new(RESOLVED_FAILS).await;
+        let second = Box::pin(refresh_stopped_on_checks(&fake)).await;
+        let second = if skip {
+            actions::skip_checks(&fake.svc, second.id, "web").await
+        } else {
+            let ok = second.worktree.as_ref().unwrap().parent().unwrap();
+            std::fs::write(ok.join("ok"), "").unwrap();
+            actions::publish(&fake.svc, second.id, "web").await
+        };
+        let second = fake.drive(second.unwrap()).await;
+        waits_for_review(&fake, &second);
+        let resolved = pushed(&fake, &second, "feature.txt").await;
+        assert_eq!(resolved.as_deref(), Some("both\n"));
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_follows_guidance_and_survives_a_restart() {
+    let fake = Fake::new(GUIDED_NEEDS_FIX).await;
+    let (first, second) = stacked_pair(&fake).await;
+    let base = first.branch.unwrap();
+    fake.push_commit(&base, "parent.txt", "parent\n").await;
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    actions::guide(&fake.svc, second.id, "Add guided.txt", "web")
+        .await
+        .unwrap();
+    // The daemon stopped while the step ran.
+    let run = last_run(&fake, &second);
+    let step = fake.svc.store.steps(run.id).unwrap().pop().unwrap();
+    let store = &fake.svc.store;
+    assert_eq!(step.node, "await_review");
+    assert!(
+        store
+            .move_step(step.id, StepStatus::Waiting, StepStatus::Running)
+            .unwrap()
+    );
+    let second = fake.drive(stored(&fake, second.id)).await;
+    waits_for_review(&fake, &second);
+    for file in ["parent.txt", "guided.txt", "fixed.txt"] {
+        assert!(pushed(&fake, &second, file).await.is_some(), "{file}");
+    }
+}
+
+/// #2 stacked on #1 and in review, on a workflow that runs `beside` on a
+/// branch parallel to its pull request.
+async fn stacked_beside(fake: &Fake, beside: &[Value]) -> (Ticket, Ticket) {
+    let first = fake.drive(fake.claim(1).await).await;
+    fake.forge.set_blocked_by(2, vec![1]);
+    let pipeline = [system("publish"), system("await_review")];
+    let mut nodes = vec![
+        agent("s", &json!({})),
+        json!({"id": "f", "name": "f", "kind": "fork"}),
+    ];
+    let mut edges = vec![edge("s", "f")];
+    for branch in [&pipeline, beside] {
+        let mut last = "f";
+        for node in branch {
+            let id = node["id"].as_str().unwrap();
+            nodes.push(node.clone());
+            edges.push(edge(last, id));
+            last = id;
+        }
+        edges.push(edge(last, "j"));
+    }
+    nodes.push(json!({"id": "j", "name": "j", "kind": "join", "policy": "all"}));
+    nodes.push(end("done", "success"));
+    edges.push(edge("j", "done"));
+    let flow = publish(fake, &json!({"start": "s", "nodes": nodes, "edges": edges}));
+    map(fake, "", &flow);
+    let second = fake.drive(fake.claim(2).await).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    let base = first.branch.clone().unwrap();
+    fake.push_commit(&base, "parent.txt", "parent\n").await;
+    (first, second)
+}
+
+#[tokio::test]
+async fn a_refresh_leaves_the_request_of_a_parallel_step_open() {
+    let fake = Fake::new("").await;
+    let done = r#"{"contract":2,"outcome":"completed","summary":"Did it"}"#;
+    fake.step_results(&[done, STUCK]);
+    let (_, second) = Box::pin(stacked_beside(&fake, &[agent("b", &json!({}))])).await;
+    let request = open_request(&fake, &last_run(&fake, &second));
+    let turns = fake.prompts().len();
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    let second = fake.drive(second).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    assert!(pushed(&fake, &second, "parent.txt").await.is_some());
+    let still = open_request(&fake, &last_run(&fake, &second));
+    assert_eq!((still.id, still.node.as_str()), (request.id, "b"));
+    assert_eq!(fake.prompts().len(), turns, "no agent turn");
+}
+
+#[tokio::test]
+async fn a_parallel_step_that_is_ready_runs_after_a_refresh() {
+    let fake = Fake::new("").await;
+    let beside = [approval("approve"), agent("b", &json!({}))];
+    let (_, second) = Box::pin(stacked_beside(&fake, &beside)).await;
+    let request = open_request(&fake, &last_run(&fake, &second));
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    answer(&fake.svc, request.id, &json!({"approved": true}), "me")
+        .await
+        .unwrap();
+    let second = fake.drive(stored(&fake, second.id)).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    let steps = steps(&fake, &last_run(&fake, &second));
+    assert!(steps.contains(&("b".into(), StepStatus::Done)), "{steps:?}");
+    assert!(pushed(&fake, &second, "parent.txt").await.is_some());
+}
+
+#[tokio::test]
+async fn a_refresh_leaves_a_merged_pull_request_alone() {
+    let fake = Fake::new("").await;
+    let (first, second) = stacked_pair(&fake).await;
+    let base = first.branch.unwrap();
+    fake.push_commit(&base, "parent.txt", "parent\n").await;
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    // Merged while the refresh waits for a worker slot.
+    fake.forge.merge().await;
+    let second = fake.drive(second).await;
+    waits_for_review(&fake, &second);
+    assert!(pushed(&fake, &second, "parent.txt").await.is_none());
+    assert_eq!(fake.forge.state().prs.len(), 2, "no new pull request");
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    assert_eq!(second.state, State::Done);
+}
+
+#[tokio::test]
+async fn a_rebase_the_agent_stopped_after_is_checked_before_the_push() {
+    let fake = Fake::new("test -f fixed.txt || ! grep -q both feature.txt").await;
+    let (first, second) = stacked_pair(&fake).await;
+    let base = first.branch.unwrap();
+    fake.push_commit(&base, "feature.txt", "parent\n").await;
+    std::fs::write(fake.dir.path().join("agent/rebase-stuck"), "").unwrap();
+    let second = Box::pin(poll_moved(&fake, second)).await;
+    let mut second = fake.drive(second).await;
+    assert_eq!(second.state, State::Blocked);
+    assert_eq!(second.blocked_from, Some(State::Publishing));
+    unblock(&mut second);
+    let second = fake.drive(second).await;
+    waits_for_review(&fake, &second);
+    assert!(pushed(&fake, &second, "fixed.txt").await.is_some());
 }
 
 // --- Escalation on the workflow path (#31). ---
@@ -1477,34 +2452,4 @@ async fn the_default_workflow_escalates_out_of_fix_rounds() {
         "a fresh balanced session: {turns:?}"
     );
     assert!(ticket.worktree.as_ref().unwrap().join("fixed.txt").exists());
-}
-
-#[tokio::test]
-async fn a_workflow_step_records_its_own_profile_with_its_cost() {
-    let fake = Fake::new("").await;
-    let spec = crate::agents::ProfileSpec {
-        name: "Reviewer".into(),
-        role: "senior-software-engineer".into(),
-        runtime: "claude".into(),
-        model: None,
-        reasoning_effort: None,
-        account: None,
-        resources: vec![],
-        mcp_servers: vec![],
-    };
-    let reviewer = fake.svc.store.create_profile(&spec).unwrap();
-    // The project's default agent is the bare `claude` runtime; step `b`
-    // runs as the profile.
-    let flow = json!({
-        "start": "a",
-        "nodes": [agent("a", &json!({})), agent("b", &json!({"agent": reviewer.key})),
-                  end("done", "success")],
-        "edges": [edge("a", "b"), edge("b", "done")]
-    });
-    let ticket = run_flow(&fake, &flow).await;
-    assert_eq!(ticket.state, State::Done);
-    let costs = fake.svc.store.ticket_costs(ticket.id).unwrap();
-    let profiles: Vec<_> = costs.iter().map(|c| c.agent_profile.as_deref()).collect();
-    assert_eq!(profiles, [None, Some("profile:reviewer")]);
-    assert!(costs.iter().all(|c| c.runtime == "claude"));
 }

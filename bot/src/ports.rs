@@ -3,21 +3,15 @@
 //! shared with the shell version of amaru-bot.
 
 use anyhow::{Context, Result, bail};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The web port inside every bot container.
 pub const CONTAINER_PORT: u16 = 8765;
-/// Wanaku's Admin UI inside every bot container, published on the host's
-/// loopback only: its management API has no authentication.
+/// Wanaku's Admin UI inside every bot container, published next to the web
+/// page (on the same address) at the web port plus `wanaku_port_offset`.
 pub const WANAKU_PORT: u16 = 8080;
-
-/// The ports-file entry of a bot's Wanaku port: not a bot name, so lists
-/// of bots skip it.
-pub fn wanaku_entry(bot: &str) -> String {
-    format!("{bot}:wanaku")
-}
 
 pub struct Ports {
     dir: PathBuf,
@@ -151,6 +145,31 @@ impl Ports {
 /// Whether something on this host already listens on the port. Other
 /// errors (an address not on this host, a privileged port) are left for the
 /// runtime to report.
-fn busy(bind: &str, port: u16) -> bool {
-    TcpListener::bind((bind, port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+///
+/// On macOS (BSD sockets) a wildcard bind succeeds even while another
+/// program listens on the loopback address with the same port, so for a
+/// wildcard `bind` the loopback address is checked too.
+pub fn busy(bind: &str, port: u16) -> bool {
+    let in_use = |addr: &str| {
+        TcpListener::bind((addr, port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    let loopback = match bind.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) if ip.is_unspecified() => Some("127.0.0.1"),
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => Some("::1"),
+        _ => None,
+    };
+    in_use(bind) || loopback.is_some_and(in_use)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_port_held_on_loopback_is_busy_for_every_address() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(busy("127.0.0.1", port));
+        assert!(busy("0.0.0.0", port));
+    }
 }

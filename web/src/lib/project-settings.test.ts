@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  withCleanAfter,
+  withCleanRun,
   changedSections,
   cleaned,
   forkWorkHint,
@@ -30,6 +32,21 @@ describe('project settings', () => {
     expect(other.tickets_from).toBe('')
     const back = withSource(other, 'jira', { jira: filled.jira, tickets_from: '' })
     expect(back.jira?.project).toBe('WEB')
+  })
+
+  it('keeps the work on tickets of another repository only while they come from it', () => {
+    const other = { ...withSource(base(), 'other', { jira: null, tickets_from: 'acme/issues' }) }
+    const implement = { ...other, tickets_work: 'implement' as const }
+    expect(changedSections(other, implement)).toContain('source')
+    const repo = withSource(implement, 'repo', { jira: null, tickets_from: 'acme/issues' })
+    expect(repo.tickets_work).toBeUndefined()
+    const back = withSource(repo, 'other', {
+      jira: null,
+      tickets_from: 'acme/issues',
+      tickets_work: 'implement',
+    })
+    expect(back.tickets_work).toBe('implement')
+    expect(back.tickets_from).toBe('acme/issues')
   })
 
   it('refuses what the daemon refuses', () => {
@@ -105,6 +122,29 @@ describe('project settings', () => {
     expect(changedSections(p, next)).toEqual(['repository', 'review'])
     const kept = { ...p, delete_merged_branches: false }
     expect(changedSections(p, kept)).toEqual(['repository'])
+  })
+})
+
+describe('workspace clean command', () => {
+  const plain = { keep_blocked: '7d' }
+
+  it('sets a command with the daemon defaults, and keeps what it had', () => {
+    const set = withCleanRun(plain, 'cargo clean')
+    expect(set).toEqual({
+      keep_blocked: '7d',
+      clean: { run: 'cargo clean', timeout: '10m', after: '1h' },
+    })
+    const tuned = withCleanAfter(set, '1d')
+    expect(withCleanRun(tuned, 'mvn -q clean').clean).toEqual({
+      run: 'mvn -q clean',
+      timeout: '10m',
+      after: '1d',
+    })
+  })
+
+  it('removes it when blank, and has no delay without a command', () => {
+    expect(withCleanRun(withCleanRun(plain, 'cargo clean'), '  ').clean).toBeNull()
+    expect(withCleanAfter(plain, '1d')).toEqual(plain)
   })
 
   it('flags only the lifecycle area whose fields change', () => {

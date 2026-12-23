@@ -40,8 +40,8 @@ person only at real boundaries, and always reaches an end step.
    `await_review`, `address_review`, `post_analysis`.
 4. **Human steps.** `approval` (reject takes `failed`) or `input` (a form
    of `fields`). Add them only where a person must decide.
-5. **Branches.** A `condition` with edges whose `when` predicates read
-   earlier outputs, and one default edge. `fork` + `join` (`all` or
+5. **Branches.** A `condition` with edges whose `when` predicates or `cel`
+   expressions read earlier outputs, and one default edge. `fork` + `join` (`all` or
    `any`) for parallel work; nothing exclusive (publish, review) inside a
    fork region.
 6. **Failure paths.** Give `failed` and `blocked` outcomes a path when the

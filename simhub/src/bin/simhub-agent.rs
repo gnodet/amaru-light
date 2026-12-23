@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
     let driver = Driver::from_args(&args);
     let dir = PathBuf::from(std::env::var("SIMHUB_AGENT").context("SIMHUB_AGENT is not set")?);
     if is_status(&args) {
-        return signed_in(&dir, driver);
+        return signed_in(&dir, driver, &args);
     }
     let prompt = read_prompt()?;
     let kind = kind_of(&prompt);
@@ -178,12 +178,21 @@ async fn stop_early(out: &Out<'_>, kind: &str, turn: &Value) -> Result<Option<i3
 
 fn is_status(args: &[String]) -> bool {
     let pair: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
-    matches!(pair.as_slice(), ["auth" | "login", "status"])
+    matches!(
+        pair.as_slice(),
+        ["auth" | "login", "status"] | ["auth", "list"]
+    )
 }
 
 /// Signed in unless the folder holds `signed-out`.
-fn signed_in(dir: &Path, driver: Driver) -> Result<()> {
+fn signed_in(dir: &Path, driver: Driver, args: &[String]) -> Result<()> {
     if dir.join("signed-out").exists() {
+        let pair: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
+        if matches!(pair.as_slice(), ["auth", "list"]) {
+            // Match the real OpenCode CLI: no credentials still exits 0.
+            println!("No authenticated integrations");
+            return Ok(());
+        }
         println!("Not logged in");
         std::process::exit(1);
     }
@@ -201,14 +210,17 @@ fn read_prompt() -> Result<String> {
 }
 
 /// The MCP servers the daemon gave the turn, by name, as the CLI reads
-/// them: Claude Code's `--mcp-config` file, OpenCode's inline config;
-/// `null` when there is none.
+/// them: Claude Code's `--mcp-config` file, OpenCode's inline config,
+/// IBM Bob's user-wide settings; `null` when there is none.
 fn mcp_servers(driver: Driver) -> Value {
     let config = match driver {
         Driver::Claude => std::fs::read_to_string(".amaru/mcp.json").ok(),
         Driver::Omp => std::fs::read_to_string(".omp/mcp.json").ok(),
         Driver::OpenCode => std::env::var("OPENCODE_CONFIG_CONTENT").ok(),
-        Driver::Codex | Driver::Bob => None,
+        Driver::Bob => std::env::var("HOME")
+            .ok()
+            .and_then(|h| std::fs::read_to_string(format!("{h}/.bob/settings/mcp.json")).ok()),
+        Driver::Codex => None,
     };
     let Some(config) = config.and_then(|c| serde_json::from_str::<Value>(&c).ok()) else {
         return Value::Null;

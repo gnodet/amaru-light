@@ -95,7 +95,8 @@ VOLUME ["/data"]
 # the first start and keeps it in /data/web-token.
 EXPOSE 8765
 # Wanaku's Admin UI and management API, which have no authentication:
-# publish it on the host's loopback only (-p 127.0.0.1:8080:8080). Its MCP
+# publish it only where the web page is (-p 127.0.0.1:8080:8080), and set
+# AMARU_WANAKU_UI_PORT when the host port is not 8080. Its MCP
 # (8081), inference (8083) and A2A (8084) listeners stay inside the
 # container, where a project's tests cannot bind those ports.
 # AMARU_WANAKU=0 runs the daemon without Wanaku.

@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { USAGE } from '@/features/disk/disk-page'
 import { SizeValue } from '@/features/disk/size-value'
-import { bySize, measuring, total, useWorktreeSizes } from '@/features/disk/sizes'
+import { bySize, measuring, progress, total, useWorktreeSizes } from '@/features/disk/sizes'
 import { worktreesQuery } from '@/lib/api/queries'
 import type { Worktree } from '@/lib/api/types'
 import { size } from '@/lib/format'
@@ -55,7 +55,9 @@ export function ProjectWorktrees() {
           <p className="mb-2 text-label text-muted-foreground">
             {mine.length} {mine.length === 1 ? 'worktree' : 'worktrees'},{' '}
             {sum.partial ? `at least ${size(sum.bytes)}` : size(sum.bytes)}
-            {measuring(mine, sizes) ? ' (measuring…)' : null}
+            {measuring(mine, sizes)
+              ? ` (measuring: ${progress(mine, sizes).done} of ${mine.length})`
+              : null}
           </p>
           <ul className="flex flex-col divide-y divide-border">
             {mine.map((w) => (

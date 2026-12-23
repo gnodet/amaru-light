@@ -2,12 +2,12 @@
 //!
 //! Values keep their `${NAME}` references wherever the CLI can fill them
 //! in from its environment, which already holds the secrets: Claude Code
-//! reads `${NAME}`, OpenCode `{env:NAME}`, and Codex takes the names of
+//! reads `${NAME}`, OpenCode `{env:NAME}`, IBM Bob `${env:NAME}`, and Codex takes the names of
 //! the variables. A value the CLI cannot take that way is filled in here
 //! and passed as an environment variable of the CLI, never as an argument.
 
 use crate::{
-    mcp::{self, McpArgs, McpLaunch, McpServerSpec, McpTransport, Part},
+    mcp::{self, McpArgs, McpLaunch, McpServerSpec, McpSet, McpTransport, Part},
     process,
 };
 use serde_json::{Map, Value, json};
@@ -233,6 +233,40 @@ fn codex_http(spec: &McpServerSpec) -> Result<String, String> {
 }
 
 /// Runtimes that take no servers from Amaru: each is skipped, with why.
+/// IBM Bob's user-wide MCP settings, under its home. Bob takes MCP
+/// servers from no flag or variable, only from this file and the
+/// workspace's `.bob/mcp.json`, which may belong to the project.
+pub const BOB_FILE: &str = ".bob/settings/mcp.json";
+
+/// IBM Bob: Wanaku's gateway, which is the same for every turn, goes into
+/// [`BOB_FILE`] next to the user's own servers, with `${env:NAME}` in its
+/// headers. Any other set differs from turn to turn and would stay behind
+/// in that file, so its servers are left out.
+pub fn bob(set: &McpSet) -> McpArgs {
+    if !set.gateway {
+        return unsupported(
+            &set.launches,
+            "IBM Bob takes only the Wanaku gateway from Amaru; it reads other MCP servers from its own settings files",
+        );
+    }
+    let wrap = |n: &str| format!("${{env:{n}}}");
+    let mut all = Map::new();
+    for s in &set.launches {
+        let headers: Map<_, _> = s
+            .spec
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(mcp::rewrite(v, &wrap))))
+            .collect();
+        let url = mcp::rewrite(&s.spec.url, &wrap);
+        all.insert(s.key.clone(), json!({ "url": url, "headers": headers }));
+    }
+    McpArgs {
+        home_files: vec![(BOB_FILE.to_owned(), json!({ "mcpServers": all }))],
+        ..McpArgs::default()
+    }
+}
+
 pub fn unsupported(servers: &[McpLaunch], why: &str) -> McpArgs {
     McpArgs {
         skipped: servers

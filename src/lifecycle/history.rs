@@ -4,7 +4,7 @@
 //! the rest; a person is the last resort.
 
 use super::{Job, blocked, turn::Session};
-use crate::settings::GuardInput;
+use crate::{settings::GuardInput, ticket::Owed};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::Path;
@@ -172,15 +172,12 @@ impl Job<'_> {
         self.ticket.stacked_on = None;
         self.ticket.rebase_turns = 0;
         self.ticket.fork_point = Some(fork);
+        let retargets = self.project.fork.is_none() || self.pr_in_fork();
         // Saved with the new base, so the parent's branch is never seen as
         // free while the pull request still targets it on the forge.
-        // A fork project's pull requests already target the base branch, so
-        // nothing is pending for them, except one inside the fork, which
-        // targets its parent's branch and must be moved like an upstream one.
-        let retargets = self.project.fork.is_none() || self.pr_in_fork();
         self.ticket.retarget_pending = old
             .clone()
-            .filter(|_| self.ticket.pr().is_some() && retargets)
+            .filter(|_| self.ticket.has_pr() && retargets)
             .map(crate::ticket::BranchName::boxed);
         self.log(&format!(
             "#{parent} merged: retargeted from {} to {base}",
@@ -198,14 +195,13 @@ impl Job<'_> {
     /// A forge that refuses must not stop the ticket: `retarget_pending`
     /// stays, which keeps the parent's branch on the remote, and
     /// `poll_review` tries again. Skipped for fork projects, whose pull
-    /// requests already target the base branch, except a pull request inside
-    /// the fork, which targets its parent's branch.
+    /// requests already target the base branch, except a pull request
+    /// inside the fork, which targets its parent's branch.
     async fn retarget_pr(&mut self, base: &str) -> Result<()> {
-        let retargets = self.project.fork.is_none() || self.pr_in_fork();
         let Some(pr) = self
             .ticket
             .pr()
-            .filter(|_| retargets && self.ticket.retarget_pending.is_some())
+            .filter(|_| self.ticket.retarget_pending.is_some())
         else {
             return Ok(());
         };
@@ -406,6 +402,9 @@ impl Job<'_> {
         self.record_branch_files().await?;
         self.ticket.remote_seen = Some(tip.to_owned());
         self.ticket.lease = Some(tip.to_owned());
+        // Saved with the tip: from here on a restart no longer finds these
+        // commits to take in, and must not push them unchecked.
+        self.ticket.recheck = Owed::Due;
         self.save()
     }
 
@@ -528,6 +527,10 @@ impl Job<'_> {
             ("command", command.as_str()),
         ];
         let prompt = self.svc.prompts.render("rebase", &vars);
+        // Owed from before the turn: one that stops, or a daemon that does,
+        // after the rebase would leave a branch that looks up to date.
+        self.ticket.recheck = Owed::Due;
+        self.save()?;
         let report = self.turn(&self.agent()?, &prompt, Session::Ticket).await?;
         self.accept(report).await?;
         Box::pin(self.repair_history()).await?;

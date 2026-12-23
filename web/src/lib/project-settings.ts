@@ -4,9 +4,12 @@ import type {
   LevelAgents,
   PhaseAgents,
   ProjectSettings,
+  TicketsWork,
 } from '@/lib/api/types'
 import { effortProblem, LEVELS, PHASES } from '@/lib/effort'
 import { isRepo } from '@/lib/setup'
+
+type Workspace = ProjectSettings['workspace']
 
 /** Where a project's tickets come from. */
 export type Source = 'repo' | 'other' | 'jira'
@@ -51,9 +54,27 @@ export function newProject(agent: string): ProjectSettings {
       resolve_threads: false,
       reaction: 'thumbs_up',
       rerequest: true,
+      by: 'others',
     },
     workspace: { keep_blocked: '7d' },
   }
+}
+
+/**
+ * The workspace with its clean command set to `run`: blank removes
+ * `workspace.clean`, and a new command gets the daemon's defaults
+ * (src/settings.rs) for what the form does not edit.
+ */
+export function withCleanRun(workspace: Workspace, run: string): Workspace {
+  if (!run.trim()) return { ...workspace, clean: null }
+  const was = workspace.clean
+  return { ...workspace, clean: { run, timeout: was?.timeout ?? '10m', after: was?.after ?? '1h' } }
+}
+
+/** The workspace with the idle delay before the daemon frees build output. */
+export function withCleanAfter(workspace: Workspace, after: string): Workspace {
+  const clean = workspace.clean
+  return clean ? { ...workspace, clean: { ...clean, after } } : workspace
 }
 
 export const emptyJira = (): JiraSettings => ({
@@ -78,12 +99,17 @@ export function sourceOf(p: ProjectSettings): Source {
 export function withSource(
   p: ProjectSettings,
   source: Source,
-  stash: { jira: JiraSettings | null; tickets_from: string | null },
+  stash: {
+    jira: JiraSettings | null
+    tickets_from: string | null
+    tickets_work?: TicketsWork
+  },
 ): ProjectSettings {
   return {
     ...p,
     jira: source === 'jira' ? (p.jira ?? stash.jira ?? emptyJira()) : null,
     tickets_from: source === 'other' ? (p.tickets_from ?? stash.tickets_from ?? '') : null,
+    tickets_work: source === 'other' ? (p.tickets_work ?? stash.tickets_work) : undefined,
   }
 }
 
@@ -241,7 +267,7 @@ const PICK: Record<SectionKey, (p: ProjectSettings) => unknown> = {
     p.delete_merged_branches,
     p.promote ?? null,
   ],
-  source: (p) => [p.jira, p.tickets_from],
+  source: (p) => [p.jira, p.tickets_from, p.tickets_work ?? 'tests'],
   intake: (p) => p.intake,
   agent: (p) => [p.agent, p.step_timeout, p.idle_timeout],
   accounts: (p) => Boolean(p.own_accounts_only),

@@ -5,6 +5,7 @@ poll_interval: 60s
 max_parallel: 2          # tickets this machine works on at once (0 to 4;
                          # 0 needs hosts, and leaves every ticket to them)
 gh: gh
+github_host: github.com  # or a GitHub Enterprise host, such as github.example.com
 bot_login: amaru-bot     # optional; its own comments never count as review feedback
 web:
   listen: 127.0.0.1:8765 # the web interface; 0.0.0.0:8765 in a container
@@ -33,6 +34,9 @@ agents:
   #   driver: opencode
   #   command: opencode
   #   args: [--auto]
+  #   # Sign-in defaults to `opencode auth login opencode --method device
+  #   # --standalone`. Other providers need an override, for example:
+  #   # login: [auth, login, openai, --method, chatgpt-headless, --standalone]
   #   # A self-hosted, OpenAI-compatible endpoint (vLLM, LiteLLM, Ollama...).
   #   # Profiles on this runtime pick a model as <provider>/<model>, here
   #   # custom/qwen3-coder. The key is read from the variable key_env names
@@ -40,23 +44,13 @@ agents:
   #   # and is never written into OpenCode's configuration; leave key_env out
   #   # for an endpoint that takes no key. Claude Code and Codex reach their
   #   # endpoints with variables in env instead (ANTHROPIC_BASE_URL,
-  #   # OPENAI_BASE_URL).
+  #   # OPENAI_BASE_URL). Endpoint runtimes have no auth-list status check;
+  #   # for a bring-your-own provider config, set `login_status: []`.
   #   endpoint:
   #     url: https://llm.example.com/v1
   #     key_env: LLM_API_KEY
   #     models: [qwen3-coder]
   #     provider: custom          # the default
-  # oh-my-pi (omp). It installs with bun (`bun install --global
-  # @oh-my-pi/pi-coding-agent`), not npm, so the daemon's user needs bun with
-  # ~/.bun/bin on PATH. Its default approval mode is `yolo`, so it needs no
-  # unattended flags; sign in with an API key in `env` (keep the value in
-  # Secrets). The daemon itself passes `--mode json`, `--model` and `--resume`,
-  # and `--only-mcp` with a profile's MCP servers.
-  # omp:
-  #   driver: omp
-  #   command: omp
-  #   env:
-  #     ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
   # Claude Code through Google Vertex AI (or AWS Bedrock). Readiness requires
   # the cloud credentials to be in place, not only the switch: a Vertex runtime
   # with no Google application default credentials (and a Bedrock one with no
@@ -75,6 +69,18 @@ agents:
   #     ANTHROPIC_VERTEX_PROJECT_ID: my-gcp-project
   #     CLOUD_ML_REGION: global
   #     # GOOGLE_APPLICATION_CREDENTIALS: /path/to/service-account.json
+
+  # oh-my-pi (omp). It installs with bun (`bun install --global
+  # @oh-my-pi/pi-coding-agent`), not npm, so the daemon's user needs bun with
+  # ~/.bun/bin on PATH. Its default approval mode is `yolo`, so it needs no
+  # unattended flags; sign in with an API key in `env` (keep the value in
+  # Secrets). The daemon itself passes `--mode json`, `--model` and `--resume`,
+  # and `--only-mcp` with a profile's MCP servers.
+  # omp:
+  #   driver: omp
+  #   command: omp
+  #   env:
+  #     ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
 
 projects:
   - project.yaml
@@ -116,10 +122,12 @@ projects:
 # reaches them through one entry, <mcp_url>/<namespace>/mcp, with each call
 # in Wanaku's audit log. Stdio servers then reach no agent. It is off by
 # default; the container runs Wanaku and turns it on with AMARU_WANAKU=1,
-# and AMARU_WANAKU=0 turns it off. AMARU_WANAKU_UI_URL overrides ui_url.
+# and AMARU_WANAKU=0 turns it off. AMARU_WANAKU_UI_PORT overrides ui_port and
+# AMARU_WANAKU_UI_URL overrides ui_url.
 # wanaku:
 #   enabled: false
 #   api_url: http://127.0.0.1:8080   # the management API (no authentication)
 #   mcp_url: http://127.0.0.1:8081   # the MCP endpoint, as the agents reach it
-#   ui_url: http://localhost:8080/   # the Admin UI, as the browser reaches it
+#   ui_port: 8080                    # the Admin UI's host port; the link uses the page's host
+#   ui_url: https://wanaku.example.test/admin/   # or the Admin UI's whole address
 #   namespace: amaru

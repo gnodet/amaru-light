@@ -2,7 +2,9 @@
 
 How Amaru Light is built: its principles, components, modules and the
 ticket lifecycle in the code. For using and operating it, see the
-[documentation](../README.md#documentation).
+[documentation](../README.md#documentation). For the target Runtime deployment/execution model, see
+[distributed execution](distributed-execution.md); cross-product ownership and ADR reconciliation are being tracked in
+[Amaru PR #587](https://github.com/amaru-oss/amaru/pull/587) until that work is merged.
 
 Amaru Light is one Rust binary, `amaru`, plus the separate `amaru-guard`
 crate. It is a long-running daemon for one person: it claims GitHub or Jira
@@ -20,10 +22,13 @@ Goals:
   stop on the ticket.
 - Runs unattended for days on a laptop, a home server or a cloud VM.
 
-Non-goals: team features (multi-tenancy, RBAC), auto-merge, agent SDKs, a
-general-purpose workflow engine. Projects can shape how their tickets run
-with [project workflows](#project-workflows), but those run on the same
-lifecycle, one ticket at a time.
+Non-goals for the standalone product remain team features (multi-tenancy,
+RBAC), auto-merge, agent SDKs and a general-purpose workflow engine. The
+separate target Runtime deployment model may integrate optionally with
+Platform for cross-Runtime governance; this does not make Platform or team
+features prerequisites for standalone operation. Projects can shape how
+their tickets run with [project workflows](#project-workflows), but those
+run on the same lifecycle, one ticket at a time.
 
 ## Principles
 
@@ -84,6 +89,17 @@ lifecycle, one ticket at a time.
 The daemon acts as a separate bot GitHub account; its token comes from
 `GH_TOKEN`, either in the daemon's environment or stored as a secret.
 
+The GitHub instance is github.com unless the daemon file's `github_host` (or
+`AMARU_GITHUB_HOST`) names another one: a GitHub Enterprise Server host or a
+`<name>.ghe.com` subdomain. It is read once, at the start. Mirrors clone from
+`https://<host>/`, issue and pull request URLs are parsed and built on it, and
+every child process, agents included, gets `GH_HOST=<host>`
+(`process::child_env`). `gh` reads `GH_TOKEN` only for github.com and
+`*.ghe.com`, so for a Server host the token is also passed as
+`GH_ENTERPRISE_TOKEN`, unless one is set already. Git still needs credentials
+for the host: `gh auth setup-git --hostname <host>`, or a
+`credential.https://<host>.helper`.
+
 Polling a ticket in review is kept cheap. Every REST GET the poll makes
 (`GitHub::get`) carries an `If-None-Match` ETag, so an unchanged resource
 answers `304 Not Modified`, which does not count against GitHub's primary rate
@@ -104,6 +120,12 @@ page, stored in SQLite and applied at once: a change rebuilds the services
 snapshot (`Live`), which the scheduler and requests take afresh while a
 running job keeps the one it started with. `SIGHUP` reads the file again. See
 [configuration-architecture.md](configuration-architecture.md).
+
+### Distributed execution (target)
+
+The current daemon spawns agent CLI child processes locally; the target keeps Runtime as the coordinator and migrates each Assignment to container execution, extending the same provider/strategy contract to optional remote Environment Workers. Podman is preferred and Docker is supported as an alternative. A container is an execution strategy, not a Host. Remote Workers are added only when a workload needs capabilities unavailable locally; they do not own scheduling or ticket lifecycle. This is a target architecture, not a claim that distributed Workers are already shipped. See [distributed execution](distributed-execution.md) and [Epic #270](https://github.com/amaru-oss/amaru-light/issues/270).
+
+Terminology: the existing configuration/schema field `runtime` refers to an agent CLI/backend; call that an **Agent Runtime** or **Agent Driver** in architecture prose. The `amaru-bot` setting `runtime = podman|docker` refers to the **container runtime/provider**. Reserve **Amaru Runtime** / **Runtime** for the daemon/execution product. Existing persisted names and API fields remain unchanged until an explicit compatibility migration is approved.
 
 ### Agent drivers
 
@@ -174,7 +196,7 @@ also in a running ticket.
 | `codex` | `-c mcp_servers.<id>={...}`; secrets by name (`env_vars`, `env_http_headers`, `bearer_token_env_var`) |
 | `opencode` | `OPENCODE_CONFIG_CONTENT`, with `{env:NAME}` |
 | `omp` | `.omp/mcp.json` (Git-ignored, mode 0600, removed after the turn) through `--only-mcp`; `${NAME}` stays as written |
-| `bob` | none: Bob reads servers only from its own settings files, so each is left out with a reason |
+| `bob` | none: Bob reads servers only from its own settings files, so each is left out with a reason; with Wanaku on, the gateway goes into `~/.bob/settings/mcp.json` (below) |
 
 Secret values never reach an argument, a prompt or an event: the CLI reads
 them from its environment, where every process the daemon starts already
@@ -227,12 +249,25 @@ in the daemon too. While Wanaku is on (`src/wanaku.rs`):
   and the page says so. Nothing falls back to direct connections while
   Wanaku is down, which would skip the audit: Claude Code reports the
   gateway failed, which becomes `MCP_SERVER_FAILED`.
-- IBM Bob takes no MCP servers from Amaru, with Wanaku or without.
+- IBM Bob takes MCP servers from no flag or variable, only from its own
+  settings files, so a Bob turn gets the gateway in
+  `~/.bob/settings/mcp.json` (`McpArgs::home_files`): the `wanaku` entry,
+  with `${env:NAME}` in its headers, replaces any earlier one and the
+  user's own servers stay. It stays there after the turn (it holds no
+  secret value, and a Bob session started by hand then goes through the
+  gateway too). The file keeps its mode (a new one is 0600). A file that
+  is not a JSON object is left alone and the turn fails, since Bob would
+  otherwise reach its servers around Wanaku's audit. Bob's own servers still load next to it (#318). With
+  Wanaku off, Bob still gets no servers from Amaru: a profile's servers
+  differ from turn to turn and would stay behind in that file.
 - The server pages show each forward's state (`gateway` in
   `/api/mcp-servers`, read with one `GET /api/v1/forwards`), and the page
-  links to the Admin UI (`ui_url` in `/api/info`, opened in a new tab: the
-  CSP blocks frames). The management API has no authentication: publish
-  port 8080 on the host's loopback only.
+  links to the Admin UI, opened in a new tab (the CSP blocks frames). The
+  link is `wanaku.ui_url` when set, else `/admin/` on port
+  `wanaku.ui_port` of the host the browser reached the page by
+  (`/api/info` gives both), so it works from another machine. The
+  management API has no authentication: publish port 8080 only where the
+  web page is published, and only to people who may change the gateway.
 
 The entrypoint supervises both processes: a stop signal reaches both (the
 daemon stops on SIGTERM as on Ctrl-C; Wanaku saves its state, which takes up
@@ -293,7 +328,8 @@ PUBLISHING -> AWAITING_REVIEW -> DONE (a human merged the pull request)
               ADDRESSING_REVIEW
 AWAITING_REVIEW -> PUBLISHING (a stacked ticket whose base branch moved or
                    merged: freshen rebases, or retargets onto the base, and
-                   pushes; `src/lifecycle/review.rs`)
+                   pushes; `src/lifecycle/review.rs`; a workflow ticket
+                   does it in the step that waits, see "Workflows")
 QUEUED -> WAITING (a dependency has no pull request yet) -> QUEUED
 any state -> BLOCKED (reason posted on the issue) | CANCELLED (issue closed)
 ```
@@ -342,21 +378,30 @@ PR comments, which have no thread state. It is `false` by default.
 
 When the pull request merges, `finish` (`src/lifecycle/review.rs`) marks the
 ticket `DONE` and, with the project setting `delete_merged_branches` (default
-on), deletes the branch it pushed from the repository it pushed to (the fork
-for fork projects, which GitHub's "Automatically delete head branches" does
-not cover): one `Forge::delete_branch` call per merged ticket, in
+on, so existing projects start deleting merged branches when they upgrade,
+upstream too for projects without a fork), deletes the branch it pushed from
+the repository it pushed to (the fork for fork projects, which GitHub's
+"Automatically delete head branches" does not cover), in
 `src/lifecycle/branch.rs`. An adopted pull request's branch is never deleted:
-it belongs to a person. A branch another ticket still needs is kept and
-recorded in `Ticket::branch_to_delete` (`BRANCH_DELETE_DEFERRED`), and each poll
-(`lifecycle::delete_owed`) deletes it once none does (`Store::branch_in_use`):
-a stacked ticket based on it, until GitHub has moved its pull request onto the
-base branch (deleting a pull request's base closes it; a refused retarget stays
-in `Ticket::retarget_pending` and `poll_review` tries it again on each poll); a
-cancelled stacked ticket with a pull request, which cancelling leaves open;
+it belongs to a person. The merged pull request's head is recorded with the
+owed delete in `Ticket::branch_to_delete`, and the branch is deleted only
+while its tip (`Forge::branch_head`) is still that head: a branch that moved
+since, such as one a stacked pull request merged into, holds commits the base
+lacks and is kept (`BRANCH_DELETE_SKIPPED`). That is two forge calls per
+merged ticket. A branch another ticket still needs is kept
+(`BRANCH_DELETE_DEFERRED`), and each poll (`lifecycle::delete_owed`) deletes it
+once none does (`Store::branch_in_use`): a stacked ticket based on it, until
+GitHub has moved its pull request onto the base branch (deleting a pull
+request's base closes it; a refused retarget stays in
+`Ticket::retarget_pending` and `poll_review` tries it again on each poll); a
+cancelled stacked ticket with a pull request, which cancelling leaves open
+(not for a branch in a fork, which no upstream pull request can be based on);
 and a later claim of the same issue on the same branch, live or cancelled,
-whose work the branch holds. A branch already
-gone counts as deleted (`BRANCH_DELETED`), and a failure is only recorded
-(`BRANCH_DELETE_FAILED`): the ticket is done either way.
+whose work the branch holds. A branch already gone (GitHub's 422 "Reference
+does not exist"; a 404 may only mean the token cannot see the repository)
+counts as deleted (`BRANCH_DELETED`). A failure (`BRANCH_DELETE_FAILED`) is
+tried again on later polls, up to three times in all: the ticket is done
+either way.
 
 An adopted PR (`Origin::Adopted`) skips implementation:
 
@@ -525,6 +570,32 @@ request merges, the ticket closes the fork issue with a link to it
 merging, the fork issue is told and stays open. `amaru doctor` warns when a
 fork whose issues are taken has them turned off, as GitHub does on a new fork.
 
+### Whose move a ticket is
+
+The ticket list says whose move each ticket is: `Ticket::waiting_on`, computed
+for the page and never stored (no state is added for it). The first rule that
+matches wins:
+
+| # | Situation | `waiting_on` |
+| --- | --- | --- |
+| 1 | The ticket ended (`State::is_terminal`) | none |
+| 2 | Its workflow run has a request open for a person | `you` |
+| 3 | `AWAITING_REVIEW` with its pull request still inside the fork (`Ticket::fork_first_unpromoted`) | `you` |
+| 4 | `AWAITING_REVIEW`, any other ticket | the project's `review.by` |
+| 5 | Anything else, `BLOCKED` and `ADDRESSING_REVIEW` included | none |
+
+`review.by` (`me` or `others`, by default `others`) says who reviews the
+project's pull requests once they are in its repository; it only changes what
+the page lists as waiting for you, never what the daemon does with a review. A
+ticket whose project is gone counts as reviewed by others. A project without a
+fork, a Jira project and a `tickets_from` project only reach rows 1, 2, 4 and 5.
+The list filters with `waiting_on=you|others` (`waiting=true` still means
+`you`), `Store::tickets_page` expresses the same rule in SQL, and
+`GET /api/tickets/counts` gives `waiting` (for you) and `waiting_others`.
+The page's "Waiting for you" and "Waiting for others" buttons use them, and
+the state badge of a ticket awaiting review inside the fork reads "review in
+fork". Everything comes from the store and the settings: no forge call.
+
 ### Ticket origins
 
 A ticket enters the queue through one of four origins (`Origin` in
@@ -546,11 +617,12 @@ silence. Analysis tickets change no code and ignore the pull request.
 The search for that PR (`Forge::prs_for_issue`, matched by `pr_addresses` in
 `src/forge/mod.rs`) respects the issue's kind: a GitHub issue is found by a
 closing keyword and `#N` of its own repository, a `tickets_from` issue by
-`Tests for owner/name#N`, a fork issue by a closing keyword in a pull request
-inside the fork (`IssueRef::pr_repo`), and a Jira issue by its key in the pull
-request's title or after a closing keyword — never by a bare `#N`, which would
-be an unrelated GitHub issue. A fork issue's ticket blocks instead of adopting
-what it finds (see the contributor flow above). Adopting a pull request directly (a PR reference in
+`Tests for owner/name#N` or a closing keyword and `owner/name#N`, a fork issue
+by a closing keyword in a pull request inside the fork (`IssueRef::pr_repo`),
+and a Jira issue by its key in the pull request's title or after a closing
+keyword — never by a bare `#N`, which would be an unrelated GitHub issue. A
+fork issue's ticket blocks instead of adopting what it finds (see the
+contributor flow above). Adopting a pull request directly (a PR reference in
 the claim dialog or on the CLI) stays a GitHub-only feature: for a Jira or
 `tickets_from` project the preview and the claim both refuse it.
 
@@ -562,7 +634,19 @@ in `key`), an issue or pull request of the `tickets_from` repository, an
 issue of the project's fork (`fork:owner/name`, with `intake.fork_issues`),
 or an adopted pull request. `Ticket::subject()` turns the two into a `Subject`,
 which names the item in logs and prompts, links it, and says how the pull
-request refers to it (`Closes`, `Fixes`, `Tests for` or `Part of`). The
+request refers to it (`Closes`, `Fixes`, `Tests for` or `Part of`).
+
+A `tickets_from` project does one of two kinds of work with the other
+repository's items, set by `tickets_work`. With `tests` (the default) it
+writes the tests an issue or pull request asks for: the `test` prompt, a
+pull request titled `Tests for owner/name#N` that closes nothing, and a
+ticket that outlives its item, because the item closes when the code under
+test merges. With `implement` it implements the issue as if it were its
+own: the `implement` prompt, told the change belongs in this repository, a
+pull request that says `Closes owner/name#N` (GitHub closes an issue of
+another repository on merge), and a ticket that ends when its issue
+closes. `ProjectSettings::tests_for` gives the tested repository, and only
+for `tests`. The
 store keeps the kind in a column too: there is at most one unfinished
 ticket per repository, kind and number, whatever its goal, so an adopted
 pull request and an issue with the same number are two tickets, while an
@@ -720,6 +804,43 @@ the level (lighter at `lite`, more thorough at `max`). The pull-request body
 says how the change was reviewed. Both the classic path (`steps.rs::self_review`)
 and the workflow path (`graph/system.rs::review_step`) share this code.
 
+### Deciding effort vs applying it
+
+This is execution policy, not a task estimator. The boundary matters as the
+[semantic decision layer](https://github.com/amaru-oss/amaru-light/issues/249)
+(Brain/JEV) takes shape: that layer may *recommend* how much effort a task
+needs; the engine *decides* whether the recommendation is valid and controls
+how it runs.
+
+- **A level reaches the engine from one of several sources**, named by
+  `EffortSource` (`src/ticket.rs`): the project `Default`, a `User` (claim or
+  the web page), a `Rules` verdict (a risky path), the `Triage` role (#29),
+  or a ticket that `Escalated` after struggling (#31). The enum is open: a
+  future provider (JEV, another agent, a deterministic rule) is a new source,
+  not a change to how the level is applied. Nothing here assumes a semantic
+  assessment produced the level — `Default` and `User` never run one.
+- **The engine validates and applies deterministically.** It clamps a level
+  to the project ceiling (except a `User` level), raises only through
+  `raise_effort`, resolves a phase to an allowed, configured agent through
+  `phase_agent`, and keeps a live session's agent. It owns retries, the
+  lifecycle and workflow transitions; a recommender never starts agents or
+  moves a ticket between states.
+- **`Triage` is one assessor, not the owner of the decision.** It is the
+  built-in way to run an assessment with an agent, and it is required only
+  when a project opts a phase into an `adaptive` mode (#29–#30). A level that
+  comes from a user, a default or a rule needs no triage.
+- **The `EFFORT_ASSESSED` event records what happened**, not what was asked
+  for: the applied `level`, its `source`, its `reasons`, and
+  `ceiling_applied` when project policy trimmed a higher request. Emitted for
+  `Default` and `User`, and for `Triage` in the plan phase (#29), it is the
+  contract later providers extend (rationale, confidence or an input
+  fingerprint ride in as a provider adds them), and the record a learning pass
+  reads back.
+
+Ticket effort and a profile's model `reasoning_effort` (above) stay two
+independent dimensions: the engine validates each against the profile,
+runtime and driver on its own, and never infers one from the other.
+
 ### Escalation
 
 With `effort.escalate: true`, a ticket whose implementation struggles at its
@@ -763,15 +884,46 @@ over earlier steps' outputs: either a declarative predicate
 (the edge's `cel` field), for authors who need the list, string or
 arithmetic operations predicates cannot express. A CEL expression reads a
 completed step's latest outputs as `<node>.<field>` (and the kind of its
-end as `<node>.outcome`), or through a `steps` map,
-`steps["<id>"].<field>`, when the id is not a bare identifier (it has a
-hyphen). At most one of `when` and `cel` may be set on an edge; publishing
-rejects an edge with both, a CEL expression that fails to compile, and one
-that names a step the graph does not have. An evaluation error — a missing
-field, a type mismatch — counts as "the branch does not hold" and is
-recorded as a `cel_error` output on the condition step. `Edge` rejects
-unknown fields, so a workflow saved with a `cel` edge does not load on a
-binary that predates the field.
+end as `<node>.outcome`), or through a `steps` map, `steps["<id>"].<field>`
+or `steps.<id>.<field>`; the index form is required when the id is not a
+bare identifier (it has a hyphen), since `agent-2.field` would parse as a
+subtraction. A whole-number output reaches CEL as an `int` (above `i64::MAX`
+a `uint`) and a fractional one as a `double`, so arithmetic with numeric
+literals works. At most one of `when` and `cel` may be set on an edge; publishing
+rejects an edge with both, a CEL expression that fails to compile, one that
+names a step the graph does not have, one that reads a field no step
+reports, and one that calls a function this build does not provide (see
+below). When any edge uses CEL, a node id may not be `steps` or a CEL
+keyword (`true`, `in`, `for`, …), since those cannot be read as a bare
+`<node>` variable; `src/workflow/validate.rs` lists them. An evaluation
+error — a missing field, a type mismatch — counts as "the branch does not
+hold" and is recorded as a `cel_error` output on the condition step; it is
+not treated as logically `false`. Because that error then falls through to
+the default edge, the default edge must be the deliberately safe branch for
+the condition's purpose, especially before a consequential transition such
+as an approval or a publish. A single evaluation is capped at
+`CEL_MAX_ITERATIONS` comprehension iterations (`eval_cel`), since the lists
+an expression iterates are as large as the agent that wrote the output made
+them; over budget is a `cel_error` like any other. The expression is
+compiled both at publish time (validation) and again on each evaluation
+(`eval_cel` in `src/workflow/plan.rs`); reusing a compiled program is a later
+optimisation, left out here. `Edge`
+rejects unknown fields, so a workflow saved with a `cel` edge does not load
+on a binary that predates the field: a downgrade makes that version's page
+and runs fail to load (`versions()` reports a corrupt graph), so roll a
+`cel` workflow out only once every binary understands the field.
+
+The `cel` crate is built with its `json` and `regex` features and without
+`chrono`. So an expression may use the operators, the comprehension macros
+(`exists`, `all`, `filter`, `map`, `size`, `has`), the type conversions
+(`int`, `double`, `string`, `bool`, …), the string methods (`contains`,
+`startsWith`, `endsWith`, `matches` and the like) and list and map
+literals, but not `timestamp`, `duration` or their accessors. A call parses
+whether or not the build provides the function, so validation checks every
+function an expression calls against the same stdlib env the runtime
+evaluates with (`cel::Env::stdlib` in `src/workflow/validate.rs`): a
+misspelling (`sizee`) or an unavailable function (`timestamp`) is rejected
+at publish rather than failing a run into the default branch.
 
 - **Versions.** Edits make a draft; publishing checks it
   (`src/workflow/validate.rs`) and freezes it. A run pins the version it
@@ -802,7 +954,18 @@ binary that predates the field.
   into their outcome (`src/lifecycle/graph/system.rs`). The operator's
   guidance is one check and one turn (`src/lifecycle/guide.rs`): system
   steps call them through `Job::guide`, the built-in pipeline in
-  `Job::drive`.
+  `Job::drive`. A self review or publish step whose branch the agent changed
+  (guidance, review findings, a rebase) runs the checks again before it goes
+  on, in `CHECKING`. `Ticket::recheck` remembers that it must, so a step that
+  gave its slot back, was unblocked or restarted never pushes that change
+  unchecked.
+- **A stacked branch follows its base during the review wait.** When the base
+  moved or merged, the poll puts the ticket in `PUBLISHING` and records that
+  the branch owes a refresh (`Ticket::refresh`). The step that waits for the
+  review then does what a publish step does (rebase, checks after a conflict,
+  push) and waits again: the run takes no edge and adds no review round. A
+  refresh that stops blocks the ticket like a publish step, and unblocking
+  tries it again. Requests that parallel branches wait for stay open.
 - **Agent steps run under a contract.** The step's objective, scope,
   constraints, criteria, stop conditions and output fields go into the
   prompt, with what earlier steps reported and handed over. A contract can
@@ -820,17 +983,44 @@ binary that predates the field.
 - **People step in through requests.** An approval, a form, an agent's
   essential question or a stopped step opens an intervention: the ticket
   blocks with its reason on the issue, and the answer on the web page
-  resumes the run (`src/lifecycle/graph/human.rs`). A human step's `show`
+  resumes the run (`src/lifecycle/graph/human.rs`). The blocked
+  ticket records the state of the step that waits (`blocked_from`), as the
+  built-in pipeline records its own, so skipping the checks works on both.
+  A human step's `show`
   lists earlier outputs (`node.output`) the request carries under `shown`,
   read-only; a rejection's comment becomes guidance for the steps the
   `failed` connection leads to. An approval or a form
   with required fields is answered only there: guidance, a reviewer's
   comment, `amaru unblock` or removing the label never approve it, and
-  guidance given meanwhile waits for the next agent step. This holds while
+  guidance given meanwhile waits for the next agent step; the block's
+  comment on the issue says so. How far the reviewers' comments were read
+  is kept apart from the ticket (`Store::comment_cursor`), so taking one
+  moves neither `blocked_at` (the worktree retention clock) nor the
+  ticket's version. This holds while
   the run is suspended for such requests only; a ticket blocked for
   another reason (an error) unblocks as usual and the approval stays
   open. A question, a stopped step or a form with nothing required also
   resumes when the ticket is unblocked in any of those ways.
+  Publishing a blocked ticket (`src/lifecycle/graph/publish.rs`) counts the
+  stopped agent step as done, with what it reported, and owes the branch a
+  check run (`Ticket::recheck`); a stopped system step runs again. The run
+  then goes on to its publish step with no further agent step and no self
+  review; an approval or a form on the way still asks, before the checks
+  when it comes before the step that runs them. It is refused, with the
+  reason, when another agent step comes before a publish step, when a
+  condition before it reads a required output the stopped step left out,
+  when the branch has no work on it, when a parallel branch is not finished,
+  and when the run has ended.
+  A rejected approval takes the step's `failed` edge; with no such edge
+  the run is cancelled and the ticket stays blocked, with the rejection
+  and its comment as the reason. Unblocking or guiding it then starts a
+  new run of the workflow: the person's "no" is never asked again on the
+  same run, and the workflow does not start over by itself. More
+  generally, a run that ends without success while no job runs it (an
+  answer that leads to an end step, or a rejection) is settled by the next
+  job as `end_ticket` would settle it (blocked, or cancelled for a
+  `cancelled` end step) before any new run starts; the `RUN_FINISHED`
+  event and the stop events after it tell the two apart.
   Non-essential questions are posted on the issue and the run goes on.
 
 The web page draws a workflow with React Flow: a designer under the
@@ -856,6 +1046,32 @@ project's Workflows tab, and a live monitor for each run.
 - Worktrees separate changes but are not a sandbox: the agent and the checks
   run with the daemon user's permissions. Run the daemon in a container or a
   VM.
+- Disk is freed in two passes (`src/cleanup.rs`), on every poll and on
+  request (`amaru clean`, `POST /api/worktrees/clean`, the Disk page).
+  `sweep` deletes the worktrees no unfinished ticket uses, and those of
+  blocked tickets with `--blocked`. `free_build` keeps the worktrees of
+  tickets waiting for a review, and of blocked ones still within
+  `workspace.keep_blocked`, and runs the project's `workspace.clean`
+  command in them (`cargo clean`, `mvn -q clean`, `rm -rf node_modules
+  dist`...): only the project knows where its build output lives. The
+  checkout, the branch and uncommitted work stay; the next round builds
+  again. A worktree is skipped while a job runs on its ticket, when nothing
+  happened on the ticket since its build output was last freed (the time in
+  `.amaru/build-cleaned` against the ticket's latest event, its own
+  `BUILD_CLEANED` and `BUILD_CLEAN_FAILED` events left out), and, when the
+  daemon runs it on its own, until the ticket is untouched for
+  `workspace.clean.after`. A command that fails is logged and recorded on
+  the ticket, writes no marker, and the other worktrees still go. While a
+  ticket's build output is freed its id sits in `Services::cleaning`, which
+  the scheduler and the web API share: `dispatch` starts no job on it, and
+  the pass reads the ticket again once it holds it, so a review that comes
+  in waits for the clean instead of building under it. After the command it reads
+  the ticket again and checks the worktree is still there (a merge, the
+  blocked retention or a sweep may remove it meanwhile): if not, it writes
+  no marker and records nothing, and it never recreates the worktree
+  directory, which would make `git worktree add` refuse it later. `amaru clean --build`
+  runs outside the daemon and relies on the tickets' states alone. The
+  daemon runs this pass beside its loop, one at a time.
 - Provider accounts can be kept apart per project. An account, or a
   runtime's default sign-in (`default:<runtime>`), may be limited to
   projects (table `account_projects`; none: any project), and a project may
@@ -892,7 +1108,7 @@ project's Workflows tab, and a live monitor for each run.
 | `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl`, their wiki markup turned into Markdown |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
 | `host/`, `site.rs` | Remote hosts: the hub, protocol, client and `RemoteSite` |
-| `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
+| `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention, freeing build output and `amaru clean` |
 | `checks.rs`, `process.rs` | Project checks and child processes |
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
 | `settings/stored.rs`, `db/config.rs`, `configure.rs`, `live.rs` | Settings set on the web page: provenance, storage, validated changes and the live snapshot |

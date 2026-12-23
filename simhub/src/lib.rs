@@ -10,10 +10,11 @@
 //! turned on, and a login without write access is refused what GitHub
 //! refuses it.
 //!
-//! The real `gh` reaches it with `GH_HOST=github.localhost` (plain HTTP to
-//! `api.github.localhost`) and `HTTP_PROXY` set to [`Simhub::proxy`]. Git
+//! The daemon reaches it with `github_host: github.localhost`, which gives
+//! the real `gh` `GH_HOST=github.localhost` (plain HTTP to
+//! `api.github.localhost`), and `HTTP_PROXY` set to [`Simhub::proxy`]. Git
 //! reaches the repositories under [`Simhub::remotes`] through
-//! `url.<remotes>.insteadOf=https://github.com/`.
+//! `url.<remotes>.insteadOf=https://github.localhost/`.
 //!
 //! It also serves a small Jira (REST API version 2) under [`Simhub::jira_url`],
 //! for projects whose tickets come from Jira, and the forward routes of

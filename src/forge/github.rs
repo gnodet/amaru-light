@@ -41,6 +41,9 @@ pub struct GitHub {
     fork_poll: Duration,
     /// Take pull requests as tickets too, not only issues.
     pull_requests: bool,
+    /// The GitHub instance's web address, `https://github.com`, which
+    /// issue URLs in pull request bodies start with.
+    web: String,
     /// How long the review-threads gate reuses a stored result.
     thread_refresh: Duration,
     /// Conditional-GET responses by argument list: the ETag to revalidate
@@ -300,9 +303,10 @@ fn encode(segment: &str) -> String {
 }
 
 /// Whether a `gh api` error says the branch to delete is not there: GitHub
-/// answers 404, or 422 "Reference does not exist".
+/// answers 422 "Reference does not exist". A 404 is not taken for that: GitHub
+/// also answers it to a token that may not see the repository.
 fn is_missing_ref(error: &str) -> bool {
-    error.contains("HTTP 404") || error.contains("Reference does not exist")
+    error.contains("Reference does not exist")
 }
 
 fn items(value: &Value) -> &[Value] {
@@ -360,6 +364,7 @@ impl GitHub {
             fork_wait: Duration::from_secs(300),
             fork_poll: Duration::from_secs(5),
             pull_requests: false,
+            web: "https://github.com".into(),
             thread_refresh: THREAD_REFRESH,
             cache: Arc::default(),
             threads: Arc::default(),
@@ -370,6 +375,15 @@ impl GitHub {
     pub const fn with_fork_wait(mut self, wait: Duration, poll: Duration) -> Self {
         self.fork_wait = wait;
         self.fork_poll = poll;
+        self
+    }
+
+    /// Talk about a GitHub instance other than github.com: `web` is its
+    /// address, such as `https://github.example.com`. `gh` gets the host
+    /// from `GH_HOST`, which every child process gets.
+    #[must_use]
+    pub fn with_web(mut self, web: String) -> Self {
+        self.web = web;
         self
     }
 
@@ -942,6 +956,15 @@ impl Forge for GitHub {
         Ok(())
     }
 
+    async fn branch_head(&self, repo: &str, branch: &str) -> Result<Option<String>> {
+        let path = format!("repos/{repo}/git/ref/heads/{branch}");
+        match self.api(&[&path]).await {
+            Ok(found) => Ok(Some(text(&found["object"]["sha"])).filter(|s| !s.is_empty())),
+            Err(e) if format!("{e:#}").contains("HTTP 404") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn delete_branch(&self, repo: &str, branch: &str) -> Result<bool> {
         let path = format!("repos/{repo}/git/refs/heads/{branch}");
         match self.api(&["-X", "DELETE", &path]).await {
@@ -960,7 +983,7 @@ impl Forge for GitHub {
         for item in items(&result["items"]) {
             let title = text(&item["title"]);
             let body = text(&item["body"]);
-            if pr_addresses(&title, &body, repo, issue) {
+            if pr_addresses(&title, &body, repo, issue, &self.web) {
                 let number = item["number"].as_u64().unwrap_or(0);
                 if number > 0 {
                     let raw = self.api(&[&format!("repos/{repo}/pulls/{number}")]).await?;

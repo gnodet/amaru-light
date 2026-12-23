@@ -6,7 +6,7 @@ use crate::{
     db::Guidance,
     forge::{Feedback, FeedbackKind},
     settings::GuardInput,
-    ticket::{PrRef, State},
+    ticket::{Owed, PrRef, State},
 };
 use anyhow::Result;
 use serde_json::json;
@@ -167,6 +167,10 @@ impl Job<'_> {
         vars.push(("situation".into(), self.situation(&guidance)));
         let prompt = self.svc.prompts.render("guide", &as_refs(&vars));
         self.log("giving the agent the operator's guidance");
+        // Saved before the guidance counts as delivered: a restart in the
+        // middle of the turn must not take the branch as checked.
+        self.ticket.recheck = Owed::Due;
+        self.save()?;
         self.deliver(&guidance)?;
         self.ticket.fix_rounds = 0;
         let agent = self.phase_agent(Phase::Implement)?;

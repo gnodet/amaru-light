@@ -47,8 +47,9 @@ version. They share drawing code, never state.
    by `nextEdgeOn` and editable in the edge drawer.
 4. **Edges** — style by outcome through `styleEdges` (completed solid;
    failed/blocked warning; handover info; problems destructive; taken
-   edges in the monitor success). Condition edges carry `when` predicates
-   edited as rows (`predicateRows`/`rowsPredicate`).
+   edges in the monitor success). Condition edges carry either a `when`
+   predicate edited as rows (`predicateRows`/`rowsPredicate`) or a `cel`
+   expression, chosen by a mode switch in the edge drawer.
 5. **Editing** — selection opens a drawer (Sheet) over a full-width
    canvas; pane click closes it. Drag moves positions only (the engine
    ignores `position`). Deleting a node removes its edges. The start node

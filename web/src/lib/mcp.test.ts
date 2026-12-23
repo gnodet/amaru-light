@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { isLink, NAV, navItems } from '@/components/app/nav'
 import type { McpServer } from './api/types'
-import { gatewayStatus } from './mcp'
+import { gatewayStatus, wanakuUiUrl } from './mcp'
 
 function server(extra: Partial<McpServer> = {}): McpServer {
   return {
@@ -55,11 +55,25 @@ describe('gatewayStatus', () => {
 describe('navItems', () => {
   it('adds the Wanaku link before the foot only while Wanaku is on', () => {
     expect(navItems(null)).toEqual(NAV)
-    const items = navItems({ ui_url: 'http://localhost:8080/' })
+    const items = navItems({ ui_port: 8080, ui_url: 'https://wanaku.example.test/admin/' })
     const links = items.filter(isLink)
     expect(links).toHaveLength(1)
-    expect(links[0]?.href).toBe('http://localhost:8080/')
+    expect(links[0]?.href).toBe('https://wanaku.example.test/admin/')
     expect(items.at(-1)?.foot).toBe(true)
     expect(items.at(-2)).toBe(links[0])
+  })
+})
+
+describe('wanakuUiUrl', () => {
+  it('links to the port on the host the page was reached by', () => {
+    const triton = { protocol: 'http:', hostname: 'triton' }
+    expect(wanakuUiUrl({ ui_port: 8867, ui_url: null }, triton)).toBe('http://triton:8867/admin/')
+    const v6 = { protocol: 'https:', hostname: '[::1]' }
+    expect(wanakuUiUrl({ ui_port: 8080, ui_url: null }, v6)).toBe('https://[::1]:8080/admin/')
+  })
+
+  it('keeps an address the daemon was given', () => {
+    const ui = { ui_port: 8080, ui_url: 'https://wanaku.example.test/admin/' }
+    expect(wanakuUiUrl(ui, { protocol: 'http:', hostname: 'triton' })).toBe(ui.ui_url)
   })
 })

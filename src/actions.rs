@@ -6,7 +6,7 @@ use crate::{
     forge::Issue,
     lifecycle::{BLOCKED_LABEL, Services, effort_assessed, unblock},
     settings::{Level, ProjectSettings},
-    ticket::{AdoptMode, Effort, EffortSource, Goal, Kind, Origin, State, Ticket},
+    ticket::{AdoptMode, Effort, EffortSource, Goal, Kind, Origin, PrRef, State, Ticket},
 };
 use anyhow::{Context, Result, bail};
 
@@ -70,7 +70,7 @@ pub(crate) fn resolve_ref<'a>(svc: &'a Services, reference: &str) -> Result<Ref<
             issues: Kind::Jira,
         });
     }
-    let parsed = parse_reference(reference)
+    let parsed = parse_reference(reference, &svc.settings.daemon.github_url())
         .context("expected owner/name#number, a GitHub URL, or a Jira key")?;
     if let Some(project) = svc.settings.project(&parsed.repo) {
         check_own_repo(project, &parsed)?;
@@ -89,7 +89,7 @@ fn elsewhere_ref(svc: &Services, parsed: ParsedRef) -> Result<Ref<'_>> {
     // The reference names the source repository of a `tickets_from` project.
     // Both its issues and its pull requests are tickets of the project, so a
     // pull request URL makes an issue-kind claim, not an adoption.
-    if let Some(project) = svc.settings.tests_for(&parsed.repo) {
+    if let Some(project) = svc.settings.taking_tickets_from(&parsed.repo) {
         return Ok(Ref {
             project,
             number: parsed.number,
@@ -178,6 +178,16 @@ pub struct ClaimOpts<'a> {
 }
 
 impl ClaimOpts<'_> {
+    /// The goal the ticket is created with, instead of being saved again as
+    /// an analysis once claimed.
+    const fn goal(&self) -> Goal {
+        if self.analyze {
+            Goal::Analyze
+        } else {
+            Goal::Implement
+        }
+    }
+
     /// The fork a claimed issue works on first, if it does.
     fn fork_first(&self, project: &ProjectSettings) -> Option<String> {
         let promote = !self.analyze && self.promote.unwrap_or(project.promote.is_some());
@@ -342,11 +352,11 @@ async fn claimed_again(
 /// missing, so it can go on without adopting from scratch. Babysit needs the
 /// head branch to push to and push access to it; takeover supersedes the
 /// original pull request. The pull request to adopt is the original the ticket
-/// took over (`supersedes`), or its own `pr_number` when it never opened one —
+/// took over (`supersedes`), or its own [`Ticket::pr`] when it never opened one —
 /// never a pull request the daemon opened itself.
 async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode) -> Result<()> {
-    let superseded = ticket.superseded_pr().map(|pr| pr.number);
-    let Some(original) = superseded.or_else(|| ticket.pr().map(|pr| pr.number)) else {
+    let supersedes = ticket.impl_data_mut_or_err()?.supersedes;
+    let Some(original) = ticket.superseded_pr().or_else(|| ticket.pr()) else {
         return Ok(());
     };
     match mode {
@@ -354,8 +364,8 @@ async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode)
         // original it supersedes; one that has not records the original now.
         // `prs_for_issue` finds only pull requests that close the issue: the
         // taken-over work claims to, until an agent turn says otherwise.
-        AdoptMode::Takeover if superseded.is_none() => {
-            ticket.impl_data_mut_or_err()?.supersedes = Some(original);
+        AdoptMode::Takeover if supersedes.is_none() => {
+            ticket.impl_data_mut_or_err()?.supersedes = Some(original.number);
             ticket.complete = true;
         }
         AdoptMode::Takeover => {}
@@ -367,27 +377,27 @@ async fn settle_adopt_mode(svc: &Services, ticket: &mut Ticket, mode: AdoptMode)
 /// Settle babysit on an already-adopted ticket: push to the contributor's
 /// branch of pull request `original`, after the push-access check. A ticket
 /// that had taken over switches to building on the contributor's pull request.
-async fn settle_babysit(svc: &Services, ticket: &mut Ticket, original: u64) -> Result<()> {
+async fn settle_babysit(svc: &Services, ticket: &mut Ticket, original: PrRef) -> Result<()> {
     let project = svc
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
-    let pr = svc.forge.pr(&ticket.repo, original).await?;
+    let pr = svc.forge.pr(&original.repo, original.number).await?;
     let Some(push_to) = push_target(svc, project, &pr).await? else {
         bail!(
-            "cannot babysit {repo}#{original}: the daemon cannot push to {head}. Choose \
+            "cannot babysit {repo}#{number}: the daemon cannot push to {head}. Choose \
              takeover with `amaru claim {reference} --takeover`, or give it write access there \
              and choose babysit again",
-            repo = ticket.repo,
+            repo = original.repo,
+            number = original.number,
             head = pr.head_repo,
             reference = ticket.reference(),
         );
     };
     ticket.head_ref = Some(pr.head_ref.clone()).filter(|r| !r.is_empty());
     ticket.push_to = push_to;
-    if ticket.superseded_pr().is_some() {
-        ticket.set_pr(original);
-        ticket.impl_data_mut_or_err()?.supersedes = None;
+    if ticket.impl_data_mut_or_err()?.supersedes.take().is_some() {
+        ticket.set_pr(original.number);
         ticket.complete = false;
     }
     Ok(())
@@ -566,24 +576,6 @@ fn enqueue_adopted(
     }
 }
 
-/// Set up a freshly claimed ticket and queue it: its adoption mode, its
-/// worktree and agent, then the effort and plan a person asked for.
-fn queue_claimed(
-    svc: &Services,
-    mut ticket: Ticket,
-    opts: &ClaimOpts<'_>,
-    agent: Option<&str>,
-) -> Result<Claimed> {
-    if let Some(mode) = opts.adopt_mode {
-        ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
-        svc.store.save(&mut ticket)?;
-    }
-    let mut ticket = setup(svc, ticket, agent)?;
-    // claim's `--plan`/`--no-plan` only ever sets; it never clears.
-    set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
-    Ok(Claimed::Queued(ticket))
-}
-
 /// Queue the fetched issue, unless a ticket for it appeared meanwhile.
 fn enqueue(
     svc: &Services,
@@ -594,22 +586,24 @@ fn enqueue(
 ) -> Result<Claimed> {
     let (project, kind) = (r.project, &r.issues);
     let repo = &project.repo;
-    // The ticket is created with its goal, instead of being saved again
-    // as an analysis once claimed.
-    let goal = if opts.analyze {
-        Goal::Analyze
-    } else {
-        Goal::Implement
-    };
     let new = crate::db::NewIssue {
         kind,
         issue,
-        goal,
+        goal: opts.goal(),
         origin: Origin::Manual,
         fork_first: opts.fork_first(project),
     };
     match svc.store.claim_issue(repo, &new)? {
-        Some(ticket) => queue_claimed(svc, ticket, opts, agent),
+        Some(mut ticket) => {
+            if let Some(mode) = opts.adopt_mode {
+                ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
+                svc.store.save(&mut ticket)?;
+            }
+            let mut ticket = setup(svc, ticket, agent)?;
+            // claim's `--plan`/`--no-plan` only ever sets; it never clears.
+            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
+            Ok(Claimed::Queued(ticket))
+        }
         None => {
             let existing = svc.store.open_ticket(repo, kind, issue.number)?;
             Ok(Claimed::Exists(Box::new(
@@ -772,6 +766,8 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
     ticket.reason = None;
     ticket.state = next;
     ticket.fix_rounds = 0;
+    // The review wait that owed it is over.
+    ticket.refresh = crate::ticket::Owed::NotNeeded;
     // A fresh review round must not be suppressed by a stale guard from
     // before the ticket reached its terminal state.
     ticket.addressing_feedback.clear();
@@ -781,8 +777,10 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
 }
 
 /// Give the ticket's agent directions in its own session. A blocked ticket
-/// continues at once, unless its workflow waits for an approval or a
-/// required form; a running agent is stopped and resumed with the
+/// continues at once, unless its workflow waits for an answer on the web
+/// page (an approval, a required form): guidance does not answer it, so the
+/// ticket stays blocked and the guidance waits for the next agent step. A
+/// running agent is stopped and resumed with the
 /// guidance; a ticket waiting for review runs a turn for it and pushes.
 /// The daemon acts on it at its next poll.
 pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Ticket> {
@@ -794,32 +792,52 @@ pub async fn guide(svc: &Services, id: i64, text: &str, by: &str) -> Result<Tick
         bail!("guidance is limited to {MAX_GUIDANCE} bytes");
     }
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
-    if ticket.state.is_terminal() {
-        reopen_terminal(svc, &mut ticket, by)?;
-    }
-    let stopped = (ticket.state == State::Blocked)
-        .then(|| ticket.reason.clone())
-        .flatten();
-    svc.store.add_guidance(id, by, text, stopped.as_deref())?;
-    svc.store.event(
-        id,
-        "GUIDANCE",
-        &serde_json::json!({ "by": by, "text": text, "state": ticket.state }),
-    )?;
+    let on_page = keep_guidance(svc, &mut ticket, text, by)?;
     if ticket.state == State::Blocked {
-        return Box::pin(guide_blocked(svc, ticket)).await;
+        return Box::pin(guide_blocked(svc, ticket, on_page)).await;
     }
     clear_review_guard(svc, &mut ticket)?;
     svc.queue_wake(id);
     Ok(ticket)
 }
 
+/// Record the guidance on the ticket, reopening a finished one. True when
+/// the ticket is blocked for an answer on the web page, which guidance does
+/// not give.
+fn keep_guidance(svc: &Services, ticket: &mut Ticket, text: &str, by: &str) -> Result<bool> {
+    if ticket.state.is_terminal() {
+        reopen_terminal(svc, ticket, by)?;
+    }
+    let on_page = ticket.state == State::Blocked
+        && crate::lifecycle::waits_on_page(svc, ticket.id)?.is_some();
+    let stopped = stopped_for(ticket, on_page);
+    svc.store
+        .add_guidance(ticket.id, by, text, stopped.as_deref())?;
+    svc.store.event(
+        ticket.id,
+        "GUIDANCE",
+        &serde_json::json!({ "by": by, "text": text, "state": ticket.state }),
+    )?;
+    Ok(on_page)
+}
+
+/// Why the ticket was stopped, recorded with the guidance for the agent: a
+/// blocked ticket's reason, unless its workflow waits for an answer on the
+/// web page (`on_page`). The guidance then goes to the step after the
+/// answer, and the block reason (the approval asked for) is no longer why
+/// the agent stopped.
+fn stopped_for(ticket: &Ticket, on_page: bool) -> Option<String> {
+    (ticket.state == State::Blocked && !on_page)
+        .then(|| ticket.reason.clone())
+        .flatten()
+}
+
 /// A blocked ticket continues with the guidance, unless its workflow waits
-/// for an answer on the web page (an approval, a required form): guidance
-/// does not answer it, so the ticket stays blocked and the guidance waits
-/// for the next agent step.
-async fn guide_blocked(svc: &Services, ticket: Ticket) -> Result<Ticket> {
-    if crate::lifecycle::waits_on_page(svc, ticket.id)?.is_some() {
+/// for an answer on the web page (`on_page`): guidance does not answer it,
+/// so the ticket stays blocked and the guidance waits for the next agent
+/// step.
+async fn guide_blocked(svc: &Services, ticket: Ticket, on_page: bool) -> Result<Ticket> {
+    if on_page {
         return Ok(ticket);
     }
     // `reopen` -> `unblock` clears the guard on this path.
@@ -871,7 +889,9 @@ pub async fn skip_checks(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
 /// agent committed its work but reported that it could not go on, or a
 /// later step stopped. The ticket runs the checks (unless the operator skips
 /// them), then pushes the branch and opens or updates the pull request,
-/// without another agent turn or a self-review.
+/// without another agent turn or a self-review. In a workflow, the stopped
+/// step counts as done and the run goes on from there; a workflow that needs
+/// another agent step first is refused.
 #[allow(clippy::too_many_lines)]
 pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
     let mut ticket = svc.store.get(id)?.context("no such ticket")?;
@@ -890,6 +910,7 @@ pub async fn publish(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
         bail!("ticket {id} stopped before its work was committed: it has nothing to publish");
     }
     refuse_page_wait(svc, id)?;
+    crate::lifecycle::publish_stopped(svc, &mut ticket, by).await?;
     unblock(&mut ticket);
     ticket.state = State::Checking;
     ticket.self_reviewed = true;
@@ -1276,11 +1297,7 @@ mod tests {
             "me/app#6",
             ClaimOpts {
                 analyze: true,
-                agent: None,
-                adopt_mode: Some(AdoptMode::Takeover),
-                effort: None,
-                plan: None,
-                promote: None,
+                ..opts(None, Some(AdoptMode::Takeover))
             },
         )
         .await;
@@ -1632,11 +1649,15 @@ mod tests {
         let mut blocked = ticket.clone();
         blocked.state = State::Blocked;
         blocked.blocked_from = Some(State::Implementing);
+        blocked.reason = Some("the checks fail".into());
         fake.svc.store.save(&mut blocked).unwrap();
         let t = guide(&fake.svc, ticket.id, "try again", "op")
             .await
             .unwrap();
         assert_eq!(t.state, State::Implementing);
+        // The agent is told why it stopped: no workflow waits on the page.
+        let pending = fake.svc.store.pending_guidance(ticket.id).unwrap();
+        assert_eq!(pending[0].stopped.as_deref(), Some("the checks fail"));
         let ids = drain_wake_ids(&fake.svc);
         assert!(
             ids.is_empty(),

@@ -3,7 +3,7 @@
 use crate::{
     contract::Reply,
     forge::Feedback,
-    settings::{JiraSettings, Level, ProjectSettings},
+    settings::{JiraSettings, Level, ProjectSettings, ReviewBy},
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
@@ -149,6 +149,28 @@ pub enum Origin {
     Adopted,
 }
 
+/// Whose move a ticket is: see [`Ticket::waiting_on`]. Computed for the
+/// page, never stored.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingOn {
+    /// The user: a request of its workflow run is open, or its pull request
+    /// waits for their review (inside the fork, or in a project whose
+    /// `review.by` is `me`).
+    You,
+    /// Someone else reviews its pull request.
+    Others,
+}
+
+impl WaitingOn {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::You => "you",
+            Self::Others => "others",
+        }
+    }
+}
+
 /// What a ticket's `number` names, fixed when the ticket is claimed. The
 /// store keeps it in its own column too: an unfinished ticket is unique per
 /// repository, kind and number. Both hold it as [`Kind::name`].
@@ -161,7 +183,7 @@ pub enum Kind {
     /// A Jira issue; the ticket's `key` holds its key.
     Jira,
     /// An issue or pull request of another repository, the project's
-    /// `tickets_from`, that the project writes tests for.
+    /// `tickets_from`, that the project tests or implements.
     External(String),
     /// An issue of the project's fork, `owner/name` (`intake.fork_issues`):
     /// worked on the fork first, and promoted upstream with an upstream
@@ -315,15 +337,15 @@ impl Subject {
         }
     }
 
-    /// Its web page. A Jira issue has one only with the project's Jira
-    /// settings.
-    pub fn link(&self, repo: &str, jira: Option<&JiraSettings>) -> Option<String> {
+    /// Its web page, on the GitHub instance at `web` (`https://github.com`).
+    /// A Jira issue has one only with the project's Jira settings.
+    pub fn link(&self, repo: &str, jira: Option<&JiraSettings>, web: &str) -> Option<String> {
         Some(match self {
-            Self::Issue(IssueRef::GitHub(n)) => format!("https://github.com/{repo}/issues/{n}"),
-            Self::PullRequest(n) => format!("https://github.com/{repo}/pull/{n}"),
+            Self::Issue(IssueRef::GitHub(n)) => format!("{web}/{repo}/issues/{n}"),
+            Self::PullRequest(n) => format!("{web}/{repo}/pull/{n}"),
             Self::Issue(IssueRef::Jira(key)) => jira?.browse(key),
             Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
-                format!("https://github.com/{repo}/issues/{number}")
+                format!("{web}/{repo}/issues/{number}")
             }
         })
     }
@@ -347,23 +369,25 @@ impl Subject {
         }
     }
 
-    /// The repository whose issue or pull request the ticket writes tests
-    /// for, when the ticket's work is tests.
-    pub fn tested_repo(&self) -> Option<&str> {
+    /// The other repository whose issue or pull request the ticket works on,
+    /// for a `tickets_from` project: the project tests it or implements it.
+    pub fn external_repo(&self) -> Option<&str> {
         match self {
             Self::Issue(IssueRef::External { repo, .. }) => Some(repo),
             _ => None,
         }
     }
 
-    /// The word a pull request body puts before the link. `Closes` closes
-    /// a GitHub issue of the same repository on merge; the others close
-    /// nothing. A fork issue's pull requests never use it: the fork pull
-    /// request says `Refs`, the upstream one fixes the upstream issue.
-    pub const fn closing_word(&self, complete: bool) -> &'static str {
+    /// The word a pull request body puts before the link; `tests` when the
+    /// pull request holds the tests for another repository's item. `Closes`
+    /// closes a GitHub issue on merge, of the same repository or, as
+    /// `owner/name#N`, of another one; the others close nothing. A fork
+    /// issue's pull requests never use it: the fork pull request says
+    /// `Refs`, the upstream one fixes the upstream issue.
+    pub const fn closing_word(&self, complete: bool, tests: bool) -> &'static str {
         match (self, complete) {
-            (Self::Issue(IssueRef::External { .. }), _) => "Tests for",
-            (Self::Issue(IssueRef::GitHub(_)), true) => "Closes",
+            (Self::Issue(IssueRef::External { .. }), _) if tests => "Tests for",
+            (Self::Issue(IssueRef::GitHub(_) | IssueRef::External { .. }), true) => "Closes",
             (Self::Issue(IssueRef::Jira(_)), true) => "Fixes",
             _ => "Part of",
         }
@@ -397,24 +421,6 @@ pub enum AdoptMode {
     /// Work on a bot-owned branch and open a new PR that supersedes
     /// the original.
     Takeover,
-}
-
-/// A branch name a ticket rarely holds (`Ticket::branch_to_delete`,
-/// `Ticket::retarget_pending`), kept boxed there: every future that holds a
-/// ticket pays for its size. Stored as a plain string.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct BranchName(pub String);
-
-impl BranchName {
-    /// The branch, boxed for a ticket field.
-    pub fn boxed(name: impl Into<String>) -> Box<Self> {
-        Box::new(Self(name.into()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Who decided a ticket's effort level.
@@ -470,6 +476,39 @@ pub struct ReviewEffort {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
+}
+
+/// A branch name a ticket rarely holds (`Ticket::retarget_pending`), kept
+/// boxed there: every future that holds a ticket pays for its size. Stored as
+/// a plain string.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BranchName(pub String);
+
+impl BranchName {
+    /// The branch, boxed for a ticket field.
+    pub fn boxed(name: impl Into<String>) -> Box<Self> {
+        Box::new(Self(name.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The merged branch a ticket still owes the forge a delete for
+/// (`Ticket::branch_to_delete`). Boxed there, like [`BranchName`].
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BranchToDelete {
+    pub branch: String,
+    /// The head commit of the pull request when it merged. The branch is
+    /// deleted only while it still points there: a commit that landed on it
+    /// since (a stacked pull request merged into it, a push during the wait)
+    /// is not in the base, and deleting the branch would lose it.
+    pub head: String,
+    /// The delete attempts that failed so far; see `branch::MAX_ATTEMPTS`.
+    #[serde(default)]
+    pub failures: u8,
 }
 
 /// Goal-specific payload, stored as the `data` sub-key in the ticket JSON.
@@ -629,10 +668,10 @@ pub struct Ticket {
     /// The branch still to be deleted from the repository it was pushed to,
     /// once the pull request merged (`delete_merged_branches`). Set while
     /// another ticket still needs it (`Store::branch_in_use`), such as a
-    /// stacked one whose pull request still targets it: a later poll deletes
-    /// it once none does.
+    /// stacked one whose pull request still targets it, or after a failed
+    /// attempt that will be retried: a later poll deletes it then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch_to_delete: Option<Box<BranchName>>,
+    pub branch_to_delete: Option<Box<BranchToDelete>>,
     /// Boxed, like `branch_to_delete`: rarely set, and every future that
     /// holds a ticket pays for its size.
     /// For a ticket retargeted off a merged parent: the parent's branch,
@@ -762,6 +801,16 @@ pub struct Ticket {
     /// restarted daemon resumes them rather than running them all again.
     #[serde(default)]
     pub checks: Option<Box<crate::checks::Progress>>,
+    /// The agent changed the branch inside a workflow's self review or
+    /// publish step, and the checks have not passed since: the step runs them
+    /// before it goes on, also after a pause or a restart.
+    #[serde(default)]
+    pub recheck: Owed,
+    /// The branch this one is stacked on moved or merged while a workflow
+    /// waits for the review: its review step rebases and pushes this branch
+    /// before it waits again.
+    #[serde(default)]
+    pub refresh: Owed,
     /// What belongs to the change and what does not; boxed, as every step
     /// moves the ticket around.
     #[serde(default)]
@@ -770,6 +819,22 @@ pub struct Ticket {
     /// ticket. Stored as JSON, so there is no migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+/// Whether a workflow step still has work of the daemon's own to do, which a
+/// pause or a restart must not lose.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Owed {
+    #[default]
+    NotNeeded,
+    Due,
+}
+
+impl Owed {
+    pub const fn is_due(self) -> bool {
+        matches!(self, Self::Due)
+    }
 }
 
 /// The files of a ticket's change, as the agent reported them.
@@ -913,6 +978,31 @@ impl Ticket {
         self.fork_first() && !self.promoted()
     }
 
+    /// Whose move the ticket is, the first rule that matches: none once it
+    /// ended; `you` while its workflow run has a request open for a person
+    /// (`open_request`); awaiting review, `you` while its pull request is
+    /// still inside the fork, else the project's `review.by`; none in any
+    /// other state, `BLOCKED` and `ADDRESSING_REVIEW` included.
+    /// `Store::tickets_page` filters with the same rule in SQL.
+    pub fn waiting_on(&self, review_by: ReviewBy, open_request: bool) -> Option<WaitingOn> {
+        if self.state.is_terminal() {
+            return None;
+        }
+        if open_request {
+            return Some(WaitingOn::You);
+        }
+        if self.state != State::AwaitingReview {
+            return None;
+        }
+        if self.fork_first_unpromoted() {
+            return Some(WaitingOn::You);
+        }
+        Some(match review_by {
+            ReviewBy::Me => WaitingOn::You,
+            ReviewBy::Others => WaitingOn::Others,
+        })
+    }
+
     /// How far promoting the ticket got, once it started.
     pub fn promotion(&self) -> Option<&Promotion> {
         self.impl_data().and_then(|d| d.promotion.as_deref())
@@ -956,8 +1046,7 @@ impl Ticket {
         self.pr_number = Some(number);
     }
 
-    /// Forget the ticket's pull request, for tests that check what happens
-    /// without one.
+    /// Forget the pull request, as a ticket that never opened one.
     #[cfg(test)]
     pub const fn clear_pr(&mut self) {
         self.pr_number = None;
@@ -1093,7 +1182,7 @@ pub fn slug(title: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1111,7 +1200,7 @@ mod tests {
         assert_eq!(t.base_ref().as_deref(), Some("origin/amaru/3-x"));
     }
 
-    fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
+    pub(crate) fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
         Ticket {
             repo: "me/app".into(),
             number: 12,
@@ -1119,6 +1208,118 @@ mod tests {
             key: key.map(str::to_owned),
             ..Ticket::default()
         }
+    }
+
+    /// A ticket awaiting review, with what it waits on under `review.by:
+    /// others` and `review.by: me`.
+    pub(crate) type Sample = (&'static str, Ticket, [Option<WaitingOn>; 2]);
+
+    fn awaiting(kind: Kind, key: Option<&str>) -> Ticket {
+        Ticket {
+            state: State::AwaitingReview,
+            ..ticket(kind, key)
+        }
+    }
+
+    /// A fork-first ticket of an upstream issue, before or after its
+    /// upstream pull request opened.
+    fn fork_first(promoted: bool) -> Ticket {
+        let mut t = awaiting(Kind::GitHub, None);
+        t.data = TicketData::Implement(ImplementationData {
+            fork_first: true,
+            promotion: Some(Box::new(Promotion {
+                fork_pr: 7,
+                upstream_pr: promoted.then_some(30),
+                ..Promotion::default()
+            })),
+            ..ImplementationData::default()
+        });
+        t
+    }
+
+    /// A ticket of a fork issue, fork-first by its kind alone.
+    fn fork_issue(promoted: bool) -> Ticket {
+        let mut t = awaiting(Kind::Fork("me/app-fork".into()), None);
+        if promoted {
+            t.data = TicketData::Implement(ImplementationData {
+                promotion: Some(Box::new(Promotion {
+                    fork_pr: 7,
+                    upstream_issue: Some(40),
+                    upstream_pr: Some(41),
+                    ..Promotion::default()
+                })),
+                ..ImplementationData::default()
+            });
+        }
+        t
+    }
+
+    /// A ticket awaiting review of each kind the page can list.
+    pub(crate) fn awaiting_review_samples() -> Vec<Sample> {
+        use WaitingOn::{Others, You};
+        let mut adopted = awaiting(Kind::PullRequest, None);
+        adopted.origin = Origin::Adopted;
+        let upstream = [Some(Others), Some(You)];
+        let external = awaiting(Kind::External("them/lib".into()), None);
+        vec![
+            ("github issue", awaiting(Kind::GitHub, None), upstream),
+            ("fork-first, in the fork", fork_first(false), [Some(You); 2]),
+            ("fork-first, promoted", fork_first(true), upstream),
+            ("fork issue, in the fork", fork_issue(false), [Some(You); 2]),
+            ("fork issue, promoted", fork_issue(true), upstream),
+            ("jira", awaiting(Kind::Jira, Some("APP-12")), upstream),
+            ("tickets_from", external, upstream),
+            ("adopted pull request", adopted, upstream),
+        ]
+    }
+
+    const BY: [ReviewBy; 2] = [ReviewBy::Others, ReviewBy::Me];
+
+    /// Rows 1 and 2: an ended ticket waits on nobody, an open request is
+    /// the user's, whatever the state.
+    #[test]
+    fn waiting_on_puts_an_end_and_an_open_request_first() {
+        use WaitingOn::You;
+        let in_fork = fork_first(false);
+        for (state, expected) in [
+            (State::Done, [None, None]),
+            (State::Cancelled, [None, None]),
+            (State::Blocked, [Some(You), Some(You)]),
+            (State::AwaitingReview, [Some(You), Some(You)]),
+            (State::Implementing, [Some(You), Some(You)]),
+        ] {
+            let t = Ticket {
+                state,
+                ..in_fork.clone()
+            };
+            let got = BY.map(|b| t.waiting_on(b, true));
+            assert_eq!(got, expected, "{state} with an open request");
+        }
+    }
+
+    /// Rows 3 to 5: awaiting review, in the fork it is the user's, else the
+    /// project's `review.by`; any other state waits on nobody.
+    #[test]
+    fn waiting_on_a_review_follows_where_the_pull_request_is() {
+        let samples = awaiting_review_samples();
+        for (name, t, expected) in &samples {
+            let got = BY.map(|b| t.waiting_on(b, false));
+            assert_eq!(&got, expected, "{name}");
+        }
+        for state in [State::Blocked, State::AddressingReview, State::Queued] {
+            for (name, t, _) in &samples {
+                let t = Ticket { state, ..t.clone() };
+                let got = BY.map(|b| t.waiting_on(b, false));
+                assert_eq!(got, [None, None], "{name} {state}");
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_on_reads_as_the_api_names_it() {
+        assert_eq!(serde_json::to_value(WaitingOn::You).unwrap(), "you");
+        assert_eq!(serde_json::to_value(WaitingOn::Others).unwrap(), "others");
+        assert_eq!(WaitingOn::Others.as_str(), "others");
     }
 
     /// How a ticket's subject reads: in logs, in prompts, as a link, and
@@ -1130,7 +1331,9 @@ mod tests {
         }))
         .unwrap();
         let s = t.subject();
-        let link = s.link(&t.repo, Some(&jira)).unwrap_or_default();
+        let link = s
+            .link(&t.repo, Some(&jira), "https://github.com")
+            .unwrap_or_default();
         [t.reference(), s.short(), link, s.markdown(Some(&jira))]
     }
 
@@ -1152,6 +1355,17 @@ mod tests {
             names(&tests),
             ["org/lib#12", "org/lib#12", lib, "org/lib#12"]
         );
+        // On another GitHub instance, the links point to it.
+        let ghes = "https://github.example.com";
+        let pr_ticket = ticket(Kind::PullRequest, None);
+        assert_eq!(
+            pr_ticket.subject().link("me/app", None, ghes).as_deref(),
+            Some("https://github.example.com/me/app/pull/12")
+        );
+        assert_eq!(
+            tests.subject().link("org/lib-tests", None, ghes).as_deref(),
+            Some("https://github.example.com/org/lib/issues/12")
+        );
     }
 
     #[test]
@@ -1161,7 +1375,7 @@ mod tests {
         let t = ticket(Kind::Jira, Some("APP-12"));
         assert_eq!(names(&t), ["APP-12", "APP-12", browse, &markdown]);
         let subject = t.subject();
-        assert_eq!(subject.link("me/app", None), None);
+        assert_eq!(subject.link("me/app", None, "https://github.com"), None);
         assert_eq!(subject.markdown(None), "APP-12");
         assert_eq!(subject.jira_key(), Some("APP-12"));
     }
@@ -1172,13 +1386,17 @@ mod tests {
         let jira = ticket(Kind::Jira, Some("APP-12")).subject();
         let tests = ticket(Kind::External("org/lib".into()), None).subject();
         let pr = ticket(Kind::PullRequest, None).subject();
-        assert_eq!(github.closing_word(true), "Closes");
-        assert_eq!(github.closing_word(false), "Part of");
-        assert_eq!(jira.closing_word(true), "Fixes");
-        assert_eq!(tests.closing_word(true), "Tests for");
-        assert_eq!(pr.closing_word(true), "Part of");
-        assert_eq!(tests.tested_repo(), Some("org/lib"));
-        assert_eq!(github.tested_repo(), None);
+        assert_eq!(github.closing_word(true, false), "Closes");
+        assert_eq!(github.closing_word(false, false), "Part of");
+        assert_eq!(jira.closing_word(true, false), "Fixes");
+        assert_eq!(tests.closing_word(true, true), "Tests for");
+        assert_eq!(tests.closing_word(false, true), "Tests for");
+        // A `tickets_from` issue implemented here is closed across repositories.
+        assert_eq!(tests.closing_word(true, false), "Closes");
+        assert_eq!(tests.closing_word(false, false), "Part of");
+        assert_eq!(pr.closing_word(true, false), "Part of");
+        assert_eq!(tests.external_repo(), Some("org/lib"));
+        assert_eq!(github.external_repo(), None);
         assert!(Kind::Jira.stays_open() && Kind::External("org/lib".into()).stays_open());
         assert!(Kind::Fork("bot/app".into()).stays_open());
         assert!(!Kind::GitHub.stays_open() && !Kind::PullRequest.stays_open());
@@ -1192,7 +1410,7 @@ mod tests {
             names(&t),
             ["bot/app#12", "bot/app#12", link, "bot/app#12"].map(String::from)
         );
-        assert_eq!(t.subject().tested_repo(), None);
+        assert_eq!(t.subject().external_repo(), None);
         let item = t.forge_item().unwrap();
         assert_eq!((item.repo.as_str(), item.number), ("bot/app", 12));
         assert_eq!(t.label(), "fork-12");

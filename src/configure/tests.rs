@@ -1,5 +1,18 @@
 use super::*;
-use crate::{live::Live, settings::Span, testing::Fake, ticket::Origin};
+use crate::{agents::ProfileSpec, live::Live, settings::Span, testing::Fake, ticket::Origin};
+
+fn profile_spec(name: &str) -> ProfileSpec {
+    ProfileSpec {
+        name: name.into(),
+        role: "code-reviewer".into(),
+        runtime: "claude".into(),
+        model: None,
+        reasoning_effort: None,
+        account: None,
+        resources: Vec::new(),
+        mcp_servers: Vec::new(),
+    }
+}
 
 fn spec(driver: DriverKind) -> RuntimeSpec {
     RuntimeSpec {
@@ -113,6 +126,31 @@ async fn runtimes_and_projects_set_on_the_page_apply_after_a_reload() {
     let svc = live.reload().unwrap();
     assert!(svc.settings.agent("codex").is_err());
     assert!(delete_project(&svc, "me/app").unwrap_err().is::<InUse>());
+}
+
+#[tokio::test]
+async fn a_fallback_or_reviewer_agent_may_be_a_profile_the_store_knows() {
+    let fake = Fake::new("").await;
+    let svc = fake.svc;
+    svc.store.create_profile(&profile_spec("Eng")).unwrap();
+    // A profile is accepted as the fallback agent, like tickets and
+    // /api/projects/agent already accept it.
+    save_project(&svc, &project("me/web", "profile:eng"), true).unwrap();
+    // A profile that does not exist is refused, as `choose_agent` refuses it.
+    let error = save_project(&svc, &project("me/other", "profile:nope"), true).unwrap_err();
+    assert!(format!("{error:#}").contains("profile:nope"), "{error:#}");
+    // The same holds for the independent reviewer.
+    let mut reviewed: ProjectSettings = serde_json::from_value(serde_json::json!({
+        "repo": "me/reviewed", "agent": "claude",
+        "review": { "self": "other_agent", "reviewer_agent": "profile:eng" },
+        "intake": { "labels": ["amaru"] }
+    }))
+    .unwrap();
+    save_project(&svc, &reviewed, true).unwrap();
+    reviewed.review.reviewer_agent = Some("profile:nope".into());
+    reviewed.repo = "me/reviewed2".into();
+    let error = save_project(&svc, &reviewed, true).unwrap_err();
+    assert!(format!("{error:#}").contains("profile:nope"), "{error:#}");
 }
 
 #[tokio::test]

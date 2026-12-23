@@ -48,8 +48,8 @@ use tokio::sync::Notify;
 
 pub use branch::delete_owed;
 pub use graph::{
-    answer, promotion_blocked, request_promotion, run_graph, start as start_run, sync_run,
-    waits_on_page,
+    answer, promotion_blocked, publish_stopped, request_promotion, run_graph, start as start_run,
+    sync_run, waits_on_page,
 };
 pub use item::comment_on;
 use item::{add_label_on, remove_label_on};
@@ -88,6 +88,9 @@ pub struct Services {
     pub sign_ins: Arc<SignIns>,
     /// Ticket ids whose error backoff should be cleared by the scheduler.
     pub retries: Arc<Mutex<HashSet<i64>>>,
+    /// Ticket ids whose build output is being freed: the scheduler starts no
+    /// job on them until it is done (see [`crate::cleanup::free_build`]).
+    pub cleaning: Arc<Mutex<HashSet<i64>>>,
     /// Wakes the scheduler loop when a ticket needs attention now.
     pub wake: Arc<Notify>,
     /// Ticket ids that need `maintain()` now, pushed by actions.
@@ -285,8 +288,13 @@ pub enum Phase {
     Review,
 }
 
-/// The payload of an `EFFORT_ASSESSED` event: the effort a `phase` runs with,
-/// and whether the project's ceiling trimmed it.
+/// The payload of an `EFFORT_ASSESSED` event: the effort a `phase` runs with
+/// and why. It records what the engine applied, not what was recommended:
+/// the `source` names who decided (a default, a user, and later a rule, the
+/// triage role or another provider), `reasons` carries the rationale, and
+/// `ceiling_applied` says project policy trimmed a higher request. A later
+/// provider extends this payload (e.g. confidence, an input fingerprint)
+/// without changing how a level is applied; see `docs/architecture.md`.
 pub fn effort_assessed(
     phase: &str,
     effort: &crate::ticket::Effort,
@@ -754,14 +762,18 @@ impl<'a> Job<'a> {
         release(self.svc, &mut self.ticket).await
     }
 
+    /// Whether the job holds a worker slot exactly when the ticket needs one.
+    /// Always so for a job that the scheduler does not run.
+    fn slot_fits(&self) -> bool {
+        self.worker
+            .is_none_or(|held| held == self.project.ticket_uses_worker(&self.ticket))
+    }
+
     /// Whether the job stops here and leaves the ticket to the scheduler:
     /// its need for a slot changed, or it entered a new step (`at` is the
     /// last one seen) that a waiting ticket nearer done outranks.
     fn hands_back(&self, at: &mut State) -> bool {
-        if self
-            .worker
-            .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket))
-        {
+        if !self.slot_fits() {
             return true;
         }
         if self.ticket.state != *at {
@@ -968,6 +980,23 @@ pub(crate) async fn block(
     Ok(())
 }
 
+/// Say on the issue why an already blocked ticket stays blocked, in the
+/// same words `block` uses.
+pub(crate) async fn say_blocked(svc: &Services, ticket: &Ticket, reason: &str) -> Result<()> {
+    let project = svc
+        .settings
+        .project(&ticket.repo)
+        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
+    // `labels` holds the labels Amaru put on the issue itself.
+    let labelled = ticket.labels.iter().any(|l| l == BLOCKED_LABEL);
+    // The run ended: unblocking, guidance or a reviewer's comment starts a
+    // new one, so any of them lets the ticket go on.
+    let body = block_comment(project, ticket, reason, labelled, Answer::Anywhere);
+    svc.source
+        .comment(&ticket.repo, ticket.number, body.trim_end())
+        .await
+}
+
 /// The comment a blocked ticket posts: the reason, how to let it continue, and
 /// whether a reviewer can answer on the issue to resume it.
 fn block_comment(
@@ -988,12 +1017,13 @@ fn block_comment(
     } else {
         format!("Run `amaru unblock {}` to let it continue.", ticket.id)
     };
-    let answer = if choosing {
+    let reviewers = project.jira.is_none() && !project.review.reviewers.is_empty();
+    let answer = if answer == Answer::OnPage && reviewers {
+        "A comment here from one of the project's reviewers is kept as directions for the next agent step; the request itself is answered on the web page."
+    } else if choosing || !reviewers {
         ""
-    } else if project.jira.is_none() && !project.review.reviewers.is_empty() {
-        " Or answer here: a comment from one of the project's reviewers resumes it, with the comment as directions for the agent."
     } else {
-        ""
+        " Or answer here: a comment from one of the project's reviewers resumes it, with the comment as directions for the agent."
     };
     format!("Amaru stopped working on this issue:\n\n> {reason}\n\n{next}{answer}")
 }
@@ -1067,9 +1097,9 @@ pub fn unblock(ticket: &mut Ticket) {
     // A person who unblocks the ticket starts from a clean slate: the
     // comments offered again are no longer tracked as skipped.
     ticket.unanswered_feedback.clear();
-    if ticket.state == State::AddressingReview {
-        ticket.review_rounds = 0;
-    }
+    // Whatever state it stopped in: a workflow can stop on its review rounds
+    // in one step and be resumed at another.
+    ticket.review_rounds = 0;
 }
 
 #[cfg(test)]

@@ -102,8 +102,8 @@ impl Live {
     }
 
     /// Take new daemon file settings, read again after a change, and
-    /// rebuild. The state directory and the web address stay as they were
-    /// until the next start.
+    /// rebuild. The state directory, the web address and the GitHub host stay
+    /// as they were until the next start.
     pub fn reload_file(&self, mut file: Settings) -> Result<Arc<Services>> {
         {
             let mut kept = self
@@ -111,11 +111,16 @@ impl Live {
                 .write()
                 .map_err(|_| anyhow!("settings lock poisoned"))?;
             let old = &kept.daemon;
-            if old.state_dir != file.daemon.state_dir || old.web.listen != file.daemon.web.listen {
-                log("settings: state_dir and web.listen change at the next start");
+            if old.state_dir != file.daemon.state_dir
+                || old.web.listen != file.daemon.web.listen
+                || old.github_host != file.daemon.github_host
+            {
+                log("settings: state_dir, web.listen and github_host change at the next start");
             }
             file.daemon.state_dir.clone_from(&old.state_dir);
             file.daemon.web.listen.clone_from(&old.web.listen);
+            // The clone URLs and `gh`'s host are set once, at the start.
+            file.daemon.github_host.clone_from(&old.github_host);
             file.base_dir.clone_from(&kept.base_dir);
             *kept = file;
         }

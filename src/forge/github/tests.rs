@@ -673,6 +673,7 @@ async fn finds_open_prs_that_close_a_github_issue() {
 const REFS: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/calls.log"
 case "$*" in
+  *"ref/heads/amaru/7-fix") echo '{"ref":"refs/heads/amaru/7-fix","object":{"sha":"abc123"}}' ;;
   *"heads/amaru/1-gone") echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   *"heads/amaru/2-gone") echo 'gh: Reference does not exist (HTTP 422)' >&2; exit 1 ;;
   *"heads/amaru/3-down") echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1 ;;
@@ -697,11 +698,16 @@ esac
 "#;
 
 #[tokio::test]
-async fn deletes_a_branch_and_counts_a_missing_one_as_done() {
+async fn deletes_a_branch_and_counts_only_a_missing_reference_as_done() {
     let dir = tempfile::tempdir().unwrap();
     let gh = scripted(dir.path(), REFS);
     assert!(gh.delete_branch("bot/app", "amaru/7-fix").await.unwrap());
-    assert!(!gh.delete_branch("bot/app", "amaru/1-gone").await.unwrap());
+    // A 404 may only mean the token cannot see the repository: not done.
+    let error = gh
+        .delete_branch("bot/app", "amaru/1-gone")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
     assert!(!gh.delete_branch("bot/app", "amaru/2-gone").await.unwrap());
     let error = gh
         .delete_branch("bot/app", "amaru/3-down")
@@ -711,6 +717,25 @@ async fn deletes_a_branch_and_counts_a_missing_one_as_done() {
     let log = calls(dir.path());
     assert!(
         log.contains("api -X DELETE repos/bot/app/git/refs/heads/amaru/7-fix"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn reads_the_commit_a_branch_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), REFS);
+    let head = gh.branch_head("bot/app", "amaru/7-fix").await.unwrap();
+    assert_eq!(head.as_deref(), Some("abc123"));
+    assert_eq!(
+        gh.branch_head("bot/app", "amaru/1-gone").await.unwrap(),
+        None
+    );
+    let error = gh.branch_head("bot/app", "amaru/3-down").await.unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP 502"), "{error:#}");
+    let log = calls(dir.path());
+    assert!(
+        log.contains("api repos/bot/app/git/ref/heads/amaru/7-fix"),
         "{log}"
     );
 }

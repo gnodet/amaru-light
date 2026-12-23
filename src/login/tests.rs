@@ -121,6 +121,9 @@ async fn reports_the_status() {
     let no = status(&shell("true", "echo not signed in >&2; exit 1")).await;
     assert_eq!(no.signed_in, Some(false));
     assert_eq!(no.detail, "not signed in");
+    let opencode_none = status(&shell("true", "echo 'No authenticated integrations'")).await;
+    assert_eq!(opencode_none.signed_in, Some(false));
+    assert_eq!(opencode_none.detail, "No authenticated integrations");
     let mut missing = shell("true", "true");
     missing.command = "/nonexistent/agent".to_owned();
     assert_eq!(status(&missing).await.signed_in, None);
@@ -139,6 +142,64 @@ fn defaults_follow_the_driver() {
     assert_eq!(agent.login_args(), ["auth", "login"]);
     assert!(agent.key_login_args().is_empty());
     assert_eq!(agent.status_args(), ["auth", "status", "--text"]);
+    agent.driver = DriverKind::Bob;
+    assert!(agent.login_args().is_empty());
+    assert!(agent.key_login_args().is_empty());
+    assert!(agent.status_args().is_empty());
+    // omp signs in with a terminal provider login; it reads its API key from
+    // `env`, and has no safe exit-code status command (see `status_args`).
+    agent.driver = DriverKind::Omp;
+    assert_eq!(agent.login_args(), ["login", "anthropic"]);
+    assert!(agent.key_login_args().is_empty());
+    assert!(agent.status_args().is_empty());
+}
+
+#[test]
+fn opencode_defaults_sign_in_and_check_status() {
+    let mut agent = shell("", "");
+    agent.driver = DriverKind::OpenCode;
+    agent.login = None;
+    agent.login_status = None;
+    assert_eq!(
+        agent.login_args(),
+        [
+            "auth",
+            "login",
+            "opencode",
+            "--method",
+            "device",
+            "--standalone"
+        ]
+    );
+    assert!(agent.key_login_args().is_empty());
+    assert_eq!(agent.status_args(), ["auth", "list", "--standalone"]);
+    assert!(agent.logout_args().is_empty());
+}
+
+#[test]
+fn opencode_endpoint_trusts_the_install() {
+    let mut agent = shell("", "");
+    agent.driver = DriverKind::OpenCode;
+    agent.login = None;
+    agent.login_status = None;
+    agent.endpoint = Some(Box::new(crate::settings::EndpointSettings {
+        url: "http://llm.lab:8000/v1".to_owned(),
+        key_env: Some("LLM_API_KEY".to_owned()),
+        models: vec!["qwen3-coder".to_owned()],
+        provider: "custom".to_owned(),
+    }));
+    assert_eq!(
+        agent.login_args(),
+        [
+            "auth",
+            "login",
+            "opencode",
+            "--method",
+            "device",
+            "--standalone"
+        ]
+    );
+    assert!(agent.status_args().is_empty());
 }
 
 #[test]
@@ -156,17 +217,29 @@ async fn an_agent_is_ready_only_when_signed_in() {
     let signed_out = readiness(&shell("true", "echo 'Not logged in'; exit 1")).await;
     assert!(!signed_out.ready);
     assert_eq!(signed_out.detail, "Not logged in");
+    let opencode_none = readiness(&shell("true", "echo 'No authenticated integrations'")).await;
+    assert!(!opencode_none.ready);
+    assert_eq!(opencode_none.detail, "No authenticated integrations");
     let mut missing = shell("true", "true");
     missing.command = "/nonexistent/agent".to_owned();
     let not_installed = readiness(&missing).await;
     assert!(!not_installed.ready);
-    assert!(not_installed.detail.contains("not installed"));
+    assert!(
+        not_installed.detail.contains("not installed"),
+        "{}",
+        not_installed.detail
+    );
     // Even with its status check turned off, a missing CLI cannot work.
     missing.login_status = Some(Vec::new());
     assert!(!readiness(&missing).await.ready);
-    let mut unchecked = shell("true", "exit 1");
-    unchecked.login_status = Some(Vec::new());
-    assert!(readiness(&unchecked).await.ready);
+    let no_command = {
+        let mut a = shell("true", "true");
+        a.login_status = Some(Vec::new());
+        a
+    };
+    let no_check = readiness(&no_command).await;
+    assert!(no_check.ready);
+    assert_eq!(no_check.detail, "no status command is set");
 }
 
 #[tokio::test]

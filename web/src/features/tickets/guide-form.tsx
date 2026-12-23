@@ -11,7 +11,7 @@ import { Textarea } from '@/components/ui/input'
 import { toast } from '@/components/ui/toast'
 import { useGuide } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
-import { canSkipChecks, guideHint } from '@/lib/tickets'
+import { canSkipChecks, guideDelivery, guideHint } from '@/lib/tickets'
 
 const MD_PATTERN = /[`*_~#[!]|\]\(|^\s*[-+>]|\d+\.\s/m
 
@@ -25,7 +25,7 @@ export function GuideForm({ ticket }: { ticket: Ticket }) {
       try {
         await guide.mutateAsync(value.text)
         formApi.reset()
-        toast.success('Sent to the agent', "It gets it at the daemon's next poll.")
+        toast.success('Sent to the agent', guideDelivery(ticket))
       } catch (error) {
         setRefused(errorText(error))
       }
@@ -96,7 +96,8 @@ export function GuideForm({ ticket }: { ticket: Ticket }) {
         </form.Field>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <p id="guide-hint" className="text-label font-normal text-muted-foreground">
-            {guideHint(ticket)} The daemon picks them up at its next poll.{skip}
+            {guideHint(ticket)} {guideDelivery(ticket)}
+            {skip}
           </p>
           <form.Subscribe selector={(s) => s.isSubmitting}>
             {(submitting) => (

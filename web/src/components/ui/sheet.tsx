@@ -13,7 +13,7 @@ export const SheetDescription = SheetPrimitive.Description
 const SIDES = {
   left: 'inset-y-0 left-0 w-72 border-r border-sidebar-border bg-sidebar text-sidebar-foreground data-[state=closed]:slide-out-to-left data-[state=open]:slide-in-from-left',
   right:
-    'inset-y-0 right-0 w-[28rem] border-l border-border bg-popover text-popover-foreground data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right',
+    'inset-y-0 right-0 w-[28rem] border-l border-border bg-popover text-popover-foreground [--tabs-edge:var(--color-popover)] data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right',
 } as const
 
 /**

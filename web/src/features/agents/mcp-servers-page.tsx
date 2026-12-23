@@ -19,7 +19,7 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { infoQuery, mcpServersQuery } from '@/lib/api/queries'
 import type { McpServer } from '@/lib/api/types'
-import { MCP_CATALOG_URL, address, gatewayStatus, serverStatus } from '@/lib/mcp'
+import { MCP_CATALOG_URL, address, gatewayStatus, serverStatus, wanakuUiUrl } from '@/lib/mcp'
 import { McpCatalogDialog } from './mcp-catalog-dialog'
 import { McpServerDialog } from './mcp-server-dialog'
 
@@ -94,7 +94,7 @@ export function McpServersPage({
         <Callout icon={ShieldCheck} title="Agents reach these servers through Wanaku">
           Every agent gets every enabled HTTP server, whatever its role, and Wanaku records each
           call. Stdio servers reach no agent while Wanaku is on.{' '}
-          <a href={wanaku.ui_url} target="_blank" rel="noreferrer" className="underline">
+          <a href={wanakuUiUrl(wanaku)} target="_blank" rel="noreferrer" className="underline">
             Open the Wanaku Admin UI
           </a>
         </Callout>

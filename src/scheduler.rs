@@ -4,7 +4,10 @@ use crate::{db::now, forge::Issue, lifecycle::Services, live::Live};
 use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -95,6 +98,9 @@ pub struct Scheduler {
     retry_pauses: Vec<Duration>,
     intake: Intake,
     wake_ids: Mutex<Vec<i64>>,
+    /// Whether a pass freeing build output runs: it can take minutes, so it
+    /// runs beside the loop, one at a time.
+    freeing: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -117,6 +123,28 @@ fn rank(issue: &Issue, priority: &[String]) -> (usize, String, String) {
         .unwrap_or(priority.len());
     let due = issue.milestone_due.clone().unwrap_or_else(|| "~".into());
     (level, due, issue.created_at.clone())
+}
+
+/// Holds `Scheduler::freeing` raised while a pass frees build output.
+struct Freeing(Arc<AtomicBool>);
+
+impl Drop for Freeing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn log_freed(all: &[crate::cleanup::Freed]) {
+    for freed in all {
+        let path = freed.path.display();
+        match &freed.error {
+            Some(e) => log(&format!("cannot free the build output of {path}: {e}")),
+            None => log(&format!(
+                "freed the build output of {path} ({})",
+                crate::cleanup::human(freed.bytes)
+            )),
+        }
+    }
 }
 
 /// Lock a mutex, taking it back from a holder that panicked: these hold
@@ -146,6 +174,7 @@ impl Scheduler {
             retry_pauses: RETRY_PAUSES.to_vec(),
             intake,
             wake_ids: Mutex::default(),
+            freeing: Arc::default(),
         }
     }
 
@@ -218,7 +247,8 @@ impl Scheduler {
 
     /// One round: check that the agents are signed in, claim new work,
     /// update tickets, start what can run, delete the worktrees of tickets
-    /// that are finished, and the merged branches no ticket uses any more.
+    /// that are finished, the merged branches no ticket uses any more, and
+    /// free the build output of the worktrees kept.
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
         self.resize();
         let result = self.poll().await;
@@ -230,7 +260,41 @@ impl Scheduler {
         if let Err(e) = crate::lifecycle::delete_owed(&self.svc(), &running).await {
             log(&format!("merged branch cleanup failed: {e:#}"));
         }
+        self.free_build();
         result
+    }
+
+    /// Free, beside the loop, the build output of the worktrees kept for a
+    /// review or blocked, in the projects that set `workspace.clean`, once
+    /// they have been untouched for `clean.after`. Tickets dispatched while
+    /// it runs are safe: `dispatch` skips those being freed, and the pass
+    /// reads each ticket again once it holds it.
+    fn free_build(self: &Arc<Self>) {
+        let svc = self.svc();
+        let wanted = svc
+            .settings
+            .projects
+            .iter()
+            .any(|p| p.workspace.clean.is_some());
+        if !wanted || self.freeing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = Arc::clone(self);
+        // Lowered when the task ends, a panic included, so a failed pass does
+        // not stop the next ones.
+        let pass = Freeing(Arc::clone(&self.freeing));
+        tokio::spawn(async move {
+            let _pass = pass;
+            let running = lock(&me.running).keys().copied().collect();
+            let options = crate::cleanup::Free {
+                running,
+                ..Default::default()
+            };
+            match crate::cleanup::free_build(&svc, &options).await {
+                Ok(all) => log_freed(&all),
+                Err(e) => log(&format!("freeing build output failed: {e:#}")),
+            }
+        });
     }
 
     async fn poll(self: &Arc<Self>) -> Result<()> {

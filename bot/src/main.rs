@@ -30,6 +30,7 @@ The config file is $AMARU_BOT_CONFIG, else $XDG_CONFIG_HOME/amaru-bot/config
                                          # installed, else docker
   bind = 127.0.0.1                       # host address of the web ports
   first_port = 8766                      # the first port to hand out
+  wanaku_port_offset = 100               # Wanaku's Admin UI: web port + this
   web_token = <the web page's token>     # optional
   web_token_command = pass show my-bot-web  # instead of web_token
   env.LLM_API_KEY.value = <a value>      # a variable in the container

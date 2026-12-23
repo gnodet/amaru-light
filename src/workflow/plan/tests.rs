@@ -311,6 +311,29 @@ fn cel_can_use_string_functions_and_comparisons() {
 }
 
 #[test]
+fn cel_matches_uses_the_regex_feature() {
+    let g = graph(json!({
+        "start": "check",
+        "nodes": [
+            agent("check", &json!({"outputs": [{"name": "verdict"}]})),
+            {"id": "cond", "name": "cond", "kind": "condition"},
+            end("good", "success"),
+            end("bad", "failure")
+        ],
+        "edges": [
+            edge("check", "cond"),
+            {"id": "m", "from": "cond", "to": "good", "cel": "check.verdict.matches(\"^ch\")"},
+            edge("cond", "bad")
+        ]
+    }));
+    let mut run = Run::new(g);
+    run.end("check", completed(&json!({"verdict": "changes"})));
+    // `matches` needs the cel crate's `regex` feature. Without it this would
+    // be a runtime error, and the default (failure) edge would be taken.
+    assert_eq!(run.finished, Some((RunStatus::Succeeded, None)));
+}
+
+#[test]
 fn cel_uses_latest_visit_when_a_node_completes_twice() {
     let mut run = Run::new(cel_branching());
     // First visit: review requests changes → goes to fix.
@@ -342,9 +365,72 @@ fn cel_runtime_error_is_recorded_and_takes_the_default() {
         ]
     }));
     let mut run = Run::new(g);
-    // `score` is a string, so `> 7` fails at run time: the branch does not
-    // hold, the default edge is taken, and the error is left on the step.
+    // Contract: a CEL evaluation error is NOT logically `false`. `score` is a
+    // string, so `> 7` errors at run time; the conditional edge is skipped,
+    // the error is recorded as `cel_error`, and the default edge is taken and
+    // followed to its end. Because the default edge is chosen on error, it
+    // must be the deliberately safe branch for the condition's purpose.
     run.end("check", completed(&json!({"score": "9"})));
+    let cond = run.steps.iter().find(|s| s.node == "cond").unwrap();
+    let outputs = &cond.outcome.as_ref().unwrap().outputs;
+    assert_eq!(outputs["edge"], "cond-bad");
+    assert!(outputs.get("cel_error").is_some());
+    // The run actually advanced down the default edge to its terminal.
+    assert_eq!(run.finished, Some((RunStatus::Failed, None)));
+}
+
+#[test]
+fn cel_integer_outputs_work_in_arithmetic() {
+    let g = graph(json!({
+        "start": "check",
+        "nodes": [
+            agent("check", &json!({"outputs": [{"name": "passed"}, {"name": "total"}]})),
+            {"id": "cond", "name": "cond", "kind": "condition"},
+            end("good", "success"),
+            end("bad", "failure")
+        ],
+        "edges": [
+            edge("check", "cond"),
+            {"id": "low", "from": "cond", "to": "bad",
+             "cel": "check.passed * 100 / check.total < 90"},
+            edge("cond", "good")
+        ]
+    }));
+    let mut run = Run::new(g);
+    // 80 * 100 / 100 = 80 < 90, so the conditional (bad) edge is taken. Integer
+    // outputs reach CEL as `int`, so arithmetic with int literals works; as
+    // `uint` (the old behaviour) this errored at run time and took the default.
+    run.end("check", completed(&json!({"passed": 80, "total": 100})));
+    let cond = run.steps.iter().find(|s| s.node == "cond").unwrap();
+    let outputs = &cond.outcome.as_ref().unwrap().outputs;
+    assert_eq!(outputs["edge"], "low");
+    assert!(outputs.get("cel_error").is_none());
+    assert_eq!(run.finished, Some((RunStatus::Failed, None)));
+}
+
+#[test]
+fn cel_iteration_budget_caps_a_huge_comprehension() {
+    // A list long enough that a nested comprehension runs past
+    // CEL_MAX_ITERATIONS (1_010 * 1_010 > 1_000_000).
+    let items: Vec<i64> = (0..1_010).collect();
+    let g = graph(json!({
+        "start": "check",
+        "nodes": [
+            agent("check", &json!({"outputs": [{"name": "items"}]})),
+            {"id": "cond", "name": "cond", "kind": "condition"},
+            end("good", "success"),
+            end("bad", "failure")
+        ],
+        "edges": [
+            edge("check", "cond"),
+            {"id": "hit", "from": "cond", "to": "good",
+             "cel": "check.items.exists(i, check.items.exists(j, i == j && false))"},
+            edge("cond", "bad")
+        ]
+    }));
+    let mut run = Run::new(g);
+    run.end("check", completed(&json!({"items": items})));
+    // Over budget is an evaluation error: recorded as cel_error, default taken.
     let cond = run.steps.iter().find(|s| s.node == "cond").unwrap();
     let outputs = &cond.outcome.as_ref().unwrap().outputs;
     assert_eq!(outputs["edge"], "cond-bad");

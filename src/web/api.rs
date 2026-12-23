@@ -9,8 +9,8 @@ use crate::{
     agents::InUse,
     db::{CheckSkip, Event, Guidance, Listed},
     lifecycle::Services,
-    settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, span_text},
-    ticket::State as TicketState,
+    settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, ReviewBy, span_text},
+    ticket::{State as TicketState, WaitingOn},
 };
 use axum::{
     Json, Router,
@@ -133,31 +133,57 @@ pub(super) struct TicketView {
     /// Why the ticket cannot switch between the fork and upstream now:
     /// `actions::fork_first_refusal`. Not said for a ticket that ended.
     fork_first_refusal: Option<String>,
+    /// Whose move the ticket is: `Ticket::waiting_on`.
+    waiting_on: Option<WaitingOn>,
 }
 
 /// The page of what the ticket works on; for a Jira issue without the
-/// project's Jira settings, the GitHub page of its forge item.
-fn issue_url(svc: &Services, t: &crate::ticket::Ticket) -> String {
+/// project's Jira settings, the forge page of its forge item.
+fn issue_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> String {
     let jira = svc.settings.project(&t.repo).and_then(|p| p.jira.as_ref());
     t.subject()
-        .link(&t.repo, jira)
+        .link(&t.repo, jira, web)
         .or_else(|| {
             let item = t.forge_item()?;
-            Some(format!(
-                "https://github.com/{}/issues/{}",
-                item.repo, item.number
-            ))
+            Some(format!("{web}/{}/issues/{}", item.repo, item.number))
         })
         .unwrap_or_default()
 }
 
-pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
+/// The views of `tickets`, with one query for which have a request open.
+pub(super) fn views(svc: &Services, tickets: Vec<Listed>) -> Result<Vec<TicketView>, ApiError> {
+    let ids: Vec<i64> = tickets.iter().map(|l| l.ticket.id).collect();
+    let open = svc.store.with_open_requests(&ids)?;
+    Ok(tickets
+        .into_iter()
+        .map(|l| {
+            let asked = open.contains(&l.ticket.id);
+            view(svc, l, asked)
+        })
+        .collect())
+}
+
+/// Whose move `t` is: `Ticket::waiting_on` with its project's `review.by`;
+/// a ticket whose project is gone is reviewed by others.
+fn waiting_on(svc: &Services, t: &crate::ticket::Ticket, open_request: bool) -> Option<WaitingOn> {
+    let review_by = svc
+        .settings
+        .project(&t.repo)
+        .map_or(ReviewBy::Others, |p| p.review.by);
+    t.waiting_on(review_by, open_request)
+}
+
+/// The view of a ticket; `open_request` says whether its workflow run has
+/// a request open for a person.
+fn view(svc: &Services, listed: Listed, open_request: bool) -> TicketView {
     let t = &listed.ticket;
-    let issue_url = issue_url(svc, t);
+    let waiting_on = waiting_on(svc, t, open_request);
+    let web = svc.settings.daemon.github_url();
+    let issue_url = issue_url(svc, t, &web);
     let pr_url = t
         .pr()
-        .map(|pr| format!("https://github.com/{}/pull/{}", pr.repo, pr.number));
-    let branch_url = branch_url(svc, t);
+        .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number));
+    let branch_url = branch_url(svc, t, &web);
     let (promote_refusal, fork_first_refusal) = fork_refusals(svc, t);
     let agent = svc
         .settings
@@ -171,6 +197,7 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         fork_first: t.fork_first(),
         promote_refusal,
         fork_first_refusal,
+        waiting_on,
         listed: Box::new(listed),
         issue_url,
         pr_url,
@@ -181,14 +208,14 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
 /// Where the daemon pushes the ticket's branch: for a babysit, the adopted
 /// pull request's own head branch, on its own repository; otherwise the
 /// ticket's branch on the project's fork, or on the repository without one.
-fn branch_url(svc: &Services, t: &crate::ticket::Ticket) -> Option<String> {
+fn branch_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> Option<String> {
     let push_repo = t
         .push_to
         .clone()
         .or_else(|| svc.settings.project(&t.repo).and_then(|p| p.fork.clone()))
         .unwrap_or_else(|| t.repo.clone());
     let branch = t.head_ref.as_ref().or(t.branch.as_ref())?;
-    Some(format!("https://github.com/{push_repo}/tree/{branch}"))
+    Some(format!("{web}/{push_repo}/tree/{branch}"))
 }
 
 /// What keeps the page's Promote button and fork-first switch from
@@ -355,6 +382,7 @@ fn daemon(d: &DaemonSettings) -> Value {
         "max_parallel": d.max_parallel,
         "hosts_enabled": d.hosts.enabled,
         "gh": d.gh,
+        "github_host": d.github_host,
         "bot_login": d.bot_login,
         "web": d.web,
         "guard": d.guard,
@@ -388,7 +416,7 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "sources": settings.sources,
         "setup_needed": super::setup::needed(&web),
         // The link to the Admin UI, shown only while Wanaku is on.
-        "wanaku": settings.daemon.wanaku.on().map(|w| json!({ "ui_url": w.ui_url })),
+        "wanaku": settings.daemon.wanaku.on().map(|w| json!({ "ui_port": w.ui_port, "ui_url": w.ui_url })),
     }))
 }
 
@@ -399,16 +427,16 @@ async fn tickets(State(web): State<Web>, Query(q): Query<ListQuery>) -> Result<R
     }
     let limit = q.limit.unwrap_or(200).clamp(1, MAX_TICKETS);
     let all = web.svc.store.listed(limit)?;
-    let views: Vec<TicketView> = all.into_iter().map(|l| view(&web.svc, l)).collect();
-    Ok(Json(views).into_response())
+    Ok(Json(views(&web.svc, all)?).into_response())
 }
 
 fn load(web: &Web, id: i64) -> Result<TicketView, ApiError> {
     let listed = web.svc.store.get_listed(id)?;
-    Ok(view(
+    let mut one = views(
         &web.svc,
-        listed.ok_or_else(|| ApiError::not_found(id))?,
-    ))
+        vec![listed.ok_or_else(|| ApiError::not_found(id))?],
+    )?;
+    one.pop().ok_or_else(|| ApiError::not_found(id))
 }
 
 async fn ticket(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {

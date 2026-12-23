@@ -9,6 +9,7 @@
 
 mod agent;
 mod human;
+mod publish;
 mod system;
 
 use super::{Blocked, Cancelled, Job, Services, blocked, review::release};
@@ -25,6 +26,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 pub use human::{answer, promotion_blocked, request_promotion, sync_run, waits_on_page};
+pub use publish::publish_stopped;
 
 /// What running a step came to.
 enum Exec {
@@ -43,21 +45,18 @@ enum Flow {
     Stop,
 }
 
-/// The ticket state that shows a step on the page and tells the scheduler
+/// The ticket state that shows a system step on the page and tells the scheduler
 /// whether it needs a worker slot.
-const fn mirror(node: &Node) -> State {
-    match &node.kind {
-        NodeKind::System(s) => match s.action {
-            SystemAction::Plan => State::Planning,
-            SystemAction::RunChecks => State::Checking,
-            SystemAction::SelfReview => State::SelfReview,
-            SystemAction::Publish | SystemAction::PostAnalysis | SystemAction::Promote => {
-                State::Publishing
-            }
-            SystemAction::AwaitReview => State::AwaitingReview,
-            SystemAction::AddressReview => State::AddressingReview,
-        },
-        _ => State::Implementing,
+const fn mirror(action: SystemAction) -> State {
+    match action {
+        SystemAction::Plan => State::Planning,
+        SystemAction::RunChecks => State::Checking,
+        SystemAction::SelfReview => State::SelfReview,
+        SystemAction::Publish | SystemAction::PostAnalysis | SystemAction::Promote => {
+            State::Publishing
+        }
+        SystemAction::AwaitReview => State::AwaitingReview,
+        SystemAction::AddressReview => State::AddressingReview,
     }
 }
 
@@ -117,10 +116,35 @@ fn plan_steps(steps: &[StepRun]) -> Vec<Step> {
     steps.iter().map(StepRun::plan).collect()
 }
 
+/// The steps that wait for the pull request's review.
+fn waiting_reviews<'a>(
+    graph: &'a Graph,
+    steps: &'a [StepRun],
+) -> impl Iterator<Item = &'a StepRun> {
+    steps.iter().filter(|s| {
+        s.status == StepStatus::Waiting
+            && matches!(graph.node(&s.node).map(|n| &n.kind),
+                        Some(NodeKind::System(sys)) if sys.action == SystemAction::AwaitReview)
+    })
+}
+
+/// What follows when `step` ends with `outcome`.
+fn follow(graph: &Graph, steps: &[StepRun], step: &Step, outcome: &Outcome) -> Advance {
+    let mut ended = step.clone();
+    ended.status = StepStatus::Done;
+    ended.outcome = Some(outcome.clone());
+    let mut planned = plan_steps(steps);
+    if let Some(s) = planned.iter_mut().find(|s| s.id == step.id) {
+        *s = ended.clone();
+    }
+    plan::advance(graph, &planned, &ended)
+}
+
 impl Job<'_> {
     /// The run that drives this ticket, if a workflow does: its active run,
-    /// its last run when that succeeded, or a new run of the same workflow
-    /// when a person unblocked a ticket whose run ended without success.
+    /// its last run when that succeeded or when the ticket has not stopped
+    /// for its end yet, or a new run of the same workflow when a person let
+    /// a ticket go on after its run ended without success.
     pub(super) fn graph_run(&self) -> Result<Option<Run>> {
         let store = &self.svc.store;
         if let Some(run) = store.active_run(self.ticket.id)? {
@@ -137,6 +161,14 @@ impl Job<'_> {
         // A run that succeeded while the ticket waited (a person answered
         // its last request) ends the ticket the next time it is driven.
         if last.status == RunStatus::Succeeded {
+            return Ok(Some(last));
+        }
+        // A run that ended while no job ran it (a person rejected a step,
+        // or an answer led to an end step) stops the ticket first: the
+        // job's `end_ticket` settles it. Starting over is for a person to
+        // decide, after that.
+        let pending = human::ending(self.svc, &last)?.is_some_and(|e| !e.stopped_since);
+        if pending {
             return Ok(Some(last));
         }
         self.start_run(&last.workflow_id).map(Some)
@@ -162,13 +194,7 @@ impl Job<'_> {
     pub(super) async fn drive_graph(&mut self, run: Run) -> Result<()> {
         let graph = run_graph(self.svc, &run)?;
         self.svc.store.requeue_running(run.id)?;
-        sync_run(self.svc, &self.ticket)?;
-        human::resume(self.svc, &run, &graph)?;
-        if run.status == RunStatus::Suspended {
-            self.svc
-                .store
-                .set_run_status(run.id, RunStatus::Running, None)?;
-        }
+        self.take_up(&run, &graph)?;
         loop {
             if self.is_cancelled() {
                 return Box::pin(self.halt()).await;
@@ -190,21 +216,67 @@ impl Job<'_> {
         }
     }
 
+    /// What a system step does now. A step that waits for the review publishes
+    /// the branch first when its base moved (`Ticket::refresh`).
+    const fn acting(&self, action: SystemAction) -> SystemAction {
+        match action {
+            SystemAction::AwaitReview if self.ticket.refresh.is_due() => SystemAction::Publish,
+            own => own,
+        }
+    }
+
+    /// The ticket state that shows what a step does now.
+    const fn mirror(&self, node: &Node) -> State {
+        match &node.kind {
+            NodeKind::System(s) => mirror(self.acting(s.action)),
+            _ => State::Implementing,
+        }
+    }
+
+    /// The ticket state a step starts in: its own, or the checks when a self
+    /// review or publish step has to run them first (`Ticket::recheck`).
+    /// Guidance goes before those checks, in the step's own state: its turn
+    /// needs a worker slot, which remote checks do not take.
+    fn step_state(&self, node: &Node) -> Result<State> {
+        let own = self.mirror(node);
+        let NodeKind::System(s) = &node.kind else {
+            return Ok(own);
+        };
+        let rechecks = self.ticket.recheck.is_due()
+            && matches!(
+                self.acting(s.action),
+                SystemAction::SelfReview | SystemAction::Publish
+            )
+            && self.pending_guidance()?.is_empty();
+        Ok(if rechecks { State::Checking } else { own })
+    }
+
+    /// The ticket state a step stopped in: its own, or the checks when those
+    /// stopped it. A step may owe a check run (`Ticket::recheck`) and have been
+    /// stopped by the agent before it: there are no failed checks to skip then.
+    fn stopped_state(&self, node: &Node) -> State {
+        match self.mirror(node) {
+            State::SelfReview | State::Publishing
+                if self.ticket.recheck.is_due() && self.ticket.state == State::Checking =>
+            {
+                State::Checking
+            }
+            own => own,
+        }
+    }
+
     async fn next_step(&mut self, run: &Run, graph: &Graph, step: &Step) -> Result<Flow> {
         let node = graph
             .node(&step.node)
             .with_context(|| format!("no step {} in the workflow", step.node))?;
-        let state = mirror(node);
+        let state = self.step_state(node)?;
         let moved = state != self.ticket.state;
         if moved {
             self.transition(state)?;
         }
         // A review wait does no work: any job marks it waiting at once, so
         // that the next poll's feedback or guidance can end it.
-        let slot_mismatch = self
-            .worker
-            .is_some_and(|held| held != self.project.ticket_uses_worker(&self.ticket));
-        if state.needs_slot() && slot_mismatch {
+        if state.needs_slot() && !self.slot_fits() {
             return Ok(Flow::Stop);
         }
         // A waiting ticket nearer done gets the slot first; this one starts
@@ -284,7 +356,8 @@ impl Job<'_> {
             Ok(Exec::Ended(outcome)) => self.settle_step(run, graph, step, &outcome),
             Ok(Exec::Wait) => {
                 store.move_step(step.id, StepStatus::Running, StepStatus::Waiting)?;
-                Ok(Flow::Stop)
+                // Steps on parallel branches may still be ready to run.
+                Ok(Flow::Next)
             }
             Ok(Exec::Yield) => {
                 store.move_step(step.id, StepStatus::Running, StepStatus::Pending)?;
@@ -333,14 +406,7 @@ impl Job<'_> {
         outcome: &Outcome,
     ) -> Result<Flow> {
         let steps = self.svc.store.steps(run.id)?;
-        let mut ended = step.clone();
-        ended.status = StepStatus::Done;
-        ended.outcome = Some(outcome.clone());
-        let mut planned = plan_steps(&steps);
-        if let Some(s) = planned.iter_mut().find(|s| s.id == step.id) {
-            *s = ended.clone();
-        }
-        let next = plan::advance(graph, &planned, &ended);
+        let next = follow(graph, &steps, step, outcome);
         let status = match (next.suspend, outcome.kind) {
             (true, _) => StepStatus::Waiting,
             (false, OutcomeKind::Failed) => StepStatus::Failed,
@@ -389,21 +455,16 @@ impl Job<'_> {
 
     /// Nothing is ready to run: wait for the review, or for a person.
     async fn rest(&mut self, run: &Run, graph: &Graph, steps: &[StepRun]) -> Result<()> {
-        let waiting: Vec<&StepRun> = steps
-            .iter()
-            .filter(|s| s.status == StepStatus::Waiting)
-            .collect();
-        let reviewing = waiting.iter().any(|s| {
-            matches!(graph.node(&s.node).map(|n| &n.kind),
-                     Some(NodeKind::System(sys)) if sys.action == SystemAction::AwaitReview)
-        });
+        let open = self.svc.store.interventions(None, Some(run.id), true)?;
+        // A review step that stopped on the way to a push waits for a person.
+        let reviewing =
+            waiting_reviews(graph, steps).any(|s| !open.iter().any(|i| i.step_id == s.id));
         if reviewing {
             if self.ticket.state != State::AwaitingReview {
                 self.transition(State::AwaitingReview)?;
             }
             return Ok(());
         }
-        let open = self.svc.store.interventions(None, Some(run.id), true)?;
         let Some((first, answer)) = human::blocking(&open) else {
             anyhow::bail!("run {} has nothing to run and nothing to wait for", run.id);
         };
@@ -411,13 +472,71 @@ impl Job<'_> {
             .store
             .set_run_status(run.id, RunStatus::Suspended, None)?;
         let reason = human::reason(first);
-        // Unblocking resumes the workflow: it goes back to a step state.
-        self.ticket.state = State::Implementing;
-        self.block_for(&reason, answer).await
+        // Where unblocking resumes, and what the actions on a blocked ticket
+        // go by: the state of the step that waits, not of the last one to
+        // run, which may be on another branch.
+        self.ticket.state = match graph.node(&first.node) {
+            Some(node) => self.stopped_state(node),
+            None => State::Implementing,
+        };
+        self.block_for(&reason, answer).await?;
+        Box::pin(self.block_if_rejected(run.id)).await
+    }
+
+    /// A person may have rejected the request while `block` waited on the
+    /// forge, before the ticket was saved as blocked: say why it stays
+    /// blocked now. The run ended, so unblocking starts a new run, from a
+    /// step state.
+    async fn block_if_rejected(&mut self, run: i64) -> Result<()> {
+        let ended = self.svc.store.run(run)?.filter(|r| !r.status.is_active());
+        if let Some(ended) = ended
+            && human::ending(self.svc, &ended)?.is_some_and(|e| e.rejected)
+        {
+            let why = ended.error.unwrap_or_default();
+            self.ticket.state = State::Implementing;
+            return self.block(&why).await;
+        }
+        Ok(())
+    }
+
+    /// Settle what the run waited for, as far as the ticket says it is over.
+    fn take_up(&self, run: &Run, graph: &Graph) -> Result<()> {
+        sync_run(self.svc, &self.ticket)?;
+        // A moved base starts a refresh by itself: nobody answered what a
+        // parallel branch asks.
+        if !self.refreshes_unasked(run, graph)? {
+            human::resume(self.svc, run, graph)?;
+        }
+        if run.status == RunStatus::Suspended {
+            self.svc
+                .store
+                .set_run_status(run.id, RunStatus::Running, None)?;
+        }
+        Ok(())
+    }
+
+    /// The base of a stacked branch moved during the review wait: the step that
+    /// waits runs again, to publish the branch and wait on. False when no refresh
+    /// is owed, or when a person unblocked one that stopped on the way: that
+    /// step has a request, and `human::resume` tries it again.
+    fn refreshes_unasked(&self, run: &Run, graph: &Graph) -> Result<bool> {
+        if !self.ticket.refresh.is_due() {
+            return Ok(false);
+        }
+        let store = &self.svc.store;
+        let open = store.interventions(None, Some(run.id), true)?;
+        for step in waiting_reviews(graph, &store.steps(run.id)?) {
+            if open.iter().any(|i| i.step_id == step.id) {
+                return Ok(false);
+            }
+            store.move_step(step.id, StepStatus::Waiting, StepStatus::Pending)?;
+        }
+        Ok(true)
     }
 
     /// The run ended: so does the ticket, unless the run failed, which
-    /// stops it for a person.
+    /// stops it for a person. A run a person rejected stops the ticket for a
+    /// person too, with the rejection as the reason (`end_cancelled_run`).
     async fn end_ticket(&mut self, run: &Run) -> Result<()> {
         self.log(&format!(
             "workflow run {} ended: {}",
@@ -430,7 +549,7 @@ impl Job<'_> {
                 release(self.svc, &mut self.ticket).await
             }
             RunStatus::Cancelled if !self.ticket.state.is_terminal() => {
-                Box::pin(self.end_cancelled()).await
+                Box::pin(self.end_cancelled_run(run)).await
             }
             RunStatus::Failed => {
                 let why = run
@@ -442,6 +561,25 @@ impl Job<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The run was cancelled. A person who rejected a step stops the ticket
+    /// for a person, with the rejection as the reason; any other cancel
+    /// (the ticket's, or a `cancelled` end step) ends the ticket.
+    async fn end_cancelled_run(&mut self, run: &Run) -> Result<()> {
+        let stored = self.svc.store.get(self.ticket.id)?;
+        let cancelled = stored.is_some_and(|t| t.state == State::Cancelled);
+        let rejected = human::ending(self.svc, run)?.is_some_and(|e| e.rejected);
+        if cancelled || !rejected {
+            return Box::pin(self.end_cancelled()).await;
+        }
+        let why = run
+            .error
+            .clone()
+            .unwrap_or_else(|| "the workflow run was cancelled".into());
+        // Unblocking starts a new run: it goes back to a step state.
+        self.ticket.state = State::Implementing;
+        Err(blocked(why))
     }
 
     /// The agent of an agent step: its own, else the ticket's implement agent.

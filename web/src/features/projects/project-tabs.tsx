@@ -16,6 +16,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PausedProjects } from '@/features/tickets/paused-projects'
 import { infoQuery, ticketCountsQuery } from '@/lib/api/queries'
+import { githubUrl } from '@/lib/github'
 import type { Project } from '@/lib/api/types'
 import { ProjectContext } from './project-context'
 
@@ -40,12 +41,12 @@ function tabOf(pathname: string): Tab {
 }
 
 /** Links out: the repository, the fork, the issues, the Jira project. */
-function Links({ project: p }: { project: Project }) {
+function Links({ project: p, web }: { project: Project; web: string }) {
   const s = p.settings
   const links = [
-    { href: `https://github.com/${s.repo}`, label: 'Repository' },
-    s.fork ? { href: `https://github.com/${s.fork}`, label: 'Fork' } : null,
-    s.tickets_from ? { href: `https://github.com/${s.tickets_from}`, label: 'Issues' } : null,
+    { href: `${web}/${s.repo}`, label: 'Repository' },
+    s.fork ? { href: `${web}/${s.fork}`, label: 'Fork' } : null,
+    s.tickets_from ? { href: `${web}/${s.tickets_from}`, label: 'Issues' } : null,
     s.jira
       ? { href: `${s.jira.url.replace(/\/$/, '')}/browse/${s.jira.project}`, label: 'Jira' }
       : null,
@@ -107,7 +108,7 @@ export function ProjectTabs({ owner, name }: { owner: string; name: string }) {
         documentTitle={project.repo}
         crumbs={crumbs}
         description={describeProject(project)}
-        actions={<Links project={project} />}
+        actions={<Links project={project} web={githubUrl(info.data?.daemon.github_host)} />}
       />
       <PausedProjects info={info.data} repo={project.repo} />
       <Tabs value={tab} activationMode="manual">

@@ -10,6 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// The `amaru-bot` binary Cargo built for these tests. Cargo sets
+/// `CARGO_BIN_EXE_amaru-bot` when it runs them, but Cargo 1.98 does not give a
+/// binary name with a hyphen to the compiler, so `env!` cannot read it.
+fn bin_exe() -> String {
+    std::env::var("CARGO_BIN_EXE_amaru-bot").unwrap()
+}
+
 const TARGETS: [&str; 4] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -32,11 +39,7 @@ fn release(root: &Path, tag: &str, binary: &str, corrupt: bool) {
         let name = format!("amaru-1.2.3-{target}");
         let stage = root.join("stage").join(&name);
         std::fs::create_dir_all(stage.join("bin")).unwrap();
-        std::fs::copy(
-            env!("CARGO_BIN_EXE_amaru-bot"),
-            stage.join("bin").join(binary),
-        )
-        .unwrap();
+        std::fs::copy(bin_exe(), stage.join("bin").join(binary)).unwrap();
         let archive = format!("{name}.tar.gz");
         let status = Command::new("tar")
             .arg("-czf")

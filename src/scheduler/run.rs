@@ -62,12 +62,7 @@ impl Scheduler {
         let batch = self.slots.batch();
         let mut start = Vec::new();
         for ticket in self.svc().store.unfinished()? {
-            if !ticket.state.needs_slot() || self.is_running(ticket.id) || self.resting(ticket.id) {
-                continue;
-            }
-            let svc = self.svc();
-            let project = svc.settings.project(&ticket.repo);
-            if project.is_some_and(|p| !self.can_run(p, &ticket)) {
+            if !self.startable(&ticket) {
                 continue;
             }
             let (stop, cancel) = watch::channel(false);
@@ -225,10 +220,9 @@ impl Scheduler {
     /// One rank more than its step when other tickets are stacked on the
     /// ticket, since each of them waits on it; none otherwise.
     fn stack_bonus(&self, ticket: &Ticket) -> u32 {
-        // `stacked_on` holds the parent's number in the same repository, and
-        // the lookup is by the ticket's own kind, so a ticket of another kind
-        // with the same number does not get the extra rank. A failed read
-        // ranks the ticket by its step.
+        // `stacked_on` holds the parent's number among the tickets of its
+        // kind (`Kind::siblings`). A failed read only changes the order: the
+        // ticket is ranked by its step.
         let parent = match self
             .svc()
             .store
@@ -579,6 +573,28 @@ impl Scheduler {
     }
 
     /// Whether the ticket rests after an error, and must not start yet.
+    /// Whether `dispatch` may start the ticket now: it has work to do, is
+    /// not running, resting after an error or being cleaned, and its
+    /// project lets it run.
+    fn startable(&self, ticket: &Ticket) -> bool {
+        if !ticket.state.needs_slot()
+            || self.is_running(ticket.id)
+            || self.resting(ticket.id)
+            || self.cleaning(ticket.id)
+        {
+            return false;
+        }
+        let svc = self.svc();
+        let project = svc.settings.project(&ticket.repo);
+        !project.is_some_and(|p| !self.can_run(p, ticket))
+    }
+
+    /// Whether the ticket's build output is being freed: it starts at the
+    /// next poll after, so that it does not build under the clean.
+    fn cleaning(&self, id: i64) -> bool {
+        lock(&self.svc().cleaning).contains(&id)
+    }
+
     pub(super) fn resting(&self, id: i64) -> bool {
         lock(&self.errors)
             .get(&id)

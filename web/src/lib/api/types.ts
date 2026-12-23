@@ -174,7 +174,16 @@ export interface Ticket {
   promote_refusal: string | null
   /** Why the ticket cannot switch between the fork and upstream now. */
   fork_first_refusal: string | null
+  /** Whose move the ticket is, as `Ticket::waiting_on` in src/ticket.rs. */
+  waiting_on: WaitingOn | null
 }
+
+/** As `ReviewBy` in src/settings.rs. */
+export type ReviewBy = 'me' | 'others'
+
+/** Whose move a ticket is: a request is open for you, or its pull request
+ * waits for your review (in the fork, or `review.by: me`) or for others'. */
+export type WaitingOn = 'you' | 'others'
 
 export interface TicketEvent {
   id: number
@@ -247,6 +256,8 @@ export interface Pending {
  * `adaptive` lets the review triage set it.
  */
 export type SelfReview = 'off' | 'same_agent' | 'other_agent' | 'on' | 'adaptive'
+/** What a project does with the tickets of another repository. */
+export type TicketsWork = 'tests' | 'implement'
 export type Reaction = 'off' | 'thumbs_up' | 'eyes' | 'heart' | 'rocket' | 'hooray' | 'laugh'
 
 /** The agent for each level of a phase, as `profile:<id>` or a runtime name. */
@@ -306,6 +317,8 @@ export interface ProjectSettings {
   delete_merged_branches: boolean
   jira: JiraSettings | null
   tickets_from: string | null
+  /** What the work on a `tickets_from` ticket is; absent means `tests`. */
+  tickets_work?: TicketsWork
   intake: {
     labels: string[]
     assignee: string | null
@@ -332,12 +345,22 @@ export interface ProjectSettings {
     resolve_threads: boolean
     reaction: Reaction
     rerequest: boolean
+    /** Who reviews the pull requests in the project's repository: only
+     * changes what the page lists as waiting for you. */
+    by: ReviewBy
   }
   /** Whether a ticket plans before it implements; absent falls back to the default. */
   plan?: Adaptive
   /** Absent in the settings when every effort field is at its default. */
   effort?: EffortSettings
-  workspace: { keep_blocked: string }
+  workspace: { keep_blocked: string; clean?: CleanSettings | null }
+}
+
+/** How a project frees the build output of the worktrees it keeps (`workspace.clean`). */
+export interface CleanSettings {
+  run: string
+  timeout: string
+  after: string
 }
 
 /** An agent of the daemon file; only the names of its environment variables. */
@@ -365,7 +388,8 @@ export interface WanakuSettings {
   enabled: boolean
   api_url: string
   mcp_url: string
-  ui_url: string
+  ui_port: number
+  ui_url: string | null
   namespace: string
 }
 
@@ -374,6 +398,8 @@ export interface DaemonSettings {
   poll_interval: string
   max_parallel: number
   gh: string
+  /** The GitHub instance: github.com, or a GitHub Enterprise host. */
+  github_host: string
   bot_login: string | null
   web: { enabled: boolean; listen: string }
   guard: GuardSettings
@@ -460,8 +486,8 @@ export interface Info {
   sources: Sources
   /** The page should lead to the setup. */
   setup_needed: boolean
-  /** While Wanaku is on: where its Admin UI is, for the link. */
-  wanaku: { ui_url: string } | null
+  /** While Wanaku is on: where its Admin UI is, for the link (see wanakuUiUrl). */
+  wanaku: WanakuUi | null
 }
 
 export interface Claimed {
@@ -777,6 +803,15 @@ export interface Worktree {
   reference: string | null
   state: TicketState | null
   usage: WorktreeUsage
+  /** Its build output, when its project sets `workspace.clean` and the worktree stays. */
+  build: WorktreeBuild | null
+}
+
+export interface WorktreeBuild {
+  /** Waiting for review or blocked, and not freed since its ticket last changed. */
+  cleanable: boolean
+  /** When its build output was last freed. */
+  cleaned_at: string | null
 }
 
 export interface Worktrees {
@@ -794,6 +829,24 @@ export interface Removed {
   path: string
   bytes: number
   error: string | null
+}
+
+/** A worktree whose build output was freed, or would be in a dry run, or failed. */
+export interface Freed {
+  repo: string
+  path: string
+  ticket: number
+  reference: string
+  /** Freed; in a dry run, the whole worktree (an upper bound). */
+  bytes: number
+  error: string | null
+}
+
+export interface BuildFreed {
+  freed: Freed[]
+  failed: Freed[]
+  freed_bytes: number
+  dry_run: boolean
 }
 
 export interface Cleaned {
@@ -815,8 +868,10 @@ export interface TicketCounts {
   by_state: Partial<Record<TicketState, number>>
   total: number
   by_agent: Record<string, number>
-  /** Tickets whose workflow run waits for a person's answer. */
+  /** Tickets whose move is yours (`waiting_on=you`). */
   waiting: number
+  /** Tickets awaiting someone else's review (`waiting_on=others`). */
+  waiting_others: number
 }
 
 /** An event of one of a project's tickets. */
@@ -1049,4 +1104,10 @@ export interface CronJobSpec {
   type: 'shell' | 'session'
   config: Record<string, unknown>
   enabled?: boolean
+}
+
+/** Where Wanaku's Admin UI is: its whole address, or its port on the page's host. */
+export interface WanakuUi {
+  ui_port: number
+  ui_url: string | null
 }

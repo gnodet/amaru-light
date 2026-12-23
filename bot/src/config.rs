@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const DEFAULT_FIRST_PORT: u16 = 8766;
-/// Where the host ports of the bots' Wanaku Admin UIs start, apart from the
-/// web ports so that those stay in a row.
-pub const WANAKU_FIRST_PORT: u16 = 18080;
+/// How far above a bot's web port its Wanaku Admin UI is published.
+pub const DEFAULT_WANAKU_PORT_OFFSET: u16 = 100;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 /// The prefix of a key that sets a variable in the bot's container.
 pub const ENV_PREFIX: &str = "env.";

@@ -19,7 +19,7 @@ const BOT_TOKEN: &str = "bot-token";
 const JIRA_TOKEN: &str = "jira-token";
 
 /// What the host may set that must not reach the daemon.
-const UNSET: [&str; 14] = [
+const UNSET: [&str; 17] = [
     "HTTPS_PROXY",
     "https_proxy",
     "ALL_PROXY",
@@ -29,10 +29,13 @@ const UNSET: [&str; 14] = [
     "AMARU_CONFIG",
     "AMARU_STATE_DIR",
     "AMARU_LISTEN",
+    "AMARU_GITHUB_HOST",
     "AMARU_WEB_TOKEN",
     "AMARU_WANAKU",
     "AMARU_WANAKU_UI_URL",
+    "AMARU_WANAKU_UI_PORT",
     "GITHUB_TOKEN",
+    "GH_HOST",
     "GH_ENTERPRISE_TOKEN",
 ];
 
@@ -325,7 +328,6 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
     let set = [
         ("HOME", home.as_str()),
         ("SIMHUB_AGENT", agent.as_str()),
-        ("GH_HOST", "github.localhost"),
         ("GH_TOKEN", BOT_TOKEN),
         ("JIRA_TOKEN", JIRA_TOKEN),
         // A password, not a token simhub knows: Basic auth takes it.
@@ -340,7 +342,7 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_COUNT", "1"),
         ("GIT_CONFIG_KEY_0", &format!("url.{remotes}.insteadOf")),
-        ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+        ("GIT_CONFIG_VALUE_0", "https://github.localhost/"),
     ];
     command.envs(set);
 }
@@ -366,7 +368,7 @@ fn isolate_host(command: &mut Command, root: &Path, hub: &Simhub) {
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_COUNT", "1"),
         ("GIT_CONFIG_KEY_0", &format!("url.{remotes}.insteadOf")),
-        ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+        ("GIT_CONFIG_VALUE_0", "https://github.localhost/"),
     ];
     command.envs(set);
 }
@@ -391,7 +393,7 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
         ""
     };
     let daemon = format!(
-        "state_dir: state\npoll_interval: 1s\ngh: gh\nbot_login: bot\nweb: {{listen: \"127.0.0.1:{port}\"}}\n\
+        "state_dir: state\npoll_interval: 1s\ngh: gh\ngithub_host: github.localhost\nbot_login: bot\nweb: {{listen: \"127.0.0.1:{port}\"}}\n\
          {hosts_line}\
          agents:\n  {driver}: {{driver: {driver}, command: \"{bin}\"{}}}\n{extra_agents}projects: [project.yaml]\nguard: {}\n{}",
         setup.runtime,
@@ -449,6 +451,10 @@ async fn takes_a_labelled_issue_to_a_merged_pull_request() {
     let (number, ticket) = world.issue_to_pull_request().await;
     let pr = opened_from_the_fork(&world, number, &ticket).await;
     assert_eq!(kinds(&world), ["implement"]);
+    // The links point to the GitHub instance the daemon is set to.
+    let web = "https://github.localhost/me/app";
+    assert_eq!(ticket["issue_url"], format!("{web}/issues/{number}"));
+    assert_eq!(ticket["pr_url"], format!("{web}/pull/{pr}"));
 
     // A person merges it: main moves, the issue closes, the ticket ends.
     world.hub.merge("me/app", pr).await.unwrap();
@@ -463,6 +469,129 @@ async fn takes_a_labelled_issue_to_a_merged_pull_request() {
     let branch = ticket["branch"].as_str().unwrap().to_owned();
     branch_deleted(&world, &branch).await;
     assert_eq!(bot_branches(&world, "bot/app").await, "");
+    check_invariants(&world);
+}
+
+/// The issues live in me/issues and the code in me/app: a labelled issue
+/// there becomes a pull request here that closes it across repositories.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn implements_an_issue_of_another_repository() {
+    let (world, number) = issues_elsewhere().await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(kinds(&world), ["implement"]);
+    let prompt = world.turns()[0]["prompt"].as_str().unwrap().to_owned();
+    let elsewhere = format!("me/issues#{number} is an issue of me/issues");
+    assert!(prompt.contains(&elsewhere), "{prompt}");
+    let pulls = world.hub.pulls("me/app");
+    assert_eq!(pulls.len(), 1, "{pulls:#?}");
+    let pull = &pulls[0];
+    assert_eq!(pull.pr.as_ref().unwrap().head_repo, "bot/app");
+    let closes = format!("Closes me/issues#{number}\n");
+    assert!(pull.body.starts_with(&closes), "{}", pull.body);
+
+    // A person merges it: the code lands in me/app, the issue in me/issues
+    // closes, and the ticket ends. me/app's own #1 is untouched.
+    world.hub.merge("me/app", pull.number).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    let upstream = world.hub.repo_path("me/app");
+    assert_eq!(git(&upstream, &["show", "main:feature.txt"]).await, "done");
+    assert!(!world.hub.item("me/issues", number).unwrap().open);
+    let one = world.hub.item("me/app", 1).unwrap();
+    assert!(one.open && one.comments.is_empty(), "{one:#?}");
+    check_invariants(&world);
+}
+
+/// me/app implements the issues of me/issues; me/app has an issue #1 of its
+/// own, not for the bot. Opens a labelled issue in me/issues, starts the
+/// daemon, and gives back the issue's number.
+async fn issues_elsewhere() -> (World, u64) {
+    let project = "tickets_from: me/issues\ntickets_work: implement\n";
+    let mut world = World::new(&Setup { project, ..DEFAULT }).await;
+    let hub = &world.hub;
+    hub.create_repo("me/issues", &[("README", "issues\n")])
+        .await
+        .unwrap();
+    let code_one = hub.open_issue("me/app", issue("Not for the bot", &[]));
+    assert_eq!(code_one.unwrap(), 1);
+    let number = hub
+        .open_issue("me/issues", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    (world, number)
+}
+
+/// The agent's second implement turn holds its slot until the file this
+/// returns exists; every implement turn writes `feature.txt` for the check.
+fn hold_second_implement_turn(world: &World) -> PathBuf {
+    let gate = world.root().join("go");
+    let hold = format!("while [ ! -f {} ]; do sleep 0.2; done", gate.display());
+    let feature = json!({ "feature.txt": "done\n" });
+    let docs = json!({ "docs.txt": "docs\n" });
+    world.scenario(&json!({ "turns": [
+        { "when": "implement", "files": feature },
+        { "when": "implement", "files": feature, "run": [hold] },
+        { "when": "implement", "files": feature },
+        { "when": "address_review", "files": docs },
+    ] }));
+    gate
+}
+
+/// How many times the daemon logged that issue `number`'s ticket waits for
+/// a worker slot.
+fn slot_waits(world: &World, number: u64) -> usize {
+    let line = format!("me/app#{number}: waiting for a worker slot");
+    world.log().matches(&line).count()
+}
+
+/// Wait until issue `number`'s ticket waits for a slot once more than the
+/// `before` times it already had.
+async fn waits_for_slot(world: &World, number: u64, before: usize) {
+    let what = format!("me/app#{number} waits for a worker slot");
+    world.until(&what, |w| slot_waits(w, number) > before).await;
+}
+
+/// With one worker slot, a review round goes before a ticket that has not
+/// started, even one that waited longer: B waits for the slot while C
+/// implements, A's review round comes in after it, and A gets the slot
+/// first when C lets go of it.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_review_round_gets_the_slot_before_a_new_ticket() {
+    let setup = Setup {
+        daemon: "max_parallel: 1\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let gate = hold_second_implement_turn(&world);
+    let (a, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, a, &ticket).await;
+
+    let c = world.hub.open_issue("me/app", issue("Add C", &["amaru"]));
+    world
+        .until("C holds the slot", |w| w.turns().len() == 2)
+        .await;
+    let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
+    let b = b.unwrap();
+    waits_for_slot(&world, b, 0).await;
+    // Count A's waits before its review round, so that only the round's
+    // wait counts.
+    let before = slot_waits(&world, a);
+    review(&world, pr);
+    waits_for_slot(&world, a, before).await;
+    assert_eq!(world.wait_for(b, "QUEUED").await["number"], b);
+
+    std::fs::write(&gate, "").unwrap();
+    world.answered(pr).await;
+    world.wait_for(c.unwrap(), "AWAITING_REVIEW").await;
+    world.wait_for(b, "AWAITING_REVIEW").await;
+    // A's round ran before B's first turn, though B waited first.
+    assert_eq!(
+        kinds(&world),
+        ["implement", "implement", "address_review", "implement"],
+        "--- daemon log ---\n{}",
+        world.log()
+    );
     check_invariants(&world);
 }
 
@@ -491,6 +620,27 @@ fn logged_at(world: &World, text: &str) -> usize {
     let log = world.log();
     let found = log.lines().position(|l| l.contains(text));
     found.unwrap_or_else(|| panic!("never logged {text:?}\n--- daemon log ---\n{log}"))
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn the_effort_map_runs_the_phase_with_its_runtime() {
+    // The project keeps `claude` as its agent but names a second runtime for
+    // the implement phase at the balanced (default) effort level.
+    let setup = Setup {
+        project: "effort:\n  agents:\n    implement: {balanced: other}\n",
+        extra_agents: "  other: {driver: codex, command: \"{bin}\"}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let (number, ticket) = world.issue_to_pull_request().await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    // The implement turn ran the effort map's runtime (codex), not the
+    // project's own agent (claude, which stays the default driver).
+    let turns = world.turns();
+    assert_eq!(kinds(&world), ["implement"]);
+    assert_eq!(turns[0]["driver"], "codex", "{turns:#?}");
+    check_invariants(&world);
 }
 
 #[tokio::test]
@@ -568,6 +718,42 @@ async fn keeps_a_merged_base_until_github_accepts_the_retarget() {
     check_invariants(&world);
 }
 
+/// Without a fork, the parent and its stacked child both merge while the
+/// daemon is down: the child lands on the parent's branch, not on main. The
+/// parent's branch then holds a change main lacks, so it stays; the child's
+/// own branch goes.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn keeps_a_merged_branch_a_stacked_pull_request_merged_into() {
+    let mut world = World::new(&DEFAULT).await;
+    same_repository(&world);
+    let second_turn = json!({ "when": "implement", "files": { "second.txt": "two\n" } });
+    world.scenario(&json!({ "turns": [{ "when": "implement" }, second_turn] }));
+    let (first, parent) = world.issue_to_pull_request().await;
+    let parent_branch = parent["branch"].as_str().unwrap().to_owned();
+    let (second, child_pr) = stacked_child(&world, first, &parent_branch).await;
+    world.kill().await;
+    let pr = parent["pr_number"].as_u64().unwrap();
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.hub.merge("me/app", child_pr).await.unwrap();
+    world.start();
+    world.wait_for(first, "DONE").await;
+    let child = world.wait_for(second, "DONE").await;
+    let child_branch = child["branch"].as_str().unwrap();
+    branch_deleted_from(&world, "me/app", child_branch).await;
+    let kept = format!("keeping the merged branch {parent_branch} on me/app: it moved");
+    world.until(&kept, |w| w.log().contains(&kept)).await;
+    let upstream = world.hub.repo_path("me/app");
+    let show = format!("{parent_branch}:second.txt");
+    assert_eq!(git(&upstream, &["show", &show]).await, "two");
+    assert!(
+        !world
+            .log()
+            .contains(&format!("deleted the merged branch {parent_branch}"))
+    );
+    check_invariants(&world);
+}
+
 /// GitHub refuses the next `times` changes of pull request `pr`'s base.
 fn refuse_retargets(world: &World, pr: u64, times: u32) {
     world.hub.fail(Fault {
@@ -608,101 +794,6 @@ async fn only_the_child_is_left(world: &World, second: u64) {
     let open = world.hub.item("me/app", pr).unwrap().open;
     assert!(open, "the child's pull request stays open");
     check_invariants(world);
-}
-
-#[tokio::test]
-#[ignore = "needs gh and simhub-agent; run with make itest"]
-async fn the_effort_map_runs_the_phase_with_its_runtime() {
-    // The project keeps `claude` as its agent but names a second runtime for
-    // the implement phase at the balanced (default) effort level.
-    let setup = Setup {
-        project: "effort:\n  agents:\n    implement: {balanced: other}\n",
-        extra_agents: "  other: {driver: codex, command: \"{bin}\"}\n",
-        ..DEFAULT
-    };
-    let mut world = World::new(&setup).await;
-    let (number, ticket) = world.issue_to_pull_request().await;
-    opened_from_the_fork(&world, number, &ticket).await;
-    // The implement turn ran the effort map's runtime (codex), not the
-    // project's own agent (claude, which stays the default driver).
-    let turns = world.turns();
-    assert_eq!(kinds(&world), ["implement"]);
-    assert_eq!(turns[0]["driver"], "codex", "{turns:#?}");
-    check_invariants(&world);
-}
-
-/// The agent's second implement turn holds its slot until the file this
-/// returns exists; every implement turn writes `feature.txt` for the check.
-fn hold_second_implement_turn(world: &World) -> PathBuf {
-    let gate = world.root().join("go");
-    let hold = format!("while [ ! -f {} ]; do sleep 0.2; done", gate.display());
-    let feature = json!({ "feature.txt": "done\n" });
-    let docs = json!({ "docs.txt": "docs\n" });
-    world.scenario(&json!({ "turns": [
-        { "when": "implement", "files": feature },
-        { "when": "implement", "files": feature, "run": [hold] },
-        { "when": "implement", "files": feature },
-        { "when": "address_review", "files": docs },
-    ] }));
-    gate
-}
-
-/// How many times the daemon logged that issue `number`'s ticket waits for
-/// a worker slot.
-fn slot_waits(world: &World, number: u64) -> usize {
-    let line = format!("me/app#{number}: waiting for a worker slot");
-    world.log().matches(&line).count()
-}
-
-/// Wait until issue `number`'s ticket waits for a slot once more than the
-/// `before` times it already had.
-async fn waits_for_slot(world: &World, number: u64, before: usize) {
-    let what = format!("me/app#{number} waits for a worker slot");
-    world.until(&what, |w| slot_waits(w, number) > before).await;
-}
-
-/// With one worker slot, a review round goes before a ticket that has not
-/// started, even one that waited longer: B waits for the slot while C
-/// implements, A's review round comes in after it, and A gets the slot
-/// first when C lets go of it.
-#[tokio::test]
-#[ignore = "needs gh and simhub-agent; run with make itest"]
-async fn a_review_round_gets_the_slot_before_a_new_ticket() {
-    let setup = Setup {
-        daemon: "max_parallel: 1\n",
-        ..DEFAULT
-    };
-    let mut world = World::new(&setup).await;
-    let gate = hold_second_implement_turn(&world);
-    let (a, ticket) = world.issue_to_pull_request().await;
-    let pr = opened_from_the_fork(&world, a, &ticket).await;
-
-    let c = world.hub.open_issue("me/app", issue("Add C", &["amaru"]));
-    world
-        .until("C holds the slot", |w| w.turns().len() == 2)
-        .await;
-    let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
-    let b = b.unwrap();
-    waits_for_slot(&world, b, 0).await;
-    // Count A's waits before its review round, so that only the round's
-    // wait counts.
-    let before = slot_waits(&world, a);
-    review(&world, pr);
-    waits_for_slot(&world, a, before).await;
-    assert_eq!(world.wait_for(b, "QUEUED").await["number"], b);
-
-    std::fs::write(&gate, "").unwrap();
-    world.answered(pr).await;
-    world.wait_for(c.unwrap(), "AWAITING_REVIEW").await;
-    world.wait_for(b, "AWAITING_REVIEW").await;
-    // A's round ran before B's first turn, though B waited first.
-    assert_eq!(
-        kinds(&world),
-        ["implement", "implement", "address_review", "implement"],
-        "--- daemon log ---\n{}",
-        world.log()
-    );
-    check_invariants(&world);
 }
 
 /// The bot has no write access: its branch is on its fork, the pull request
@@ -882,6 +973,9 @@ async fn an_opencode_endpoint_reaches_the_agent_with_its_key() {
         ..DEFAULT
     };
     let mut world = World::new(&setup).await;
+    // A self-hosted endpoint has no OpenCode credentials: `auth list` would
+    // say so, but this runtime keeps trusting the install instead.
+    std::fs::write(world.root().join("agent/signed-out"), "").unwrap();
     world.start();
     lab_profile_with_its_key(&world).await;
     let labelled = issue("Add a feature", &["amaru"]);
@@ -949,7 +1043,7 @@ async fn lab_profile_with_its_key(world: &World) {
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn with_wanaku_every_agent_reaches_its_mcp_servers_through_the_gateway() {
-    for driver in ["claude", "opencode"] {
+    for driver in ["claude", "opencode", "bob", "omp"] {
         let setup = Setup {
             driver,
             daemon: "wanaku: {enabled: true, api_url: \"{wanaku}\", mcp_url: \"http://127.0.0.1:18081\"}\n",
@@ -957,6 +1051,7 @@ async fn with_wanaku_every_agent_reaches_its_mcp_servers_through_the_gateway() {
         };
         let mut world = World::new(&setup).await;
         leftover_and_hand_made_forwards(&world);
+        bobs_own_server(&world);
         world.start();
         engineer_with_mcp_servers(&world, driver).await;
         let docs = json!({ "name": "Docs", "transport": "http",
@@ -978,6 +1073,15 @@ async fn with_wanaku_every_agent_reaches_its_mcp_servers_through_the_gateway() {
     }
 }
 
+/// A server the operator gave IBM Bob in its own settings, which the
+/// gateway joins.
+fn bobs_own_server(world: &World) {
+    let file = world.root().join("home/.bob/settings/mcp.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let own = json!({ "mcpServers": { "own": { "url": "https://own.example.test/mcp" } } });
+    std::fs::write(file, own.to_string()).unwrap();
+}
+
 /// A forward left by an earlier run, and one an operator added by hand.
 fn leftover_and_hand_made_forwards(world: &World) {
     world.hub.add_forward(json!({
@@ -990,14 +1094,20 @@ fn leftover_and_hand_made_forwards(world: &World) {
     }));
 }
 
-/// The agent got the gateway alone: not the servers' own addresses, and no
-/// stdio server, which the log says was left out.
+/// The agent got the gateway alone (IBM Bob next to its own server): not
+/// the servers' own addresses, and no stdio server, which the log says was
+/// left out.
 fn only_the_gateway_reached_the_agent(world: &World, driver: &str) {
     let turns = world.turns();
     let servers = turns[0]["mcp"]
         .as_object()
         .unwrap_or_else(|| panic!("{turns:#?}"));
-    assert_eq!(servers.keys().collect::<Vec<_>>(), ["wanaku"], "{driver}");
+    let expected: &[&str] = if driver == "bob" {
+        &["own", "wanaku"]
+    } else {
+        &["wanaku"]
+    };
+    assert_eq!(servers.keys().collect::<Vec<_>>(), expected, "{driver}");
     let text = turns[0]["mcp"].to_string();
     assert!(text.contains("http://127.0.0.1:18081/amaru/mcp"), "{text}");
     assert!(
@@ -1178,6 +1288,62 @@ async fn addresses_a_review_and_ignores_strangers() {
 
     // Handled feedback stays handled.
     tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(kinds(&world), ["implement", "address_review"]);
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// An implement turn that leaves build output and a scratch file, both
+/// ignored as a build leaves them, and a review round that checks the
+/// scratch file is still there and the build output is gone.
+fn build_output_turns() -> Value {
+    // Build output and a scratch file, both ignored, as a build leaves them.
+    let implement = json!({
+        "when": "implement",
+        "files": { "feature.txt": "done\n", ".gitignore": "build-out/\nscratch.txt\n" },
+        "run": ["mkdir -p build-out && head -c 8192 /dev/zero > build-out/big && echo kept > scratch.txt"],
+    });
+    let docs = json!({
+        "when": "address_review",
+        "files": { "docs.txt": "docs\n" },
+        "run": ["test -f scratch.txt", "test ! -e build-out"],
+    });
+    json!({ "turns": [implement, docs] })
+}
+
+/// The build output of a worktree kept for review is freed on a tick, and
+/// nothing else: the review round that comes back finds the files the agent
+/// left in it. Fails if the daemon never frees it, or frees more.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn frees_the_build_output_of_a_worktree_kept_for_review() {
+    let setup = Setup {
+        project: "workspace:\n  clean: {run: \"rm -rf build-out\", after: 0s}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.scenario(&build_output_turns());
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let worktree = world.root().join(ticket["worktree"].as_str().unwrap());
+    world
+        .until("the daemon frees the build output", |_| {
+            !worktree.join("build-out").exists()
+        })
+        .await;
+    assert!(
+        world.log().contains("freed the build output of"),
+        "{}",
+        world.log()
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("scratch.txt")).unwrap(),
+        "kept\n"
+    );
+    assert!(worktree.join("feature.txt").exists());
+
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    review(&world, pr);
+    world.answered(pr).await;
     assert_eq!(kinds(&world), ["implement", "address_review"]);
     world.wait_for(number, "AWAITING_REVIEW").await;
     check_invariants(&world);
@@ -2925,20 +3091,19 @@ async fn call(world: &World, method: &str, path: &str, body: &Value) -> (u16, Va
     panic!("the daemon never answered {path}\n{}", world.log());
 }
 
-/// Publish a workflow of agent `a`, an approval and agent `b`, and make it
-/// the project's default.
-async fn approval_workflow(world: &World) {
-    let step = |id: &str| json!({"id": id, "name": id, "kind": "agent", "contract": {"objective": format!("Do {id}")}});
-    let graph = json!({
-        "start": "a",
-        "nodes": [step("a"),
-                  {"id": "approve", "name": "approve", "kind": "human", "request": "approval", "prompt": "Ship it?"},
-                  step("b"),
-                  {"id": "done", "name": "done", "kind": "terminal", "result": "success"}],
-        "edges": [{"id": "e1", "from": "a", "to": "approve"},
-                  {"id": "e2", "from": "approve", "to": "b"},
-                  {"id": "e3", "from": "b", "to": "done"}]
-    });
+/// Publish a workflow of agent `a`, an approval and then `steps`, and make
+/// it the project's default.
+async fn gated_workflow(world: &World, steps: &[Value]) {
+    let approval = json!({"id": "approve", "name": "approve", "kind": "human", "request": "approval", "prompt": "Ship it?"});
+    let mut nodes = vec![agent_step("a"), approval];
+    nodes.extend_from_slice(steps);
+    nodes.push(json!({"id": "done", "name": "done", "kind": "terminal", "result": "success"}));
+    let edges: Vec<Value> = nodes
+        .windows(2)
+        .enumerate()
+        .map(|(n, pair)| json!({"id": format!("e{n}"), "from": pair[0]["id"], "to": pair[1]["id"]}))
+        .collect();
+    let graph = json!({"start": "a", "nodes": nodes, "edges": edges});
     let body = json!({"name": "Gate", "repo": "me/app", "graph": graph});
     let (status, created) = call(world, "POST", "/api/workflows", &body).await;
     assert_eq!(status, 200, "{created}");
@@ -2947,9 +3112,19 @@ async fn approval_workflow(world: &World) {
     let path = format!("/api/workflows/{id}/versions/{version}/publish");
     let (status, published) = call(world, "POST", &path, &json!({})).await;
     assert_eq!(status, 200, "{published}");
+    map_workflow(world, &created["workflow"]["id"]).await;
+}
+
+/// Make workflow `id` the project's default.
+async fn map_workflow(world: &World, id: &Value) {
     let mapping = json!({"repo": "me/app", "mappings": [{"label": "", "workflow_id": id}]});
     let (status, mapped) = call(world, "PUT", "/api/projects/workflows", &mapping).await;
     assert_eq!(status, 200, "{mapped}");
+}
+
+fn agent_step(id: &str) -> Value {
+    let objective = format!("Do {id}");
+    json!({"id": id, "name": id, "kind": "agent", "contract": {"objective": objective}})
 }
 
 fn step_turns(world: &World) -> Vec<Value> {
@@ -2961,19 +3136,20 @@ fn step_turns(world: &World) -> Vec<Value> {
 }
 
 /// Wait until ticket `id` recorded guidance.
-async fn wait_for_guidance(world: &World, id: &Value) {
+async fn wait_for_guidance(world: &World, id: &Value, count: usize) {
     let events = format!("/api/tickets/{id}/events");
     for _ in 0..240 {
         let (_, page) = call(world, "GET", &events, &Value::Null).await;
         let guided = page["events"]
             .as_array()
-            .is_some_and(|e| e.iter().any(|e| e["kind"] == "GUIDANCE"));
-        if guided {
+            .map_or(0, |e| e.iter().filter(|e| e["kind"] == "GUIDANCE").count());
+        assert!(guided <= count, "more guidance than {count}: {page:#}");
+        if guided == count {
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("never: guidance for ticket {id}\n{}", world.log());
+    panic!("never: {count} guidance for ticket {id}\n{}", world.log());
 }
 
 /// The one open request, still unanswered: the approval.
@@ -2986,14 +3162,52 @@ async fn open_approval(world: &World) -> Value {
     open[0].clone()
 }
 
-/// `a` ran, and the issue says how to answer the approval.
-fn asked_for_approval(world: &World, number: u64) {
-    let item = world.hub.item("me/app", number).unwrap();
-    let asked = bot_comments(&item).last().unwrap().to_owned();
+/// `a` ran, and the issue says how to answer the approval. The ticket is
+/// saved as blocked before the comment is posted: wait for the comment.
+async fn asked_for_approval(world: &World, number: u64) {
     let how = "Approve or reject it on the web page";
-    assert!(asked.contains(how), "{asked}");
+    let asked = |w: &World| {
+        let item = w.hub.item("me/app", number).unwrap();
+        bot_comments(&item)
+            .find(|c| c.contains(how))
+            .map(str::to_owned)
+    };
+    world
+        .until("the issue says how to answer the approval", |w| {
+            asked(w).is_some()
+        })
+        .await;
+    let asked = asked(world).unwrap();
     assert!(!asked.contains("Remove the"), "{asked}");
     assert_eq!(step_turns(world).len(), 1);
+}
+
+/// One of the project's reviewers comments twice on an issue blocked on an
+/// approval, the second time likely in the same second as the first: each
+/// comment becomes guidance once, and the ticket stays blocked. The block
+/// said beforehand what such a comment does. The comments' texts.
+async fn reviewer_comments(world: &World, number: u64, id: &Value) -> (&'static str, &'static str) {
+    let item = world.hub.item("me/app", number).unwrap();
+    let kept = "kept as directions for the next agent step";
+    assert!(bot_comments(&item).any(|c| c.contains(kept)), "{item:#?}");
+    // GitHub's times are to the second: answer in a later one than the
+    // block, as a person does, or the comment reads as older than it.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let reply = "Not yet: rename this first";
+    world
+        .hub
+        .add_comment("me/app", number, "me", reply)
+        .unwrap();
+    wait_for_guidance(world, id, 1).await;
+    let more = "And fix the docs";
+    world.hub.add_comment("me/app", number, "me", more).unwrap();
+    wait_for_guidance(world, id, 2).await;
+    // A few more polls: the ticket stays blocked and no comment is taken
+    // twice.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    world.wait_for(number, "BLOCKED").await;
+    wait_for_guidance(world, id, 2).await;
+    (reply, more)
 }
 
 #[tokio::test]
@@ -3001,24 +3215,20 @@ fn asked_for_approval(world: &World, number: u64) {
 async fn a_reviewer_comment_does_not_approve_a_workflow_step() {
     let mut world = World::new(&DEFAULT).await;
     world.start();
-    approval_workflow(&world).await;
+    gated_workflow(&world, &[agent_step("b")]).await;
     let labelled = issue("Add a feature", &["amaru"]);
     let number = world.hub.open_issue("me/app", labelled).unwrap();
     let ticket = world.wait_for(number, "BLOCKED").await;
-    asked_for_approval(&world, number);
-
-    // The reviewer answers on the issue: that is guidance, not an approval.
-    let reply = "Not yet: rename this first";
-    world
-        .hub
-        .add_comment("me/app", number, "me", reply)
-        .unwrap();
-    wait_for_guidance(&world, &ticket["id"]).await;
-    // A few more polls: the ticket stays blocked, and `b` does not run.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    world.wait_for(number, "BLOCKED").await;
+    asked_for_approval(&world, number).await;
+    // The reviewer answers on the issue: that is guidance, not an approval,
+    // and `b` does not run.
+    let (reply, more) = reviewer_comments(&world, number, &ticket["id"]).await;
     assert_eq!(step_turns(&world).len(), 1, "{:#?}", world.turns());
     let approval = open_approval(&world).await;
+
+    // The workflow ends with the issue open: without its label, the bot
+    // does not claim it again.
+    world.hub.remove_label("me/app", number, "amaru").unwrap();
 
     // The approval on the web page lets it go on, with the comment for `b`.
     let path = format!("/api/interventions/{}/answer", approval["id"]);
@@ -3027,7 +3237,176 @@ async fn a_reviewer_comment_does_not_approve_a_workflow_step() {
     world.wait_for(number, "DONE").await;
     let steps = step_turns(&world);
     assert_eq!(steps.len(), 2, "{steps:#?}");
-    assert!(steps[1]["prompt"].as_str().unwrap().contains(reply));
+    let prompt = steps[1]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(reply) && prompt.contains(more), "{prompt}");
+    // The approval was answered: it is not why `b` was stopped.
+    assert!(!prompt.contains("Amaru had stopped the work"), "{prompt}");
+    check_invariants(&world);
+}
+
+/// Guidance that waits for a workflow's publish step changes the branch: the
+/// checks run on it, and the agent fixes them, before anything is pushed.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn guidance_at_a_workflow_publish_step_is_checked_before_the_push() {
+    let check = "test ! -f guided.txt || test -f fixed.txt";
+    let mut world = World::new(&Setup { check, ..DEFAULT }).await;
+    world.scenario(&json!({ "turns": [
+        { "when": "step", "files": { "feature.txt": "done\n" } },
+        { "when": "guidance", "files": { "guided.txt": "guided\n" } },
+        { "when": "fix_checks", "files": { "fixed.txt": "fixed\n" } },
+    ] }));
+    world.start();
+    let system =
+        |action: &str| json!({"id": action, "name": action, "kind": "system", "action": action});
+    gated_workflow(&world, &[system("publish"), system("await_review")]).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let number = world.hub.open_issue("me/app", labelled).unwrap();
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    asked_for_approval(&world, number).await;
+    let path = format!("/api/tickets/{}/guide", ticket["id"]);
+    let guide = json!({"text": "Add guided.txt"});
+    let (status, guided) = call(&world, "POST", &path, &guide).await;
+    assert_eq!(status, 200, "{guided}");
+    let approval = open_approval(&world).await;
+    let path = format!("/api/interventions/{}/answer", approval["id"]);
+    let (status, answered) = call(&world, "POST", &path, &json!({"approved": true})).await;
+    assert_eq!(status, 200, "{answered}");
+
+    let done = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(kinds(&world), ["step", "guidance", "fix_checks"]);
+    let fork = world.hub.repo_path("bot/app");
+    let fixed = format!("{}:fixed.txt", done["branch"].as_str().unwrap());
+    assert_eq!(git(&fork, &["show", &fixed]).await, "fixed");
+    check_invariants(&world);
+}
+
+/// A ticket the Default workflow stopped on failing checks offers to skip
+/// them, and goes on to its pull request without another agent turn.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn skipping_the_checks_resumes_a_blocked_workflow_ticket() {
+    let mut world = World::new(&Setup {
+        check: "false",
+        ..DEFAULT
+    })
+    .await;
+    let step = json!({ "when": "step", "files": { "feature.txt": "done\n" } });
+    world.scenario(&json!({ "turns": [step] }));
+    world.start();
+    map_workflow(&world, &json!("default")).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let number = world.hub.open_issue("me/app", labelled).unwrap();
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    assert_eq!(ticket["blocked_from"], "CHECKING", "{ticket:#}");
+    let turns = world.turns().len();
+    let path = format!("/api/tickets/{}/skip-checks", ticket["id"]);
+    let (status, skipped) = call(&world, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{skipped}");
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(world.turns().len(), turns, "{:#?}", world.turns());
+    check_invariants(&world);
+}
+
+/// The operator publishes what an agent committed before it got stuck: the
+/// workflow goes on to its pull request without another agent turn.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn publishing_a_blocked_workflow_ticket_opens_its_pull_request() {
+    let mut world = World::new(&DEFAULT).await;
+    let blocker = json!({"kind": "access", "detail": "Add the token"});
+    let stuck =
+        json!({"contract": 2, "outcome": "blocked", "summary": "Stuck", "blocker": blocker});
+    let step = json!({"when": "step", "files": {"feature.txt": "done\n"}, "result": stuck});
+    world.scenario(&json!({ "turns": [step] }));
+    world.start();
+    map_workflow(&world, &json!("default")).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let number = world.hub.open_issue("me/app", labelled).unwrap();
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    assert_eq!(ticket["blocked_from"], "IMPLEMENTING", "{ticket:#}");
+    let path = format!("/api/tickets/{}/publish", ticket["id"]);
+    let (status, published) = call(&world, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{published}");
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["step"]);
+    check_invariants(&world);
+}
+
+/// A stacked ticket the Default workflow drives follows its parent's branch
+/// while it waits for review, without another agent turn or review round.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_stacked_workflow_ticket_follows_its_parent_while_it_waits_for_review() {
+    let mut world = World::new(&DEFAULT).await;
+    let child_turn = json!({ "when": "step", "files": { "child.txt": "child\n" } });
+    let parent_turn = json!({ "when": "step", "files": { "feature.txt": "done\n" } });
+    world.scenario(&json!({ "turns": [parent_turn, child_turn] }));
+    world.start();
+    map_workflow(&world, &json!("default")).await;
+    let parent = issue("Add a feature", &["amaru"]);
+    let parent = world.hub.open_issue("me/app", parent).unwrap();
+    let first = world.wait_for(parent, "AWAITING_REVIEW").await;
+    let child = Item {
+        body: format!("Blocked by #{parent}"),
+        ..issue("Add more", &["amaru"])
+    };
+    let child = world.hub.open_issue("me/app", child).unwrap();
+    let second = world.wait_for(child, "AWAITING_REVIEW").await;
+    assert_eq!(second["stacked_on"], parent, "{second:#?}");
+
+    let parent_branch = first["branch"].as_str().unwrap();
+    let more = [("more.txt", "more\n")];
+    let pushed = world.hub.push("bot/app", parent_branch, &more);
+    let pushed = pushed.await.unwrap();
+    let child_branch = second["branch"].as_str().unwrap();
+    let rebased = until_contains(&world, "bot/app", child_branch, &pushed).await;
+    assert!(rebased, "not rebased onto its parent\n{}", world.log());
+    world.wait_for(child, "AWAITING_REVIEW").await;
+    assert_eq!(kinds(&world), ["step", "step"]);
+    check_invariants(&world);
+}
+
+/// A person rejects a workflow's approval: the ticket stops for them, says
+/// why on the issue, and the workflow does not start over by itself.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_rejected_approval_stops_the_ticket_for_a_person() {
+    let mut world = World::new(&DEFAULT).await;
+    world.start();
+    gated_workflow(&world, &[agent_step("b")]).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let number = world.hub.open_issue("me/app", labelled).unwrap();
+    world.wait_for(number, "BLOCKED").await;
+    asked_for_approval(&world, number).await;
+    let approval = open_approval(&world).await;
+    let rejection = json!({"approved": false, "comment": "Not this way"});
+    let path = format!("/api/interventions/{}/answer", approval["id"]);
+    let (status, answered) = call(&world, "POST", &path, &rejection).await;
+    assert_eq!(status, 200, "{answered}");
+    world
+        .until("the issue says the approval was rejected", |w| {
+            let item = w.hub.item("me/app", number).unwrap();
+            bot_comments(&item).any(|b| b.contains("rejected: Not this way"))
+        })
+        .await;
+    // A few polls later it is still blocked on the rejection, and the agent
+    // was not asked again.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("Not this way"), "{reason}");
+    // The bot cannot label here (it works from a fork): the comment says how
+    // to let the ticket go on without the label.
+    let item = world.hub.item("me/app", number).unwrap();
+    let said = bot_comments(&item).find(|b| b.contains("rejected: Not this way"));
+    assert!(said.unwrap().contains("amaru unblock"), "{item:#?}");
+    assert_eq!(step_turns(&world).len(), 1, "{:#?}", world.turns());
+    let runs = format!("/api/tickets/{}/runs", ticket["id"]);
+    let (_, runs) = call(&world, "GET", &runs, &Value::Null).await;
+    assert_eq!(runs.as_array().map(Vec::len), Some(1), "{runs:#}");
     check_invariants(&world);
 }
 
@@ -3123,6 +3502,27 @@ async fn merged_upstream(world: &World, number: u64, upstream: u64) {
     check_invariants(world);
 }
 
+/// Which list of the page, waiting for `you` or for `others`, shows
+/// `ticket`, checked against the `waiting_on` of the list and of its page.
+async fn listed_waiting_on(world: &World, ticket: &Value) -> Option<&'static str> {
+    let mut found = None;
+    for side in ["you", "others"] {
+        let path = format!("/api/tickets?page=1&per_page=100&waiting_on={side}");
+        let (status, page) = call(world, "GET", &path, &Value::Null).await;
+        assert_eq!(status, 200, "{page}");
+        let tickets = page["tickets"].as_array().unwrap();
+        if let Some(t) = tickets.iter().find(|t| t["id"] == ticket["id"]) {
+            assert_eq!(found, None, "listed on both sides: {page}");
+            assert_eq!(t["waiting_on"], side, "{t}");
+            found = Some(side);
+        }
+    }
+    let path = format!("/api/tickets/{}", ticket["id"]);
+    let (_, page) = call(world, "GET", &path, &Value::Null).await;
+    assert_eq!(page["waiting_on"], json!(found), "{page}");
+    found
+}
+
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn promotes_an_upstream_issue_after_approval() {
@@ -3131,7 +3531,12 @@ async fn promotes_an_upstream_issue_after_approval() {
     world.scenario(&contributor_turns(&[draft(body)]));
     let (number, ticket) = world.issue_to_pull_request().await;
     let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    // Its pull request is inside the fork: the user reviews it.
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("you"));
     let approval = promote(&world, number, &ticket).await;
+    // The drafts wait for the user's approval.
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("you"));
     assert_eq!(
         approval["request"]["shown"]["prepare_upstream.pr_body"],
         body
@@ -3142,7 +3547,11 @@ async fn promotes_an_upstream_issue_after_approval() {
     );
     answer_approval(&world, &approval, &json!({"approved": true})).await;
     let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    // Upstream, the project's reviewers (`review.by: others`) have it.
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("others"));
     merged_upstream(&world, number, upstream).await;
+    assert_eq!(listed_waiting_on(&world, &ticket).await, None);
+    check_invariants(&world);
 }
 
 /// "Work on the fork first" switched on from the page while the ticket waits
@@ -3964,11 +4373,7 @@ async fn a_host_ticket_that_plans_carries_the_plan_through() {
     };
     let mut world = World::new(&setup).await;
     let plan_text = "## Steps\n\n1. Read the code\n2. Add the feature\n3. Test it";
-    world.scenario(&json!({
-        "turns": [
-            { "when": "plan", "plan": plan_text },
-        ]
-    }));
+    world.scenario(&json!({ "turns": [{ "when": "plan", "plan": plan_text }] }));
     let number = world
         .hub
         .open_issue("me/app", issue("Add a feature", &["amaru"]))

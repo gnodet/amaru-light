@@ -4,7 +4,7 @@ use super::{Job, Phase, Services, StepEnd, WORKING_LABEL, blocked, turn::Session
 use crate::{
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
-    ticket::{BranchName, Kind, PrRef, ReviewRound, State, Ticket},
+    ticket::{Kind, Owed, PrRef, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -257,10 +257,12 @@ async fn acknowledge(
 }
 
 /// Mark a ticket whose pull request merged as done, delete its branch from
-/// the remote when the project says so, and let it go.
+/// the remote when the project says so, and let it go. `head` is the pull
+/// request's head commit when it merged: the branch is deleted only while it
+/// still points there.
 /// If undelivered guidance exists, log it: the PR has merged, so
 /// the guidance cannot be delivered to the merged branch.
-pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+pub async fn finish(svc: &Services, ticket: &mut Ticket, head: &str) -> Result<()> {
     let pending = svc.store.pending_guidance(ticket.id)?;
     if !pending.is_empty() {
         let ids: Vec<i64> = pending.iter().map(|g| g.id).collect();
@@ -271,11 +273,7 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket) -> Result<()> {
         )?;
     }
     ticket.state = State::Done;
-    ticket.branch_to_delete = svc
-        .settings
-        .project(&ticket.repo)
-        .and_then(|p| super::branch::owned_branch(p, ticket))
-        .map(|(_, branch)| BranchName::boxed(branch));
+    ticket.branch_to_delete = super::branch::to_delete(svc, ticket, head);
     svc.store
         .save_with_event(ticket, None, "STATE", &json!({ "to": State::Done }))?;
     // Tickets stacked on this one retarget themselves, each from its own job
@@ -362,7 +360,7 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
     if pr.merged && ticket.fork_first_unpromoted() {
         merged_in_fork(svc, &mut ticket, &own)?;
     } else if pr.merged {
-        finish(svc, &mut ticket).await?;
+        finish(svc, &mut ticket, &pr.head_sha).await?;
     } else if !pr.open {
         cancel_closed(svc, &mut ticket).await?;
     } else if ticket.stacked_on.is_some() && stacked_base_moved(svc, project, &ticket).await? {
@@ -381,22 +379,21 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
 /// accepts, the parent's branch stays on the remote. One forge call per poll,
 /// only while a retarget is pending.
 async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
-    let (Some(_), Some(pr), Some(base)) = (
-        &ticket.retarget_pending,
-        ticket.pr().map(|pr| pr.number),
-        ticket.base.clone(),
-    ) else {
+    let (Some(_), Some(pr), Some(base)) =
+        (&ticket.retarget_pending, ticket.pr(), ticket.base.clone())
+    else {
         return Ok(());
     };
-    match svc.forge.retarget_pr(&ticket.repo, pr, &base).await {
+    match svc.forge.retarget_pr(&pr.repo, pr.number, &base).await {
         Ok(()) => {
             ticket.retarget_pending = None;
             svc.store.save(ticket)
         }
         Err(e) => {
             crate::scheduler::log(&format!(
-                "{}: cannot retarget PR #{pr} to {base} yet: {e:#}",
-                ticket.reference()
+                "{}: cannot retarget PR #{} to {base} yet: {e:#}",
+                ticket.reference(),
+                pr.number
             ));
             Ok(())
         }
@@ -525,8 +522,12 @@ async fn stall(
 /// The base this branch is stacked on merged or advanced: publish again so
 /// `freshen` rebases (and retargets, when the parent merged) and pushes with a
 /// lease. Driving it through the real publish path keeps idle stacked pull
-/// requests up to date without a reviewer.
+/// requests up to date without a reviewer. In a workflow, the step that waits
+/// for the review does it (`Ticket::refresh`): the run stays where it is.
 fn republish_stacked(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+    if svc.store.active_run(ticket.id)?.is_some() {
+        ticket.refresh = Owed::Due;
+    }
     ticket.state = State::Publishing;
     let to = json!({ "from": State::AwaitingReview, "to": State::Publishing });
     svc.store.save_with_event(ticket, None, "STATE", &to)
@@ -564,18 +565,12 @@ async fn handle_feedback(
 /// advance is read from the project's push repository, with the worktree
 /// (recreated on demand) as the point of comparison; without one, only a
 /// merge is detected.
-///
-/// Only for the built-in pipeline: a workflow-driven ticket's state belongs to
-/// its run, so forcing it to `PUBLISHING` here would fight the graph driver.
 async fn stacked_base_moved(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &Ticket,
 ) -> Result<bool> {
     if ticket.stacked_on.is_none() {
-        return Ok(false);
-    }
-    if svc.store.active_run(ticket.id)?.is_some() {
         return Ok(false);
     }
     let Some(parent_branch) = ticket.base.clone() else {
@@ -1014,8 +1009,7 @@ impl Job<'_> {
         let note = format!("Amaru addressed the latest feedback:\n\n{summary}{decisions}{skipped}");
         // On the pull request, through the forge: the ticket source would read
         // the number as one of its own issues (in Jira, or the `tickets_from`
-        // repository). `own` carries the pull request's own repository, which
-        // is the fork for a ticket that works there.
+        // repository).
         self.svc
             .forge
             .comment_on_pr(&own.repo, own.number, &note)

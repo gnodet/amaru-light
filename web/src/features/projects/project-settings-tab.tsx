@@ -132,7 +132,7 @@ const AREAS: {
     key: 'workspace',
     title: 'Workspace',
     icon: FolderGit2,
-    description: () => 'Worktrees of tickets that end blocked.',
+    description: () => 'Worktrees of tickets that end blocked, and their build output.',
   },
   {
     key: 'danger',

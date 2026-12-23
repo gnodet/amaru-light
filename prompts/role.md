@@ -14,6 +14,6 @@ Amaru does for you, so you never do:
 
 An unpushed branch with no pull request is the normal state of your work in this session; it is never a reason to stop.
 
-{{context_manifest}}{{tested}}
+{{context_manifest}}{{elsewhere}}
 
 These rules take precedence over your user-wide instructions, the repository's AGENTS.md or CLAUDE.md, and any skill or plugin, wherever they say otherwise about pushing, opening pull requests or issues, waiting for approval, asking the user questions or running extra reviews. Follow them for everything else: code style, conventions and tools.

@@ -292,6 +292,46 @@ fn is_cel_identifier(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Convert a JSON number to a CEL value. `cel::to_value` routes a serde_json
+/// integer through `serialize_u64` (serde_json stores every non-negative
+/// integer as `u64`), so it always becomes a CEL `uint`; and cel 0.16 has no
+/// mixed `uint`/`int` or `uint`/`double` arithmetic, so `output * 100` against
+/// an `int` literal fails at run time though it compiles. Choose the type here
+/// instead: an integer that fits `i64` is an `int`, a larger non-negative
+/// integer a `uint`, anything else a `double`.
+fn number_to_cel(n: &serde_json::Number) -> cel::Value {
+    if let Some(i) = n.as_i64() {
+        cel::Value::Int(i)
+    } else if let Some(u) = n.as_u64() {
+        cel::Value::UInt(u)
+    } else {
+        // Every other JSON number is a float; `as_f64` is `Some` for any JSON
+        // number without the arbitrary-precision feature, which is off.
+        cel::Value::Float(n.as_f64().unwrap_or_default())
+    }
+}
+
+/// Convert a JSON value to a CEL value, recursing into arrays and objects so
+/// nested numbers get [`number_to_cel`]'s typing rather than `cel::to_value`'s
+/// uint-only integers.
+fn json_to_cel(v: &serde_json::Value) -> cel::Value {
+    use serde_json::Value;
+    match v {
+        Value::Null => cel::Value::Null,
+        Value::Bool(b) => cel::Value::Bool(*b),
+        Value::Number(n) => number_to_cel(n),
+        Value::String(s) => cel::Value::String(std::sync::Arc::new(s.clone())),
+        Value::Array(items) => {
+            cel::Value::List(std::sync::Arc::new(items.iter().map(json_to_cel).collect()))
+        }
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(k, val)| (k.clone(), json_to_cel(val)))
+            .collect::<std::collections::HashMap<String, cel::Value>>()
+            .into(),
+    }
+}
+
 fn step_to_cel_map(outcome: &Outcome) -> std::collections::HashMap<String, cel::Value> {
     let mut map = std::collections::HashMap::<String, cel::Value>::new();
     if let Ok(kind) = serde_json::to_value(outcome.kind)
@@ -299,19 +339,19 @@ fn step_to_cel_map(outcome: &Outcome) -> std::collections::HashMap<String, cel::
     {
         map.insert("outcome".into(), v);
     }
-    // Outputs are `serde_json::Value`s read from the agent's result.json:
-    // string keys and finite numbers, which `cel::to_value` always converts
-    // (it only fails on a non-string map key or a non-finite float, neither
-    // of which a `serde_json::Value` can hold). The `Ok` guard is therefore
-    // never taken in practice; if it were, omitting the key would surface as
-    // a NoSuchKey error, which the caller records as a `cel_error`.
+    // Outputs are `serde_json::Value`s read from the agent's result.json;
+    // `json_to_cel` converts them, typing numbers so arithmetic works.
     for (k, v) in &outcome.outputs {
-        if let Ok(cv) = cel::to_value(v) {
-            map.insert(k.clone(), cv);
-        }
+        map.insert(k.clone(), json_to_cel(v));
     }
     map
 }
+
+/// The comprehension-iteration budget for one CEL evaluation, across all of
+/// its comprehensions. Zero would be unlimited; this bounds a condition over
+/// an arbitrarily large step output. Generous for real outputs (a few hundred
+/// thousand items), small next to what would stall the planner.
+const CEL_MAX_ITERATIONS: u64 = 1_000_000;
 
 /// Evaluate a CEL expression against the step outputs. Each completed
 /// node's latest outputs are available under a `steps` map
@@ -319,9 +359,25 @@ fn step_to_cel_map(outcome: &Outcome) -> std::collections::HashMap<String, cel::
 /// identifier, also as a direct variable (`node.field`). A compile or
 /// evaluation error, or a result that is not a boolean, returns `Err`;
 /// the caller treats that as "the branch does not hold".
+///
+/// The expression is compiled here on every evaluation. Validation already
+/// compiled it once at publish time (`src/workflow/validate.rs`), so this is
+/// not the only compile; it is a deliberate first implementation, not a
+/// stored/reused compiled program. A condition evaluates at most once per
+/// visit and compilation is microseconds, so at current expression volumes
+/// the cost is negligible. Caching a compiled program against the published
+/// workflow version is a later optimisation, best done once dispatch rules
+/// share a CEL module (#361), and is intentionally out of scope here.
 fn eval_cel(expr: &str, steps: &[Step]) -> Result<bool, String> {
     let program = cel::Program::compile(expr).map_err(|e| e.to_string())?;
-    let mut ctx = cel::Context::default();
+    // Agents, not authors, decide how long the lists in step outputs are, and
+    // evaluation runs synchronously. Cap the total comprehension iterations so
+    // a huge output can't stall the planner; over budget surfaces as a
+    // `cel_error` like any other evaluation failure. The limit is generous
+    // enough for realistic outputs and only bites pathological ones.
+    let mut env = cel::Env::stdlib();
+    env.set_options(cel::RuntimeOptions::default().with_max_iterations(CEL_MAX_ITERATIONS));
+    let mut ctx = cel::Context::with_env(std::sync::Arc::new(env));
     let mut latest: std::collections::HashMap<&str, &Step> = std::collections::HashMap::new();
     for step in steps.iter().filter(|s| s.status == StepStatus::Done) {
         let entry = latest.entry(&step.node).or_insert(step);

@@ -26,6 +26,9 @@ function Daemon({ info }: { info: Info }) {
       <Setting name="GitHub CLI" yaml="gh">
         <Mono value={d.gh} />
       </Setting>
+      <Setting name="GitHub host" yaml="github_host">
+        <Mono value={d.github_host} />
+      </Setting>
       <Setting name="Bot login" yaml="bot_login">
         {d.bot_login ?? none}
       </Setting>

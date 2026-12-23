@@ -487,11 +487,12 @@ fn conditions(graph: &Graph) -> Vec<Issue> {
 /// CEL's index operator, as in `steps["id"]`.
 const CEL_INDEX: &str = "_[_]";
 
-/// A CEL expression must compile, name only steps that exist, and read only
-/// values some step reports. A node id that is not a bare CEL identifier
-/// (one with a hyphen, like `agent-2`) cannot be read as `agent-2.field` —
-/// that parses as a subtraction and names the unknown variable `agent` — so
-/// it is reported here and must be read through the `steps["agent-2"]` map.
+/// A CEL expression must compile, name only steps that exist, call only
+/// functions this build provides, and read only values some step reports. A
+/// node id that is not a bare CEL identifier (one with a hyphen, like
+/// `agent-2`) cannot be read as `agent-2.field` — that parses as a subtraction
+/// and names the unknown variable `agent` — so it is reported here and must be
+/// read through the `steps["agent-2"]` map.
 fn cel_issues(graph: &Graph, e: &super::model::Edge) -> Vec<Issue> {
     let mut issues = Vec::new();
     let Some(expr) = &e.cel else {
@@ -504,61 +505,159 @@ fn cel_issues(graph: &Graph, e: &super::model::Edge) -> Vec<Issue> {
             return issues;
         }
     };
-    // Top-level variables (`node.field`) must name a step, or be the `steps`
-    // map. Comprehension-bound names are not reported: `references` omits them.
-    for var in program.references().variables() {
-        if var != "steps" && graph.node(var).is_none() {
+    // The stdlib env is the authority on what the runtime provides: the same
+    // functions and types `eval_cel` evaluates against, built from the same
+    // crate features. Querying it catches a misspelled function and a function
+    // the build omits (chrono's `timestamp`/`duration`), without a hand-kept
+    // list.
+    let env = cel::Env::stdlib();
+    cel_function_and_variable_issues(graph, &env, &e.id, &program, &mut issues);
+    // Walk the tree, tracking comprehension-bound names, for `steps["id"]` /
+    // `steps.id` keys that name no step and for `node.field` / `steps["id"].field`
+    // whose field no step reports.
+    visit_cel(program.expression(), &mut Vec::new(), &mut |expr, bound| {
+        cel_reference_issue(graph, &e.id, expr, bound, &mut issues);
+    });
+    issues
+}
+
+/// Whether a referenced CEL function name is a plain identifier, as a
+/// user-callable function is (`size`, `matches`). Operators parse to symbol
+/// names (`_==_`, `!_`, `@in`) that the interpreter handles directly rather
+/// than registering, so they are not looked up against the registry.
+fn is_cel_function_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Report the functions a CEL expression calls that the runtime does not
+/// provide, and the top-level variables it reads that name no step.
+fn cel_function_and_variable_issues(
+    graph: &Graph,
+    env: &cel::Env,
+    edge: &str,
+    program: &cel::Program,
+    issues: &mut Vec<Issue>,
+) {
+    // A plain-identifier function the stdlib env doesn't register has no
+    // runtime overload (a typo, or one a disabled crate feature left out), so
+    // it would compile, publish, then fail into the default branch. Reject it
+    // now. Comprehension macros (`exists`, `map`, …) are expanded away before
+    // this point, so they never reach here as function calls.
+    for func in program.references().functions() {
+        if is_cel_function_name(func) && env.function(func).is_none() {
             issues.push(Issue::edge(
-                &e.id,
+                edge,
+                format!("The CEL expression calls {func}(), which this build does not provide."),
+            ));
+        }
+    }
+    // Top-level variables (`node.field`) must name a step, or be the `steps`
+    // map. A type or type-conversion name used as a value (`int` in
+    // `type(x) == int`) is also reported as a variable by `references`; skip a
+    // name the env registers as a type or a function. Comprehension-bound names
+    // are not reported by `references`, so they do not reach here.
+    for var in program.references().variables() {
+        if var != "steps"
+            && env.types().find_type(var).is_none()
+            && env.function(var).is_none()
+            && graph.node(var).is_none()
+        {
+            issues.push(Issue::edge(
+                edge,
                 format!(
                     "The CEL expression reads {var:?}, which is not a step. Use steps[\"id\"] for an id with a hyphen."
                 ),
             ));
         }
     }
-    // Walk the tree for `steps["id"]` keys that name no step, and for
-    // `node.field` / `steps["id"].field` whose field no step reports.
-    visit_cel(program.expression(), &mut |expr| {
-        cel_reference_issue(graph, &e.id, expr, &mut issues);
-    });
-    issues
 }
 
-/// Report a `steps["id"]` with an unknown id, or a `node.field` /
-/// `steps["id"].field` whose field no step reports.
-fn cel_reference_issue(graph: &Graph, edge: &str, expr: &IdedExpr, issues: &mut Vec<Issue>) {
-    if let Expr::Select(select) = &expr.expr {
-        if !select.test
-            && let Some(id) = operand_step_id(&select.operand)
-            && let Some(node) = graph.node(id)
-            && !readable(node).iter().any(|r| r == &select.field)
-        {
+/// Report a `steps` access (`steps["id"]` or `steps.id`) with an unknown id,
+/// and a `node.field` / `steps["id"].field` / `steps.id.field` whose field no
+/// step reports. `bound` holds the comprehension variables in scope, which
+/// name no step however they read.
+fn cel_reference_issue(
+    graph: &Graph,
+    edge: &str,
+    expr: &IdedExpr,
+    bound: &[&str],
+    issues: &mut Vec<Issue>,
+) {
+    // A `steps` access in either form: its id must be a step. Its field, if
+    // any, is checked on the enclosing select below.
+    if let Some(id) = steps_key(expr) {
+        if graph.node(id).is_none() {
             issues.push(Issue::edge(
                 edge,
-                format!("Nothing reports {id}.{}.", select.field),
+                format!("The CEL expression reads steps[{id:?}], which is not a step."),
             ));
         }
-    } else if let Some(id) = steps_index_key(expr)
-        && graph.node(id).is_none()
+    } else if let Expr::Select(select) = &expr.expr {
+        cel_select_issue(graph, edge, select, bound, issues);
+    }
+}
+
+/// Report a bad field read: `.field` of a literal (the hyphenated-id trap), or
+/// `node.field` / `steps["id"].field` / `steps.id.field` whose field no step
+/// reports. `bound` names are comprehension variables, not steps.
+fn cel_select_issue(
+    graph: &Graph,
+    edge: &str,
+    select: &cel::common::ast::SelectExpr,
+    bound: &[&str],
+    issues: &mut Vec<Issue>,
+) {
+    if matches!(select.operand.expr, Expr::Literal(_)) {
+        // `agent-2.verdict` parses as `agent - 2.verdict`: a field read on a
+        // numeric literal, which nothing has. The direct variable (`agent`)
+        // can be a real step, so the variable check misses it; catch the
+        // leftover literal access here. This is exactly the shape a hyphenated
+        // id leaves behind, so point at the steps map.
+        issues.push(Issue::edge(
+            edge,
+            format!(
+                "The CEL expression reads .{field} of a literal, which no value has. Use steps[\"id\"].{field} for an id with a hyphen.",
+                field = select.field
+            ),
+        ));
+    } else if !select.test
+        && let Some(id) = operand_step_id(&select.operand)
+        && !bound.contains(&id)
+        && let Some(node) = graph.node(id)
+        && !readable(node).iter().any(|r| r == &select.field)
     {
         issues.push(Issue::edge(
             edge,
-            format!("The CEL expression reads steps[{id:?}], which is not a step."),
+            format!("Nothing reports {id}.{}.", select.field),
         ));
     }
 }
 
 /// The step id an operand reads directly: a bare identifier other than the
-/// `steps` map, or a `steps["id"]` index.
+/// `steps` map, or a `steps` access (`steps["id"]` or `steps.id`).
 fn operand_step_id(operand: &IdedExpr) -> Option<&str> {
     match &operand.expr {
         Expr::Ident(name) if name != "steps" => Some(name),
-        _ => steps_index_key(operand),
+        _ => steps_key(operand),
     }
 }
 
-/// The string id of a `steps["id"]` index, if `expr` is one.
-fn steps_index_key(expr: &IdedExpr) -> Option<&str> {
+/// The step id a `steps` access names, in either form: `steps["id"]` or
+/// `steps.id`. Both resolve at run time, so both are validated.
+fn steps_key(expr: &IdedExpr) -> Option<&str> {
+    // `steps.id`
+    if let Expr::Select(select) = &expr.expr
+        && !select.test
+        && let Expr::Ident(base) = &select.operand.expr
+        && base == "steps"
+    {
+        return Some(&select.field);
+    }
+    // `steps["id"]`
     let Expr::Call(call) = &expr.expr else {
         return None;
     };
@@ -577,11 +676,33 @@ fn steps_index_key(expr: &IdedExpr) -> Option<&str> {
     }
 }
 
-/// Visit every sub-expression of a compiled CEL expression, depth first.
-fn visit_cel<'e>(expr: &'e IdedExpr, visit: &mut impl FnMut(&'e IdedExpr)) {
-    visit(expr);
+/// Visit every sub-expression of a compiled CEL expression, depth first,
+/// tracking the comprehension variables in scope. A comprehension binds its
+/// accumulator in its result and both accumulator and iteration variables in
+/// its loop, mirroring how `cel`'s own reference walk scopes them.
+fn visit_cel<'e>(
+    expr: &'e IdedExpr,
+    bound: &mut Vec<&'e str>,
+    visit: &mut impl FnMut(&'e IdedExpr, &[&str]),
+) {
+    visit(expr, bound);
+    if let Expr::Comprehension(c) = &expr.expr {
+        visit_cel(&c.iter_range, bound, visit);
+        visit_cel(&c.accu_init, bound, visit);
+        let base = bound.len();
+        bound.push(&c.accu_var);
+        visit_cel(&c.result, bound, visit);
+        bound.push(&c.iter_var);
+        if let Some(iter_var2) = &c.iter_var2 {
+            bound.push(iter_var2);
+        }
+        visit_cel(&c.loop_cond, bound, visit);
+        visit_cel(&c.loop_step, bound, visit);
+        bound.truncate(base);
+        return;
+    }
     for child in cel_children(&expr.expr) {
-        visit_cel(child, visit);
+        visit_cel(child, bound, visit);
     }
 }
 

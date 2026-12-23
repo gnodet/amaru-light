@@ -174,6 +174,9 @@ impl Driver for Omp {
     }
 
     fn mcp(&self, set: &McpSet) -> McpArgs {
+        // omp restricts itself to the file's servers with `--only-mcp`, so a
+        // turn always gets exactly `set.launches` (the profile's, or the
+        // Wanaku gateway) and never reaches servers around them.
         super::mcp::omp(&set.launches)
     }
 

@@ -878,8 +878,7 @@ async fn reclaiming_a_mode_less_adopted_ticket_as_babysit_settles_it() {
     // A pre-#177 adopted ticket: no mode and nothing a takeover recorded, so
     // its own pr_number names the pull request to adopt.
     let mut ticket = claim_takeover(&fake).await;
-    ticket.impl_data_mut().unwrap().adopt_mode = None;
-    ticket.impl_data_mut().unwrap().supersedes = None;
+    *ticket.impl_data_mut_or_err().unwrap() = crate::ticket::ImplementationData::default();
     fake.svc.store.save(&mut ticket).unwrap();
 
     let blocked = drive(&fake, ticket).await;
@@ -918,7 +917,7 @@ async fn reclaiming_a_mode_less_adopted_ticket_as_takeover_settles_it() {
     // A ticket that took over keeps its own pull request and supersedes #100.
     let mut ticket = claim_takeover(&fake).await;
     assert_eq!(ticket.impl_data().unwrap().supersedes, Some(100));
-    ticket.impl_data_mut().unwrap().adopt_mode = None;
+    ticket.impl_data_mut_or_err().unwrap().adopt_mode = None;
     fake.svc.store.save(&mut ticket).unwrap();
 
     let blocked = drive(&fake, ticket).await;
@@ -1119,12 +1118,14 @@ async fn a_stop_for_checks_already_skipped_does_not_cancel() {
 
 #[tokio::test]
 async fn a_silent_agent_is_stopped_and_retried_in_its_session() {
-    let fake = Fake::with_project("", "idle_timeout: 1s\n").await;
+    // Long enough for the resumed turn, which prints only once it is done,
+    // on a busy machine.
+    let fake = Fake::with_project("", "idle_timeout: 5s\n").await;
     std::fs::write(fake.dir.path().join("agent/stall"), "").unwrap();
     let ticket = fake.claim(1).await;
     let mut job = Job::new(&fake.svc, ticket, None).unwrap();
     let error = job.drive().await.unwrap_err();
-    assert!(format!("{error:#}").contains("made no progress for 1s"));
+    assert!(format!("{error:#}").contains("made no progress for 5s"));
     let id = job.into_ticket().id;
     let stored = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(stored.state, State::Implementing);
@@ -1540,6 +1541,34 @@ async fn writes_tests_for_an_item_of_another_repository() {
     assert!(forge.prs[0].body.starts_with("Tests for org/lib#1\n"));
     let last = &forge.comments.last().unwrap().1;
     assert!(last.starts_with("Amaru opened"), "{last}");
+}
+
+/// A project that implements the issues of another repository: the agent
+/// gets the implement prompt, told the change belongs here, and the pull
+/// request closes the issue across repositories.
+#[tokio::test]
+async fn implements_an_issue_of_another_repository() {
+    let fake = Fake::with_project("", "tickets_from: org/issues\ntickets_work: implement\n").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let worktree = ticket.worktree.clone().unwrap();
+    assert_eq!(file(&worktree, "feature.txt"), "done\n");
+    let prompt = &fake.prompts()[0];
+    assert!(
+        prompt.contains("You are working on issue org/issues#1 of me/app"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("org/issues#1 is an issue of org/issues, and its change belongs in me/app")
+    );
+    assert!(!prompt.contains("holds the tests"));
+    let forge = fake.forge.state();
+    assert_eq!(forge.prs[0].title, "Add a feature");
+    assert!(
+        forge.prs[0].body.starts_with("Closes org/issues#1\n"),
+        "{}",
+        forge.prs[0].body
+    );
 }
 
 /// The note that ends a review round goes on the pull request, through the
@@ -3632,33 +3661,6 @@ async fn stacked_ticket_freshens_after_a_babysit_moved_origin() {
 }
 
 #[tokio::test]
-async fn a_workflow_driven_stacked_ticket_is_left_to_its_run() {
-    use crate::workflow::{builtin, plan};
-    let fake = Fake::new("").await;
-    let first = drive(&fake, fake.claim(1).await).await;
-    assert_eq!(first.state, State::AwaitingReview);
-    fake.forge.set_blocked_by(2, vec![1]);
-    let second = drive(&fake, fake.claim(2).await).await;
-    assert_eq!(second.stacked_on, Some(1));
-    // Put the dependent under a workflow run, as a workflow-driven ticket is.
-    let graph = builtin::default_graph();
-    fake.svc
-        .store
-        .start_run(second.id, builtin::DEFAULT_ID, 1, &plan::start(&graph))
-        .unwrap();
-    // Merge the parent: without the run this would move the dependent to
-    // PUBLISHING (see retargets_stacked_ticket_when_base_merges).
-    fake.forge.merge_at(0).await;
-    let first = poll_review(&fake.svc, first).await.unwrap();
-    assert_eq!(first.state, State::Done);
-    // The run owns the dependent's state, so poll_review leaves it alone: the
-    // graph driver, not this path, decides when it republishes.
-    let second = poll_review(&fake.svc, second).await.unwrap();
-    assert_eq!(second.state, State::AwaitingReview);
-    assert_eq!(second.stacked_on, Some(1));
-}
-
-#[tokio::test]
 async fn a_given_up_stacked_rebase_is_not_republished_every_poll() {
     let fake = Fake::new("").await;
     let first = drive(&fake, fake.claim(1).await).await;
@@ -4513,6 +4515,34 @@ async fn the_effort_matrix_runs_a_profile_with_its_reasoning_effort() {
     );
 }
 
+/// A block that only the web page answers says what a reviewer's comment
+/// on the issue does then, instead of how to let the ticket continue.
+#[tokio::test]
+async fn an_approval_block_says_a_reviewer_comment_is_kept_for_the_next_step() {
+    const KEPT: &str = "kept as directions for the next agent step";
+    let fake = Fake::new("").await;
+    let ticket = fake.claim(1).await;
+    let mut project = fake.svc.settings.project(&ticket.repo).unwrap().clone();
+    let on_page = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    assert!(on_page.contains(KEPT), "{on_page}");
+    assert!(on_page.contains("answered on the web page"), "{on_page}");
+    assert!(!on_page.contains("Remove the"), "{on_page}");
+    assert!(!on_page.contains("Or answer here"), "{on_page}");
+    let anywhere = block_comment(&project, &ticket, "stuck", true, Answer::Anywhere);
+    assert!(anywhere.contains("Or answer here"), "{anywhere}");
+    assert!(!anywhere.contains(KEPT), "{anywhere}");
+    project.review.reviewers.clear();
+    let alone = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    assert!(!alone.contains(KEPT), "{alone}");
+    let jira = Fake::jira().await;
+    let ticket = jira.claim(1).await;
+    let mut project = jira.svc.settings.project(&ticket.repo).unwrap().clone();
+    assert!(project.jira.is_some());
+    project.review.reviewers = vec!["me".into()];
+    let jira = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    assert!(!jira.contains(KEPT), "{jira}");
+}
+
 /// Whether an `EFFORT_ASSESSED` event with the given source was recorded.
 fn has_effort_event(fake: &Fake, ticket: &Ticket, source: &str) -> bool {
     fake.svc
@@ -4629,9 +4659,9 @@ async fn a_persons_effort_and_plan_skip_triage() {
         analyze: false,
         agent: None,
         adopt_mode: None,
-        promote: None,
         effort: Some(Level::Max),
         plan: Some(true),
+        promote: None,
     };
     let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
         unreachable!("a new issue is queued");
@@ -5031,6 +5061,7 @@ async fn escalation_lets_the_stronger_agent_replan_again() {
     // hand back to plan instead of being refused at once.
     assert!(!effort.replanned, "escalation resets the re-plan flag");
 }
+
 /// How many workflow runs the ticket has had.
 fn runs_of(fake: &Fake, id: i64) -> Vec<crate::workflow::records::Run> {
     let query = crate::db::RunQuery {

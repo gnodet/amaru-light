@@ -460,6 +460,20 @@ async fn tests_for_another_repository_outlive_its_closed_item() {
     assert_eq!(states(&fake), [(1, State::Done)]);
 }
 
+/// An issue of another repository implemented here ends like the project's
+/// own: closed before its pull request merges, the ticket is cancelled.
+#[tokio::test]
+async fn an_issue_implemented_for_another_repository_ends_when_it_closes() {
+    let fake = Fake::with_project("", "tickets_from: org/issues\ntickets_work: implement\n").await;
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
+    fake.forge.update_issue(1, |i| i.open = false);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Cancelled)]);
+}
+
 #[tokio::test]
 async fn tests_for_an_item_that_stays_open_are_written_once() {
     let fake = Fake::with_project("", "tickets_from: org/lib\n").await;
@@ -742,22 +756,53 @@ async fn a_reviewer_reply_does_not_approve_a_workflow_step() {
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::Blocked)]);
-    let mut reply = comment("1", "me", "Not yet: rename this first");
-    reply.1.created_at = chrono::Utc::now().to_rfc3339();
-    let created_at = reply.1.created_at.clone();
+    let blocked = open(&fake, 1).unwrap();
+    let reply = comment("1", "me", "Not yet: rename this first");
     fake.forge.state().issue_comments.push(reply);
     settle(&scheduler).await;
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::Blocked)]);
     assert_eq!(fake.prompts().len(), 1, "b never ran");
     let ticket = open(&fake, 1).unwrap();
-    assert_eq!(
-        ticket.blocked_at,
-        Some(created_at),
-        "the comment is taken once"
-    );
+    // Taking the comment leaves the ticket row alone: the retention clock
+    // still counts from the block, and a save made from a copy read before
+    // the poll (as the approval's unblock does) is not refused.
+    assert_eq!(ticket.blocked_at, blocked.blocked_at);
+    assert_eq!(ticket.version, blocked.version);
     let pending = fake.svc.store.pending_guidance(ticket.id).unwrap();
-    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending.len(), 1, "the comment is taken once: {pending:?}");
+    // The block's reason is the approval, which is not why the agent will
+    // have stopped by the time it reads the guidance.
+    assert_eq!(pending[0].stopped, None);
+}
+
+/// GitHub times have whole seconds: a second reply made in the same second
+/// as one already taken is taken too, and neither is taken twice.
+#[tokio::test]
+async fn replies_in_the_same_second_are_each_taken_once() {
+    let fake = Fake::new("").await;
+    approval_workflow(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let first = comment("1", "me", "Rename this first");
+    let mut second = comment("2", "me", "And fix the docs");
+    second.1.created_at = first.1.created_at.clone();
+    fake.forge.state().issue_comments.push(first);
+    settle(&scheduler).await;
+    let id = open(&fake, 1).unwrap().id;
+    let texts = || -> Vec<String> {
+        let pending = fake.svc.store.pending_guidance(id).unwrap();
+        pending.into_iter().map(|g| g.text).collect()
+    };
+    assert_eq!(texts(), ["Rename this first"]);
+    fake.forge.state().issue_comments.push(second);
+    settle(&scheduler).await;
+    assert_eq!(texts(), ["Rename this first", "And fix the docs"]);
+    settle(&scheduler).await;
+    assert_eq!(texts(), ["Rename this first", "And fix the docs"]);
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
 }
 
 #[tokio::test]
@@ -1561,6 +1606,183 @@ async fn a_job_gives_its_slot_to_a_review_round_at_its_next_step() {
     let events = kinds(&fake, implementing.id);
     // X asked again at its new step, behind the review round.
     assert!(events.iter().any(|k| k == "WAITING_FOR_SLOT"), "{events:?}");
+}
+
+/// Map the project to `workflow`.
+fn map_workflow(fake: &Fake, workflow: &str) {
+    let mapping = crate::workflow::records::Mapping {
+        label: String::new(),
+        workflow_id: workflow.into(),
+    };
+    fake.svc.store.set_mappings("me/app", &[mapping]).unwrap();
+}
+
+/// Map the project to a workflow of an agent step, an approval and publish.
+fn map_approved_publish(fake: &Fake) {
+    let graph = serde_json::from_value(serde_json::json!({
+        "start": "a",
+        "nodes": [
+            {"id": "a", "name": "a", "kind": "agent", "contract": {"objective": "Do a"}},
+            {"id": "ok", "name": "ok", "kind": "human", "request": "approval", "prompt": "Ship it?"},
+            {"id": "publish", "name": "publish", "kind": "system", "action": "publish"},
+            {"id": "wait", "name": "wait", "kind": "system", "action": "await_review"},
+            {"id": "done", "name": "done", "kind": "terminal", "result": "success"}
+        ],
+        "edges": [
+            {"id": "1", "from": "a", "to": "ok"},
+            {"id": "2", "from": "ok", "to": "publish"},
+            {"id": "3", "from": "publish", "to": "wait"},
+            {"id": "4", "from": "wait", "to": "done"}
+        ]
+    }))
+    .unwrap();
+    let spec = crate::workflow::records::WorkflowSpec {
+        name: "Flow".into(),
+        description: String::new(),
+    };
+    let store = &fake.svc.store;
+    let flow = store.create_workflow("me/app", &spec, &graph).unwrap();
+    store.publish(&flow.id, 1).unwrap();
+    map_workflow(fake, &flow.id);
+}
+
+#[tokio::test]
+async fn a_workflow_frees_the_slot_for_remote_checks_after_a_fix() {
+    let run = "test -f fixed.txt || exit 1; touch ../rechecking; sleep 30";
+    let project = format!("checks:\n  - {{name: ci, run: \"{run}\", remote: true}}\n");
+    let fake = Fake::with_project("", &project).await;
+    map_workflow(&fake, crate::workflow::builtin::DEFAULT_ID);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.tick().await.unwrap();
+    let mut rechecking = false;
+    for _ in 0..200 {
+        let worktree = open(&fake, 1).and_then(|t| t.worktree);
+        rechecking = worktree.is_some_and(|w| w.join("../rechecking").exists());
+        if rechecking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rechecking, "the check never ran again after the fix");
+    assert_eq!(open(&fake, 1).unwrap().fix_rounds, 1);
+    let max = fake.svc.settings.daemon.max_parallel;
+    assert_eq!(scheduler.slots.free(), max);
+}
+
+/// A remote check that fails once guidance changed the branch, until the
+/// agent fixes it.
+const GUIDED_NEEDS_REMOTE_FIX: &str =
+    "checks:\n  - {name: ci, run: \"test ! -f guided.txt || test -f fixed.txt\", remote: true}\n";
+
+/// Answer the one open approval.
+async fn approve(fake: &Fake) {
+    let open = fake.svc.store.interventions(None, None, true).unwrap();
+    let approved = serde_json::json!({"approved": true});
+    crate::lifecycle::answer(&fake.svc, open[0].id, &approved, "me")
+        .await
+        .unwrap();
+}
+
+async fn guide(fake: &Fake, id: i64) {
+    crate::actions::guide(&fake.svc, id, "Add guided.txt", "web")
+        .await
+        .unwrap();
+}
+
+/// Ticket 1 has its pull request, with the guided change fixed on it.
+async fn assert_pushed_fixed(fake: &Fake) {
+    let ticket = open(fake, 1).unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.fix_rounds, 1);
+    let show = format!("{}:fixed.txt", ticket.branch.unwrap());
+    fake.upstream_git(&["show", &show]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_publish_step_that_yields_for_remote_checks_comes_back_to_them() {
+    let fake = Fake::with_project("", GUIDED_NEEDS_REMOTE_FIX).await;
+    map_approved_publish(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    let ticket = open(&fake, 1).unwrap();
+    assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
+    guide(&fake, ticket.id).await;
+    approve(&fake).await;
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_pushed_fixed(&fake).await;
+}
+
+/// Leave ticket `id` as a step that gave its slot back for remote checks.
+fn owe_checks(fake: &Fake, id: i64) {
+    let mut ticket = fake.svc.store.get(id).unwrap().unwrap();
+    ticket.state = State::Checking;
+    ticket.recheck = crate::ticket::Owed::Due;
+    fake.svc.store.save(&mut ticket).unwrap();
+}
+
+#[tokio::test]
+async fn guidance_for_a_step_waiting_on_remote_checks_takes_a_worker_slot() {
+    let (fake, scheduler) = one_slot("", GUIDED_NEEDS_REMOTE_FIX).await;
+    map_approved_publish(&fake);
+    fake.forge.update_issue(1, |_| {});
+    let id = fake.claim(1).await.id;
+    settle(&scheduler).await;
+    approve(&fake).await;
+    // The guidance came before the ticket was started again.
+    owe_checks(&fake, id);
+    guide(&fake, id).await;
+    let (_, slot) = hold_slot(&fake, &scheduler, 9).await;
+    scheduler.dispatch().unwrap();
+    eventually(|| scheduler.slots.waiting() == 1).await;
+    let marker = "stepped in on your work";
+    let guided = || fake.prompts().iter().any(|p| p.contains(marker));
+    assert_eq!(scheduler.slots.waiting(), 1);
+    assert!(!guided(), "the agent ran without a worker slot");
+    drop(slot);
+    eventually(|| open(&fake, 1).is_some_and(|t| t.state == State::AwaitingReview)).await;
+    assert!(guided());
+    assert_pushed_fixed(&fake).await;
+}
+
+#[tokio::test]
+async fn dispatch_skips_tickets_being_cleaned() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let ticket = claim_in(&fake, 1, State::AddressingReview).await;
+    lock(&fake.svc.cleaning).insert(ticket.id);
+    scheduler.dispatch().unwrap();
+    assert!(!scheduler.is_running(ticket.id));
+    lock(&fake.svc.cleaning).remove(&ticket.id);
+    scheduler.dispatch().unwrap();
+    assert!(scheduler.is_running(ticket.id));
+    eventually(|| lock(&scheduler.running).is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_tick_frees_the_build_output_of_reviewed_worktrees() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 0s}\n";
+    let fake = Fake::with_project("", extra).await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let worktree = ticket.worktree.clone().unwrap();
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![0u8; 4096]).unwrap();
+    std::fs::write(worktree.join("notes.txt"), "uncommitted").unwrap();
+    scheduler.tick().await.unwrap();
+    eventually(|| !worktree.join("target").exists()).await;
+    assert!(!worktree.join("target").exists());
+    assert!(worktree.join("notes.txt").exists());
+    eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == crate::cleanup::BUILD_CLEANED)
+    );
 }
 
 const FORK_ISSUES: &str = "fork: bot/app\nintake: {labels: [amaru], fork_issues: true}\n";

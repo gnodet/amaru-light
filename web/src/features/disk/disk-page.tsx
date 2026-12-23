@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Clock, FolderOpen, LoaderCircle, RefreshCw, Trash2 } from 'lucide-react'
+import { Clock, Eraser, FolderOpen, LoaderCircle, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Callout, EmptyState, ErrorState, errorText, PageHeader } from '@/components/app/page'
 import { Pagination } from '@/components/app/pagination'
@@ -28,14 +28,23 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { toast } from '@/components/ui/toast'
-import { infoQuery, keys, useClean, worktreesQuery } from '@/lib/api/queries'
+import { infoQuery, keys, useClean, useFreeBuild, worktreesQuery } from '@/lib/api/queries'
 import { pageCount } from '@/lib/pagination'
 import { spanLabel } from '@/lib/settings'
 import type { Worktree, WorktreeUsage } from '@/lib/api/types'
-import { plural, size } from '@/lib/format'
+import { plural, relative, size } from '@/lib/format'
 import { stateLabel } from '@/lib/tickets'
 import { SizeValue } from './size-value'
-import { bySize, measuring, type Sizes, total, useWorktreeSizes } from './sizes'
+import {
+  bySize,
+  cleanable,
+  measuring,
+  progress,
+  type Sizes,
+  total,
+  upTo,
+  useWorktreeSizes,
+} from './sizes'
 
 export const USAGE: Record<WorktreeUsage, { label: string; tone: 'info' | 'warning' | 'muted' }> = {
   active: { label: 'In use', tone: 'info' },
@@ -161,6 +170,81 @@ function CleanCard({
   )
 }
 
+/** Free the build output of the worktrees kept for review or blocked, keeping the worktrees. */
+function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
+  const free = useFreeBuild()
+  const bound = upTo(ready, sizes)
+  const most = bound === null ? '' : ` (≤ ${size(bound)})`
+  return (
+    <Card className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+      <p className="text-body-sm">
+        Free the build output of the worktrees kept for review or blocked.{' '}
+        <span className="text-muted-foreground">
+          Each project&apos;s <code className="font-mono">workspace.clean</code> command runs in
+          them; the checkout, the branch and uncommitted work stay.
+        </span>
+      </p>
+      <AlertDialog>
+        <AlertDialogTrigger asChild>
+          <Button disabled={!ready.length || free.isPending} className="shrink-0">
+            {free.isPending ? <LoaderCircle className="animate-spin" /> : <Eraser />}
+            {free.isPending
+              ? 'Freeing…'
+              : `Free ${plural(ready.length, 'build output', 'build outputs')}${most}`}
+          </Button>
+        </AlertDialogTrigger>
+        <AlertDialogContent className="max-w-lg">
+          <div className="flex flex-col gap-2">
+            <AlertDialogTitle>Free the build output of these worktrees?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The worktrees stay; the next review round builds again. Sizes are of the whole
+              worktree, so this frees at most {bound === null ? 'their total' : size(bound)}.
+            </AlertDialogDescription>
+          </div>
+          <ul className="max-h-56 overflow-auto rounded-md border border-border bg-canvas text-label">
+            {ready.map((w) => (
+              <li
+                key={w.path}
+                className="flex items-center justify-between gap-3 border-b border-border px-3 py-2 last:border-0"
+              >
+                <span className="min-w-0 truncate font-mono" title={w.path}>
+                  {w.reference ?? w.path.split('/').pop()}
+                </span>
+                <span className="shrink-0 text-muted-foreground tabular-nums">
+                  ≤ <SizeValue path={w.path} sizes={sizes} />
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <AlertDialogCancel>Not now</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() =>
+                free.mutate(undefined, {
+                  onSuccess: (r) => {
+                    if (r.freed.length || !r.failed.length) {
+                      toast.success(
+                        `Freed ${plural(r.freed.length, 'build output', 'build outputs')}`,
+                        `Freed ${size(r.freed_bytes)}.`,
+                      )
+                    }
+                    for (const f of r.failed) {
+                      toast.error(`Could not free ${f.reference}`, f.error ?? undefined)
+                    }
+                  },
+                  onError: (e) => toast.error('Could not free the build output', errorText(e)),
+                })
+              }
+            >
+              Free
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
+  )
+}
+
 const WORKTREE_PAGE_SIZES = [25, 50, 100] as const
 
 function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Sizes }) {
@@ -213,7 +297,17 @@ function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Siz
                   </span>
                 </TableCell>
                 <TableCell className="w-28">
-                  <Badge tone={usage.tone}>{usage.label}</Badge>
+                  <div className="flex flex-col items-start gap-0.5">
+                    <Badge tone={usage.tone}>{usage.label}</Badge>
+                    {w.build?.cleaned_at ? (
+                      <span
+                        className="text-caption text-muted-foreground"
+                        title={w.build.cleaned_at}
+                      >
+                        Build freed {relative(w.build.cleaned_at)}
+                      </span>
+                    ) : null}
+                  </div>
                 </TableCell>
                 <TableCell className="w-24 text-right tabular-nums">
                   <SizeValue path={w.path} sizes={sizes} />
@@ -267,15 +361,19 @@ function Retention() {
 /** How far the measuring has gone, while worktrees are still being measured. */
 function Measuring({ done, of }: { done: number; of: number }) {
   return (
-    <output className="flex flex-col gap-2">
-      <p className="flex items-center gap-2 text-body-sm text-muted-foreground">
-        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+    <div className="flex flex-col gap-2">
+      {/* Announced once: a count that changes with every size would be read out each time. */}
+      <output className="sr-only">
+        Measuring the sizes of {plural(of, 'worktree', 'worktrees')}.
+      </output>
+      <p className="flex items-center gap-2 text-body-sm text-muted-foreground" aria-hidden="true">
+        <LoaderCircle className="size-4 animate-spin" />
         Measuring the worktrees: {done} of {of}. Sizes appear as they come in.
       </p>
       <div className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-        <Bar share={done / Math.max(1, of)} className="h-full bg-primary transition-[width]" />
+        <Bar share={done / Math.max(1, of)} className="h-full bg-primary" />
       </div>
-    </output>
+    </div>
   )
 }
 
@@ -289,6 +387,8 @@ export function DiskPage() {
   const all = data ? bySize(data.worktrees, sizes) : []
   const leftover = all.filter((w) => w.usage === 'leftover')
   const blocked = all.filter((w) => w.usage === 'blocked')
+  const ready = cleanable(all)
+  const freeable = all.some((w) => w.build)
   const inProgress = measuring(all, sizes)
   const busy = query.isFetching || inProgress
 
@@ -348,8 +448,9 @@ export function DiskPage() {
             </div>
           ) : null}
           <CleanCard leftover={leftover} blocked={blocked} sizes={sizes} />
+          {freeable ? <FreeBuildCard ready={ready} sizes={sizes} /> : null}
           <Retention />
-          {inProgress ? <Measuring done={all.length - sizes.pending.size} of={all.length} /> : null}
+          {inProgress ? <Measuring {...progress(all, sizes)} /> : null}
           {all.length ? (
             <WorktreeTable worktrees={all} sizes={sizes} />
           ) : (

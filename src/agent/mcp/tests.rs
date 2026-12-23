@@ -149,3 +149,38 @@ fn unsupported_skips_every_server() {
     assert_eq!(out.skipped.len(), 2);
     assert!(out.args.is_empty() && out.files.is_empty());
 }
+
+#[test]
+fn bob_keeps_the_gateway_in_its_own_settings_with_env_references() {
+    let gateway = McpSet {
+        launches: vec![http("wanaku", &[("X-Team", "${TEAM}"), ("X-Plain", "a")])],
+        exclusive: true,
+        gateway: true,
+    };
+    let out = bob(&gateway);
+    assert!(out.args.is_empty() && out.files.is_empty() && out.skipped.is_empty());
+    assert_eq!(
+        out.home_files,
+        [(
+            ".bob/settings/mcp.json".to_owned(),
+            serde_json::json!({ "mcpServers": { "wanaku": {
+                "url": "https://mcp.example.test/mcp",
+                "headers": { "X-Plain": "a", "X-Team": "${env:TEAM}" },
+            } } }),
+        )]
+    );
+}
+
+#[test]
+fn bob_takes_no_other_servers() {
+    let profile = McpSet {
+        launches: vec![http("docs", &[]), stdio("playwright", &[])],
+        exclusive: true,
+        gateway: false,
+    };
+    let out = bob(&profile);
+    assert!(out.home_files.is_empty());
+    let keys: Vec<&str> = out.skipped.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["docs", "playwright"]);
+    assert!(out.skipped[0].1.contains("only the Wanaku gateway"));
+}

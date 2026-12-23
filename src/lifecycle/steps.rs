@@ -11,7 +11,8 @@ use crate::{
     lifecycle::risk::RiskAssessment,
     settings::{GuardInput, Level, SelfReview},
     ticket::{
-        Effort, EffortSource, Goal, IssueRef, Kind, ReviewEffort, State, Subject, Ticket, slug,
+        Effort, EffortSource, Goal, IssueRef, Kind, Owed, ReviewEffort, State, Subject, Ticket,
+        slug,
     },
 };
 use anyhow::{Context, Result};
@@ -216,7 +217,14 @@ impl Job<'_> {
 
     /// An adopted ticket from before babysit and takeover existed has no
     /// mode, and guessing one could push to someone else's branch or open a
-    /// second pull request: a person decides.
+    /// second pull request: a person decides. Remember the pull request it
+    /// adopts in `awaiting_mode`, so claiming the ticket again with a mode
+    /// settles this same ticket (`actions::claimed_again`) instead of making a
+    /// new one, and the blocked comment asks for a mode instead of advice that
+    /// would only loop (`block_comment`). A ticket that opened its own pull
+    /// request names the original it took over in `supersedes`; otherwise
+    /// `pr_number` is the original, so the daemon never mistakes its own pull
+    /// request for the contributor's.
     fn require_adopt_mode(&mut self) -> Result<()> {
         if self.ticket.origin != crate::ticket::Origin::Adopted
             || self
@@ -226,16 +234,9 @@ impl Job<'_> {
         {
             return Ok(());
         }
-        // Remember the pull request it adopts, so claiming the ticket again
-        // with a mode settles this same ticket (`actions::claimed_again`)
-        // instead of making a new one, and the blocked comment asks for a
-        // mode instead of advice that would only loop (`block_comment`).
-        let adopted = self
-            .ticket
-            .superseded_pr()
-            .map(|pr| pr.number)
-            .or_else(|| self.ticket.pr().map(|pr| pr.number));
-        self.ticket.impl_data_mut_or_err()?.awaiting_mode = adopted;
+        let pr_number = self.ticket.pr().map(|p| p.number);
+        let d = self.ticket.impl_data_mut_or_err()?;
+        d.awaiting_mode = d.supersedes.or(pr_number);
         let reference = self.ticket.reference();
         Err(blocked(format!(
             "{reference} was adopted before Amaru asked how to adopt a pull request, so it has \
@@ -436,7 +437,7 @@ impl Job<'_> {
         let resumed = self.ticket.session_id.is_some() && self.ticket.summary.is_some();
         Box::pin(self.prepare_agent_input()).await?;
         let mut vars = self.issue_vars();
-        let tests = self.ticket.subject().tested_repo().is_some();
+        let tests = self.tested_repo().is_some();
         let name = match (resumed, tests) {
             (true, _) => "continue",
             (false, true) => "test",
@@ -561,6 +562,14 @@ impl Job<'_> {
     /// restarted in the middle does not run again the checks that passed on
     /// the same commit, and sends a failure the agent was fixing back to it.
     pub(super) async fn check(&mut self) -> Result<StepEnd> {
+        let end = Box::pin(self.check_commit()).await?;
+        if end == StepEnd::ChecksPassed {
+            self.ticket.recheck = Owed::NotNeeded;
+        }
+        Ok(end)
+    }
+
+    async fn check_commit(&mut self) -> Result<StepEnd> {
         if self.skip_checks()? {
             self.ticket.checks = None;
             return Ok(StepEnd::ChecksPassed);
@@ -742,11 +751,13 @@ impl Job<'_> {
         vars.push(("level".into(), review_framing(level).to_owned()));
         let prompt = self.svc.prompts.render("self_review", &as_refs(&vars));
         let review = self.turn(&reviewer, &prompt, Session::Separate).await?;
-        self.ticket.self_reviewed = true;
         self.event("SELF_REVIEW", &serde_json::json!({ "status": format!("{:?}", review.status), "summary": review.summary }))?;
         if review.status == Status::Done {
+            self.ticket.self_reviewed = true;
             return Ok(StepEnd::ReviewPassed);
         }
+        self.ticket.recheck = Owed::Due;
+        self.save()?;
         let prompt = self
             .svc
             .prompts
@@ -755,6 +766,9 @@ impl Job<'_> {
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         self.accept(report).await?;
         self.commit_leftovers("Address the review findings").await?;
+        // Only now: a restart before this reviews the change again, as the
+        // findings are not kept.
+        self.ticket.self_reviewed = true;
         Ok(StepEnd::Changed)
     }
 
@@ -1166,7 +1180,7 @@ impl Job<'_> {
     pub(super) fn pr_title(&self) -> String {
         let t = &self.ticket;
         let subject = t.subject();
-        if subject.tested_repo().is_some() {
+        if self.tested_repo().is_some() {
             return format!("Tests for {}: {}", subject.short(), t.title);
         }
         match subject.jira_key() {
@@ -1211,7 +1225,7 @@ impl Job<'_> {
         let word = if t.number_is_pr() {
             "Supersedes"
         } else {
-            subject.closing_word(t.complete)
+            subject.closing_word(t.complete, self.tested_repo().is_some())
         };
         format!("{word} {}", subject.markdown(self.project.jira.as_ref()))
     }

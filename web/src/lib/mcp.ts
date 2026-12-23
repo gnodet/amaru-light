@@ -1,9 +1,24 @@
 // Helpers for the MCP server pages: status, specs and secret references.
 
-import type { McpServer, McpServerSpec, ProfileMcpServer } from './api/types'
+import type { McpServer, McpServerSpec, ProfileMcpServer, WanakuUi } from './api/types'
 
 /** Where operators find more servers; it has no API, so the page links to it. */
 export const MCP_CATALOG_URL = 'https://mcpcatalog.dev/'
+
+/**
+ * The link to Wanaku's Admin UI: `ui_url` when the daemon has one, else
+ * `/admin/` on its port of the host this page was reached by, so that the
+ * link works from another machine too. (`hostname` keeps an IPv6 address's
+ * brackets.)
+ */
+export function wanakuUiUrl(
+  wanaku: WanakuUi,
+  page?: Pick<Location, 'protocol' | 'hostname'>,
+): string {
+  if (wanaku.ui_url) return wanaku.ui_url
+  const { protocol, hostname } = page ?? window.location
+  return `${protocol}//${hostname}:${wanaku.ui_port}/admin/`
+}
 
 export type Tone = 'success' | 'warning' | 'destructive' | 'muted'
 

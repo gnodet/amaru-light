@@ -15,6 +15,7 @@ export type SystemAction =
   | 'address_review'
   | 'post_analysis'
   | 'promote'
+
 export type JoinPolicy = 'all' | 'any'
 export type TerminalResult = 'success' | 'failure' | 'cancelled'
 export type Op = 'eq' | 'ne' | 'gt' | 'lt' | 'in' | 'exists'

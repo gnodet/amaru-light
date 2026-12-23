@@ -150,19 +150,29 @@ fn wanaku_is_off_unless_turned_on_and_the_environment_switches_it() {
     assert!(off.daemon.wanaku.on().is_none());
     let env = |name: &str| match name {
         "AMARU_WANAKU" => Some("1".to_owned()),
-        "AMARU_WANAKU_UI_URL" => Some("http://127.0.0.1:18080/".to_owned()),
+        "AMARU_WANAKU_UI_PORT" => Some("8866".to_owned()),
         _ => None,
     };
     let on = Settings::bootstrap(None, home.path(), &env).unwrap();
     let wanaku = on.daemon.wanaku.on().unwrap();
     assert_eq!(wanaku.gateway_url(), "http://127.0.0.1:8081/amaru/mcp");
-    assert_eq!(wanaku.ui_url, "http://127.0.0.1:18080/");
+    assert_eq!((wanaku.ui_port, wanaku.ui_url.as_deref()), (8866, None));
     assert_eq!(
         on.sources.overridden,
-        ["AMARU_WANAKU", "AMARU_WANAKU_UI_URL"]
+        ["AMARU_WANAKU", "AMARU_WANAKU_UI_PORT"]
     );
-    let bad = |name: &str| (name == "AMARU_WANAKU").then(|| "yes".to_owned());
-    assert!(Settings::bootstrap(None, home.path(), &bad).is_err());
+    for (name, value) in [
+        ("AMARU_WANAKU", "yes"),
+        ("AMARU_WANAKU_UI_PORT", "0"),
+        ("AMARU_WANAKU_UI_PORT", "x"),
+        ("AMARU_WANAKU_UI_URL", "triton"),
+    ] {
+        let bad = |n: &str| (n == name).then(|| value.to_owned());
+        assert!(
+            Settings::bootstrap(None, home.path(), &bad).is_err(),
+            "{name}"
+        );
+    }
 }
 
 #[test]

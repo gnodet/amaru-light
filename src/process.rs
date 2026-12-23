@@ -48,6 +48,61 @@ fn pick(own: Option<String>, shared: Option<&String>) -> Option<String> {
         .or_else(|| shared.filter(|v| set(v)).cloned())
 }
 
+/// The GitHub instance that every `gh` the daemon or an agent starts talks
+/// to, when it is not github.com. Set once, at the start, from
+/// `github_host`.
+static GITHUB_HOST: RwLock<Option<String>> = RwLock::new(None);
+
+/// Point every `gh` that child processes run at `host`.
+pub fn share_github_host(host: &str) {
+    let host =
+        (!host.eq_ignore_ascii_case(crate::settings::DEFAULT_GITHUB_HOST)).then(|| host.to_owned());
+    *GITHUB_HOST.write().unwrap_or_else(PoisonError::into_inner) = host;
+}
+
+/// What `gh` needs to reach the GitHub instance set with
+/// [`share_github_host`]: nothing for github.com.
+fn github_env() -> BTreeMap<String, String> {
+    let host = GITHUB_HOST
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    host.map(|host| github_env_for(&host, &env_var))
+        .unwrap_or_default()
+}
+
+/// `GH_HOST`, and for a GitHub Enterprise Server host the bot's token as
+/// `GH_ENTERPRISE_TOKEN`: `gh` reads `GH_TOKEN` only for github.com and
+/// `*.ghe.com`. A token set for the enterprise host itself wins.
+fn github_env_for(host: &str, var: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::from([("GH_HOST".to_owned(), host.to_owned())]);
+    let has_own = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+        .iter()
+        .any(|name| var(name).is_some());
+    if is_enterprise_server(host)
+        && !has_own
+        && let Some(token) = var("GH_TOKEN").or_else(|| var("GITHUB_TOKEN"))
+    {
+        env.insert("GH_ENTERPRISE_TOKEN".to_owned(), token);
+    }
+    env
+}
+
+/// Whether `gh` treats `host` as GitHub Enterprise Server, as it does every
+/// host but github.com, `*.ghe.com` and `github.localhost`.
+fn is_enterprise_server(host: &str) -> bool {
+    let name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    !(name == "github.com" || name == "github.localhost" || name.ends_with(".ghe.com"))
+}
+
+/// What every child process gets on top of the daemon's environment: the
+/// shared variables, then what `gh` needs for the GitHub instance.
+pub(crate) fn child_env() -> BTreeMap<String, String> {
+    let mut env = shared_env();
+    env.extend(github_env());
+    env
+}
+
 /// The shared variables the daemon's environment does not already set.
 pub(crate) fn shared_env() -> BTreeMap<String, String> {
     SHARED_ENV
@@ -135,7 +190,7 @@ async fn spawn(spec: &Spec) -> Result<Child> {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
-        .envs(shared_env())
+        .envs(child_env())
         .envs(&spec.env)
         .env_remove("AMARU_HOST_TOKEN")
         .current_dir(&spec.cwd)
@@ -371,6 +426,34 @@ mod tests {
         assert_eq!(pick(Some(" "), Some(&shared)).as_deref(), Some("stored"));
         assert_eq!(pick(None, Some(&shared)).as_deref(), Some("stored"));
         assert_eq!(pick(None, None), None);
+    }
+
+    #[test]
+    fn gh_reaches_an_enterprise_server_with_the_bots_token() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                set.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let token = vars(&[("GH_TOKEN", "bot")]);
+        let env = super::github_env_for("github.example.com", &token);
+        assert_eq!(env["GH_HOST"], "github.example.com");
+        assert_eq!(env["GH_ENTERPRISE_TOKEN"], "bot");
+        // A port is part of the host; the token still goes with it.
+        let env = super::github_env_for("git.corp:8443", &token);
+        assert_eq!(env["GH_ENTERPRISE_TOKEN"], "bot");
+        // gh reads GH_TOKEN itself for GitHub Enterprise Cloud and simhub.
+        for host in ["acme.ghe.com", "github.localhost"] {
+            let env = super::github_env_for(host, &token);
+            assert_eq!(env["GH_HOST"], host);
+            assert!(!env.contains_key("GH_ENTERPRISE_TOKEN"), "{host}");
+        }
+        // A token of the enterprise host's own is kept.
+        let own = vars(&[("GH_TOKEN", "bot"), ("GH_ENTERPRISE_TOKEN", "own")]);
+        let env = super::github_env_for("github.example.com", &own);
+        assert!(!env.contains_key("GH_ENTERPRISE_TOKEN"));
     }
 
     use super::*;

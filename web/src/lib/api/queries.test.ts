@@ -1,12 +1,14 @@
-import { QueryClient } from '@tanstack/react-query'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { environmentManager, QueryClient, QueryObserver } from '@tanstack/react-query'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { QueryObserverOptions } from '@tanstack/react-query'
 import type { TicketEvents } from './types'
 
 const mockGet = vi.fn()
 vi.mock('@/lib/api/client', () => ({ api: { get: (...args: unknown[]) => mockGet(...args) } }))
 
 // Import after the mock is in place.
-const { eventsQuery, loadOlderEvents, keys } = await import('./queries')
+const { eventsQuery, loadOlderEvents, keys, worktreesQuery, worktreeSizeQuery, POLL } =
+  await import('./queries')
 
 const ev = (id: number) => ({ id, at: '2026-01-01T00:00:00Z', kind: 'STATE', payload: {} })
 
@@ -19,6 +21,59 @@ let client: QueryClient
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   mockGet.mockReset()
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  environmentManager.setIsServer(() => defaultIsServer)
+})
+
+// The tests run on `environment: 'node'`, where query-core sees no `window`
+// and takes itself for a server: it then schedules no refetch timer at all,
+// and every `refetchInterval` test would pass whatever the option says. Tell
+// it this is a browser for the two tests below.
+const defaultIsServer = environmentManager.isServer()
+const inTheBrowser = () => environmentManager.setIsServer(() => false)
+
+/** How many times a query fetched over `ms`, polling as the page does. */
+async function fetchesOver<T, K extends readonly unknown[]>(
+  options: QueryObserverOptions<T, Error, T, T, K>,
+  ms: number,
+) {
+  inTheBrowser()
+  vi.useFakeTimers()
+  const observer = new QueryObserver(client, options)
+  const stop = observer.subscribe(() => {})
+  await vi.advanceTimersByTimeAsync(0)
+  const onMount = mockGet.mock.calls.length
+  await vi.advanceTimersByTimeAsync(ms)
+  stop()
+  return { onMount, total: mockGet.mock.calls.length }
+}
+
+/**
+ * The Disk page is left open while the daemon deletes left-over worktrees
+ * and frees space on its own. Without a refetchInterval the list, and the
+ * free space it carries, stay on what they were when the page was opened:
+ * only the Refresh button moved them.
+ */
+it('the worktree list polls, so a page left open follows the disk', async () => {
+  mockGet.mockResolvedValue({ worktrees: [], disk: { size_bytes: 1, free_bytes: 1 } })
+  const { onMount, total } = await fetchesOver(worktreesQuery, POLL.list * 3)
+  expect(onMount).toBe(1)
+  expect(total).toBeGreaterThan(onMount)
+  expect(mockGet).toHaveBeenLastCalledWith('/api/worktrees')
+})
+
+/**
+ * Measuring a worktree walks every one of its files, so the sizes stay on
+ * demand: the poll above must not drag them along.
+ */
+it('the sizes do not poll with it', async () => {
+  mockGet.mockResolvedValue({ path: '/w', bytes: 1 })
+  const { onMount, total } = await fetchesOver(worktreeSizeQuery('/w'), POLL.list * 3)
+  expect(onMount).toBe(1)
+  expect(total).toBe(onMount)
 })
 
 it('initial load fetches the last page', async () => {

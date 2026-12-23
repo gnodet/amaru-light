@@ -81,9 +81,10 @@ The crates follow the lint configuration of
   its arguments) and follows a per-test `scenario.json` (see the comment at
   the top of `simhub/src/bin/simhub-agent.rs`). It logs every turn, and a
   prompt it cannot place fails the turn, so new prompt templates need a
-  marker in its `KINDS` table. `gh` reaches simhub through
-  `GH_HOST=github.localhost` (plain HTTP) and `HTTP_PROXY`; Git reaches its
-  repositories through `url.<simhub remotes>.insteadOf=https://github.com/`.
+  marker in its `KINDS` table. The daemon is set to `github_host:
+  github.localhost`, so `gh` reaches simhub through `GH_HOST` (plain HTTP) and
+  `HTTP_PROXY`; Git reaches its repositories through
+  `url.<simhub remotes>.insteadOf=https://github.localhost/`.
   These tests need `gh`, Git 2.38 or later and the simhub-agent binary, so
   `cargo test` skips them; run them with `make itest`, which builds the agent
   first. A test plays the people around the bot through simhub's own

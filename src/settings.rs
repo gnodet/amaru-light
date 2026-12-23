@@ -218,8 +218,9 @@ pub struct AgentSettings {
     /// then closes stdin. An empty list turns this off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_with_key: Option<Vec<String>>,
-    /// Arguments that tell whether the CLI is signed in: exit code 0 means
-    /// it is. Each driver has a default.
+    /// Arguments that tell whether the CLI is signed in. Exit code 0 means
+    /// it is, except OpenCode's `auth list`, which exits 0 even with no
+    /// credentials and is read from its output. Each driver has a default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_status: Option<Vec<String>>,
     /// Argument lists for `command`, run in order before the daemon starts
@@ -317,8 +318,8 @@ impl AgentSettings {
         self.logout.clone().unwrap_or_else(|| match self.driver {
             DriverKind::Claude => strings(&["auth", "logout"]),
             DriverKind::Codex => strings(&["logout"]),
-            // `opencode auth logout` asks which provider in a menu; omp has no
-            // logout command and signs in with an API key in `env`.
+            // Bob and OpenCode need an interactive choice (provider/credential);
+            // omp has no logout command.
             DriverKind::Bob | DriverKind::OpenCode | DriverKind::Omp => Vec::new(),
         })
     }
@@ -326,13 +327,28 @@ impl AgentSettings {
     /// The arguments that sign the CLI in.
     pub fn login_args(&self) -> Vec<String> {
         self.login.clone().unwrap_or_else(|| match self.driver {
-            // Claude Code and OpenCode sign in with a browser flow.
-            DriverKind::Claude | DriverKind::OpenCode => strings(&["auth", "login"]),
+            DriverKind::Claude => strings(&["auth", "login"]),
+            // OpenCode v2 requires an integration target and method in
+            // non-interactive mode; "opencode" is its own provider and the
+            // device flow prints a code/URL and waits, which the web page can
+            // show. `--standalone` avoids the shared background service so
+            // each account HOME can sign in independently.
+            DriverKind::OpenCode => strings(&[
+                "auth",
+                "login",
+                "opencode",
+                "--method",
+                "device",
+                "--standalone",
+            ]),
             DriverKind::Codex => strings(&["login", "--device-auth"]),
+            // omp signs in to a model provider in the terminal, like Codex;
+            // `anthropic` matches the default model, override `login` for
+            // another provider such as `openai-codex`.
+            DriverKind::Omp => strings(&["login", "anthropic"]),
             // Bob signs in through a browser in its own terminal UI only;
-            // its headless runs read `BOB_API_KEY` instead. omp reads an API
-            // key from `env` too, so it has no sign-in command.
-            DriverKind::Bob | DriverKind::Omp => Vec::new(),
+            // its headless runs read `BOB_API_KEY` instead.
+            DriverKind::Bob => Vec::new(),
         })
     }
 
@@ -359,11 +375,23 @@ impl AgentSettings {
             .unwrap_or_else(|| match self.driver {
                 DriverKind::Claude => strings(&["auth", "status", "--text"]),
                 DriverKind::Codex => strings(&["login", "status"]),
+                // An endpoint runtime reaches its own server with a key from
+                // env, which `opencode auth list` does not show; trust the
+                // install and let the first turn surface a bad key.
+                DriverKind::OpenCode if self.endpoint.is_some() => Vec::new(),
                 // `opencode auth list` exits 0 even with no credentials, so
-                // there is no exit-code status check for Bob, OpenCode or omp;
-                // readiness trusts the install and the failure surfaces on
-                // the first turn.
-                DriverKind::Bob | DriverKind::OpenCode | DriverKind::Omp => Vec::new(),
+                // we read its output and treat "no authenticated integrations"
+                // as signed out (see login::status). `--standalone` avoids the
+                // shared background service across account HOMEs.
+                DriverKind::OpenCode => strings(&["auth", "list", "--standalone"]),
+                // Bob has no status command, and omp has no safe exit-code one:
+                // `omp auth export` exits 0 with no credentials; `omp token
+                // <provider>` exits non-zero when unauthenticated but prints
+                // the credential to stdout (which `status` surfaces); and `omp
+                // usage` ignores an API key in `env` and calls the network. So
+                // readiness trusts the install and a missing sign-in surfaces
+                // on the first turn.
+                DriverKind::Bob | DriverKind::Omp => Vec::new(),
             })
     }
 }
@@ -421,6 +449,12 @@ pub struct DaemonSettings {
     /// The GitHub CLI; it reads the bot token from `GH_TOKEN`.
     #[serde(default = "default_gh")]
     pub gh: String,
+    /// The host name of the GitHub instance: `github.com`, a GitHub
+    /// Enterprise Server host such as `github.example.com`, or a
+    /// `<name>.ghe.com` subdomain. Repositories are cloned from
+    /// `https://<host>/`, `gh` gets it as `GH_HOST`, and links point to it.
+    #[serde(default = "default_github_host")]
+    pub github_host: String,
     /// The bot account, used by the assignee selector.
     #[serde(default)]
     pub bot_login: Option<String>,
@@ -446,6 +480,14 @@ pub struct DaemonSettings {
     pub hosts: HostsSettings,
 }
 
+impl DaemonSettings {
+    /// The GitHub instance's web address, without a trailing slash:
+    /// `https://github.com`.
+    pub fn github_url(&self) -> String {
+        format!("https://{}", self.github_host)
+    }
+}
+
 impl Default for DaemonSettings {
     fn default() -> Self {
         Self {
@@ -453,6 +495,7 @@ impl Default for DaemonSettings {
             poll_interval: default_poll(),
             max_parallel: default_parallel(),
             gh: default_gh(),
+            github_host: default_github_host(),
             bot_login: None,
             agents: BTreeMap::new(),
             projects: Vec::new(),
@@ -680,10 +723,15 @@ pub struct WanakuSettings {
     /// `<mcp_url>/<namespace>/mcp`.
     #[serde(default = "default_wanaku_mcp")]
     pub mcp_url: String,
-    /// The Admin UI, as the browser reaches it, for the web page's link;
-    /// `AMARU_WANAKU_UI_URL` overrides it.
-    #[serde(default = "default_wanaku_ui")]
-    pub ui_url: String,
+    /// The host port Wanaku's Admin UI is published on. The web page links
+    /// to it on the host the browser reached the page by, so the link works
+    /// from another machine; `AMARU_WANAKU_UI_PORT` overrides it.
+    #[serde(default = "default_wanaku_ui_port")]
+    pub ui_port: u16,
+    /// The Admin UI's whole address, for a link `ui_port` cannot make (a
+    /// reverse proxy, another host); `AMARU_WANAKU_UI_URL` overrides it.
+    #[serde(default)]
+    pub ui_url: Option<String>,
     /// The Wanaku namespace every forward of Amaru's goes in.
     #[serde(default = "default_wanaku_namespace")]
     pub namespace: String,
@@ -695,7 +743,8 @@ impl Default for WanakuSettings {
             enabled: false,
             api_url: default_wanaku_api(),
             mcp_url: default_wanaku_mcp(),
-            ui_url: default_wanaku_ui(),
+            ui_port: default_wanaku_ui_port(),
+            ui_url: None,
             namespace: default_wanaku_namespace(),
         }
     }
@@ -717,15 +766,20 @@ impl WanakuSettings {
     }
 
     fn validate(&self) -> Result<()> {
-        for (key, url) in [
-            ("api_url", &self.api_url),
-            ("mcp_url", &self.mcp_url),
-            ("ui_url", &self.ui_url),
-        ] {
+        let urls = [
+            ("api_url", Some(&self.api_url)),
+            ("mcp_url", Some(&self.mcp_url)),
+        ];
+        let ui = ("ui_url", self.ui_url.as_ref());
+        for (key, url) in urls.into_iter().chain([ui]) {
+            let Some(url) = url else { continue };
             let scheme = url.starts_with("http://") || url.starts_with("https://");
             if !scheme || url.contains(char::is_whitespace) {
                 bail!("wanaku.{key} '{url}' must be an http(s) URL");
             }
+        }
+        if self.ui_port == 0 {
+            bail!("wanaku.ui_port must not be 0");
         }
         let ns = &self.namespace;
         let valid = (1..=63).contains(&ns.len())
@@ -749,8 +803,8 @@ fn default_wanaku_api() -> String {
 fn default_wanaku_mcp() -> String {
     "http://127.0.0.1:8081".into()
 }
-fn default_wanaku_ui() -> String {
-    "http://localhost:8080/".into()
+const fn default_wanaku_ui_port() -> u16 {
+    8080
 }
 fn default_wanaku_namespace() -> String {
     "amaru".into()
@@ -767,6 +821,9 @@ const fn default_parallel() -> usize {
 }
 fn default_gh() -> String {
     "gh".into()
+}
+fn default_github_host() -> String {
+    DEFAULT_GITHUB_HOST.into()
 }
 
 /// Which issues the autonomous mode picks up.
@@ -834,6 +891,17 @@ const fn default_check_timeout() -> Span {
     Span::secs(30 * 60)
 }
 
+/// What a project does with the tickets of its `tickets_from` repository.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketsWork {
+    /// Write the tests that the issue or pull request asks for.
+    #[default]
+    Tests,
+    /// Implement the issue, as for an issue of the project's own repository.
+    Implement,
+}
+
 /// Whether the daemon reviews its own work before publishing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -892,6 +960,23 @@ pub struct ReviewSettings {
     /// comment to a review request.
     #[serde(default = "yes")]
     pub rerequest: bool,
+    /// Who reviews the project's pull requests once they are in the
+    /// project's repository. It only changes what the page shows as waiting
+    /// for you, never what the daemon does with a review.
+    #[serde(default)]
+    pub by: ReviewBy,
+}
+
+/// Who reviews a project's pull requests in the project's repository: see
+/// `ReviewSettings::by` and `Ticket::waiting_on`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBy {
+    /// The user: a ticket awaiting review waits for them.
+    Me,
+    /// Someone else: a ticket awaiting review waits for others.
+    #[default]
+    Others,
 }
 
 impl Default for ReviewSettings {
@@ -906,6 +991,7 @@ impl Default for ReviewSettings {
             resolve_threads: false,
             reaction: Reaction::default(),
             rerequest: true,
+            by: ReviewBy::Others,
         }
     }
 }
@@ -917,19 +1003,50 @@ const fn default_review_rounds() -> u32 {
     5
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSettings {
     #[serde(default = "default_keep_blocked")]
     pub keep_blocked: Retention,
+    /// How the project frees the build output of the worktrees the cleanup
+    /// keeps; `None` never frees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean: Option<CleanSettings>,
 }
 
 impl Default for WorkspaceSettings {
     fn default() -> Self {
         Self {
             keep_blocked: default_keep_blocked(),
+            clean: None,
         }
     }
+}
+
+/// A command that frees a worktree's build output and leaves the rest of
+/// it alone, such as `cargo clean`, `mvn -q clean` or
+/// `rm -rf node_modules dist`. It runs in the worktrees of tickets waiting
+/// for a review, and of blocked ones still kept.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CleanSettings {
+    /// The shell command, run in the worktree.
+    pub run: String,
+    #[serde(default = "default_clean_timeout")]
+    pub timeout: Span,
+    /// How long a worktree stays untouched before the daemon frees its build
+    /// output on its own. A request from the page or `amaru clean --build`
+    /// does not wait.
+    #[serde(default = "default_clean_after")]
+    pub after: Span,
+}
+
+const fn default_clean_timeout() -> Span {
+    Span::secs(10 * 60)
+}
+
+const fn default_clean_after() -> Span {
+    Span::secs(3_600)
 }
 
 const fn default_keep_blocked() -> Retention {
@@ -1212,10 +1329,13 @@ pub struct ProjectSettings {
     #[serde(default)]
     pub jira: Option<JiraSettings>,
     /// Take this project's tickets from the issues and pull requests of
-    /// another GitHub repository, `owner/name`, and write tests for them
-    /// here.
+    /// another GitHub repository, `owner/name`, and do their work here.
     #[serde(default)]
     pub tickets_from: Option<String>,
+    /// What the work on a `tickets_from` ticket is: write its tests here
+    /// (the default), or implement it here.
+    #[serde(default)]
+    pub tickets_work: TicketsWork,
     #[serde(default)]
     pub intake: IntakeSettings,
     /// Name of the agent in the daemon file.
@@ -1316,6 +1436,15 @@ impl ProjectSettings {
         self.tickets_from.as_deref().unwrap_or(&self.repo)
     }
 
+    /// The repository this project writes tests for: its `tickets_from`,
+    /// unless its tickets are implemented here.
+    pub fn tests_for(&self) -> Option<&str> {
+        match self.tickets_work {
+            TicketsWork::Tests => self.tickets_from.as_deref(),
+            TicketsWork::Implement => None,
+        }
+    }
+
     /// How people name an issue: `CAMEL-12345` or `owner/name#42`.
     pub fn issue_name(&self, number: u64) -> String {
         match &self.jira {
@@ -1382,10 +1511,16 @@ pub const CONFIG_ENV: &str = "AMARU_CONFIG";
 pub const STATE_DIR_ENV: &str = "AMARU_STATE_DIR";
 /// The environment variable that overrides `web.listen`.
 pub const LISTEN_ENV: &str = "AMARU_LISTEN";
+/// The environment variable that overrides `github_host`.
+pub const GITHUB_HOST_ENV: &str = "AMARU_GITHUB_HOST";
+/// The host of public GitHub.
+pub const DEFAULT_GITHUB_HOST: &str = "github.com";
 /// The environment variable that overrides `wanaku.enabled`: `1` or `0`.
 pub const WANAKU_ENV: &str = "AMARU_WANAKU";
 /// The environment variable that overrides `wanaku.ui_url`.
 pub const WANAKU_UI_ENV: &str = "AMARU_WANAKU_UI_URL";
+/// The environment variable that overrides `wanaku.ui_port`.
+pub const WANAKU_UI_PORT_ENV: &str = "AMARU_WANAKU_UI_PORT";
 
 fn read_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let text =
@@ -1407,6 +1542,22 @@ fn is_repo_name(name: &str) -> bool {
 
 /// The project's repository, its fork and the repository its tickets come
 /// from.
+/// A GitHub host is a host name, with an optional port: no scheme, path or
+/// spaces, which would make the clone URLs and links wrong.
+fn validate_github_host(host: &str) -> Result<()> {
+    let valid = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        && !host.starts_with(['.', '-', ':']);
+    if !valid {
+        bail!(
+            "github_host '{host}' must be a host name such as github.com or github.example.com, without https:// or a path"
+        );
+    }
+    Ok(())
+}
+
 fn validate_repos(project: &ProjectSettings) -> Result<()> {
     let repo = &project.repo;
     if !is_repo_name(repo) {
@@ -1421,6 +1572,9 @@ fn validate_repos(project: &ProjectSettings) -> Result<()> {
         && (!is_repo_name(from) || from.eq_ignore_ascii_case(repo) || project.jira.is_some())
     {
         bail!("{repo}: tickets_from must be owner/name, differ from repo, and not come with jira");
+    }
+    if project.tickets_from.is_none() && project.tickets_work != TicketsWork::default() {
+        bail!("{repo}: tickets_work needs tickets_from");
     }
     validate_promote(project)?;
     validate_fork_issues(project)
@@ -1516,21 +1670,9 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Apply `AMARU_STATE_DIR`, `AMARU_LISTEN`, `AMARU_WANAKU` and
-    /// `AMARU_WANAKU_UI_URL`.
+    /// Apply `AMARU_STATE_DIR`, `AMARU_LISTEN` and Wanaku's variables.
     fn override_from(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
-        if let Some(on) = env(WANAKU_ENV) {
-            self.daemon.wanaku.enabled = match on.trim() {
-                "1" | "true" => true,
-                "0" | "false" => false,
-                other => bail!("{WANAKU_ENV} '{other}' must be 1 or 0"),
-            };
-            self.sources.overridden.push(WANAKU_ENV.into());
-        }
-        if let Some(url) = env(WANAKU_UI_ENV) {
-            self.daemon.wanaku.ui_url = url;
-            self.sources.overridden.push(WANAKU_UI_ENV.into());
-        }
+        self.override_wanaku(env)?;
         if let Some(dir) = env(STATE_DIR_ENV) {
             let dir = PathBuf::from(dir);
             self.daemon.state_dir = if dir.is_absolute() {
@@ -1544,7 +1686,35 @@ impl Settings {
             self.daemon.web.listen = listen;
             self.sources.overridden.push(LISTEN_ENV.into());
         }
+        if let Some(host) = env(GITHUB_HOST_ENV) {
+            self.daemon.github_host = host.trim().to_owned();
+            self.sources.overridden.push(GITHUB_HOST_ENV.into());
+        }
         self.validate_daemon()
+    }
+
+    /// Apply `AMARU_WANAKU`, `AMARU_WANAKU_UI_PORT` and `AMARU_WANAKU_UI_URL`.
+    fn override_wanaku(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(on) = env(WANAKU_ENV) {
+            self.daemon.wanaku.enabled = match on.trim() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                other => bail!("{WANAKU_ENV} '{other}' must be 1 or 0"),
+            };
+            self.sources.overridden.push(WANAKU_ENV.into());
+        }
+        if let Some(port) = env(WANAKU_UI_PORT_ENV) {
+            self.daemon.wanaku.ui_port = port
+                .trim()
+                .parse()
+                .with_context(|| format!("{WANAKU_UI_PORT_ENV} '{port}' is not a port"))?;
+            self.sources.overridden.push(WANAKU_UI_PORT_ENV.into());
+        }
+        if let Some(url) = env(WANAKU_UI_ENV) {
+            self.daemon.wanaku.ui_url = Some(url);
+            self.sources.overridden.push(WANAKU_UI_ENV.into());
+        }
+        Ok(())
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -1557,8 +1727,9 @@ impl Settings {
             .find(|p| p.repo.eq_ignore_ascii_case(repo))
     }
 
-    /// The project that takes its tickets from `repo` and writes their tests.
-    pub fn tests_for(&self, repo: &str) -> Option<&ProjectSettings> {
+    /// The project that takes its tickets from `repo`, to test or implement
+    /// them.
+    pub fn taking_tickets_from(&self, repo: &str) -> Option<&ProjectSettings> {
         self.projects.iter().find(|p| {
             p.tickets_from
                 .as_deref()
@@ -1622,6 +1793,7 @@ impl Settings {
                 self.daemon.web.listen
             );
         }
+        validate_github_host(&self.daemon.github_host)?;
         if self.daemon.hosts.enabled && !self.daemon.web.enabled {
             bail!("hosts.enabled needs web.enabled: the host protocol runs over the web server");
         }
@@ -1660,7 +1832,6 @@ impl Settings {
         Ok(())
     }
 
-    /// Check a project against these settings' runtimes.
     /// A fork that gives its issues (`intake.fork_issues`) is not a project
     /// too: its issues would be tickets of both, claimed twice.
     fn validate_fork_project(&self, project: &ProjectSettings) -> Result<()> {
@@ -1681,16 +1852,39 @@ impl Settings {
         Ok(())
     }
 
+    /// The project's agent and its reviewer are runtimes of these settings. A
+    /// profile is left for the store to check, as `effort_agents` are (see
+    /// `validate_effort`): these settings cannot read it.
+    fn validate_agents(&self, project: &ProjectSettings) -> Result<()> {
+        if !project.agent.starts_with(crate::agents::PROFILE_PREFIX) {
+            self.agent(&project.agent)?;
+        }
+        if project.review.self_review == SelfReview::OtherAgent {
+            let reviewer = project
+                .review
+                .reviewer_agent
+                .as_deref()
+                .context("review.reviewer_agent is required for other_agent")?;
+            if !reviewer.starts_with(crate::agents::PROFILE_PREFIX) {
+                self.agent(reviewer)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a project against these settings' runtimes (see
+    /// `validate_agents` for its agents).
     pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         let repo = &project.repo;
         validate_repos(project)?;
         self.validate_fork_project(project)?;
-        self.agent(&project.agent)?;
-        if project.review.self_review == SelfReview::OtherAgent {
-            let reviewer = project.review.reviewer_agent.as_deref();
-            self.agent(reviewer.context("review.reviewer_agent is required for other_agent")?)?;
-        }
+        self.validate_agents(project)?;
         self.validate_effort(project)?;
+        if let Some(clean) = &project.workspace.clean
+            && clean.run.trim().is_empty()
+        {
+            bail!("{repo}: workspace.clean.run must not be empty");
+        }
         if let Some(jira) = &project.jira {
             let key = &jira.project;
             if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -1767,6 +1961,42 @@ mod tests {
             project.workspace.keep_blocked,
             Retention::For(Duration::from_secs(604_800))
         );
+        assert_eq!(project.workspace.clean, None);
+        assert_eq!(settings.daemon.github_host, "github.com");
+        assert_eq!(settings.daemon.github_url(), "https://github.com");
+    }
+
+    #[test]
+    fn github_host_names_another_instance() {
+        let daemon = format!("github_host: github.example.com\n{DAEMON}");
+        let settings = load(&daemon, PROJECT).unwrap();
+        assert_eq!(settings.daemon.github_url(), "https://github.example.com");
+        let with_port = format!("github_host: git.corp:8443\n{DAEMON}");
+        assert!(load(&with_port, PROJECT).is_ok());
+        for bad in [
+            "https://github.example.com",
+            "github.example.com/",
+            "''",
+            "a b",
+        ] {
+            let daemon = format!("github_host: {bad}\n{DAEMON}");
+            let error = load(&daemon, PROJECT).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("github_host"),
+                "{bad}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_environment_sets_the_github_host() {
+        let home = tempfile::tempdir().unwrap();
+        let env = |name: &str| (name == GITHUB_HOST_ENV).then(|| " github.example.com ".to_owned());
+        let settings = Settings::bootstrap(None, home.path(), &env).unwrap();
+        assert_eq!(settings.daemon.github_host, "github.example.com");
+        assert_eq!(settings.sources.overridden, [GITHUB_HOST_ENV]);
+        let bad = |name: &str| (name == GITHUB_HOST_ENV).then(|| "https://x".to_owned());
+        assert!(Settings::bootstrap(None, home.path(), &bad).is_err());
     }
 
     #[test]
@@ -1976,6 +2206,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_who_reviews() {
+        let by = |project: &str| load(DAEMON, project).map(|s| s.projects[0].review.by);
+        assert_eq!(by(PROJECT).unwrap(), ReviewBy::Others);
+        let me = format!("{PROJECT}review:\n  by: me\n");
+        assert_eq!(by(&me).unwrap(), ReviewBy::Me);
+        let others = format!("{PROJECT}review:\n  by: others\n");
+        assert_eq!(by(&others).unwrap(), ReviewBy::Others);
+        let error = by(&format!("{PROJECT}review:\n  by: team\n")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unknown variant"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn rejects_unknown_keys() {
         let err = load(DAEMON, &format!("{PROJECT}chekcs: []\n")).unwrap_err();
         assert!(format!("{err:#}").contains("unknown field"));
@@ -2054,15 +2299,50 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_or_reviewer_profile_is_not_checked_against_the_daemon_file() {
+        // These settings cannot read the database, so a profile is left for
+        // the store to check, as `effort_agents` already are.
+        let agent = "repo: me/demo\nagent: profile:eng\nintake: {labels: [a]}\n";
+        let project = load(DAEMON, agent).unwrap().projects.remove(0);
+        assert_eq!(project.agent, "profile:eng");
+
+        let daemon = DAEMON.replace(
+            "  claude:\n    driver: claude\n    command: claude\n",
+            "  claude:\n    driver: claude\n    command: claude\n  other:\n    driver: claude\n    command: other\n",
+        );
+        let reviewer =
+            format!("{PROJECT}review:\n  self: other_agent\n  reviewer_agent: profile:eng\n");
+        let project = load(&daemon, &reviewer).unwrap().projects.remove(0);
+        assert_eq!(
+            project.review.reviewer_agent.as_deref(),
+            Some("profile:eng")
+        );
+    }
+
+    #[test]
     fn reads_projects_that_take_tickets_from_another_repository() {
         let tests = "repo: org/lib-tests\nagent: claude\ntickets_from: org/lib\nintake: {labels: [needs-test]}\n";
         let settings = load(DAEMON, tests).unwrap();
         let project = &settings.projects[0];
         assert_eq!(project.tickets_repo(), "org/lib");
         assert_eq!(project.issue_name(4), "org/lib#4");
-        assert_eq!(settings.tests_for("Org/Lib").unwrap().repo, "org/lib-tests");
-        assert!(settings.tests_for("org/lib-tests").is_none());
+        assert_eq!(
+            settings.taking_tickets_from("Org/Lib").unwrap().repo,
+            "org/lib-tests"
+        );
+        assert!(settings.taking_tickets_from("org/lib-tests").is_none());
         assert!(load(DAEMON, &tests.replace("org/lib\n", "lib\n")).is_err());
+        assert_eq!(project.tickets_work, TicketsWork::Tests);
+        assert_eq!(project.tests_for(), Some("org/lib"));
+        let implement = load(DAEMON, &format!("{tests}tickets_work: implement\n")).unwrap();
+        let project = &implement.projects[0];
+        assert_eq!(project.tickets_work, TicketsWork::Implement);
+        assert_eq!(project.tests_for(), None);
+        assert_eq!(project.issue_name(4), "org/lib#4");
+        // Only another repository's tickets have a choice of work.
+        let own = "repo: me/demo\nagent: claude\nintake: {labels: [a]}\ntickets_work: implement\n";
+        assert!(load(DAEMON, own).is_err());
+        assert!(load(DAEMON, &format!("{tests}tickets_work: review\n")).is_err());
         assert!(load(DAEMON, &tests.replace("org/lib\n", "org/lib-tests\n")).is_err());
     }
 
@@ -2172,6 +2452,39 @@ mod tests {
         assert!(parse_span("5 weeks").is_err());
         let forever: Retention = serde_yaml::from_str("forever").unwrap();
         assert_eq!(forever, Retention::Forever);
+    }
+
+    #[test]
+    fn workspace_clean_has_defaults_and_needs_a_command() {
+        let project = format!("{PROJECT}workspace:\n  clean:\n    run: cargo clean\n");
+        let settings = load(DAEMON, &project).unwrap();
+        let clean = settings.project("me/demo").unwrap().workspace.clean.clone();
+        let clean = clean.unwrap();
+        assert_eq!(clean.run, "cargo clean");
+        assert_eq!(clean.timeout, Span::secs(600));
+        assert_eq!(clean.after, Span::secs(3_600));
+        let tuned = format!(
+            "{PROJECT}workspace:\n  keep_blocked: 2d\n  clean:\n    run: mvn -q clean\n    timeout: 2m\n    after: 0s\n"
+        );
+        let settings = load(DAEMON, &tuned).unwrap();
+        let workspace = &settings.project("me/demo").unwrap().workspace;
+        let clean = workspace.clean.clone().unwrap();
+        assert_eq!(
+            (clean.timeout, clean.after),
+            (Span::secs(120), Span::secs(0))
+        );
+        assert_eq!(
+            workspace.keep_blocked,
+            Retention::For(Duration::from_secs(172_800))
+        );
+        let empty = format!("{PROJECT}workspace:\n  clean:\n    run: '  '\n");
+        let error = load(DAEMON, &empty).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("workspace.clean.run"),
+            "{error:#}"
+        );
+        let typo = format!("{PROJECT}workspace:\n  clean:\n    run: x\n    afer: 1h\n");
+        assert!(load(DAEMON, &typo).is_err());
     }
 
     #[test]

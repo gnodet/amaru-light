@@ -47,6 +47,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     fork_first: true,
     promote_refusal: null,
     fork_first_refusal: null,
+    waiting_on: null,
     ...over,
   }
 }
@@ -91,6 +92,12 @@ group('forkFlow', () => {
       ['Upstream pull request', 'me/app#30'],
     ])
     expect(forkFlow(t)?.[2]?.url).toBe('https://github.com/me/app/pull/30')
+  })
+
+  it('links on the GitHub instance the daemon uses', () => {
+    const flow = forkFlow(ticket(), 'https://ghe.example.org')
+    expect(flow?.[0]?.url).toBe('https://ghe.example.org/bot/app/pull/12')
+    expect(flow?.[1]?.url).toBe('https://ghe.example.org/me/app/issues/4')
   })
 
   it('starts from the fork issue of a fork ticket, whose upstream issue promotion creates', () => {

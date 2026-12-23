@@ -140,6 +140,16 @@ pub struct Guidance {
     pub stopped: Option<String>,
 }
 
+/// How far a blocked ticket has read its reviewers' comments on the issue:
+/// the time of the newest comment taken, and the ids of the comments taken
+/// at that time. Comments can share a second, so a comment is new when it
+/// is later than `at`, or made at `at` and not in `ids`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentCursor {
+    pub at: String,
+    pub ids: Vec<String>,
+}
+
 /// A request to skip a ticket's next checks, not used yet.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CheckSkip {
@@ -687,25 +697,33 @@ impl Store {
     ///   request still has on the forge (`retarget_pending`);
     /// - a cancelled ticket stacked on it with a pull request of its own:
     ///   cancelling leaves that pull request open, and deleting its base
-    ///   would close it;
+    ///   would close it. Not when the branch is in a fork (`in_fork`): no
+    ///   upstream pull request can be based on it;
     /// - a cancelled ticket on the same branch claimed after `merged`: the
     ///   branch holds its unmerged work.
-    pub fn branch_in_use(&self, repo: &str, branch: &str, merged: i64) -> Result<bool> {
+    pub fn branch_in_use(
+        &self,
+        repo: &str,
+        branch: &str,
+        merged: i64,
+        in_fork: bool,
+    ) -> Result<bool> {
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE AND id != ?3 AND (
                (state NOT IN ({terminal}) AND (json_extract(data, '$.branch') = ?2
                   OR json_extract(data, '$.base') = ?2
                   OR json_extract(data, '$.retarget_pending') = ?2))
-               OR (state = ?4 AND json_extract(data, '$.pr_number') IS NOT NULL
+               OR (state = ?4 AND NOT ?5 AND json_extract(data, '$.pr_number') IS NOT NULL
                   AND (json_extract(data, '$.base') = ?2
                        OR json_extract(data, '$.retarget_pending') = ?2))
                OR (state = ?4 AND id > ?3 AND json_extract(data, '$.branch') = ?2)))",
             terminal = terminal_states()
         );
         let cancelled = State::Cancelled.as_str();
-        self.with(
-            |c| Ok(c.query_row(&sql, params![repo, branch, merged, cancelled], |r| r.get(0))?),
-        )
+        self.with(|c| {
+            let args = params![repo, branch, merged, cancelled, in_fork];
+            Ok(c.query_row(&sql, args, |r| r.get(0))?)
+        })
     }
 
     /// The merged tickets whose branch is still to be deleted from the remote.
@@ -779,6 +797,22 @@ impl Store {
 
     pub fn event(&self, ticket: i64, kind: &str, payload: &Value) -> Result<()> {
         self.with(|c| insert_event(c, ticket, None, kind, payload))
+    }
+
+    /// When the newest event of a ticket was recorded, leaving out the kinds
+    /// in `except`; `None` when it has none.
+    pub fn last_event_at(&self, ticket: i64, except: &[&str]) -> Result<Option<String>> {
+        let except = serde_json::to_string(except)?;
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT at FROM events WHERE ticket_id = ?1
+                 AND kind NOT IN (SELECT value FROM json_each(?2))
+                 ORDER BY id DESC LIMIT 1",
+                params![ticket, except],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
     }
 
     /// Merge `extra` into the `AGENT_TOOL` event that matches `tool_use_id`,
@@ -869,6 +903,48 @@ impl Store {
                     params![at, id],
                 )?;
             }
+            Ok(())
+        })
+    }
+
+    /// How far the ticket has read its reviewers' comments during the block
+    /// that started at `blocked_at`. A cursor written during an earlier
+    /// block does not count. Kept apart from the ticket row so that taking
+    /// a comment neither moves `blocked_at` nor counts up the version.
+    pub fn comment_cursor(&self, ticket: i64, blocked_at: &str) -> Result<Option<CommentCursor>> {
+        let row: Option<(String, String)> = self.with(|c| {
+            Ok(c.query_row(
+                "SELECT at, ids FROM comment_cursors WHERE ticket_id = ?1 AND blocked_at = ?2",
+                params![ticket, blocked_at],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        row.map(|(at, ids)| {
+            Ok(CommentCursor {
+                at,
+                ids: serde_json::from_str(&ids)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Record how far the ticket has read its reviewers' comments during
+    /// the block that started at `blocked_at`.
+    pub fn set_comment_cursor(
+        &self,
+        ticket: i64,
+        blocked_at: &str,
+        cursor: &CommentCursor,
+    ) -> Result<()> {
+        let ids = serde_json::to_string(&cursor.ids)?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO comment_cursors (ticket_id, blocked_at, at, ids)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (ticket_id) DO UPDATE SET blocked_at = ?2, at = ?3, ids = ?4",
+                params![ticket, blocked_at, cursor.at, ids],
+            )?;
             Ok(())
         })
     }
@@ -977,6 +1053,28 @@ impl Store {
             "SELECT id, at, kind, payload, run_id, step_id FROM events
              WHERE ticket_id = ?1 AND id > ?2 AND (?3 IS NULL OR run_id = ?3) ORDER BY id",
             params![ticket, after, run],
+        )?;
+        parse_events(rows)
+    }
+
+    /// The latest event of `kind` that belongs to `run`.
+    pub fn last_run_event(&self, ticket: i64, run: i64, kind: &str) -> Result<Option<Event>> {
+        let rows = self.event_rows(
+            "SELECT id, at, kind, payload, run_id, step_id FROM events
+             WHERE ticket_id = ?1 AND run_id = ?2 AND kind = ?3 ORDER BY id DESC LIMIT 1",
+            params![ticket, run, kind],
+        )?;
+        Ok(parse_events(rows)?.pop())
+    }
+
+    /// The events of a ticket after `after` that may have stopped it:
+    /// `STATE`, `CANCELLED` and `REJECTED`, oldest first.
+    pub fn stop_events(&self, ticket: i64, after: i64) -> Result<Vec<Event>> {
+        let rows = self.event_rows(
+            "SELECT id, at, kind, payload, run_id, step_id FROM events
+             WHERE ticket_id = ?1 AND id > ?2 AND kind IN ('STATE', 'CANCELLED', 'REJECTED')
+             ORDER BY id",
+            params![ticket, after],
         )?;
         parse_events(rows)
     }
@@ -1120,7 +1218,7 @@ mod tests {
         let (_dir, store) = store();
         let branch = "amaru/1-fix";
         let (parent, mut child) = merged_and(&store, 2);
-        let in_use = |s: &Store| s.branch_in_use("ME/APP", branch, parent.id).unwrap();
+        let in_use = |s: &Store| s.branch_in_use("ME/APP", branch, parent.id, false).unwrap();
         // Only the merged ticket names it: free to delete.
         assert!(!in_use(&store));
         child.branch = Some("amaru/2-more".into());
@@ -1143,6 +1241,10 @@ mod tests {
         child.state = State::Cancelled;
         store.save(&mut child).unwrap();
         assert!(in_use(&store));
+        // Unless the branch is in a fork: no upstream pull request can be
+        // based on it, so the cancelled one does not keep it forever.
+        let in_fork = store.branch_in_use("me/app", branch, parent.id, true);
+        assert!(!in_fork.unwrap());
         // Without a pull request, nothing would close.
         child.clear_pr();
         store.save(&mut child).unwrap();
@@ -1162,7 +1264,7 @@ mod tests {
         earlier.state = State::Cancelled;
         store.save(&mut earlier).unwrap();
         let (parent, mut again) = merged_and(&store, 1);
-        let in_use = |s: &Store| s.branch_in_use("me/app", branch, parent.id).unwrap();
+        let in_use = |s: &Store| s.branch_in_use("me/app", branch, parent.id, true).unwrap();
         assert!(!in_use(&store));
         // Claimed again on the same branch: its work is there, live or not.
         again.branch = Some(branch.into());
@@ -1180,7 +1282,11 @@ mod tests {
             .claim("me/app", 1, "Fix", Origin::Manual)
             .unwrap()
             .unwrap();
-        owed.branch_to_delete = Some(crate::ticket::BranchName::boxed("amaru/1-fix"));
+        owed.branch_to_delete = Some(Box::new(crate::ticket::BranchToDelete {
+            branch: "amaru/1-fix".into(),
+            head: "abc".into(),
+            failures: 0,
+        }));
         store.save(&mut owed).unwrap();
         // Not merged yet.
         assert!(store.branches_to_delete().unwrap().is_empty());
@@ -1572,6 +1678,58 @@ mod tests {
         assert!(open(&Kind::PullRequest, 7) && !open(&Kind::GitHub, 7));
         assert!(open(&Kind::GitHub, 3) && open(&Kind::GitHub, 8));
         assert!(store.open_ticket("me/tests", &tests, 4).unwrap().is_some());
+    }
+
+    /// A cursor belongs to one block: a later block of the ticket does not
+    /// read it.
+    #[test]
+    fn keeps_a_comment_cursor_per_block() {
+        let (_dir, store) = store();
+        let ticket = store
+            .claim("me/demo", 1, "T", Origin::Milestone)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.comment_cursor(ticket.id, "t1").unwrap(), None);
+        let cursor = CommentCursor {
+            at: "2026-01-01T00:00:05Z".into(),
+            ids: vec!["1".into(), "2".into()],
+        };
+        store.set_comment_cursor(ticket.id, "t1", &cursor).unwrap();
+        assert_eq!(store.comment_cursor(ticket.id, "t1").unwrap(), Some(cursor));
+        assert_eq!(store.comment_cursor(ticket.id, "t2").unwrap(), None);
+        let later = CommentCursor {
+            at: "2026-01-02T00:00:00Z".into(),
+            ids: vec!["3".into()],
+        };
+        store.set_comment_cursor(ticket.id, "t2", &later).unwrap();
+        assert_eq!(store.comment_cursor(ticket.id, "t1").unwrap(), None);
+        assert_eq!(store.comment_cursor(ticket.id, "t2").unwrap(), Some(later));
+    }
+
+    /// A database from before the cursors (migration 9) gets their table,
+    /// and its blocked tickets have no cursor: they read from `blocked_at`.
+    #[test]
+    fn migration_adds_comment_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amaru.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            migrate::migrate_to(&conn, 9).unwrap();
+        }
+        database_before_kinds(&path, &[("me/app", 7, json!({"state": "BLOCKED"}))]);
+        let store = Store::open(&path).unwrap();
+        let version: usize = store
+            .with(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, migrate::latest());
+        assert_eq!(store.comment_cursor(1, "t").unwrap(), None);
+        let cursor = CommentCursor {
+            at: "t".into(),
+            ids: vec![],
+        };
+        store.set_comment_cursor(1, "t", &cursor).unwrap();
+        assert_eq!(store.comment_cursor(1, "t").unwrap(), Some(cursor));
     }
 
     #[test]

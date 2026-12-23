@@ -323,6 +323,9 @@ async fn repos(hub: &Hub, req: &Req, repo: &str, rest: &[&str]) -> Result<Option
         (["commits", sha, "check-runs"], _) if get => check_runs(hub, repo, sha),
         (["issues", ..], _) => return Ok(issues(hub, req, repo, &rest[1..], number)),
         (["pulls", ..], _) => return pulls(hub, req, repo, &rest[1..], number).await,
+        (["git", "ref", "heads", branch @ ..], _) if get && !branch.is_empty() => {
+            branch_ref(hub, repo, &branch.join("/")).await?
+        }
         (["git", "refs", "heads", branch @ ..], _)
             if req.method == Method::DELETE && !branch.is_empty() =>
         {
@@ -791,10 +794,14 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         return Ok(None);
     };
     let head = hub.path(&pr.head_repo);
-    let mut sha = git::head_sha(&head, &pr.head_ref).await?;
+    let mut sha = String::new();
+    if !pr.merged {
+        sha = git::head_sha(&head, &pr.head_ref).await?;
+    }
     if sha.is_empty() {
-        // The branch is gone, as after a merge: GitHub still names the head
-        // the pull request had, which `refs/pull/<number>/head` keeps.
+        // Merged, or the branch is gone: GitHub still names the head the pull
+        // request had, which `refs/pull/<number>/head` keeps, even after the
+        // branch moves on.
         sha = git::pull_head(&hub.path(&repo.full_name), number).await?;
     }
     let mut mergeable = None;
@@ -805,6 +812,18 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         mergeable = Some(git::merge_tree(&base, &base_ref, &fetched).await?.is_some());
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
+}
+
+/// A branch's reference, as `GET /repos/{repo}/git/ref/heads/{branch}`, or 404
+/// when there is no such branch.
+async fn branch_ref(hub: &Hub, repo: &str, branch: &str) -> Result<Answer> {
+    let sha = git::head_sha(&hub.path(repo), branch).await?;
+    if sha.is_empty() {
+        return Ok(fail(StatusCode::NOT_FOUND, "Not Found"));
+    }
+    let name = format!("refs/heads/{branch}");
+    let object = json!({ "sha": sha, "type": "commit" });
+    Ok((StatusCode::OK, json!({ "ref": name, "object": object })))
 }
 
 /// Delete a branch, as `DELETE /repos/{repo}/git/refs/heads/{branch}`:
@@ -1308,12 +1327,17 @@ pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
     let message = format!("Merge pull request #{number}");
     git::merge(&base, &pr.base, &head, &message).await?;
     let mut state = hub.lock();
-    let r = state.repo_mut(repo).context("no such repository")?;
-    for closed in closes(&item.body) {
-        if let Some(issue) = r.item_mut(closed).filter(|i| i.pr.is_none()) {
+    for (other, closed) in closes(&item.body) {
+        let in_repo = other.as_deref().unwrap_or(repo);
+        let issue = state
+            .repo_mut(in_repo)
+            .and_then(|r| r.item_mut(closed))
+            .filter(|i| i.pr.is_none());
+        if let Some(issue) = issue {
             issue.open = false;
         }
     }
+    let r = state.repo_mut(repo).context("no such repository")?;
     let merged = r.item_mut(number).context("no such pull request")?;
     merged.open = false;
     merged.touch();
@@ -1326,6 +1350,7 @@ pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Simhub;
     use axum::http::HeaderValue;
 
     #[test]
@@ -1342,8 +1367,6 @@ mod tests {
         assert_eq!(with("Basic Ym90OnMzY3JldA=="), bot);
         assert_eq!(with("Bearer x"), None);
     }
-
-    use crate::Simhub;
 
     /// Answer a request as `login`, through the same routing the server uses.
     async fn ask(sim: &Simhub, login: &str, method: Method, path: &str, body: Value) -> Answer {

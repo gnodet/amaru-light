@@ -26,8 +26,8 @@ signed-in runtime exist.
 
 | Kind | Examples | Owner |
 | --- | --- | --- |
-| Bootstrap | `state_dir`, `web.enabled`, `web.listen`, the config path | The optional daemon file and the environment: `AMARU_CONFIG`, `AMARU_STATE_DIR`, `AMARU_LISTEN`; environment over file over default |
-| Gateway | `wanaku.enabled`, `wanaku.api_url`, `wanaku.mcp_url`, `wanaku.ui_url`, `wanaku.namespace` | The daemon file and the environment: `AMARU_WANAKU` (set by the container's entrypoint, `0` turns Wanaku off) and `AMARU_WANAKU_UI_URL`; environment over file over default (off) |
+| Bootstrap | `state_dir`, `web.enabled`, `web.listen`, `github_host`, the config path | The optional daemon file and the environment: `AMARU_CONFIG`, `AMARU_STATE_DIR`, `AMARU_LISTEN`, `AMARU_GITHUB_HOST`; environment over file over default |
+| Gateway | `wanaku.enabled`, `wanaku.api_url`, `wanaku.mcp_url`, `wanaku.ui_port`, `wanaku.ui_url`, `wanaku.namespace` | The daemon file and the environment: `AMARU_WANAKU` (set by the container's entrypoint, `0` turns Wanaku off) `AMARU_WANAKU_UI_PORT` and `AMARU_WANAKU_UI_URL`; environment over file over default (off) |
 | Infrastructure | `gh`, `guard.command`, `guard.config`, `prompts/` | The daemon file, or the image's defaults |
 | Application | Projects (repository, intake, checks, review, Jira, fork), runtimes, `guard` inputs | The daemon and project files, or the store, never both for one entity |
 | Operational | `poll_interval`, `max_parallel`, timeouts, retention, `guard.on_error`, fix rounds | The daemon and project files, or the policy on the web page |
@@ -41,8 +41,8 @@ page. Which projects an account may run on is stored with it
 (`account_projects`); a project's `own_accounts_only` is a project setting.
 
 Without `-c` or `AMARU_CONFIG`, the daemon reads `./amaru.yaml` when it
-exists and otherwise starts empty. `AMARU_STATE_DIR` and `AMARU_LISTEN`
-override the file. The container image starts with no file at all, with its
+exists and otherwise starts empty. `AMARU_STATE_DIR`, `AMARU_LISTEN` and
+`AMARU_GITHUB_HOST` override the file. The container image starts with no file at all, with its
 state in `/data` and the page on `0.0.0.0:8765`.
 
 ## Composition

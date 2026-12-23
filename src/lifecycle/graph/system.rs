@@ -8,14 +8,14 @@
 use super::Exec;
 use crate::{
     lifecycle::{Job, StepEnd, analyze::read_analysis, blocked, plan::PlanEnd, promote::Drafts},
-    ticket::{Kind, State},
+    ticket::{Kind, Owed, State},
     workflow::{
         model::{Graph, NodeKind, SystemAction},
         plan::{Outcome, OutcomeKind, Question, StepStatus},
         records::Run,
     },
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 
 /// How many times publishing may send the branch back to the checks.
@@ -30,8 +30,15 @@ fn ended(outputs: &[(&str, serde_json::Value)]) -> Exec {
 }
 
 impl Job<'_> {
-    pub(super) async fn system_step(&mut self, action: SystemAction) -> Result<Exec> {
-        if action != SystemAction::AwaitReview {
+    pub(super) async fn system_step(&mut self, step: SystemAction) -> Result<Exec> {
+        let action = self.acting(step);
+        // A self review or publish step that came back to run remote checks
+        // holds no worker slot. Guidance that came meanwhile stops the job,
+        // and `step_state` then asks for a slot for the turn.
+        let slotless_recheck = self.ticket.recheck.is_due()
+            && self.worker == Some(false)
+            && matches!(action, SystemAction::SelfReview | SystemAction::Publish);
+        if action != SystemAction::AwaitReview && !slotless_recheck {
             // The step's own work follows whatever the guidance changed.
             Box::pin(self.guide()).await?;
         }
@@ -39,6 +46,9 @@ impl Job<'_> {
             SystemAction::Plan => Box::pin(self.plan_step()).await,
             SystemAction::RunChecks => Box::pin(self.checks_until_green()).await,
             SystemAction::SelfReview => Box::pin(self.review_step()).await,
+            SystemAction::Publish if step == SystemAction::AwaitReview => {
+                Box::pin(self.refresh_step()).await
+            }
             SystemAction::Publish => Box::pin(self.publish_step()).await,
             SystemAction::AwaitReview => Ok(Exec::Wait),
             SystemAction::AddressReview => Box::pin(self.address_step()).await,
@@ -46,6 +56,15 @@ impl Job<'_> {
             // It reads the run's drafts: `execute` calls `promote_step`.
             SystemAction::Promote => anyhow::bail!("promote runs with its run"),
         }
+    }
+
+    /// Put the ticket in `state`, which the page shows and the scheduler
+    /// picks a worker slot by. False when the job must stop here because its
+    /// slot does not fit that state.
+    fn enter(&mut self, state: State) -> Result<bool> {
+        self.ticket.state = state;
+        self.save()?;
+        Ok(self.slot_fits())
     }
 
     /// Triage the effort and write a plan, as the plan phase does on both
@@ -79,48 +98,78 @@ impl Job<'_> {
         }
     }
 
-    /// Run the checks, with the agent fixing failures, until they pass.
+    /// Run the checks, with the agent fixing failures, until they pass. Each
+    /// check run and each fix takes the slot it needs, and no more: remote
+    /// checks hold none while they run.
     async fn checks_until_green(&mut self) -> Result<Exec> {
-        loop {
-            // Shown on the page, and what the scheduler holds a slot by.
-            self.ticket.state = State::Checking;
+        while self.enter(State::Checking)? {
             let end = Box::pin(self.check()).await?;
             self.save()?;
             if end == StepEnd::ChecksPassed {
                 return Ok(ended(&[("passed", json!(true))]));
             }
-            if self.worker == Some(false) {
-                // The agent fixes the failure once the ticket has a slot.
-                return Ok(Exec::Yield);
-            }
         }
+        Ok(Exec::Yield)
+    }
+
+    /// Run the checks this step owes, if any. False when the step has to
+    /// yield first; `Ticket::recheck` brings it back here.
+    async fn settle_recheck(&mut self) -> Result<bool> {
+        if !self.ticket.recheck.is_due() {
+            return Ok(true);
+        }
+        let ran = Box::pin(self.checks_until_green()).await?;
+        Ok(!matches!(ran, Exec::Yield))
     }
 
     /// A second look at the change, as the project's `review.self` says.
     async fn review_step(&mut self) -> Result<Exec> {
-        if !self.project.review.self_review.is_on() || self.ticket.self_reviewed {
-            return Ok(ended(&[("changed", json!(false))]));
+        let mut changed = self.ticket.recheck.is_due();
+        if !self.settle_recheck().await? {
+            return Ok(Exec::Yield);
         }
-        if Box::pin(self.self_review()).await? == StepEnd::Changed {
-            Box::pin(self.checks_until_green()).await?;
-            return Ok(ended(&[("changed", json!(true))]));
-        }
-        Ok(ended(&[("changed", json!(false))]))
-    }
-
-    /// Push and open or update the pull request. A branch the push
-    /// preparation changed goes through the checks again first.
-    async fn publish_step(&mut self) -> Result<Exec> {
-        for _ in 0..MAX_PUBLISH_ROUNDS {
-            self.ticket.state = State::Publishing;
-            if let StepEnd::Published(pr) = Box::pin(self.publish()).await? {
-                return Ok(ended(&[("pull_request", json!(pr))]));
+        if self.project.review.self_review.is_on() && !self.ticket.self_reviewed {
+            if !self.enter(State::SelfReview)? {
+                return Ok(Exec::Yield);
             }
-            if let Exec::Yield = Box::pin(self.checks_until_green()).await? {
+            changed |= Box::pin(self.self_review()).await? == StepEnd::Changed;
+            if !self.settle_recheck().await? {
                 return Ok(Exec::Yield);
             }
         }
+        Ok(ended(&[("changed", json!(changed))]))
+    }
+
+    /// Push and open or update the pull request. A branch that guidance or
+    /// the push preparation changed goes through the checks again first.
+    async fn publish_step(&mut self) -> Result<Exec> {
+        for _ in 0..MAX_PUBLISH_ROUNDS {
+            if !self.settle_recheck().await? || !self.enter(State::Publishing)? {
+                return Ok(Exec::Yield);
+            }
+            if let StepEnd::Published(pr) = Box::pin(self.publish()).await? {
+                self.ticket.refresh = Owed::NotNeeded;
+                return Ok(ended(&[("pull_request", json!(pr))]));
+            }
+            self.ticket.recheck = Owed::Due;
+            self.save()?;
+        }
         Err(blocked("the branch kept changing on the way to the push"))
+    }
+
+    /// Publish a stacked branch again after its base moved, then go back to
+    /// waiting for the review: the run stays at this step throughout.
+    /// A pull request that was merged or closed meanwhile is left as it is, for
+    /// the next poll to end the ticket.
+    async fn refresh_step(&mut self) -> Result<Exec> {
+        let pr = self.ticket.pr().context("ticket has no pull request")?;
+        if !self.svc.forge.pr(&pr.repo, pr.number).await?.open {
+            self.ticket.refresh = Owed::NotNeeded;
+        } else if let Exec::Yield = Box::pin(self.publish_step()).await? {
+            return Ok(Exec::Yield);
+        }
+        self.transition(State::AwaitingReview)?;
+        Ok(Exec::Wait)
     }
 
     /// Answer review feedback in the ticket's session.

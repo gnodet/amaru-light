@@ -419,7 +419,7 @@ async fn start_on_issue(
     Json(body): Json<IssueBody>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
     found(&web, &body.workflow)?;
-    if let Some(r) = crate::app::parse_reference(&body.issue)
+    if let Some(r) = crate::app::parse_reference(&body.issue, &web.svc.settings.daemon.github_url())
         && r.hint == crate::app::RefHint::PullRequest
     {
         return Err(ApiError::rejected(&anyhow::anyhow!(

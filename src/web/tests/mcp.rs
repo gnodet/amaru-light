@@ -209,7 +209,7 @@ async fn with_wanaku_each_change_reaches_its_forward_and_the_page_says_how() {
     let fake = Fake::with_wanaku_at(&hub.wanaku_url()).await;
     let app = router(Arc::clone(&fake.svc), None);
     let (_, info) = call(&app, get("/api/info")).await;
-    assert_eq!(info["wanaku"]["ui_url"], "http://localhost:8080/");
+    assert_eq!(info["wanaku"], json!({ "ui_port": 8080, "ui_url": null }));
 
     let docs = json!({ "name": "Docs", "transport": "http", "url": "https://docs.example.test/mcp",
                        "headers": { "X-Team": "a" } });

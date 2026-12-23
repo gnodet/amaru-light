@@ -55,12 +55,13 @@ async fn in_review(fake: &Fake) -> Ticket {
 async fn approved(fake: &Fake, ticket: &Ticket, draft: &str) -> Ticket {
     actions::promote(&fake.svc, ticket.id, "me").unwrap();
     fake.step_results(&[draft]);
-    let ticket = fake.drive(stored(fake, ticket)).await;
+    let ticket = &fake.drive(stored(fake, ticket)).await;
     assert_eq!(ticket.state, State::Blocked, "{:?}", ticket.reason);
-    let id = request_id(fake, &ticket);
+    let id = request_id(fake, ticket);
     answer(&fake.svc, id, &json!({"approved": true}), "me")
         .await
-        .unwrap()
+        .unwrap();
+    stored(fake, ticket)
 }
 
 /// Press Promote, approve `draft`, and drive the ticket on.

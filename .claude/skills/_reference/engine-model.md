@@ -41,8 +41,10 @@ the planner settles them without a worker or a person.
 Every step ends with an `OutcomeKind`: `completed`, `needs_input`, `blocked`,
 `failed`, `handover`, or `cancelled` (engine only). Each non-cancelled kind
 follows the edges whose `on` matches it (`EdgeOn`). A condition's edges carry
-a `when` predicate over earlier outputs (`src/workflow/predicate.rs`), data
-and never code; the one edge without `when` is the default.
+a condition over earlier outputs: either a `when` predicate
+(`src/workflow/predicate.rs`), data and never code, or a `cel` expression (a
+CEL string, evaluated, not arbitrary code); the one edge without `when` or
+`cel` is the default.
 
 System actions (`SystemAction`): `run_checks`, `self_review`, `publish`,
 `await_review`, `address_review`, `post_analysis`. `publish`,

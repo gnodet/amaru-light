@@ -17,9 +17,11 @@ import type {
   Info,
   McpCatalogEntry,
   McpServer,
+  Profile,
   Pending,
   Project,
   ProjectEvents,
+  Role,
   ResolvedRef,
   Ticket,
   TicketCostView,
@@ -118,10 +120,14 @@ const project: Project = {
       resolve_threads: true,
       reaction: 'eyes',
       rerequest: true,
+      by: 'others',
     },
     plan: 'adaptive',
     effort,
-    workspace: { keep_blocked: '7d' },
+    workspace: {
+      keep_blocked: '7d',
+      clean: { run: 'cargo clean', timeout: '10m', after: '1h' },
+    },
   },
   source: 'web',
   access: {
@@ -150,7 +156,13 @@ const fileProject: Project = {
   repo: FILE_REPO,
   jira: `GADGET (${gadgetsJira.url})`,
   jira_token_set: true,
-  settings: { ...project.settings, repo: FILE_REPO, jira: gadgetsJira },
+  // Its pull requests are reviewed by you: awaiting review waits for you.
+  settings: {
+    ...project.settings,
+    repo: FILE_REPO,
+    jira: gadgetsJira,
+    review: { ...project.settings.review, by: 'me' },
+  },
   source: 'file',
   access: {
     checked_at: '2026-12-01T09:15:00Z',
@@ -195,6 +207,7 @@ const info: Info = {
     poll_interval: '60s',
     max_parallel: 2,
     gh: 'gh',
+    github_host: 'github.com',
     bot_login: 'amaru-bot',
     web: { enabled: true, listen: '127.0.0.1:8765' },
     guard: {
@@ -209,7 +222,8 @@ const info: Info = {
       enabled: true,
       api_url: 'http://127.0.0.1:8080',
       mcp_url: 'http://127.0.0.1:8081',
-      ui_url: 'http://localhost:8080/',
+      ui_port: 8080,
+      ui_url: null,
       namespace: 'amaru',
     },
     agents: {
@@ -233,7 +247,7 @@ const info: Info = {
     problems: [],
   },
   setup_needed: false,
-  wanaku: { ui_url: 'http://localhost:8080/' },
+  wanaku: { ui_port: 8080, ui_url: null },
 }
 
 function ticket(
@@ -291,6 +305,7 @@ function ticket(
       state === 'QUEUED' || state === 'WAITING'
         ? null
         : `it is ${state}: it changes only before it starts`,
+    waiting_on: null,
     ...extra,
   }
 }
@@ -335,6 +350,7 @@ const tickets: Ticket[] = [
     effort: assessed,
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
+    waiting_on: 'others',
     pr_number: 210,
     pr_url: `https://github.com/${REPO}/pull/210`,
     complete: true,
@@ -351,7 +367,16 @@ const tickets: Ticket[] = [
     pr_url: `https://github.com/${REPO}/pull/198`,
     complete: true,
   }),
-  ticket(6, 'IMPLEMENTING', 'Harden the webhook signature check', 8, {
+  // Its workflow waits for an approval on this page: no Unblock, no Publish,
+  // and guidance waits for the answer.
+  ticket(9, 'BLOCKED', 'Ship the new onboarding flow', 30, {
+    reason:
+      'the workflow waits for an approval: Ship it? Approve or reject it on the web page: guidance, comments and unblocking do not answer it.',
+    blocked_from: 'IMPLEMENTING',
+    blocked_at: at(30),
+    answer_on_page: true,
+  }),
+  ticket(10, 'IMPLEMENTING', 'Harden the webhook signature check', 8, {
     body: 'The HMAC check should be constant-time and cover the timestamp.',
     effort: escalated,
   }),
@@ -360,17 +385,18 @@ const tickets: Ticket[] = [
 // Fork-first tickets, opened from their own pages only: one in review on the
 // fork with Promote, one whose upstream drafts wait for approval, one promoted.
 const forkTickets: Ticket[] = [
-  ticket(7, 'AWAITING_REVIEW', 'Cache the parsed widget manifests', 25, {
+  ticket(6, 'AWAITING_REVIEW', 'Cache the parsed widget manifests', 25, {
     push_to: FORK,
     pr_number: 14,
     pr_url: `https://github.com/${FORK}/pull/14`,
     data: { goal: 'implement', fork_first: true },
     fork_first: true,
+    waiting_on: 'you',
     review_rounds: 1,
     self_reviewed: true,
     complete: true,
   }),
-  ticket(8, 'BLOCKED', 'Explain the widget sizes in the README', 15, {
+  ticket(7, 'BLOCKED', 'Explain the widget sizes in the README', 15, {
     kind: `fork:${FORK}`,
     reference: `${FORK}#107`,
     issue_url: `https://github.com/${FORK}/issues/107`,
@@ -381,13 +407,14 @@ const forkTickets: Ticket[] = [
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(15),
     answer_on_page: true,
+    waiting_on: 'you',
     data: { goal: 'implement', fork_first: true },
     fork_first: true,
-    promote_refusal: 'ticket 8 is BLOCKED: it can be promoted while it waits for review',
+    promote_refusal: 'ticket 7 is BLOCKED: it can be promoted while it waits for review',
     fork_first_refusal: `an issue of ${FORK} always works on the fork first`,
     complete: true,
   }),
-  ticket(9, 'AWAITING_REVIEW', 'Keep the widget order after a reload', 300, {
+  ticket(8, 'AWAITING_REVIEW', 'Keep the widget order after a reload', 300, {
     push_to: FORK,
     pr_number: 230,
     pr_url: `https://github.com/${REPO}/pull/230`,
@@ -397,16 +424,38 @@ const forkTickets: Ticket[] = [
       promotion: { fork_pr: 12, upstream_pr: 230, fork_pr_closed: true },
     },
     fork_first: true,
+    waiting_on: 'others',
     review_rounds: 2,
     complete: true,
   }),
 ]
 
+// Awaiting review upstream in acme/gadgets, whose pull requests you review.
+const ownReview = ticket(9, 'AWAITING_REVIEW', 'Show the gadget firmware version', 55, {
+  repo: FILE_REPO,
+  kind: 'jira',
+  key: 'GADGET-109',
+  reference: 'GADGET-109',
+  issue_url: `${gadgetsJira.url}/browse/GADGET-109`,
+  pr_number: 64,
+  pr_url: `https://github.com/${FILE_REPO}/pull/64`,
+  waiting_on: 'you',
+  complete: true,
+})
+
+/** The tickets awaiting each side, as `waiting_on=you` and `waiting_on=others` list them. */
+const waitingOn = (side: string | null): TicketPage | null => {
+  const all = [...tickets, ...forkTickets, ownReview]
+  const found = all.filter((t) => t.waiting_on === side)
+  return side ? { tickets: found, total: found.length, page: 1, per_page: 50 } : null
+}
+
 const counts: TicketCounts = {
-  by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 1, BLOCKED: 1, QUEUED: 1, DONE: 1 },
+  by_state: { IMPLEMENTING: 2, AWAITING_REVIEW: 1, BLOCKED: 2, QUEUED: 1, DONE: 1 },
   total: tickets.length,
   by_agent: { claude: 5 },
-  waiting: 1,
+  waiting: 3,
+  waiting_others: 2,
 }
 
 const page: TicketPage = { tickets, total: tickets.length, page: 1, per_page: 50 }
@@ -739,6 +788,25 @@ const worktrees: Worktrees = {
       reference: `${REPO}#101`,
       state: 'IMPLEMENTING',
       usage: 'active',
+      build: { cleanable: false, cleaned_at: null },
+    },
+    {
+      repo: REPO,
+      path: '/home/amaru/amaru/worktrees/acme-widgets-98',
+      ticket: 4,
+      reference: `${REPO}#98`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      build: { cleanable: true, cleaned_at: null },
+    },
+    {
+      repo: REPO,
+      path: '/home/amaru/amaru/worktrees/acme-widgets-95',
+      ticket: 5,
+      reference: `${REPO}#95`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      build: { cleanable: false, cleaned_at: '2026-12-01T09:00:00Z' },
     },
   ],
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },
@@ -832,6 +900,64 @@ const resolveResponses: Record<string, ResolvedRef> = {
     maintainer_can_modify: true,
   },
 }
+
+// Roles: a built-in one with two profiles, the role page the issue #436
+// screens open on its Profiles tab, and a custom one without profiles.
+const role = (id: string, name: string, description: string, builtin: boolean): Role => ({
+  id,
+  name,
+  description,
+  builtin,
+  responsibilities: [],
+  outcomes: [],
+  boundaries: [],
+  instructions: '',
+  guidelines: '',
+  principles: '',
+  capabilities: [],
+  files: 'read_write',
+  commands: 'project_checks',
+  constraints: [],
+  approvals: [],
+  evaluation: { quality: [], deliverables: [], review: [], success: [] },
+  resources: [],
+  mcp_servers: [],
+  created_at: '2026-11-02T09:00:00Z',
+  updated_at: '2026-11-20T09:00:00Z',
+})
+
+const roles: Role[] = [
+  role(
+    'software-architect',
+    'Software Architect',
+    'Plans changes that span modules, and checks that they fit the design.',
+    true,
+  ),
+  role('release-manager', 'Release Manager', 'Prepares release notes and checks a branch.', false),
+]
+
+const profile = (id: string, name: string, model: string): Profile => ({
+  id,
+  key: `profile:${id}`,
+  name,
+  role: 'software-architect',
+  role_name: 'Software Architect',
+  runtime: 'claude',
+  model,
+  reasoning_effort: null,
+  account: null,
+  account_name: null,
+  resources: [],
+  mcp_servers: [],
+  used_by: [],
+  created_at: '2026-11-02T09:00:00Z',
+  updated_at: '2026-11-20T09:00:00Z',
+})
+
+const profiles: Profile[] = [
+  profile('planner', 'Planner', 'claude-opus-5-5'),
+  profile('planner-lite', 'Planner Lite', 'claude-sonnet-5-5'),
+]
 
 // MCP servers: a catalog one tested, a custom one missing its secret, and a disabled one.
 const mcpServers: McpServer[] = [
@@ -1267,7 +1393,7 @@ export const READS: Record<string, unknown> = {
 export const ANSWERS: Record<string, Answer> = {
   '/api/info': info,
   '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
-  '/api/tickets': page,
+  '/api/tickets': (url: URL) => waitingOn(url.searchParams.get('waiting_on')) ?? page,
   '/api/tickets/counts': counts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
@@ -1308,7 +1434,10 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/mcp-servers': mcpServers,
   ...Object.fromEntries(mcpServers.map((s) => [`/api/mcp-servers/${s.id}`, s])),
   '/api/mcp-catalog': mcpCatalog,
-  '/api/roles': [],
+  '/api/roles': roles,
+  ...Object.fromEntries(roles.map((r) => [`/api/roles/${r.id}`, r])),
+  '/api/profiles': profiles,
+  '/api/resources': [],
   '/api/accounts/claude-work/login': signingIn,
   '/api/accounts/claude-work/status': { signed_in: false, detail: 'not signed in' },
   '/api/accounts/default%3Aclaude/status': { signed_in: true, detail: 'signed in' },
@@ -1319,7 +1448,7 @@ export const ANSWERS: Record<string, Answer> = {
   // Each ticket; its events only on the first fetch (limit without after),
   // polling fetches return an empty page.
   ...Object.fromEntries(
-    [...tickets, ...forkTickets].flatMap((t) => [
+    [...tickets, ...forkTickets, ownReview].flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
       [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? PLAN_MD : null }],

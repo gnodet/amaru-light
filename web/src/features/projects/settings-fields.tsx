@@ -30,13 +30,23 @@ import type {
   LevelAgents,
   ProjectSettings,
   Reaction,
+  ReviewBy,
   SelfReview,
+  TicketsWork,
 } from '@/lib/api/types'
 import { accountRefusal, scopeLabel, type ProjectScope } from '@/lib/agents'
 import { LEVELS, levelLabel, phaseLabel, planLabel, triageRuns, type Phase } from '@/lib/effort'
-import { forkWorkHint, withEffortDefaults, withSource, type Source } from '@/lib/project-settings'
+import {
+  forkWorkHint,
+  withCleanAfter,
+  withCleanRun,
+  withEffortDefaults,
+  withSource,
+  type Source,
+} from '@/lib/project-settings'
 import { optionLabel } from '@/lib/agents'
 import { items } from '@/lib/setup'
+import { spanLabel } from '@/lib/settings'
 
 export interface FieldsProps {
   value: ProjectSettings
@@ -242,14 +252,20 @@ export function SourceFields({
   disabled,
   withLabels,
 }: FieldsProps & { withLabels?: boolean }) {
-  const [stash, setStash] = useState({ jira: p.jira, tickets_from: p.tickets_from })
+  const [stash, setStash] = useState({
+    jira: p.jira,
+    tickets_from: p.tickets_from,
+    tickets_work: p.tickets_work,
+  })
   const secrets = useQuery(secretsQuery).data
   const source: Source = p.jira ? 'jira' : p.tickets_from !== null ? 'other' : 'repo'
   const repo = p.repo.trim() || 'this repository'
+  const work: TicketsWork = p.tickets_work ?? 'tests'
   const pick = (next: Source) => {
     const kept = {
       jira: p.jira ?? stash.jira,
       tickets_from: p.tickets_from ?? stash.tickets_from,
+      tickets_work: p.tickets_work ?? stash.tickets_work,
     }
     setStash(kept)
     onChange(withSource(p, next, kept))
@@ -303,19 +319,44 @@ export function SourceFields({
         />
       </fieldset>
       {source === 'other' ? (
-        <Field
-          id="settings-tickets-from"
-          label="Ticket repository"
-          hint={`Its issues and pull requests become tickets; the work goes to ${repo}.`}
-        >
-          <Input
+        <Pair>
+          <Field
             id="settings-tickets-from"
-            value={p.tickets_from ?? ''}
-            disabled={disabled}
-            placeholder="owner/name"
-            onChange={(e) => onChange({ ...p, tickets_from: e.target.value })}
-          />
-        </Field>
+            label="Ticket repository"
+            hint={`Its issues and pull requests become tickets; the work goes to ${repo}.`}
+          >
+            <Input
+              id="settings-tickets-from"
+              value={p.tickets_from ?? ''}
+              disabled={disabled}
+              placeholder="owner/name"
+              onChange={(e) => onChange({ ...p, tickets_from: e.target.value })}
+            />
+          </Field>
+          <Field
+            id="settings-tickets-work"
+            label="Work"
+            hint={
+              work === 'implement'
+                ? `Implement each issue in ${repo}; the pull request closes it.`
+                : `Write the tests each issue or pull request asks for in ${repo}.`
+            }
+          >
+            <Select
+              value={work}
+              disabled={disabled}
+              onValueChange={(v) => onChange({ ...p, tickets_work: v as TicketsWork })}
+            >
+              <SelectTrigger id="settings-tickets-work" aria-label="Work">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="tests">Write tests</SelectItem>
+                <SelectItem value="implement">Implement</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+        </Pair>
       ) : null}
       {jira ? (
         <>
@@ -693,6 +734,11 @@ const SELF: { value: SelfReview; label: string }[] = [
   { value: 'adaptive', label: 'Adaptive (triage decides)' },
 ]
 
+const REVIEW_BY: { value: ReviewBy; label: string }[] = [
+  { value: 'others', label: 'Others' },
+  { value: 'me', label: 'Me' },
+]
+
 const REACTIONS: { value: Reaction; label: string }[] = [
   { value: 'thumbs_up', label: '👍 thumbs up' },
   { value: 'eyes', label: '👀 eyes' },
@@ -846,6 +892,30 @@ export function ReviewFields({
                 </SelectTrigger>
                 <SelectContent>
                   {REACTIONS.map((x) => (
+                    <SelectItem key={x.value} value={x.value}>
+                      {x.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </Pair>
+          <Pair>
+            <Field
+              id="settings-review-by"
+              label="Reviewed by"
+              hint="Who reviews its pull requests once they are in the project's repository. Only changes what the page lists as waiting for you."
+            >
+              <Select
+                value={r.by}
+                disabled={disabled}
+                onValueChange={(v) => set({ by: v as ReviewBy })}
+              >
+                <SelectTrigger id="settings-review-by" aria-label="Reviewed by">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {REVIEW_BY.map((x) => (
                     <SelectItem key={x.value} value={x.value}>
                       {x.label}
                     </SelectItem>
@@ -1126,32 +1196,82 @@ export function ImplementationFields({
 
 const KEEP = ['1d', '3d', '7d', '14d', '30d', 'forever']
 
+const AFTER = ['30m', '1h', '6h', '1d', '3d']
+
 export function WorkspaceFields({ value: p, onChange, disabled }: FieldsProps) {
   const keep = p.workspace.keep_blocked
+  const clean = p.workspace.clean
+  const after = clean?.after ?? '1h'
   return (
-    <div className="sm:max-w-80">
-      <Field
-        id="settings-keep"
-        label="Keep blocked worktrees"
-        hint="Then Disk cleanup may remove them."
-      >
-        <Select
-          value={keep}
-          disabled={disabled}
-          onValueChange={(v) => onChange({ ...p, workspace: { keep_blocked: v } })}
+    <div className="flex flex-col gap-4">
+      <div className="sm:max-w-80">
+        <Field
+          id="settings-keep"
+          label="Keep blocked worktrees"
+          hint="Then Disk cleanup may remove them."
         >
-          <SelectTrigger id="settings-keep" aria-label="Keep blocked worktrees">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {(KEEP.includes(keep) ? KEEP : [keep, ...KEEP]).map((k) => (
-              <SelectItem key={k} value={k}>
-                {k === 'forever' ? 'Forever' : k.replace(/d$/, ' days').replace(/^1 days/, '1 day')}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
+          <Select
+            value={keep}
+            disabled={disabled}
+            onValueChange={(v) =>
+              onChange({ ...p, workspace: { ...p.workspace, keep_blocked: v } })
+            }
+          >
+            <SelectTrigger id="settings-keep" aria-label="Keep blocked worktrees">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(KEEP.includes(keep) ? KEEP : [keep, ...KEEP]).map((k) => (
+                <SelectItem key={k} value={k}>
+                  {k === 'forever'
+                    ? 'Forever'
+                    : k.replace(/d$/, ' days').replace(/^1 days/, '1 day')}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </div>
+      <Pair>
+        <Field
+          id="settings-clean"
+          label="Free build output with"
+          hint="Optional: run in worktrees kept for review or blocked. The checkout and uncommitted work stay."
+        >
+          <Input
+            id="settings-clean"
+            value={clean?.run ?? ''}
+            disabled={disabled}
+            placeholder="cargo clean"
+            className="font-mono"
+            onChange={(e) =>
+              onChange({ ...p, workspace: withCleanRun(p.workspace, e.target.value) })
+            }
+          />
+        </Field>
+        <Field
+          id="settings-clean-after"
+          label="Untouched for"
+          hint="Before the daemon frees it on its own."
+        >
+          <Select
+            value={after}
+            disabled={disabled || !clean}
+            onValueChange={(v) => onChange({ ...p, workspace: withCleanAfter(p.workspace, v) })}
+          >
+            <SelectTrigger id="settings-clean-after" aria-label="Untouched for">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(AFTER.includes(after) ? AFTER : [after, ...AFTER]).map((a) => (
+                <SelectItem key={a} value={a}>
+                  {spanLabel(a)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </Pair>
     </div>
   )
 }

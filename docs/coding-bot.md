@@ -53,7 +53,7 @@ export GH_TOKEN=<orp-bot token>
 podman run -d --init --stop-timeout 30 --name amaru-light-amaru-light \
   -e GH_TOKEN \
   -p 127.0.0.1:8767:8767 \
-  -p 127.0.0.1:18080:8080 -e AMARU_WANAKU_UI_URL=http://127.0.0.1:18080/ \
+  -p 127.0.0.1:8867:8080 -e AMARU_WANAKU_UI_PORT=8867 \
   -v amaru-light-amaru-light:/home/amaru:U \
   localhost/amaru-light-amaru-light:dev
 ```
@@ -69,8 +69,10 @@ open it further, set `AMARU_WEB_TOKEN` as [Web interface](https://amaru-oss.gith
 
 The image runs Wanaku, the MCP gateway the agents reach their MCP servers
 through; its Admin UI, with the audit log of every MCP call, is at
-<http://127.0.0.1:18080> and linked from the web interface. Its management
-API has no authentication, so keep that port on 127.0.0.1. `--stop-timeout
+<http://127.0.0.1:8867> (the web port plus 100, as `amaru-bot` picks it)
+and linked from the web interface; `AMARU_WANAKU_UI_PORT` tells the link
+which port it is. Its management API has no authentication, so publish
+that port only where you publish the web interface. `--stop-timeout
 30` gives Wanaku time to save its state when the container stops. To run
 without it, add `-e AMARU_WANAKU=0` and leave out its port.
 

@@ -397,6 +397,9 @@ pub struct McpSet {
     /// Only these servers: the CLI leaves out the ones of its own
     /// configuration where it can (Claude Code's `--strict-mcp-config`).
     pub exclusive: bool,
+    /// The one launch is Wanaku's gateway, the same for every turn, so a
+    /// CLI may keep it in its user-wide settings (IBM Bob).
+    pub gateway: bool,
 }
 
 /// What a driver adds to a turn for its MCP servers.
@@ -407,6 +410,11 @@ pub struct McpArgs {
     /// Files to write under the worktree before the turn, and remove after:
     /// path and content.
     pub files: Vec<(String, String)>,
+    /// JSON settings files under the CLI's home, path relative to it, and
+    /// the servers to put there: each entry of each top-level object of the
+    /// value replaces the file's entry of that name, and the rest of the
+    /// file stays. Written before the turn and kept.
+    pub home_files: Vec<(String, serde_json::Value)>,
     /// Servers the CLI cannot take, with the reason.
     pub skipped: Vec<(String, String)>,
 }

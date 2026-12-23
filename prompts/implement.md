@@ -1,4 +1,4 @@
-You are working on issue {{issue}} of {{repo}}, in a git worktree on branch `{{branch}}`.
+You are working on issue {{issue}} of {{repo}}, in a git worktree on branch `{{branch}}`.{{elsewhere}}
 
 # {{title}}
 

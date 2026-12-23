@@ -820,6 +820,15 @@ async fn measures_the_worktrees_listed_one_by_one() {
     let elsewhere = worktree.parent().unwrap().to_string_lossy().into_owned();
     let (status, _) = call(&app, get(&size_of(&elsewhere))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // A part that cannot be read fails the measure: no partial size.
+    use std::os::unix::fs::PermissionsExt;
+    let locked = worktree.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (status, body) = call(&app, get(&size_of(&path))).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.get("bytes").is_none());
 }
 
 #[tokio::test]
@@ -856,6 +865,54 @@ async fn lists_and_cleans_worktrees() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(call(&app, bare).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_dry_run_clean_deletes_nothing() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let mut ticket = fake.drive(fake.claim(1).await).await;
+    let worktree = ticket.worktree.clone().unwrap();
+    ticket.state = crate::ticket::State::Cancelled;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let dry = r#"{"dry_run":true}"#;
+    let (status, body) = call(&app, post("/api/worktrees/clean", dry)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!(body["dry_run"], true);
+    assert!(worktree.exists());
+}
+
+#[tokio::test]
+async fn frees_the_build_output_of_reviewed_worktrees() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\"}\n";
+    let fake = Fake::with_project("", extra).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, crate::ticket::State::AwaitingReview);
+    let worktree = ticket.worktree.clone().unwrap();
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![0u8; 8192]).unwrap();
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["cleanable"], true);
+    assert_eq!(body["worktrees"][0]["build"]["cleaned_at"], Value::Null);
+
+    let dry = r#"{"build":true,"dry_run":true}"#;
+    let (status, body) = call(&app, post("/api/worktrees/clean", dry)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"].as_array().unwrap().len(), 1);
+    assert!(worktree.join("target/big").exists());
+
+    // `clean.after` is an hour, but a request does not wait for it.
+    let (status, body) = call(&app, post("/api/worktrees/clean", r#"{"build":true}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"][0]["ticket"], ticket.id);
+    assert_eq!(body["failed"].as_array().unwrap().len(), 0);
+    assert!(body["freed_bytes"].as_u64().unwrap() >= 8192);
+    assert!(worktree.exists() && !worktree.join("target").exists());
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["cleanable"], false);
+    assert!(body["worktrees"][0]["build"]["cleaned_at"].is_string());
 }
 
 #[tokio::test]
@@ -1053,6 +1110,116 @@ async fn refuses_unknown_list_values() {
     assert_eq!(page["total"], 0);
     let (_, page) = call(&app, get("/api/tickets?page=1")).await;
     assert_eq!(page["total"], 2);
+}
+
+/// Tickets awaiting review of `me/app` (#1, #2: one still in the fork),
+/// of a project that is gone (#3), and one implementing (#4).
+fn seed_reviews(fake: &Fake) {
+    use crate::ticket::{ImplementationData, State, TicketData};
+    for (repo, number) in [("me/app", 1), ("me/app", 2), ("me/gone", 3), ("me/app", 4)] {
+        let mut t = fake
+            .svc
+            .store
+            .claim(repo, number, "Review me", crate::ticket::Origin::Manual)
+            .unwrap()
+            .unwrap();
+        t.state = if number == 4 {
+            State::Implementing
+        } else {
+            State::AwaitingReview
+        };
+        if number == 2 {
+            t.data = TicketData::Implement(ImplementationData {
+                fork_first: true,
+                ..ImplementationData::default()
+            });
+        }
+        fake.svc.store.save(&mut t).unwrap();
+    }
+}
+
+/// The numbers of the tickets `query` lists, and what each waits on.
+async fn waiting_list(app: &Router, query: &str) -> (StatusCode, Vec<(u64, Value)>) {
+    let (status, page) = call(
+        app,
+        get(&format!("/api/tickets?page=1&sort=id&dir=asc&{query}")),
+    )
+    .await;
+    let tickets = page["tickets"].as_array().cloned().unwrap_or_default();
+    let found = tickets
+        .iter()
+        .map(|t| (t["number"].as_u64().unwrap(), t["waiting_on"].clone()))
+        .collect();
+    (status, found)
+}
+
+/// `waiting` and `waiting_others` of the counts of `query`.
+async fn waiting_counts(app: &Router, query: &str) -> (Value, Value) {
+    let (_, counts) = call(app, get(&format!("/api/tickets/counts{query}"))).await;
+    (counts["waiting"].clone(), counts["waiting_others"].clone())
+}
+
+#[tokio::test]
+async fn lists_and_counts_whose_move_a_ticket_is() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed_reviews(&fake);
+    let (you, others) = (json!("you"), json!("others"));
+    let (status, found) = waiting_list(&app, "waiting_on=you").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found, [(2, you)]);
+    let (_, found) = waiting_list(&app, "waiting_on=others").await;
+    assert_eq!(found, [(1, others.clone()), (3, others)]);
+    let (_, all) = waiting_list(&app, "").await;
+    assert_eq!(all[3], (4, Value::Null));
+    let both = (json!(1), json!(2));
+    assert_eq!(waiting_counts(&app, "").await, both);
+    let one_each = (json!(1), json!(1));
+    assert_eq!(waiting_counts(&app, "?repo=ME/app").await, one_each);
+}
+
+/// `waiting=true` stays the older name of `waiting_on=you`; the ticket and
+/// the plain list say whose move each ticket is too.
+#[tokio::test]
+async fn keeps_the_waiting_alias_and_says_whose_move_on_each_ticket() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed_reviews(&fake);
+    let (_, found) = waiting_list(&app, "waiting_on=you").await;
+    assert_eq!(waiting_list(&app, "waiting=true").await.1, found);
+    let both = waiting_list(&app, "waiting=true&waiting_on=you").await;
+    assert_eq!(both.1, found);
+    for query in ["waiting_on=me", "waiting=true&waiting_on=others"] {
+        let (status, _) = waiting_list(&app, query).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    let kind = crate::ticket::Kind::GitHub;
+    let in_fork = fake.svc.store.open_ticket("me/app", &kind, 2).unwrap();
+    let (_, ticket) = call(&app, get(&format!("/api/tickets/{}", in_fork.unwrap().id))).await;
+    assert_eq!(ticket["waiting_on"], "you");
+    let (_, list) = call(&app, get("/api/tickets")).await;
+    let sides: Vec<&Value> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["waiting_on"])
+        .collect();
+    assert!(sides.contains(&&json!("others")), "{sides:?}");
+}
+
+/// A project whose pull requests the user reviews: its tickets awaiting
+/// review wait for them, and a gone project's still for others.
+#[tokio::test]
+async fn a_project_reviewed_by_me_waits_for_me() {
+    let fake = Fake::with_project("", "review: {by: me}\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed_reviews(&fake);
+    let you = json!("you");
+    let (_, found) = waiting_list(&app, "waiting_on=you").await;
+    assert_eq!(found, [(1, you.clone()), (2, you.clone())]);
+    let (_, found) = waiting_list(&app, "waiting_on=others").await;
+    assert_eq!(found, [(3, json!("others"))]);
+    assert_eq!(waiting_counts(&app, "").await, (json!(2), json!(1)));
 }
 
 #[tokio::test]
@@ -1400,6 +1567,30 @@ async fn profiles_are_offered_as_agents_and_kept_while_used() {
         call(&app, delete("/api/profiles/rev")).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn a_project_may_be_saved_with_a_profile_as_its_fallback_agent() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let spec = r#"{"name":"Rev","role":"code-reviewer","runtime":"claude"}"#;
+    send(&app, "/api/profiles", spec).await;
+    let web = r#"{"repo":"me/web","agent":"profile:rev","intake":{"labels":["amaru"]}}"#;
+    let (status, body) = send(&app, "/api/projects", web).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, info) = call(&app, get("/api/info")).await;
+    let saved = info["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["repo"] == "me/web")
+        .unwrap();
+    assert_eq!(saved["agent"], "profile:rev");
+    // A profile that does not exist is refused, like `choose_agent` refuses it.
+    let gone = r#"{"repo":"me/other","agent":"profile:nope","intake":{"labels":["amaru"]}}"#;
+    let (status, body) = send(&app, "/api/projects", gone).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("profile:nope"), "{body}");
 }
 
 /// Rename a table behind the store's back, so that reading it fails.

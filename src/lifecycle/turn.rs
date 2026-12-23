@@ -636,6 +636,16 @@ impl Job<'_> {
         self.ticket.subject().short()
     }
 
+    /// The other repository whose issue or pull request the ticket writes
+    /// tests for: set when the ticket comes from the project's
+    /// `tickets_from` and the project tests its tickets.
+    pub(super) fn tested_repo(&self) -> Option<&str> {
+        match &self.ticket.kind {
+            crate::ticket::Kind::External(repo) if self.project.tests_for().is_some() => Some(repo),
+            _ => None,
+        }
+    }
+
     /// Where the agent reads the issue as it is now. For Jira, the body
     /// already contains comments; for GitHub, the manifest in
     /// `{{context_manifest}}` tells the agent what files to read.
@@ -650,6 +660,22 @@ impl Job<'_> {
         String::new()
     }
 
+    /// What the agent must know when the ticket's item is in another
+    /// repository: that it writes the tests for it, or that it implements
+    /// it here. Empty for the project's own items.
+    fn elsewhere(&self) -> String {
+        let (repo, issue) = (&self.ticket.repo, self.issue_name());
+        match (self.ticket.subject().external_repo(), self.tested_repo()) {
+            (_, Some(from)) => format!(
+                "\n\n{repo} holds the tests for {from}, and you write the tests that {issue} asks for. When {issue} is a pull request, its head is the code under test: it is normally open and not merged into {from}'s default branch, because the tests verify it before it merges. Amaru's checks build {from} from that head, and Amaru opens the pull request in {repo} that links {issue}. That the change is not merged, or that {from}'s default branch does not have it yet, is never a reason to stop, report \"blocked\" or wait for the merge."
+            ),
+            (Some(from), None) => format!(
+                "\n\n{issue} is an issue of {from}, and its change belongs in {repo}: make it in this worktree, and do not change {from}. Amaru opens the pull request in {repo}, and it closes {issue} when it merges."
+            ),
+            (None, None) => String::new(),
+        }
+    }
+
     /// Placeholders that describe the ticket's issue and branch.
     pub(super) fn issue_vars(&self) -> Vec<(String, String)> {
         let t = &self.ticket;
@@ -660,18 +686,11 @@ impl Job<'_> {
                 "\n- The issue is {key} in Jira. Start the subject of every commit message with `{key}: `, as the project requires."
             )
         });
-        let tested = subject.tested_repo().map_or_else(String::new, |from| {
-            format!(
-                "\n\n{repo} holds the tests for {from}, and you write the tests that {issue} asks for. When {issue} is a pull request, its head is the code under test: it is normally open and not merged into {from}'s default branch, because the tests verify it before it merges. Amaru's checks build {from} from that head, and Amaru opens the pull request in {repo} that links {issue}. That the change is not merged, or that {from}'s default branch does not have it yet, is never a reason to stop, report \"blocked\" or wait for the merge.",
-                repo = t.repo,
-                issue = self.issue_name(),
-            )
-        });
         let context_manifest = super::context::manifest(&self.context_files);
         vec![
             ("repo".into(), t.repo.clone()),
             ("source".into(), self.project.tickets_repo().to_owned()),
-            ("tested".into(), tested),
+            ("elsewhere".into(), self.elsewhere()),
             ("number".into(), t.number.to_string()),
             ("issue".into(), self.issue_name()),
             ("latest".into(), latest),

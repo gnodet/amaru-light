@@ -12,6 +12,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The `amaru-bot` binary Cargo built for these tests. Cargo sets
+/// `CARGO_BIN_EXE_amaru-bot` when it runs them, but Cargo 1.98 does not give a
+/// binary name with a hyphen to the compiler, so `env!` cannot read it.
+fn bin_exe() -> String {
+    std::env::var("CARGO_BIN_EXE_amaru-bot").unwrap()
+}
+
 const TOKEN: &str = "bot-token-0123456789";
 
 struct Fake {
@@ -53,7 +60,7 @@ impl Fake {
 
     fn command(&self, args: &[&str]) -> Command {
         let path = self.path("bin");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_amaru-bot"));
+        let mut command = Command::new(bin_exe());
         command
             .args(args)
             .env_clear()
@@ -100,16 +107,31 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
-/// A port where it and the next two are free; the middle one is then held,
-/// so the second bot must skip it.
+/// Offsets from the first port of every port the tests use: a bot below
+/// it, the first three bots, Wanaku at a test's offset (7) and at the
+/// default one (100) above each of the three.
+const USED: [i32; 8] = [-1, 0, 1, 2, 7, 100, 101, 102];
+
+/// Whether nothing on this host listens on `port`, on any address: a test
+/// may bind the wildcard address, which a port held on one address blocks.
+fn free(port: u16) -> bool {
+    ["0.0.0.0", "127.0.0.1"]
+        .iter()
+        .all(|addr| TcpListener::bind((*addr, port)).is_ok())
+}
+
+/// A first port where every port the tests use (`USED`) is free; the one
+/// after the first is then held, so the second bot must skip it.
 fn ports() -> (u16, TcpListener) {
     // Start somewhere the system picks, so that tests running at the same
     // time do not try the same ports.
     for _ in 0..100 {
         let any = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let first = any.local_addr().unwrap().port().min(u16::MAX - 3);
+        let first = any.local_addr().unwrap().port().clamp(2, u16::MAX - 102);
         drop(any);
-        let all_free = (first..first + 3).all(|p| TcpListener::bind(("127.0.0.1", p)).is_ok());
+        let all_free = USED
+            .iter()
+            .all(|offset| free(u16::try_from(i32::from(first) + offset).unwrap()));
         if all_free && let Ok(held) = TcpListener::bind(("127.0.0.1", first + 1)) {
             return (first, held);
         }
@@ -128,20 +150,6 @@ fn configured() -> (Fake, u16, TcpListener) {
          wanaku.image = localhost/amaru-light-{{bot}}:dev\n"
     ));
     (fake, first, held)
-}
-
-/// The host port recorded for the bot's Wanaku Admin UI.
-fn wanaku_port(fake: &Fake, bot: &str) -> u16 {
-    let ports = fake.read("state/ports");
-    let entry = format!("{bot}:wanaku ");
-    let port: u16 = ports
-        .lines()
-        .find_map(|l| l.strip_prefix(entry.as_str()))
-        .unwrap_or_else(|| panic!("{ports}"))
-        .parse()
-        .unwrap();
-    assert!(port >= 18080, "{ports}");
-    port
 }
 
 /// The first line `run` (or `restart`) prints.
@@ -172,14 +180,14 @@ fn run_passes_the_bot_what_it_needs() {
     assert!(out.contains("\nWeb token: made-web-token\n"), "{out}");
     let env = fake.read("env.amaru-light-midnight-saci");
     assert!(env.contains(&format!("GH_TOKEN={TOKEN}\n")), "{env}");
-    // Wanaku's Admin UI gets a port of its own, on the loopback only.
-    let wanaku = wanaku_port(&fake, "midnight-saci");
-    let ui = format!("http://127.0.0.1:{wanaku}/");
+    // Wanaku's Admin UI is next to the web page, 100 ports above it.
+    let wanaku = first + 100;
+    let ui = format!("http://127.0.0.1:{wanaku}/admin/");
     assert!(out.contains(&format!("\nWanaku Admin UI: {ui}\n")), "{out}");
     let expected = format!(
         "run --rm -d --init --stop-timeout 30 --name amaru-light-midnight-saci \
          --label amaru-bot.bot=midnight-saci --label amaru-bot.port={first} \
-         -p 127.0.0.1:{first}:8765 -p 127.0.0.1:{wanaku}:8080 -e AMARU_WANAKU_UI_URL={ui} \
+         -p 127.0.0.1:{first}:8765 -p 127.0.0.1:{wanaku}:8080 -e AMARU_WANAKU_UI_PORT={wanaku} \
          -e GH_TOKEN -e AMARU_WEB_TOKEN -v amaru-light-midnight-saci:/home/amaru:U {image}"
     );
     let argv = fake.read("argv");
@@ -235,15 +243,39 @@ fn forget_releases_a_stopped_bots_port() {
     );
     fake.ok(&["forget", "wanaku"]);
     let ports = fake.read("state/ports");
-    // Both of its ports, the web page's and Wanaku's; the other bot keeps its own.
+    assert!(!ports.contains("wanaku ") && ports.contains(&format!("midnight-saci {first}\n")));
+}
+
+#[test]
+fn wanakus_port_is_the_web_port_plus_the_offset() {
+    let (fake, first, _held) = configured();
+    let mut config = fake.read("config");
+    config.push_str("bind = 0.0.0.0\nmidnight-saci.wanaku_port_offset = 7\n");
+    fake.config(&config);
+    let out = fake.ok(&["run", "midnight-saci"]);
+    let wanaku = first + 7;
     assert!(
-        !ports
-            .lines()
-            .any(|l| l.starts_with("wanaku ") || l.starts_with("wanaku:wanaku "))
-            && ports.contains(&format!("midnight-saci {first}\n"))
-            && ports.contains("midnight-saci:wanaku "),
-        "{ports}"
+        out.contains(&format!(
+            "\nWanaku Admin UI: http://0.0.0.0:{wanaku}/admin/\n"
+        )),
+        "{out}"
     );
+    let argv = fake.read("argv");
+    let published = format!("-p 0.0.0.0:{wanaku}:8080 -e AMARU_WANAKU_UI_PORT={wanaku} ");
+    assert!(argv.contains(&published), "{argv}");
+    // An offset onto another bot's port, onto one in use (the held one) or
+    // onto nothing is refused, and the bot gets no port.
+    for (offset, error) in [
+        ("1", "is midnight-saci's"),
+        ("2", "in use on this host"),
+        ("0", "not a positive number"),
+    ] {
+        config.push_str(&format!("camel.wanaku_port_offset = {offset}\n"));
+        fake.config(&config);
+        let err = fake.fails(&["run", "camel", "--port", &(first - 1).to_string()]);
+        assert!(err.contains(error), "{err}");
+    }
+    assert!(!fake.read("state/ports").contains("camel "));
 }
 
 #[test]

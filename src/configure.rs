@@ -11,7 +11,7 @@ use crate::{
     db::AgentScope,
     lifecycle::Services,
     scheduler::log,
-    settings::{AgentSettings, DriverKind, EndpointSettings, Policy, ProjectSettings},
+    settings::{AgentSettings, DriverKind, EndpointSettings, Policy, ProjectSettings, SelfReview},
 };
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -230,6 +230,7 @@ pub fn save_project(svc: &Services, project: &ProjectSettings, create: bool) -> 
         bail!("{repo} was not set up on the web page");
     }
     settings.validate_project(project)?;
+    validate_project_agents(svc, project)?;
     let replaces = replaces_chosen_agent(svc, project)?;
     svc.store.save_project(project)?;
     if replaces {
@@ -237,6 +238,27 @@ pub fn save_project(svc: &Services, project: &ProjectSettings, create: bool) -> 
             .choose_agent(&AgentScope::Project(repo.clone()), None)?;
     }
     log(&format!("settings: project {repo} saved from the web page"));
+    Ok(())
+}
+
+/// The fallback agent, and its reviewer under an independent review, must
+/// be known: a daemon-file runtime, or a profile the store still has.
+/// `Settings::validate_project` cannot check a profile itself, since
+/// settings cannot read the database; this runs with the store, as
+/// `choose_agent` does.
+fn validate_project_agents(svc: &Services, project: &ProjectSettings) -> Result<()> {
+    let repo = &project.repo;
+    let mut names = vec![project.agent.as_str()];
+    if project.review.self_review == SelfReview::OtherAgent
+        && let Some(reviewer) = project.review.reviewer_agent.as_deref()
+    {
+        names.push(reviewer);
+    }
+    for key in names {
+        if !svc.knows_agent(key)? {
+            bail!("{repo}: agent '{key}' is not defined in the daemon file or as a profile");
+        }
+    }
     Ok(())
 }
 

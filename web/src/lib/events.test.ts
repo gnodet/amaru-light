@@ -54,6 +54,16 @@ it('handles legacy AGENT_TOOL_RESULT events from early-access', () => {
   expect(v.fold).toBe(true)
 })
 
+it('shows a rejected approval with its comment', () => {
+  const v = describe(event('REJECTED', { by: 'web', comment: 'Not this way' }))
+  expect(v).toMatchObject({
+    tone: 'bad',
+    text: 'Approval rejected (from the web), the workflow stops',
+    detail: 'Not this way',
+  })
+  expect(describe(event('REJECTED', { by: 'web', comment: '' })).detail).toBeUndefined()
+})
+
 it('describes the guard and sign-in events', () => {
   expect(describe(event('GUARD_REJECTED', { what: 'issue body', why: 'injection' }))).toMatchObject(
     { tone: 'bad', text: 'Stopped by the guard: issue body', detail: 'injection' },
@@ -162,6 +172,15 @@ it('describes what happened to a merged branch', () => {
     'Could not delete merged branch `amaru/1-fix-bug` from bot/app; left it there',
   )
   expect(failed.detail).toBe('HTTP 403')
+  const retried = describe(
+    event('BRANCH_DELETE_FAILED', { ...at, error: 'HTTP 502', will_retry: true }),
+  )
+  expect(retried.text).toBe(
+    'Could not delete merged branch `amaru/1-fix-bug` from bot/app; will try again',
+  )
+  expect(describe(event('BRANCH_DELETE_SKIPPED', { ...at, head: 'abc', tip: 'def' })).text).toBe(
+    'Kept merged branch `amaru/1-fix-bug` on bot/app: it has commits added since the merge',
+  )
 })
 
 it('shows unknown events as data', () => {
@@ -324,6 +343,15 @@ it('writes ordinals', () => {
     '22nd',
     '103rd',
   ])
+})
+
+it('reads build output freed, or not', () => {
+  const freed = describe(event('BUILD_CLEANED', { path: '/w/a', bytes: 2048 }))
+  expect(freed.tone).toBe('quiet')
+  expect(freed.text).toContain('2.0 KB')
+  const failed = describe(event('BUILD_CLEAN_FAILED', { path: '/w/a', error: 'exit 3' }))
+  expect(failed.tone).toBe('bad')
+  expect(failed.detail).toBe('exit 3')
 })
 
 it('reads the switch to the fork and the promotion', () => {

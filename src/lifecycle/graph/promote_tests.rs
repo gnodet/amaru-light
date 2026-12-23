@@ -78,10 +78,10 @@ async fn to_approval(fake: &Fake, ticket: &Ticket) -> Ticket {
 /// Approve the drafts and drive the ticket on.
 async fn approve(fake: &Fake, ticket: &Ticket) -> Ticket {
     let id = request(fake, ticket).id;
-    let ticket = answer(&fake.svc, id, &json!({"approved": true}), "me")
+    answer(&fake.svc, id, &json!({"approved": true}), "me")
         .await
         .unwrap();
-    fake.drive(ticket).await
+    fake.drive(stored(fake, ticket)).await
 }
 
 /// The pull request inside the fork: its target, base and body, and the
@@ -178,8 +178,8 @@ async fn a_rejected_promotion_goes_back_to_the_fork_with_the_comment() {
     let ticket = to_approval(&fake, &in_review(&fake).await).await;
     let id = request(&fake, &ticket).id;
     let no = json!({"approved": false, "comment": "Mention the migration first"});
-    let ticket = answer(&fake.svc, id, &no, "me").await.unwrap();
-    let ticket = fake.drive(ticket).await;
+    answer(&fake.svc, id, &no, "me").await.unwrap();
+    let ticket = fake.drive(stored(&fake, &ticket)).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     let guided = fake.prompts().last().unwrap().clone();
     assert!(guided.contains("Mention the migration first"), "{guided}");
@@ -206,9 +206,10 @@ async fn promotes_once_when(fault: &'static str) {
     let ticket = to_approval(&fake, &in_review(&fake).await).await;
     fake.forge.state().fail_once.push(fault);
     let id = request(&fake, &ticket).id;
-    let ticket = answer(&fake.svc, id, &json!({"approved": true}), "me")
+    answer(&fake.svc, id, &json!({"approved": true}), "me")
         .await
         .unwrap();
+    let ticket = stored(&fake, &ticket);
     let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
     let first = job.drive().await;
     let ticket = fake.drive(stored(&fake, job.ticket())).await;

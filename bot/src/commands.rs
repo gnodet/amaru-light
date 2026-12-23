@@ -1,7 +1,9 @@
 //! The commands that run and inspect bots.
 
-use crate::config::{self, Config, DEFAULT_BIND, DEFAULT_FIRST_PORT, Paths, WANAKU_FIRST_PORT};
-use crate::ports::{CONTAINER_PORT, Ports, WANAKU_PORT, wanaku_entry};
+use crate::config::{
+    self, Config, DEFAULT_BIND, DEFAULT_FIRST_PORT, DEFAULT_WANAKU_PORT_OFFSET, Paths,
+};
+use crate::ports::{self, CONTAINER_PORT, Ports, WANAKU_PORT};
 use crate::runtime::{BOT_LABEL, PORT_LABEL, PREFIX, Runtime};
 use anyhow::{Context, Result, bail};
 use std::io::{IsTerminal, Write};
@@ -137,6 +139,18 @@ impl Session {
         }
     }
 
+    /// How far above the bot's web port its Wanaku Admin UI is published.
+    fn wanaku_port_offset(&self, bot: &Bot) -> Result<u16> {
+        match self.config.get(Some(&bot.name), "wanaku_port_offset") {
+            None => Ok(DEFAULT_WANAKU_PORT_OFFSET),
+            Some(o) => o
+                .parse()
+                .ok()
+                .filter(|&o| o > 0)
+                .with_context(|| format!("wanaku_port_offset: '{o}' is not a positive number")),
+        }
+    }
+
     fn gh_token(&self, bot: &Bot) -> Result<String> {
         config::check_mode(&self.paths.config);
         config::secret(
@@ -231,17 +245,31 @@ pub fn run(ctx: &mut Session, bot: &Bot, options: &RunOptions) -> Result<()> {
     show_web_token(ctx, bot, wait)
 }
 
-/// Picks the bot's host ports, for its web page and for Wanaku's Admin UI
-/// (on the loopback), and records them, under the lock.
+/// Picks the bot's host port and records it, under the lock, with the port
+/// of its Wanaku Admin UI: the web port plus `wanaku_port_offset`, which
+/// must be free too.
 fn claim_ports(ctx: &Session, bot: &Bot, wanted: Option<u16>) -> Result<(u16, u16)> {
+    let offset = ctx.wanaku_port_offset(bot)?;
     let ports = ctx.ports();
     let _lock = ports.lock()?;
-    let first = ctx.first_port(bot)?;
-    let port = ports.pick(&bot.name, wanted, first, &ctx.bind())?;
+    let bind = ctx.bind();
+    let port = ports.pick(&bot.name, wanted, ctx.first_port(bot)?, &bind)?;
+    let wanaku = port
+        .checked_add(offset)
+        .with_context(|| format!("port {port} plus wanaku_port_offset {offset} is past 65535"))?;
+    if let Some(owner) = ports.owner_of(wanaku) {
+        bail!(
+            "port {wanaku} (Wanaku of {}) is {owner}'s; change wanaku_port_offset",
+            bot.name
+        );
+    }
+    if ports::busy(&bind, wanaku) {
+        bail!(
+            "port {wanaku} (Wanaku of {}) is in use on this host; change wanaku_port_offset",
+            bot.name
+        );
+    }
     ports.record(&bot.name, port)?;
-    let entry = wanaku_entry(&bot.name);
-    let wanaku = ports.pick(&entry, None, WANAKU_FIRST_PORT, "127.0.0.1")?;
-    ports.record(&entry, wanaku)?;
     Ok((port, wanaku))
 }
 
@@ -287,24 +315,24 @@ struct Launch {
     /// More variables from the config file (`env.<NAME>`).
     env: Vec<(String, String)>,
     port: u16,
-    /// Wanaku's Admin UI, on the host's loopback.
+    /// Wanaku's Admin UI, next to the web page.
     wanaku_port: u16,
     bind: String,
 }
 
 impl Launch {
     fn wanaku_url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.wanaku_port)
+        format!("http://{}:{}/admin/", self.bind, self.wanaku_port)
     }
 
-    /// Publishes Wanaku's Admin UI on the host's loopback, and tells the
-    /// daemon where it is for the link on its web page.
+    /// Publishes Wanaku's Admin UI where the web page is, and tells the
+    /// daemon its port, for the link on the web page.
     fn wanaku_args(&self) -> [String; 4] {
         [
             "-p".into(),
-            format!("127.0.0.1:{}:{WANAKU_PORT}", self.wanaku_port),
+            format!("{}:{}:{WANAKU_PORT}", self.bind, self.wanaku_port),
             "-e".into(),
-            format!("AMARU_WANAKU_UI_URL={}", self.wanaku_url()),
+            format!("AMARU_WANAKU_UI_PORT={}", self.wanaku_port),
         ]
     }
 
@@ -466,9 +494,8 @@ pub fn forget(ctx: &mut Session, bot: &Bot) -> Result<()> {
     let ports = ctx.ports();
     let _lock = ports.lock()?;
     ports.forget(&bot.name)?;
-    ports.forget(&wanaku_entry(&bot.name))?;
     println!(
-        "Released the ports of {} (its volume {} is kept)",
+        "Released the port of {} (its volume {} is kept)",
         bot.name, bot.container
     );
     Ok(())
@@ -610,10 +637,10 @@ pub fn show_config(ctx: &Session) -> Result<()> {
     println!("runtime:    {}", runtime_source(c));
     println!("image:      {}", c.get(None, "image").unwrap_or("not set"));
     println!("bind:       {}", ctx.bind());
-    let first = c
-        .get(None, "first_port")
-        .map_or(DEFAULT_FIRST_PORT.to_string(), str::to_string);
-    println!("first_port: {first}");
+    let or = |key: &str, default: u16| c.get(None, key).map_or(default.to_string(), str::to_string);
+    println!("first_port: {}", or("first_port", DEFAULT_FIRST_PORT));
+    let offset = or("wanaku_port_offset", DEFAULT_WANAKU_PORT_OFFSET);
+    println!("wanaku_port_offset: {offset}");
     println!(
         "gh_token:   {}",
         secret_source(c, "AMARU_BOT_GH_TOKEN", "gh_token", "not set")

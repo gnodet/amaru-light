@@ -292,7 +292,7 @@ function Branches({ edges, kind }: { edges: WorkflowEdge[]; kind: string }) {
           <li key={e.id} className="rounded-md border border-border px-3 py-2 text-body-sm">
             <span className="font-mono">→ {e.to}</span>{' '}
             <span className="text-muted-foreground">
-              {e.when
+              {e.when || e.cel != null
                 ? 'with a condition'
                 : kind === 'condition'
                   ? 'default'

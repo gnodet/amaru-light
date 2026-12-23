@@ -62,7 +62,8 @@ saves but never runs, or runs but cannot be drawn.
 - The engine alone decides the next step. A step type may report outputs
   and an outcome; it never names the next step except through a declared
   `handover` edge.
-- Graph data is never code: conditions are `Predicate` data.
+- Graph data is never code: a condition is a `Predicate` (data) or a `cel`
+  expression (a string, evaluated against step outputs), never arbitrary code.
 - Steps that touch the pull request are exclusive: never on a parallel
   branch.
 - Do not add a kind the planner treats specially unless the existing kinds

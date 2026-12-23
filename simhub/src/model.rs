@@ -315,22 +315,32 @@ pub fn now() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// The issue numbers a pull request body closes in its own repository:
-/// `Closes #N`, `Fixes #N`, `Resolves #N` and their other forms.
-pub fn closes(body: &str) -> Vec<u64> {
+/// `#N` (`None`, the repository's own) or `owner/name#N`, with the
+/// punctuation that may follow it.
+fn issue_reference(word: &str) -> Option<(Option<String>, u64)> {
+    let (repo, n) = word.split_once('#')?;
+    let n = n.trim_end_matches(['.', ':', ')']).parse::<u64>().ok()?;
+    if repo.is_empty() {
+        return Some((None, n));
+    }
+    let parts = repo.split('/').filter(|s| !s.is_empty()).count();
+    (parts == 2).then(|| (Some(repo.to_owned()), n))
+}
+
+/// The issues a pull request body closes:`Closes #N` in its own repository
+/// (`None`), `Closes owner/name#N` in that one, with `Fixes`, `Resolves` and
+/// their other forms, as GitHub does on merge.
+pub fn closes(body: &str) -> Vec<(Option<String>, u64)> {
     let lower = body.to_lowercase();
     let words = lower.split(|c: char| c.is_whitespace() || c == ',');
     let mut found = Vec::new();
     let mut keyword = false;
     for word in words.filter(|w| !w.is_empty()) {
-        let reference = word
-            .strip_prefix('#')
-            .map(|n| n.trim_end_matches(['.', ':', ')']));
         if keyword
-            && let Some(Ok(n)) = reference.map(str::parse::<u64>)
-            && !found.contains(&n)
+            && let Some(reference) = issue_reference(word)
+            && !found.contains(&reference)
         {
-            found.push(n);
+            found.push(reference);
         }
         keyword = matches!(
             word.trim_end_matches(':'),
@@ -354,7 +364,15 @@ mod tests {
 
     #[test]
     fn finds_closing_keywords() {
-        assert_eq!(closes("Closes #1\n\nFixes #4, resolves: #7."), [1, 4, 7]);
-        assert_eq!(closes("See #2; closes #x"), Vec::<u64>::new());
+        let own = |n| (None, n);
+        assert_eq!(
+            closes("Closes #1\n\nFixes #4, resolves: #7."),
+            [own(1), own(4), own(7)]
+        );
+        assert_eq!(closes("See #2; closes #x"), []);
+        assert_eq!(
+            closes("Closes Org/Issues#3, fixes org#4"),
+            [(Some("org/issues".into()), 3)]
+        );
     }
 }

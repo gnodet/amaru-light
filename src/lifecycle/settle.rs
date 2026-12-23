@@ -158,7 +158,7 @@ impl Job<'_> {
         }
         let mut challenges = 0;
         while challenges < MAX_CHALLENGES {
-            let Some(why) = objection(&report, self.project.tickets_from.as_deref()) else {
+            let Some(why) = objection(&report, self.project.tests_for()) else {
                 break;
             };
             challenges += 1;

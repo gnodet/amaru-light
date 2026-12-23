@@ -684,6 +684,34 @@ async fn cherry_pick_range_aborts_when_a_pick_fails_before_its_merge() {
     );
 }
 
+#[test]
+fn measures_every_file_or_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("wt");
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("a"), vec![0u8; 100]).unwrap();
+    std::fs::write(root.join("target/b"), vec![0u8; 50]).unwrap();
+    assert_eq!(measure_usage(&root).unwrap(), 150);
+
+    // A worktree deleted before its walk: gone, not 0 bytes.
+    let gone = measure_usage(&dir.path().join("deleted")).unwrap_err();
+    assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
+
+    // A directory that cannot be read fails the measure instead of giving a
+    // partial size, where the best-effort walk skips it.
+    let locked = root.join("target");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let measured = measure_usage(&root);
+    let best_effort = disk_usage(&root);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        measured.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(best_effort, 100);
+}
+
 /// A site whose host went to sleep: every process fails with `HostGone`.
 #[derive(Debug)]
 struct Gone;
