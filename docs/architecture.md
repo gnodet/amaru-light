@@ -731,6 +731,16 @@ at publish rather than failing a run into the default branch.
   condition before it reads a required output the stopped step left out,
   when the branch has no work on it, when a parallel branch is not finished,
   and when the run has ended.
+  A rejected approval takes the step's `failed` edge; with no such edge
+  the run is cancelled and the ticket stays blocked, with the rejection
+  and its comment as the reason. Unblocking or guiding it then starts a
+  new run of the workflow: the person's "no" is never asked again on the
+  same run, and the workflow does not start over by itself. More
+  generally, a run that ends without success while no job runs it (an
+  answer that leads to an end step, or a rejection) is settled by the next
+  job as `end_ticket` would settle it (blocked, or cancelled for a
+  `cancelled` end step) before any new run starts; the `RUN_FINISHED`
+  event and the stop events after it tell the two apart.
   Non-essential questions are posted on the issue and the run goes on.
 
 The web page draws a workflow with React Flow: a designer under the

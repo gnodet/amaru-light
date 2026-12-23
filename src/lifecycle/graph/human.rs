@@ -141,6 +141,7 @@ pub(super) fn resume(svc: &Services, run: &Run, graph: &Graph) -> Result<()> {
         }
         let response = json!({ "approved": true, "resumed": true });
         if svc.store.answer_intervention(i.id, &response, "unblock")? {
+            // Unblocking approves, so it never rejects.
             resolve(svc, run, graph, &i, &response)?;
         }
     }
@@ -201,7 +202,9 @@ fn has_required(request: &Value) -> bool {
 
 /// Answer an intervention from the web page, then let the ticket go on. The
 /// ticket is unblocked in its own frame (`unblock_answered`), so `answer`'s
-/// large frame does not also hold a `Ticket`.
+/// large frame does not also hold a `Ticket`. A rejection that ends the run
+/// keeps the ticket blocked instead, with the rejection as its reason: a
+/// person said no, so the workflow must not start over by itself.
 pub async fn answer(svc: &Services, id: i64, response: &Value, by: &str) -> Result<()> {
     let i = svc
         .store
@@ -215,8 +218,67 @@ pub async fn answer(svc: &Services, id: i64, response: &Value, by: &str) -> Resu
             "this request was already answered or closed".into()
         ));
     }
-    resolve(svc, &run, &graph, &i, response)?;
-    unblock_answered(svc, run.ticket_id, by).await
+    match resolve(svc, &run, &graph, &i, response)? {
+        Resolved::Goes => unblock_answered(svc, run.ticket_id, by).await,
+        Resolved::Rejected { reason } => {
+            let comment = response["comment"].as_str().unwrap_or_default();
+            let rejection = Rejection {
+                run: run.id,
+                step: i.step_id,
+                reason: &reason,
+                by,
+                comment,
+            };
+            keep_blocked_rejected(svc, run.ticket_id, &rejection).await
+        }
+    }
+}
+
+/// What an answer did to the run.
+enum Resolved {
+    /// The run goes on.
+    Goes,
+    /// A person rejected an approval with no `failed` edge: the run ended.
+    Rejected { reason: String },
+}
+
+/// A rejection that ended a run, as the ticket records it.
+struct Rejection<'a> {
+    run: i64,
+    step: i64,
+    reason: &'a str,
+    by: &'a str,
+    comment: &'a str,
+}
+
+/// Keep the run's ticket blocked after a person rejected its approval, with
+/// the rejection as its reason, and say so on the issue. A ticket that is
+/// not blocked belongs to its job, running or next: only the event is
+/// recorded here, and the job blocks the ticket when it sees the run
+/// (`graph_run`, `end_ticket`). `blocked` in the event says which.
+async fn keep_blocked_rejected(svc: &Services, ticket_id: i64, r: &Rejection<'_>) -> Result<()> {
+    let mut ticket = svc.store.get(ticket_id)?.context("no such ticket")?;
+    let blocked = ticket.state == State::Blocked;
+    let payload = json!({ "by": r.by, "comment": r.comment, "blocked": blocked });
+    let at = (r.run, Some(r.step));
+    if !blocked {
+        return svc.store.run_event(ticket_id, at, "REJECTED", &payload);
+    }
+    // `blocked_from` stays: unblocking goes back to a step state, and the
+    // next drive starts a new run.
+    ticket.reason = Some(r.reason.to_owned());
+    ticket.blocked_at = Some(crate::db::now());
+    svc.store
+        .save_with_event(&mut ticket, Some(at), "REJECTED", &payload)?;
+    // The ticket is saved as blocked already, with the reason on the page:
+    // failing now would leave the answer recorded and report an error.
+    if let Err(e) = crate::lifecycle::say_blocked(svc, &ticket, r.reason).await {
+        crate::scheduler::log(&format!(
+            "{}: cannot post the rejection on the issue: {e:#}",
+            ticket.reference()
+        ));
+    }
+    Ok(())
 }
 
 /// Unblock the run's ticket after its intervention was answered, so it goes on.
@@ -258,7 +320,7 @@ fn resolve(
     graph: &Graph,
     i: &Intervention,
     response: &Value,
-) -> Result<()> {
+) -> Result<Resolved> {
     let step = svc.store.step(i.step_id)?.context("the step is gone")?;
     let payload = json!({ "id": i.id, "kind": i.kind, "response": response });
     svc.store.run_event(
@@ -271,7 +333,9 @@ fn resolve(
         InterventionKind::Approval | InterventionKind::Input => {
             complete_human(svc, run, graph, &step, response)
         }
-        InterventionKind::Question | InterventionKind::Unblock => retry(svc, run, &step),
+        InterventionKind::Question | InterventionKind::Unblock => {
+            retry(svc, run, &step).map(|()| Resolved::Goes)
+        }
     }
 }
 
@@ -281,7 +345,7 @@ fn complete_human(
     graph: &Graph,
     step: &StepRun,
     response: &Value,
-) -> Result<()> {
+) -> Result<Resolved> {
     let approved = response["approved"].as_bool().unwrap_or(true);
     let mut outputs: Map<String, Value> =
         response["values"].as_object().cloned().unwrap_or_default();
@@ -291,9 +355,9 @@ fn complete_human(
     }
     let rejected_edge = graph.outgoing(&step.node).any(|e| e.on == EdgeOn::Failed);
     if !approved && !rejected_edge {
-        return svc
-            .store
-            .end_run(run.id, RunStatus::Cancelled, Some("rejected by a person"));
+        let approval = matches!(graph.node(&step.node).map(|n| &n.kind),
+            Some(NodeKind::Human(h)) if h.ask == HumanKind::Approval);
+        return end_rejected(svc, run, approval, response);
     }
     let kind = if approved {
         OutcomeKind::Completed
@@ -305,7 +369,78 @@ fn complete_human(
         summary: response["comment"].as_str().unwrap_or_default().to_owned(),
         ..Outcome::of(kind)
     };
-    settle_waiting(svc, run, graph, step, &outcome)
+    settle_waiting(svc, run, graph, step, &outcome)?;
+    Ok(Resolved::Goes)
+}
+
+/// A person rejected a human step with no `failed` edge: the run ends,
+/// cancelled, with the rejection and its comment as the reason. `rejected`
+/// in its `RUN_FINISHED` event tells it from a run that ended on a
+/// `cancelled` end step.
+fn end_rejected(svc: &Services, run: &Run, approval: bool, response: &Value) -> Result<Resolved> {
+    let comment = response["comment"].as_str().unwrap_or_default().trim();
+    let what = if approval {
+        "the approval was rejected"
+    } else {
+        "the request was rejected"
+    };
+    let reason = if comment.is_empty() {
+        what.to_owned()
+    } else {
+        format!("{what}: {comment}")
+    };
+    let status = RunStatus::Cancelled;
+    svc.store.end_run(run.id, status, Some(&reason))?;
+    svc.store.run_event(
+        run.ticket_id,
+        (run.id, None),
+        "RUN_FINISHED",
+        &json!({ "status": status, "why": reason, "rejected": true }),
+    )?;
+    Ok(Resolved::Rejected { reason })
+}
+
+/// How a run that ended without success was recorded.
+pub(super) struct Ending {
+    /// A person rejected a human step that had no `failed` edge.
+    pub rejected: bool,
+    /// The ticket stopped for a person since the run ended (or had ended
+    /// already), so driving it again means that a person let it go on.
+    pub stopped_since: bool,
+}
+
+/// How `run` ended, from its `RUN_FINISHED` event; `None` when it has none
+/// (an end the job saw at once, or a run from before these events).
+pub(super) fn ending(svc: &Services, run: &Run) -> Result<Option<Ending>> {
+    let Some(end) = svc
+        .store
+        .last_run_event(run.ticket_id, run.id, "RUN_FINISHED")?
+    else {
+        return Ok(None);
+    };
+    let rejected = end.payload["rejected"].as_bool() == Some(true);
+    let settled = end.payload["settled"].as_bool() == Some(true);
+    let stopped_since = settled
+        || svc
+            .store
+            .stop_events(run.ticket_id, end.id)?
+            .iter()
+            .any(stopped);
+    Ok(Some(Ending {
+        rejected,
+        stopped_since,
+    }))
+}
+
+/// Whether an event left the ticket stopped for a person.
+fn stopped(e: &crate::db::Event) -> bool {
+    let to = |s: State| e.payload["to"] == json!(s);
+    match e.kind.as_str() {
+        "STATE" => to(State::Blocked) || to(State::Cancelled),
+        "CANCELLED" => true,
+        "REJECTED" => e.payload["blocked"].as_bool() == Some(true),
+        _ => false,
+    }
 }
 
 /// End a waiting step with `outcome` and apply what follows.
@@ -328,7 +463,17 @@ fn settle_waiting(
         status,
         outcome,
     };
-    svc.store.finish_step(run.id, &finish, &next)?;
+    let finished = svc.store.finish_step(run.id, &finish, &next)?;
+    // An answer that ends the run ends it while no job runs it: the event
+    // lets the next job stop the ticket for it rather than start over.
+    if let Some((status, why)) = next.finish.as_ref().filter(|_| finished) {
+        svc.store.run_event(
+            run.ticket_id,
+            (run.id, None),
+            "RUN_FINISHED",
+            &json!({ "status": status, "why": why }),
+        )?;
+    }
     open_for_new_steps(svc, run, graph)
 }
 
@@ -409,7 +554,8 @@ fn end_with_ticket(svc: &Services, ticket: &Ticket, run: &Run) -> Result<()> {
             ticket.id,
             (run.id, None),
             "RUN_FINISHED",
-            &json!({ "status": status, "why": why }),
+            // The ticket ended already: nothing waits to be stopped.
+            &json!({ "status": status, "why": why, "settled": true }),
         )?;
     }
     Ok(())

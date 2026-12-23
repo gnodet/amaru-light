@@ -676,7 +676,8 @@ async fn a_rejection_without_a_failed_edge_cancels_the_run() {
     fake.drive(ticket).await;
     let run = fake.svc.store.run(run.id).unwrap().unwrap();
     assert_eq!(run.status, RunStatus::Cancelled);
-    assert_eq!(run.error.as_deref(), Some("rejected by a person"));
+    let why = "the approval was rejected: Not this way";
+    assert_eq!(run.error.as_deref(), Some(why));
     assert!(!ran(&fake, &run, "b"));
 }
 
@@ -701,6 +702,150 @@ async fn cancelling_the_ticket_cancels_its_run() {
         .filter(|s| s.1.is_active())
         .count();
     assert_eq!(active, 0);
+}
+
+/// Reject the approval of `approve_then_b`'s run, as `me`, with `comment`.
+async fn reject(fake: &Fake, run: &Run) -> Ticket {
+    let response = json!({"approved": false, "comment": "Not this way"});
+    answer(&fake.svc, open_request(fake, run).id, &response, "me")
+        .await
+        .unwrap();
+    fake.svc.store.get(run.ticket_id).unwrap().unwrap()
+}
+
+fn commented(fake: &Fake, text: &str) -> bool {
+    let state = fake.forge.state();
+    state.comments.iter().any(|(_, body)| body.contains(text))
+}
+
+#[tokio::test]
+async fn a_rejection_without_a_failed_edge_does_not_restart_the_workflow() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    let ticket = reject(&fake, &run).await;
+    // The ticket stays blocked, for the rejection...
+    assert_eq!(ticket.state, State::Blocked);
+    let reason = ticket.reason.clone().unwrap();
+    assert!(
+        reason.contains("the approval was rejected: Not this way"),
+        "{reason}"
+    );
+    assert!(has_event(&fake, &ticket, "REJECTED"));
+    assert!(commented(&fake, "Not this way"));
+    // ...and its run is cancelled.
+    let rejected = fake.svc.store.run(run.id).unwrap().unwrap();
+    assert_eq!(rejected.status, RunStatus::Cancelled);
+    assert_eq!(rejected.error.as_deref(), Some(reason.as_str()));
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(
+        last_run(&fake, &ticket).id,
+        run.id,
+        "the workflow restarted"
+    );
+    assert_eq!(fake.prompts().len(), 1, "agent `a` ran again");
+}
+
+#[tokio::test]
+async fn guiding_a_rejected_ticket_starts_the_workflow_again() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    let ticket = reject(&fake, &run).await;
+    let guided = actions::guide(&fake.svc, ticket.id, "Try another way", "me")
+        .await
+        .unwrap();
+    let ticket = fake.drive(guided).await;
+    let again = last_run(&fake, &ticket);
+    assert_ne!(again.id, run.id);
+    let prompts = fake.prompts();
+    assert_eq!(prompts.len(), 2, "agent `a` runs again");
+    assert!(prompts[1].contains("Try another way"));
+    // The new run asks for the approval again.
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(open_request(&fake, &again).kind, InterventionKind::Approval);
+}
+
+#[tokio::test]
+async fn retrying_a_cancelled_workflow_ticket_starts_a_new_run() {
+    let fake = Fake::new("").await;
+    let ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    actions::cancel(&fake.svc, ticket.id).unwrap();
+    let retried = actions::retry(&fake.svc, ticket.id).unwrap();
+    let ticket = fake.drive(retried).await;
+    assert_ne!(last_run(&fake, &ticket).id, run.id);
+    assert_eq!(fake.prompts().len(), 2);
+    assert_eq!(ticket.state, State::Blocked);
+}
+
+/// The ticket is not blocked when the person rejects: it was unblocked
+/// and waits for its next job, which must stop it rather than start the
+/// workflow over.
+#[tokio::test]
+async fn a_rejection_while_the_ticket_is_not_blocked_stops_it_at_the_next_drive() {
+    let fake = Fake::new("").await;
+    let mut ticket = run_flow(&fake, &approve_then_b()).await;
+    let run = last_run(&fake, &ticket);
+    unblock(&mut ticket);
+    fake.svc.store.save(&mut ticket).unwrap();
+    let answered = reject(&fake, &run).await;
+    assert_eq!(answered.state, State::Implementing, "left to the job");
+    let stored = fake.drive(answered).await;
+    assert_eq!(stored.state, State::Blocked);
+    let reason = stored.reason.clone().unwrap();
+    assert!(
+        reason.contains("the approval was rejected: Not this way"),
+        "{reason}"
+    );
+    assert!(has_event(&fake, &stored, "REJECTED"));
+    assert!(stored.worktree.is_some(), "the worktree stays");
+    assert_eq!(runs(&fake, &stored).len(), 1, "the workflow restarted");
+    assert_eq!(fake.prompts().len(), 1, "agent `a` ran again");
+    assert!(commented(&fake, "Not this way"));
+    // Once a person lets it go on, a new run starts.
+    let mut stopped = stored;
+    unblock(&mut stopped);
+    fake.svc.store.save(&mut stopped).unwrap();
+    let again = fake.drive(stopped).await;
+    assert_eq!(runs(&fake, &again).len(), 2);
+    assert_eq!(fake.prompts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_that_ends_on_a_cancelled_step_cancels_the_ticket() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), end("stop", "cancelled")],
+        "edges": [edge("a", "stop")]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    assert_eq!(last_run(&fake, &ticket).status, RunStatus::Cancelled);
+}
+
+/// The author modelled "no means stop" with a `failed` edge to a
+/// `cancelled` end step: the ticket ends, and the workflow does not start
+/// over.
+#[tokio::test]
+async fn a_rejection_down_a_failed_edge_to_a_cancelled_end_cancels_the_ticket() {
+    let fake = Fake::new("").await;
+    let flow = json!({
+        "start": "a",
+        "nodes": [agent("a", &json!({})), approval("approve"), agent("b", &json!({})),
+                  end("done", "success"), end("stop", "cancelled")],
+        "edges": [edge("a", "approve"), edge("approve", "b"), edge("b", "done"),
+                  {"id": "no", "from": "approve", "to": "stop", "on": "failed"}]
+    });
+    let ticket = run_flow(&fake, &flow).await;
+    let run = last_run(&fake, &ticket);
+    let answered = reject(&fake, &run).await;
+    let ticket = fake.drive(answered).await;
+    assert_eq!(ticket.state, State::Cancelled, "{:?}", ticket.reason);
+    assert_eq!(runs(&fake, &ticket).len(), 1, "the workflow restarted");
+    assert_eq!(fake.prompts().len(), 1);
 }
 
 #[tokio::test]
