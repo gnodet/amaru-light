@@ -2087,7 +2087,7 @@ async fn a_refresh_leaves_the_request_of_a_parallel_step_open() {
     let fake = Fake::new("").await;
     let done = r#"{"contract":2,"outcome":"completed","summary":"Did it"}"#;
     fake.step_results(&[done, STUCK]);
-    let (_, second) = stacked_beside(&fake, &[agent("b", &json!({}))]).await;
+    let (_, second) = Box::pin(stacked_beside(&fake, &[agent("b", &json!({}))])).await;
     let request = open_request(&fake, &last_run(&fake, &second));
     let turns = fake.prompts().len();
     let second = Box::pin(poll_moved(&fake, second)).await;
@@ -2103,7 +2103,7 @@ async fn a_refresh_leaves_the_request_of_a_parallel_step_open() {
 async fn a_parallel_step_that_is_ready_runs_after_a_refresh() {
     let fake = Fake::new("").await;
     let beside = [approval("approve"), agent("b", &json!({}))];
-    let (_, second) = stacked_beside(&fake, &beside).await;
+    let (_, second) = Box::pin(stacked_beside(&fake, &beside)).await;
     let request = open_request(&fake, &last_run(&fake, &second));
     let second = Box::pin(poll_moved(&fake, second)).await;
     answer(&fake.svc, request.id, &json!({"approved": true}), "me")
