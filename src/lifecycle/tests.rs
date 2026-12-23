@@ -6623,8 +6623,8 @@ async fn a_ticket_on_two_parents_that_commits_nothing_opens_its_pull_request_on_
     let fake = Fake::new("").await;
     let third = Box::pin(an_integrating_ticket(&fake)).await;
     assert_eq!(own_commits(&fake, &third).await, 0);
-    assert_eq!(third.pr_target, crate::ticket::PrTarget::Base);
-    assert_eq!(third.dependencies, Some(vec![1, 2]));
+    assert!(third.pr_on_base());
+    assert_eq!(third.dependencies(), Some(&[1, 2][..]));
     for file in ["one.txt", "two.txt"] {
         assert!(branch_has(&fake, &third, file).await, "{file}");
     }
@@ -6684,7 +6684,7 @@ async fn a_dependency_added_after_publication_joins_the_branch() {
     fake.forge.set_blocked_by(3, vec![1, 2, 4, 5]);
     let third = Box::pin(republished(&fake, third)).await;
     assert_eq!(third.stacked_on, [1, 2, 4]);
-    assert_eq!(third.dependencies, Some(vec![1, 2, 4, 5]));
+    assert_eq!(third.dependencies(), Some(&[1, 2, 4, 5][..]));
     assert!(branch_has(&fake, &third, "four.txt").await);
     assert_eq!(
         parents_changed(&fake, &third, "added"),
@@ -6755,7 +6755,7 @@ async fn a_fix_commit_survives_a_change_of_the_list() {
     assert_eq!(third.stacked_on, [2, 4]);
     assert_eq!(own_commits(&fake, &third).await, 1, "its own commit");
     assert_eq!(third.base.as_deref(), Some(integration.as_str()));
-    assert_eq!(third.pr_target, crate::ticket::PrTarget::Stack);
+    assert!(!third.pr_on_base());
     assert_eq!(fake.forge.state().prs[3].base, integration);
     assert!(!branch_has(&fake, &third, "one.txt").await);
     assert!(branch_has(&fake, &third, "four.txt").await);
@@ -6799,7 +6799,7 @@ async fn dependencies_without_a_pull_request_alone_keep_the_parents_until_one_ha
         [1, 2],
         "it stays on its integration branch"
     );
-    assert_eq!(third.dependencies, Some(vec![5]));
+    assert_eq!(third.dependencies(), Some(&[5][..]));
     let woken = fake.svc.store.dependents("me/app", 5).unwrap();
     assert_eq!(woken.iter().map(|t| t.number).collect::<Vec<_>>(), [3]);
     parent_with(&fake, 5, "five.txt").await;
@@ -6860,7 +6860,7 @@ async fn a_workflow_driven_ticket_does_not_reread_its_dependencies() {
     let third = poll(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview);
     assert_eq!(third.stacked_on, [1, 2]);
-    assert_eq!(third.dependencies, Some(vec![1, 2]));
+    assert_eq!(third.dependencies(), Some(&[1, 2][..]));
 }
 
 #[tokio::test]
@@ -6871,7 +6871,7 @@ async fn a_ticket_on_one_parent_does_not_follow_its_dependencies() {
     fake.forge.set_blocked_by(3, vec![1]);
     let third = drive(&fake, fake.claim(3).await).await;
     assert_eq!(third.base, first.branch);
-    assert!(third.dependencies.is_none());
+    assert!(third.dependencies().is_none());
     fake.forge.set_blocked_by(3, vec![1, 2]);
     let third = poll(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview);

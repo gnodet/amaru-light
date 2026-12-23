@@ -14,7 +14,7 @@ use crate::{
     contract::Status,
     forge::Target,
     settings::ProjectSettings,
-    ticket::{BranchName, Integration, Origin, PrTarget, StackConflict, Ticket},
+    ticket::{BranchName, Integration, Origin, StackConflict, Ticket},
     worktree::{Merged, Started},
 };
 use anyhow::Result;
@@ -111,7 +111,7 @@ pub(super) fn parents_wanted(
 /// open without one, or it has no ticket yet and none that merged or was
 /// cancelled.
 fn pending(svc: &Services, project: &ProjectSettings, blocked_by: &[u64]) -> Result<bool> {
-    let (repo, kind) = (&project.repo, Kind::issues_of(project));
+    let (repo, kind) = (&project.repo, project.provider().kind());
     for &dependency in blocked_by {
         let waits = match svc.store.open_ticket(repo, &kind, dependency)? {
             Some(ticket) => ticket.pr_number.is_none(),
@@ -240,7 +240,7 @@ impl Job<'_> {
             self.ticket.base = self.ticket.stacked_branches.first().cloned();
             return Ok(None);
         }
-        self.ticket.dependencies = Some(blocked_by.to_vec());
+        self.ticket.follow(blocked_by);
         self.ticket.base = self.ticket.integration_branch();
         self.ensure_fork().await?;
         self.svc.workspace.sync(&self.target()).await?;
@@ -582,7 +582,7 @@ impl Job<'_> {
     /// the built-in pipeline: a workflow-driven ticket keeps the parents it
     /// was prepared with, as its review poll does not read them again.
     fn dependency_change(&self) -> Result<Option<Vec<(u64, String)>>> {
-        let Some(dependencies) = &self.ticket.dependencies else {
+        let Some(dependencies) = self.ticket.dependencies() else {
             return Ok(None);
         };
         if self.svc.store.active_run(self.ticket.id)?.is_some() {
@@ -685,8 +685,8 @@ impl Job<'_> {
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
         let t = &self.ticket;
         let own = t.pr_number.is_some() && t.pr_number != t.impl_data().and_then(|d| d.supersedes);
-        let on_parent = (self.project.fork.is_none() || t.origin == Origin::Adopted)
-            && t.pr_target != PrTarget::Base;
+        let on_parent =
+            (self.project.fork.is_none() || t.origin == Origin::Adopted) && !t.pr_on_base();
         old.filter(|_| own && on_parent).map(BranchName::boxed)
     }
 

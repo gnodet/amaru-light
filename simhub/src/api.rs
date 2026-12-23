@@ -689,21 +689,29 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
         // branch moves on.
         sha = git::pull_head(&hub.path(&repo.full_name), number).await?;
     }
-    let mut mergeable = None;
     let mut item = item;
+    let mut mergeable = None;
     if item.open && !sha.is_empty() {
-        let base = hub.path(&repo.full_name);
-        let fetched = git::fetch_head(&base, &head, &pr.head_ref, number).await?;
-        if git::ahead(&base, &pr.base, &fetched).await? == 0 {
-            // Like GitHub, close a pull request whose head was pushed with no
-            // commit ahead of its base.
-            close_empty(hub, &repo.full_name, &mut item);
-        } else {
-            let base_ref = format!("refs/heads/{}", pr.base);
-            mergeable = Some(git::merge_tree(&base, &base_ref, &fetched).await?.is_some());
-        }
+        mergeable = open_head(hub, &repo.full_name, &pr, &mut item).await?;
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
+}
+
+/// Copy the head of `item`, an open pull request, into its base repository
+/// and say whether it merges cleanly. Like GitHub, close it instead when its
+/// head was pushed with no commit ahead of its base (None then).
+async fn open_head(hub: &Hub, repo: &str, pr: &Pr, item: &mut Item) -> Result<Option<bool>> {
+    let base = hub.path(repo);
+    let head = hub.path(&pr.head_repo);
+    let fetched = git::fetch_head(&base, &head, &pr.head_ref, item.number).await?;
+    if git::ahead(&base, &pr.base, &fetched).await? == 0 {
+        close_empty(hub, repo, item);
+        return Ok(None);
+    }
+    let base_ref = format!("refs/heads/{}", pr.base);
+    Ok(Some(
+        git::merge_tree(&base, &base_ref, &fetched).await?.is_some(),
+    ))
 }
 
 /// A branch's reference, as `GET /repos/{repo}/git/ref/heads/{branch}`, or 404

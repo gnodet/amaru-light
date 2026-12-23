@@ -830,7 +830,7 @@ impl Store {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
              AND (EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?2)
-                  OR EXISTS (SELECT 1 FROM json_each(data, '$.dependencies') WHERE value = ?2))
+                  OR EXISTS (SELECT 1 FROM json_each(data, '$.integrating.dependencies') WHERE value = ?2))
              AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
@@ -1478,7 +1478,7 @@ mod tests {
             .unwrap()
             .unwrap();
         both.stacked_on = vec![1, 2];
-        both.dependencies = Some(vec![1, 2, 5]);
+        both.follow(&[1, 2, 5]);
         store.save(&mut both).unwrap();
         let found = |n| store.dependents("me/app", n).unwrap().len();
         assert_eq!(found(5), 1, "found through a dependency not stacked on yet");

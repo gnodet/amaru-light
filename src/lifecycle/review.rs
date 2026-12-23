@@ -5,7 +5,7 @@ use crate::{
     db::Note,
     forge::{Feedback, FeedbackKind, PullRequest, Target},
     settings::ProjectSettings,
-    ticket::{Goal, Owed, PrTarget, ReviewRound, State, Ticket},
+    ticket::{Goal, Owed, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -249,7 +249,7 @@ fn resolving_threads(round: &ReviewRound) -> Vec<&str> {
 /// base and its parents, so a conflict with the base is a parent's, for its
 /// own ticket to rebase, and a rebase of this branch would not help.
 fn conflict(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> Option<Feedback> {
-    if ticket.pr_target == PrTarget::Base && ticket.on_integration() {
+    if ticket.pr_on_base() && ticket.on_integration() {
         return None;
     }
     let id = format!("conflict-{}", pr.head_sha);
@@ -607,8 +607,8 @@ fn dependencies_changed(
         return Ok(false);
     }
     let changed = super::stack::parents_wanted(svc, project, ticket, blocked_by)?.is_some();
-    if ticket.dependencies.as_deref() != Some(blocked_by) {
-        ticket.dependencies = Some(blocked_by.to_vec());
+    if ticket.dependencies() != Some(blocked_by) {
+        ticket.follow(blocked_by);
         if !changed {
             svc.store.save(ticket)?;
         }
@@ -1361,7 +1361,7 @@ mod tests {
             conflict(&ticket, "main", &pr).is_some(),
             "its own pull request"
         );
-        ticket.pr_target = PrTarget::Base;
+        ticket.open_pr_on_base();
         assert!(conflict(&ticket, "main", &pr).is_none());
     }
 

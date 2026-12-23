@@ -4091,7 +4091,7 @@ async fn a_workflow_driven_ticket_that_commits_nothing_opens_its_pull_request_on
     let fake = Fake::new("").await;
     let third = Box::pin(a_workflow_ticket_on_two_parents(&fake, true)).await;
     assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
-    assert_eq!(third.pr_target, crate::ticket::PrTarget::Base);
+    assert!(third.pr_on_base());
     let forge = fake.forge.state();
     let pr = forge.prs.last().unwrap();
     assert_eq!(pr.base, "main");

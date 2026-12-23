@@ -446,6 +446,23 @@ pub struct StackConflict {
     pub tips: Vec<String>,
 }
 
+/// What a ticket on an integration branch keeps of its issue and its pull
+/// request. Boxed in the ticket, which is large enough that each field it
+/// holds inline weighs on the stack of its decoding.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Integrating {
+    /// The issue's dependencies as last read, in order, those without a
+    /// pull request yet included. The parents follow them (see
+    /// `Job::follow_dependencies`). None when they are not followed: a
+    /// ticket on one parent or none, or one that left its integration
+    /// branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<Vec<u64>>,
+    /// Where the pull request points; see [`PrTarget`].
+    #[serde(default, skip_serializing_if = "PrTarget::is_stack")]
+    pub pr_target: PrTarget,
+}
+
 /// Where a stacked ticket's pull request points, chosen when it is opened.
 /// Not `Copy`, so that serde's `skip_serializing_if` may take it by reference.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -540,17 +557,12 @@ pub struct Ticket {
     /// before it existed; [`Ticket::parent_branches`] then reads `base`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stacked_branches: Vec<String>,
-    /// For a ticket on an integration branch: its issue's dependencies as
-    /// last read, in order, those without a pull request yet included. The
-    /// parents follow them (see `Job::follow_dependencies`). None when they
-    /// are not followed: a ticket on one parent or none, and rows saved
-    /// before they were.
+    /// For a ticket on an integration branch: the dependencies it follows
+    /// and where its pull request points (see [`Integrating`]). None for
+    /// any other ticket, and on rows saved before it existed. Read it with
+    /// [`Ticket::dependencies`] and [`Ticket::pr_on_base`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dependencies: Option<Vec<u64>>,
-    /// Where the pull request points; see [`PrTarget`]. Rows saved before
-    /// it existed load as `Stack`.
-    #[serde(default, skip_serializing_if = "PrTarget::is_stack")]
-    pub pr_target: PrTarget,
+    pub integrating: Option<Box<Integrating>>,
     /// For a ticket stacked on several parents: the integration commit its
     /// branch sits on, and the parents it was built from. The old tip is the
     /// fork point of the `--onto` rebase after a rebuild.
@@ -909,14 +921,40 @@ impl Ticket {
         self.base.clone().into_iter().collect()
     }
 
+    /// The issue's dependencies as last read, for a ticket that follows them.
+    pub fn dependencies(&self) -> Option<&[u64]> {
+        self.integrating.as_ref()?.dependencies.as_deref()
+    }
+
+    /// Follow `dependencies`, the issue's as just read.
+    pub fn follow(&mut self, dependencies: &[u64]) {
+        let integrating = self.integrating.get_or_insert_with(Box::default);
+        integrating.dependencies = Some(dependencies.to_vec());
+    }
+
+    /// Whether the pull request was opened on the project's base for good
+    /// (`PrTarget::Base`).
+    pub fn pr_on_base(&self) -> bool {
+        self.integrating
+            .as_ref()
+            .is_some_and(|i| i.pr_target == PrTarget::Base)
+    }
+
+    /// Keep the pull request on the project's base for good.
+    pub fn open_pr_on_base(&mut self) {
+        self.integrating.get_or_insert_with(Box::default).pr_target = PrTarget::Base;
+    }
+
     /// Stop being stacked: no parents, no integration branch to follow, no
-    /// dependencies to follow either.
+    /// dependencies to follow either. Where the pull request points stays.
     pub fn unstack(&mut self) {
         self.stacked_on.clear();
         self.stacked_branches.clear();
         self.integration = None;
         self.stack_conflict = None;
-        self.dependencies = None;
+        if let Some(integrating) = self.integrating.as_mut() {
+            integrating.dependencies = None;
+        }
     }
 
     /// What the ticket works on.
@@ -1340,22 +1378,21 @@ mod tests {
             "state":"AWAITING_REVIEW","reason":null,"branch":"b","base":"b-base",
             "stacked_on":[1,2],"worktree":null,"session_id":null,"pr_number":100,"fix_rounds":0,
             "review_rounds":0,"handled_feedback":[],"blocked_at":null}"#;
-        let ticket: Ticket = serde_json::from_str(json).unwrap();
-        assert_eq!(ticket.pr_target, PrTarget::Stack);
-        assert!(ticket.dependencies.is_none());
+        let mut ticket: Ticket = serde_json::from_str(json).unwrap();
+        assert!(!ticket.pr_on_base());
+        assert!(ticket.dependencies().is_none());
         let saved = serde_json::to_value(&ticket).unwrap();
-        assert!(saved.get("pr_target").is_none());
-        assert!(saved.get("dependencies").is_none());
-        let on_base = Ticket {
-            pr_target: PrTarget::Base,
-            dependencies: Some(vec![1, 2, 5]),
-            ..ticket
-        };
-        let saved = serde_json::to_value(&on_base).unwrap();
-        assert_eq!(saved["pr_target"], "base");
-        let back: Ticket = serde_json::from_value(saved).unwrap();
-        assert_eq!(back.pr_target, PrTarget::Base);
-        assert_eq!(back.dependencies, Some(vec![1, 2, 5]));
+        assert!(saved.get("integrating").is_none());
+        ticket.open_pr_on_base();
+        ticket.follow(&[1, 2, 5]);
+        let saved = serde_json::to_value(&ticket).unwrap();
+        assert_eq!(saved["integrating"]["pr_target"], "base");
+        let mut back: Ticket = serde_json::from_value(saved).unwrap();
+        assert!(back.pr_on_base());
+        assert_eq!(back.dependencies(), Some(&[1, 2, 5][..]));
+        back.unstack();
+        assert!(back.dependencies().is_none());
+        assert!(back.pr_on_base(), "the pull request stays on the base");
     }
 
     #[test]

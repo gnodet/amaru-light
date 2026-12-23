@@ -11,9 +11,7 @@ use crate::{
     forge::{NewPullRequest, PullRequest, Target, notice},
     lifecycle::risk::RiskAssessment,
     settings::{GuardInput, Level, SelfReview},
-    ticket::{
-        Effort, EffortSource, Goal, Origin, Owed, PrTarget, ReviewEffort, State, Subject, slug,
-    },
+    ticket::{Effort, EffortSource, Goal, Origin, Owed, ReviewEffort, State, Subject, slug},
 };
 use anyhow::{Context, Result};
 
@@ -553,7 +551,7 @@ impl Job<'_> {
     /// issue or give it work of its own; it never ends by itself.
     async fn nothing_left_to_integrate(&self) -> Result<()> {
         let t = &self.ticket;
-        let Some(pr) = t.pr_number.filter(|_| t.pr_target == PrTarget::Base) else {
+        let Some(pr) = t.pr_number.filter(|_| t.pr_on_base()) else {
             return Ok(());
         };
         if t.is_stacked() || self.own_commits().await? > 0 {
@@ -576,7 +574,7 @@ impl Job<'_> {
             && self.ticket.on_integration()
             && self.own_commits().await? == 0
         {
-            self.ticket.pr_target = PrTarget::Base;
+            self.ticket.open_pr_on_base();
         }
         Ok(())
     }
@@ -1265,8 +1263,7 @@ impl Job<'_> {
         // parent's branch, or its integration branch, so that its diff shows
         // only its own commits. One that takes over a pull request targets the
         // same branch as that one, which is upstream.
-        let stacked_base =
-            t.is_stacked() && self.project.fork.is_none() && t.pr_target == PrTarget::Stack;
+        let stacked_base = t.is_stacked() && self.project.fork.is_none() && !t.pr_on_base();
         let keeps_base = t.origin == Origin::Adopted || stacked_base;
         let base = if keeps_base { t.base.clone() } else { None };
         let worktree = self.worktree()?;
@@ -1340,7 +1337,7 @@ impl Job<'_> {
         match links.as_slice() {
             [] => String::new(),
             [one] => format!("\n\nThis builds on the work for {one}, which is not merged yet."),
-            [rest @ .., last] if self.ticket.pr_target == PrTarget::Base => format!(
+            [rest @ .., last] if self.ticket.pr_on_base() => format!(
                 "\n\nThis pull request merges the pull requests for {} and {last}, which are \
                  not merged yet, so that they can be tried together. It is not meant to be merged.",
                 rest.join(", ")
