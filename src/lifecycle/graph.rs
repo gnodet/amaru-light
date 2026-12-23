@@ -49,6 +49,7 @@ enum Flow {
 /// whether it needs a worker slot.
 const fn mirror(action: SystemAction) -> State {
     match action {
+        SystemAction::Plan => State::Planning,
         SystemAction::RunChecks => State::Checking,
         SystemAction::SelfReview => State::SelfReview,
         SystemAction::Publish | SystemAction::PostAnalysis => State::Publishing,

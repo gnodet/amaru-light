@@ -4,14 +4,17 @@
 mod analyze;
 mod branch;
 pub(crate) mod context;
+mod escalate;
 mod graph;
 mod guide;
 mod history;
 mod mcp;
 mod opinion;
+mod plan;
 mod profile;
 mod resolve;
 mod review;
+mod risk;
 mod scope;
 mod screen;
 mod settle;
@@ -41,6 +44,7 @@ use tokio::sync::Notify;
 pub use branch::delete_owed;
 pub use graph::{answer, publish_stopped, run_graph, start as start_run, sync_run, waits_on_page};
 pub use mcp::McpChoice;
+pub use plan::PLAN_FILE;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
@@ -269,6 +273,27 @@ impl fmt::Display for Blocked {
 }
 
 impl std::error::Error for Blocked {}
+
+/// A ticket's implementation struggled in a way a stronger agent might get
+/// past — a turn ran out of time, for instance. When the project lets a ticket
+/// escalate (#31) and a higher level is still in reach, the ticket redoes the
+/// implementation at that level; otherwise it blocks with the carried reason,
+/// exactly as it did before escalation existed.
+#[derive(Debug)]
+pub struct Struggle(pub String);
+
+impl fmt::Display for Struggle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Struggle {}
+
+/// A turn-level failure a stronger agent might get past, for [`Struggle`].
+pub fn struggle(reason: impl Into<String>) -> anyhow::Error {
+    Struggle(reason.into()).into()
+}
 
 /// The ticket was cancelled while a step ran.
 #[derive(Debug)]
@@ -704,7 +729,8 @@ impl<'a> Job<'a> {
             State::Queued => return self.prepare().await,
             State::Preparing => return self.create_worktree().await,
             State::Analyzing => return Box::pin(self.analyze()).await,
-            State::Implementing => return self.implement().await,
+            State::Planning => return Box::pin(self.plan()).await,
+            State::Implementing => return Box::pin(self.implement()).await,
             State::Checking => Box::pin(self.check()).await?,
             State::SelfReview => Box::pin(self.self_review()).await?,
             State::Publishing => Box::pin(self.publish()).await?,
@@ -715,9 +741,20 @@ impl<'a> Job<'a> {
     }
 
     /// Turn a step error into a blocked or cancelled ticket; pass others on.
+    /// A ticket that struggled escalates to a stronger level when it can (#31),
+    /// and blocks with the carried reason when it cannot.
     async fn stop(&mut self, error: anyhow::Error) -> Result<()> {
         if error.is::<Cancelled>() {
             return Box::pin(self.halt()).await;
+        }
+        if error.is::<Struggle>() {
+            let Struggle(reason) = error
+                .downcast::<Struggle>()
+                .unwrap_or_else(|_| unreachable!("checked above"));
+            if let Some(next) = Box::pin(self.escalate("a turn timed out")).await? {
+                return self.transition(next);
+            }
+            return self.block(&reason).await;
         }
         match error.downcast::<Blocked>() {
             Ok(Blocked(reason)) => self.block(&reason).await,

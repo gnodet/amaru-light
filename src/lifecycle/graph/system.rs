@@ -7,11 +7,11 @@
 
 use super::Exec;
 use crate::{
-    lifecycle::{Job, StepEnd, analyze::read_analysis, blocked},
+    lifecycle::{Job, StepEnd, analyze::read_analysis, blocked, plan::PlanEnd},
     ticket::{Owed, State},
     workflow::{
         model::SystemAction,
-        plan::{Outcome, OutcomeKind},
+        plan::{Outcome, OutcomeKind, Question},
     },
 };
 use anyhow::{Context, Result};
@@ -42,6 +42,7 @@ impl Job<'_> {
             Box::pin(self.guide()).await?;
         }
         match action {
+            SystemAction::Plan => Box::pin(self.plan_step()).await,
             SystemAction::RunChecks => Box::pin(self.checks_until_green()).await,
             SystemAction::SelfReview => Box::pin(self.review_step()).await,
             SystemAction::Publish if step == SystemAction::AwaitReview => {
@@ -61,6 +62,37 @@ impl Job<'_> {
         self.ticket.state = state;
         self.save()?;
         Ok(self.slot_fits())
+    }
+
+    /// Triage the effort and write a plan, as the plan phase does on both
+    /// paths. Its outputs feed the workflow's later conditions and contracts.
+    async fn plan_step(&mut self) -> Result<Exec> {
+        match Box::pin(self.plan_phase()).await? {
+            PlanEnd::NeedsInput(questions) => {
+                let mut outcome = Outcome::of(OutcomeKind::NeedsInput);
+                outcome.summary = "The plan needs answers before the work can start.".into();
+                outcome.questions = questions
+                    .into_iter()
+                    .map(|text| Question {
+                        text,
+                        essential: true,
+                    })
+                    .collect();
+                Ok(Exec::Ended(Box::new(outcome)))
+            }
+            PlanEnd::Skipped => Ok(ended(&[])),
+            PlanEnd::Planned => {
+                let (level, plan_needed) = self.ticket.effort.as_deref().map_or_else(
+                    || (self.project.effort.default, false),
+                    |e| (e.level, e.plan_needed.unwrap_or(false)),
+                );
+                Ok(ended(&[
+                    ("level", json!(level)),
+                    ("plan_needed", json!(plan_needed)),
+                    ("plan", json!(self.read_plan())),
+                ]))
+            }
+        }
     }
 
     /// Run the checks, with the agent fixing failures, until they pass. Each

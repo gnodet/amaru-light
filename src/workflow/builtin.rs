@@ -81,26 +81,30 @@ const fn pipeline() -> [(&'static str, &'static str, NodeKind); 6] {
     ]
 }
 
-/// Where the designer draws each step: the pipeline left to right, the
-/// review's outcomes stacked after its condition.
+/// Where the designer draws each step: the plan and the pipeline left to
+/// right, the review's outcomes stacked after its condition.
 fn place(id: &str) -> Position {
     let (x, y) = match id {
-        "implement" => (0.0, 0.0),
-        "run_checks" => (300.0, 0.0),
-        "self_review" => (600.0, 0.0),
-        "publish" => (900.0, 0.0),
-        "await_review" => (1200.0, 0.0),
-        "review_result" => (1500.0, 0.0),
-        "merged" => (1800.0, -130.0),
-        "closed" => (1800.0, 0.0),
-        _ => (1800.0, 130.0),
+        "plan" => (0.0, 0.0),
+        "implement" => (300.0, 0.0),
+        "run_checks" => (600.0, 0.0),
+        "self_review" => (900.0, 0.0),
+        "publish" => (1200.0, 0.0),
+        "await_review" => (1500.0, 0.0),
+        "review_result" => (1800.0, 0.0),
+        "merged" => (2100.0, -130.0),
+        "closed" => (2100.0, 0.0),
+        _ => (2100.0, 130.0),
     };
     Position { x, y }
 }
 
 fn nodes() -> Vec<Node> {
     let end = |result| NodeKind::Terminal(TerminalStep { result });
-    let mut nodes = vec![node("implement", "Implement", implement())];
+    let mut nodes = vec![
+        node("plan", "Plan", system(SystemAction::Plan, None)),
+        node("implement", "Implement", implement()),
+    ];
     for (id, name, kind) in pipeline() {
         nodes.push(node(id, name, kind));
     }
@@ -112,13 +116,109 @@ fn nodes() -> Vec<Node> {
 /// The built-in Default workflow.
 pub fn default_graph() -> Graph {
     Graph {
-        start: "implement".into(),
+        start: "plan".into(),
         nodes: nodes(),
         edges: edges(),
     }
 }
 
 fn edges() -> Vec<Edge> {
+    let line = [
+        ("plan", "implement"),
+        ("implement", "run_checks"),
+        ("run_checks", "self_review"),
+        ("self_review", "publish"),
+        ("publish", "await_review"),
+        ("await_review", "review_result"),
+    ];
+    let mut edges: Vec<Edge> = line.iter().map(|(a, b)| edge(a, b, None)).collect();
+    edges.extend([
+        edge("review_result", "address_review", review_is("changes")),
+        edge("review_result", "closed", review_is("closed")),
+        edge("review_result", "merged", None),
+        edge("address_review", "run_checks", None),
+    ]);
+    edges
+}
+
+/// The built-in Default workflow as it was before the plan step (#29), frozen
+/// so the migration can tell an unedited Default from one a project changed.
+/// Never edit this: it must match exactly what older databases stored.
+pub fn default_graph_v1() -> Graph {
+    Graph {
+        start: "implement".into(),
+        nodes: v1_nodes(),
+        edges: v1_edges(),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // A frozen literal snapshot; it must not change.
+fn v1_nodes() -> Vec<Node> {
+    use SystemAction::{AddressReview, AwaitReview, Publish, RunChecks, SelfReview};
+    let at = |id: &str, name: &str, kind: NodeKind, x: f64, y: f64| Node {
+        id: id.into(),
+        name: name.into(),
+        description: String::new(),
+        position: Position { x, y },
+        kind,
+    };
+    let end = |result| NodeKind::Terminal(TerminalStep { result });
+    vec![
+        at("implement", "Implement", implement(), 0.0, 0.0),
+        at(
+            "run_checks",
+            "Run checks",
+            system(RunChecks, None),
+            300.0,
+            0.0,
+        ),
+        at(
+            "self_review",
+            "Self review",
+            system(SelfReview, None),
+            600.0,
+            0.0,
+        ),
+        at("publish", "Publish", system(Publish, None), 900.0, 0.0),
+        at(
+            "await_review",
+            "Await review",
+            system(AwaitReview, None),
+            1200.0,
+            0.0,
+        ),
+        at(
+            "review_result",
+            "Review result",
+            NodeKind::Condition,
+            1500.0,
+            0.0,
+        ),
+        at(
+            "address_review",
+            "Address review",
+            system(AddressReview, Some(50)),
+            1800.0,
+            130.0,
+        ),
+        at(
+            "merged",
+            "Merged",
+            end(TerminalResult::Success),
+            1800.0,
+            -130.0,
+        ),
+        at(
+            "closed",
+            "Closed",
+            end(TerminalResult::Cancelled),
+            1800.0,
+            0.0,
+        ),
+    ]
+}
+
+fn v1_edges() -> Vec<Edge> {
     let line = [
         ("implement", "run_checks"),
         ("run_checks", "self_review"),

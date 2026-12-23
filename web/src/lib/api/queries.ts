@@ -22,13 +22,15 @@ import type {
   Deleted,
   Info,
   InstallResult,
+  Level,
+  LoginStatus,
+  LoginView,
   McpCatalogEntry,
   McpServer,
   McpServerSpec,
   McpTest,
-  LoginStatus,
-  LoginView,
   Pending,
+  Plan,
   Profile,
   ProfileSpec,
   ProjectEvents,
@@ -64,6 +66,7 @@ export const keys = {
   ticket: (id: number) => ['tickets', id] as const,
   events: (id: number) => ['tickets', id, 'events'] as const,
   pending: (id: number) => ['tickets', id, 'pending'] as const,
+  plan: (id: number) => ['tickets', id, 'plan'] as const,
   runtimes: ['runtimes'] as const,
   install: (name: string) => ['install', name] as const,
   accounts: ['accounts'] as const,
@@ -146,6 +149,14 @@ export const pendingQuery = (id: number) =>
   })
 
 const TICKET_EVENTS_PER_PAGE = 200
+
+/** The plan the plan phase wrote, while the worktree still holds it. */
+export const planQuery = (id: number) =>
+  queryOptions({
+    queryKey: keys.plan(id),
+    queryFn: () => api.get<Plan>(`/api/tickets/${id}/plan`),
+    refetchInterval: POLL.ticket,
+  })
 
 /**
  * The ticket's event log, loaded newest-first with pagination.
@@ -333,6 +344,8 @@ export function useClaim() {
       analyze: boolean
       agent: string
       adopt_mode?: 'babysit' | 'takeover'
+      effort?: Level
+      plan?: boolean
     }) => api.post<Claimed>('/api/tickets', body),
     onSuccess: () => client.invalidateQueries({ queryKey: keys.tickets }),
   })
@@ -369,6 +382,17 @@ export function useChooseAgent(id: number) {
   const client = useQueryClient()
   return useMutation({
     mutationFn: (agent: string) => api.post<Ticket>(`/api/tickets/${id}/agent`, { agent }),
+    onSuccess: (ticket) => refreshTicket(client, ticket),
+  })
+}
+
+/** Set a ticket's effort level and whether it plans, before implementation starts. */
+export function useSetEffort(id: number) {
+  const client = useQueryClient()
+  return useMutation({
+    // plan: true/false sets it, null clears it back to automatic, omitted keeps it.
+    mutationFn: (body: { level?: Level; plan?: boolean | null }) =>
+      api.post<Ticket>(`/api/tickets/${id}/effort`, body),
     onSuccess: (ticket) => refreshTicket(client, ticket),
   })
 }

@@ -129,7 +129,7 @@ async fn shows_a_run_with_its_graph_steps_and_events() {
     let (_, list) = call(&app, get("/api/runs?repo=me/app&active=true")).await;
     assert_eq!(list["total"], 1);
     let (_, detail) = call(&app, get(&format!("/api/runs/{id}"))).await;
-    assert_eq!(detail["graph"]["start"], "implement");
+    assert_eq!(detail["graph"]["start"], "plan");
     let step = detail["steps"][0]["id"].as_i64().unwrap();
     let (_, step) = call(&app, get(&format!("/api/runs/{id}/steps/{step}"))).await;
     assert_eq!(step["attempts"].as_array().unwrap().len(), 1);

@@ -12,10 +12,36 @@ const SCREENS: Screen[] = [
   { name: 'ticket', path: '/#/tickets/1' },
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },
+  {
+    name: 'ticket-plan',
+    path: '/#/tickets/1',
+    setup: (page) => page.getByRole('button', { name: 'Plan', exact: true }).click(),
+  },
+  { name: 'ticket-escalated', path: '/#/tickets/7' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
   { name: 'project-settings', path: '/#/projects/acme/widgets/settings' },
+  {
+    name: 'project-settings-triage',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-triage').scrollIntoViewIfNeeded(),
+  },
+  {
+    name: 'project-settings-plan',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-plan').scrollIntoViewIfNeeded(),
+  },
+  {
+    name: 'project-settings-implementation',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-implementation').scrollIntoViewIfNeeded(),
+  },
+  {
+    name: 'project-settings-review',
+    path: '/#/projects/acme/widgets/settings',
+    setup: (page) => page.locator('#settings-review').scrollIntoViewIfNeeded(),
+  },
   { name: 'project-settings-file', path: '/#/projects/acme/gadgets/settings' },
   // Its Jira refuses the token: the Connection card says why.
   { name: 'project-access-failed', path: '/#/projects/acme/gadgets' },

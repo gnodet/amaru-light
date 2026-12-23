@@ -1716,12 +1716,6 @@ impl Settings {
     /// behaviour yet are refused so nobody configures a no-op.
     fn validate_effort(&self, project: &ProjectSettings) -> Result<()> {
         let repo = &project.repo;
-        if project.plan != Adaptive::Off {
-            bail!("{repo}: plan is not available yet; the plan phase arrives in #29");
-        }
-        if project.review.self_review == SelfReview::Adaptive {
-            bail!("{repo}: review.self adaptive is not available yet; it arrives in #30");
-        }
         if project.effort.max < project.effort.default {
             bail!(
                 "{repo}: effort.max ({}) must not be below effort.default ({})",
@@ -1887,18 +1881,24 @@ mod tests {
 
     #[test]
     fn refuses_modes_without_behaviour_yet() {
+        // `plan: on` is available now (#29); `adaptive` needs a triage agent.
         let on = format!("{PROJECT}plan: on\n");
-        let err = load(DAEMON, &on).unwrap_err().to_string();
-        assert!(
-            err.contains("plan is not available") && err.contains("#29"),
-            "{err}"
-        );
-        // `on` self-review is available now; `adaptive` is not.
+        assert!(load(DAEMON, &on).is_ok());
+        let adaptive = format!("{PROJECT}plan: adaptive\n");
+        let err = load(DAEMON, &adaptive).unwrap_err().to_string();
+        assert!(err.contains("triage is required"), "{err}");
+        let with_triage = format!("{PROJECT}plan: adaptive\neffort:\n  triage: claude\n");
+        assert!(load(DAEMON, &with_triage).is_ok());
+        // `on` and `adaptive` self-review are available now (#30); `adaptive`
+        // needs a triage agent, like adaptive planning.
         let review_on = format!("{PROJECT}review:\n  self: on\n");
         assert!(load(DAEMON, &review_on).is_ok());
         let adaptive = format!("{PROJECT}review:\n  self: adaptive\n");
         let err = load(DAEMON, &adaptive).unwrap_err().to_string();
-        assert!(err.contains("#30"), "{err}");
+        assert!(err.contains("triage is required"), "{err}");
+        let with_triage =
+            format!("{PROJECT}review:\n  self: adaptive\neffort:\n  triage: claude\n");
+        assert!(load(DAEMON, &with_triage).is_ok());
     }
 
     #[test]
