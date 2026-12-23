@@ -1275,6 +1275,39 @@ impl Forge for GitHub {
         });
         Ok(asked.next().map(|e| text(&e["created_at"])))
     }
+
+    async fn close_pr(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        self.comment(repo, number, comment).await?;
+        let path = format!("repos/{repo}/pulls/{number}");
+        self.send(Request::patch(path).field("state", "closed"))
+            .await?;
+        Ok(())
+    }
+
+    async fn sync_fork(&self, fork: &str, branch: &str) -> Result<()> {
+        let path = format!("repos/{fork}/merge-upstream");
+        match self.send(Request::post(path).field("branch", branch)).await {
+            // A fork branch with its own commits that merges cleanly gets a
+            // merge commit: it is no longer upstream's branch.
+            Ok(answer) if answer["merge_type"] == "merge" => {
+                Err(super::ForkDiverged::error(fork, branch, true))
+            }
+            Ok(_) => Ok(()),
+            // GitHub answers 409 when merging upstream into it conflicts.
+            Err(e) if api::is_conflict(&e) => Err(super::ForkDiverged::error(fork, branch, false)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn issues_enabled(&self, repo: &str) -> Result<bool> {
+        let found = self
+            .raw_repository(repo)
+            .await?
+            .with_context(|| format!("{repo} does not exist or the token cannot see it"))?;
+        found["has_issues"]
+            .as_bool()
+            .with_context(|| format!("GitHub did not say whether {repo} has issues"))
+    }
 }
 
 /// A comment of a review to submit, on the changed side of the diff.

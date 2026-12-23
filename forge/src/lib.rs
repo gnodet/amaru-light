@@ -856,7 +856,69 @@ pub trait Forge: Send + Sync {
     ) -> Result<Option<String>> {
         anyhow::bail!("this forge cannot list the review requests of {repo}#{pr}")
     }
+    /// Close a pull request without merging it, with `comment` posted on it
+    /// first.
+    async fn close_pr(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        let _ = comment;
+        anyhow::bail!("cannot close {repo}#{number}: not supported by this forge")
+    }
+    /// Bring `branch` of the fork `fork` up to the same branch of the
+    /// repository it was forked from, so that a pull request from the fork
+    /// does not show upstream's newer commits as its own. Fails with
+    /// [`ForkDiverged`] when the fork's branch has commits upstream lacks:
+    /// GitHub then either refuses on a conflict, leaving
+    /// the branch as it was, or merges upstream in with a merge commit, which
+    /// leaves the branch different from upstream's. A fork branch that is
+    /// not behind upstream is left as it is, even with commits of its own:
+    /// GitHub answers that there is nothing to merge.
+    async fn sync_fork(&self, fork: &str, branch: &str) -> Result<()> {
+        anyhow::bail!("cannot sync {branch} of {fork}: not supported by this forge")
+    }
+    /// Whether `repo` has its issues turned on.
+    async fn issues_enabled(&self, repo: &str) -> Result<bool> {
+        anyhow::bail!("cannot tell whether {repo} has issues: not supported by this forge")
+    }
 }
+
+/// A fork sync could not make the fork's `branch` the same as upstream's,
+/// because the fork has commits upstream lacks: `merged` when the forge
+/// merged upstream in with a merge commit, otherwise it refused on a conflict
+/// and left the branch as it was. Retrying does not help: a person must
+/// reset the branch, so the lifecycle stops the ticket on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkDiverged {
+    pub fork: String,
+    pub branch: String,
+    pub merged: bool,
+}
+
+impl ForkDiverged {
+    pub fn error(fork: &str, branch: &str, merged: bool) -> anyhow::Error {
+        Self {
+            fork: fork.to_owned(),
+            branch: branch.to_owned(),
+            merged,
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for ForkDiverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { fork, branch, .. } = self;
+        let what = if self.merged {
+            "GitHub merged upstream into it with a merge commit"
+        } else {
+            "merging upstream into it conflicts"
+        };
+        write!(
+            f,
+            "cannot bring {branch} of the fork {fork} up to upstream: it has commits upstream does not have and {what}; reset it to upstream's {branch} by hand"
+        )
+    }
+}
+
+impl std::error::Error for ForkDiverged {}
 
 /// Sends each project's ticket calls to its tracker: Jira for the
 /// repositories that have one, GitHub for every other.
