@@ -588,6 +588,10 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Er
 
 /// One piece of work in `repo`: on an issue or an adopted pull request; see
 /// [`Ticket::subject`].
+///
+/// Every `Option` field is `#[serde(default)]`: a missing one reads as None
+/// either way, and the default keeps the derived `Deserialize` within
+/// clippy's stack frame limit, which a field without it uses up faster.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Ticket {
     pub id: i64,
@@ -612,9 +616,12 @@ pub struct Ticket {
     pub origin: Origin,
     pub state: State,
     /// Why the ticket is blocked, or what it waits for.
+    #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
     pub branch: Option<String>,
     /// The branch this ticket's branch starts from and targets.
+    #[serde(default)]
     pub base: Option<String>,
     /// The repository the adopted pull request's branch is on, when it differs
     /// from the project's fork, for example when adopting a fork PR with
@@ -690,8 +697,10 @@ pub struct Ticket {
     /// is accepted; `poll_review` retries it until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retarget_pending: Option<Box<BranchName>>,
+    #[serde(default)]
     pub worktree: Option<PathBuf>,
     /// The agent CLI session, resumed for every later step.
+    #[serde(default)]
     pub session_id: Option<String>,
     /// The agent whose session `session_id` is. Empty for a session started
     /// before tickets could change agents: it is the project's configured one.
@@ -702,6 +711,7 @@ pub struct Ticket {
     /// CLI could not find it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pin: Option<Box<SessionPin>>,
+    #[serde(default)]
     pub pr_number: Option<u64>,
     /// The goal-specific payload: the fields only this ticket's goal uses.
     #[serde(default)]
@@ -733,6 +743,7 @@ pub struct Ticket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ReviewDecision>,
     /// When the ticket became blocked, as an RFC 3339 time.
+    #[serde(default)]
     pub blocked_at: Option<String>,
     /// The state to return to when a human unblocks the ticket.
     #[serde(default)]
