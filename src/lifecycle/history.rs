@@ -42,10 +42,12 @@ impl Job<'_> {
         Box::pin(self.drop_merged_parents()).await?;
         Box::pin(self.finish_retarget()).await?;
         Box::pin(self.refresh_integration()).await?;
-        let fork = self.live_fork_point(&worktree).await?;
         let base = self.freshen_base().await?;
-        // With a fork point there is always a `--onto` to run, even when the
-        // base is already an ancestor, so skip the "nothing to do" shortcut.
+        let fork = self.fork_point_for(&worktree, &base).await?;
+        // A fork point still in force means the base does not contain it: the
+        // parent's commits reached the base under other ids (a squash or
+        // rebase merge), and the `--onto` must run to leave them out even when
+        // the base is already an ancestor, so skip the "nothing to do" shortcut.
         if fork.is_none() && self.svc.workspace.contains(&worktree, &base).await? {
             self.clear_given_up()?;
             return Ok(false);
@@ -63,7 +65,9 @@ impl Job<'_> {
                 "the branch still conflicts with {base}; pushing it as it is"
             ));
             // Remember the commit we gave up on so a stacked ticket is not
-            // republished for the same conflict; the fork point stays set.
+            // republished for the same conflict. The fork point stays set
+            // for the next try, but only until the base contains it
+            // (`fork_point_for`), which also drops this give-up.
             self.record_given_up(&worktree, &base).await?;
             self.event("REBASE_GIVEN_UP", &json!({ "onto": base }))?;
             return Ok(false);
@@ -72,7 +76,8 @@ impl Job<'_> {
         Ok(true)
     }
 
-    /// A clean rebase: the fork point and any give-up marker are done with.
+    /// A clean rebase: the branch now sits on the base, so the fork point and
+    /// any give-up marker are done with.
     async fn after_clean_rebase(&mut self, base: &str) -> Result<()> {
         self.clear_fork_point()?;
         self.clear_given_up()?;
@@ -87,15 +92,20 @@ impl Job<'_> {
     /// commits. A conflict is left for `freshen` to hand to the agent.
     pub(super) async fn settle_on_base(&mut self) -> Result<()> {
         let worktree = self.worktree()?;
-        let Some(fork) = self.live_fork_point(&worktree).await? else {
+        if self.live_fork_point(&worktree).await?.is_none() {
             return Ok(());
-        };
+        }
         let base = self.base_ref()?;
+        // A fork point the base contains is spent: a plain rebase then.
+        let fork = self.fork_point_for(&worktree, &base).await?;
         if self.svc.workspace.contains(&worktree, &base).await? {
             return Ok(());
         }
         self.remember_lease().await?;
-        if self.rebase_or_onto(&worktree, &base, Some(&fork)).await? {
+        if self
+            .rebase_or_onto(&worktree, &base, fork.as_deref())
+            .await?
+        {
             self.after_clean_rebase(&base).await?;
         }
         Ok(())
@@ -114,6 +124,34 @@ impl Job<'_> {
             return Ok(None);
         }
         Ok(fork)
+    }
+
+    /// The fork point to rebase onto `base` from, if one is still needed: the
+    /// live one ([`Job::live_fork_point`]), unless `base` already contains it.
+    /// Then the parent merged with a merge commit (or the new base was built on
+    /// the old one), so a plain rebase replays only the branch's own commits,
+    /// while `--onto` would replay the base's commits since the fork point and
+    /// conflict with itself. Such a fork point is spent and dropped, with any
+    /// give-up recorded against it: that one says nothing about a real
+    /// conflict.
+    async fn fork_point_for(&mut self, worktree: &Path, base: &str) -> Result<Option<String>> {
+        let Some(fork) = self.live_fork_point(worktree).await? else {
+            return Ok(None);
+        };
+        if self
+            .svc
+            .workspace
+            .is_ancestor(worktree, &fork, base)
+            .await?
+        {
+            self.log(&format!(
+                "fork point {fork} is already in {base}; rebasing without it"
+            ));
+            self.clear_fork_point()?;
+            self.clear_given_up()?;
+            return Ok(None);
+        }
+        Ok(Some(fork))
     }
 
     /// Fetch the ref the branch should sit on and return it: a stacked ticket's
@@ -715,6 +753,9 @@ impl Job<'_> {
     /// The agent rebases the branch onto a base it conflicts with; the
     /// change then goes through the checks again. With a fork point, the
     /// agent rebases `--onto` it, as the daemon's clean rebase would have.
+    /// A turn that leaves the branch on the base spends the fork point; one
+    /// that does not (the rebase was left unfinished and aborted) keeps it
+    /// for the next try.
     async fn rebase_turn(&mut self, base: &str, fork: Option<&str>) -> Result<()> {
         self.log(&format!(
             "the branch conflicts with {base}: the agent rebases it"
@@ -741,7 +782,12 @@ impl Job<'_> {
         self.ticket.rebase_turns += 1;
         self.accept(report).await?;
         Box::pin(self.repair_history()).await?;
-        self.commit_leftovers("Complete the rebase").await
+        self.commit_leftovers("Complete the rebase").await?;
+        let worktree = self.worktree()?;
+        if self.svc.workspace.contains(&worktree, base).await? {
+            self.clear_fork_point()?;
+        }
+        Ok(())
     }
 
     /// Keep the commit the branch has on `origin` before it is rewritten:
@@ -773,7 +819,7 @@ impl Job<'_> {
         // Count from the fork point when one is in force: the branch then
         // still sits on an old integration commit, whose merges are the
         // parents', not the ticket's.
-        let fork = self.live_fork_point(&worktree).await?;
+        let fork = self.fork_point_for(&worktree, &base).await?;
         if self.merges(fork.as_deref()).await? == 0 {
             return Ok(());
         }
@@ -802,7 +848,7 @@ impl Job<'_> {
         );
         Box::pin(self.repair_turn(&problem, &fix)).await?;
         let worktree = self.worktree()?;
-        let fork = self.live_fork_point(&worktree).await?;
+        let fork = self.fork_point_for(&worktree, base).await?;
         let merges = self.merges(fork.as_deref()).await?;
         if merges > 0 {
             return Err(blocked(format!(

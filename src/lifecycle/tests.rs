@@ -4324,6 +4324,101 @@ async fn stacked_rebase_conflict_clears_the_fork_point() {
     assert_eq!(ahead, 1, "only the stacked ticket's own commit on the base");
 }
 
+/// Count the events of `kind` on the ticket.
+fn event_count(fake: &Fake, ticket: &Ticket, kind: &str) -> usize {
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    events.iter().filter(|e| e.kind == kind).count()
+}
+
+/// A ticket stacked on #1, whose parent merges with a merge commit (so its tip
+/// is in `main`) while `main` moves in a way that conflicts with the ticket's
+/// own commit: the daemon retargets, its `--onto` rebase conflicts and the
+/// agent resolves it. `main` also writes `other.txt` twice after the fork
+/// point, so replaying `main`'s own commits from a stale fork point conflicts
+/// with `main` itself, as on a real base whose commits do not replay cleanly.
+/// Returns the ticket, published again, and the retarget's fork point.
+async fn retargeted_after_a_merge_commit(fake: &Fake) -> (Ticket, String) {
+    let first = drive(fake, fake.claim(1).await).await;
+    assert_eq!(first.state, State::AwaitingReview);
+    fake.forge.set_blocked_by(2, vec![1]);
+    let second = drive(fake, fake.claim(2).await).await;
+    assert_eq!(second.stacked_on, [1]);
+    let worktree = second.worktree.clone().unwrap();
+    let fork = run_git(&worktree, &["rev-parse", "HEAD~1"]).await;
+    fake.forge.merge_at(0).await;
+    fake.upstream_commit("feature.txt", "main-change\n").await;
+    fake.upstream_commit("other.txt", "one\n").await;
+    fake.upstream_commit("other.txt", "two\n").await;
+    let first = poll_review(&fake.svc, first).await.unwrap();
+    assert_eq!(first.state, State::Done);
+    let second = poll_review(&fake.svc, second).await.unwrap();
+    assert_eq!(second.state, State::Publishing);
+    let second = drive(fake, second).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    assert!(has_event(fake, &second, "RETARGETED"));
+    assert_eq!(event_count(fake, &second, "REBASE_CONFLICT"), 1);
+    (second, fork)
+}
+
+/// Move `main` with a commit that does not touch the ticket's files and give
+/// the ticket feedback, so it publishes again over the moved base.
+async fn republish_over_a_moved_base(fake: &Fake, ticket: Ticket) -> Ticket {
+    fake.upstream_commit("other.txt", "three\n").await;
+    fake.forge.add_feedback(feedback("line-9", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    drive(fake, ticket).await
+}
+
+#[tokio::test]
+async fn a_merged_parent_fork_point_is_dropped_after_the_agent_rebases() {
+    let fake = Fake::new("").await;
+    let (second, _) = Box::pin(retargeted_after_a_merge_commit(&fake)).await;
+    assert!(second.fork_point.is_none(), "fork point left set");
+    let second = Box::pin(republish_over_a_moved_base(&fake, second)).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    // The base moved cleanly: the daemon rebased by itself, with no replay of
+    // `main`'s own commits from the old fork point.
+    assert_eq!(event_count(&fake, &second, "REBASE_CONFLICT"), 1);
+    assert!(!has_event(&fake, &second, "REBASE_GIVEN_UP"));
+    let events = fake.svc.store.events(second.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "BRANCH_REBASED" && e.payload["by"] == "amaru"),
+        "no rebase by the daemon"
+    );
+    let worktree = second.worktree.clone().unwrap();
+    let main = run_git(&worktree, &["rev-parse", "upstream/main"]).await;
+    assert!(git_ok(&worktree, &["merge-base", "--is-ancestor", &main, "HEAD"]).await);
+    let ahead = fake
+        .svc
+        .workspace
+        .ahead(&worktree, "upstream/main")
+        .await
+        .unwrap();
+    assert_eq!(ahead, 2, "the ticket's own commit and the feedback's");
+}
+
+#[tokio::test]
+async fn a_stale_fork_point_in_the_base_is_dropped_and_its_give_up_cleared() {
+    let fake = Fake::new("").await;
+    let (mut second, fork) = Box::pin(retargeted_after_a_merge_commit(&fake)).await;
+    // Model a row the old code left behind (seen on fork issue #46): the fork
+    // point kept although `main` contains it, and a give-up recorded against
+    // the bogus replay it caused. Only this state is written directly.
+    let worktree = second.worktree.clone().unwrap();
+    let given_up = run_git(&worktree, &["rev-parse", "upstream/main"]).await;
+    second.fork_point = Some(fork);
+    second.rebase_given_up_at = Some(given_up);
+    fake.svc.store.save(&mut second).unwrap();
+    let second = Box::pin(republish_over_a_moved_base(&fake, second)).await;
+    assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
+    assert!(second.fork_point.is_none(), "fork point left set");
+    assert!(second.rebase_given_up_at.is_none(), "give-up left set");
+    assert_eq!(event_count(&fake, &second, "REBASE_CONFLICT"), 1);
+    assert!(!has_event(&fake, &second, "REBASE_GIVEN_UP"));
+}
+
 #[tokio::test]
 async fn merging_a_parent_queues_its_dependents_for_maintenance() {
     let fake = Fake::new("").await;

@@ -910,6 +910,103 @@ async fn has_main_and_its_own_file(world: &World, child: &Value) {
     assert!(tree.contains("second.txt"), "{tree}");
 }
 
+/// A stacked ticket whose parent merges with a merge commit while main moves
+/// under it: the retarget's rebase conflicts and the agent resolves it. The
+/// parent's tip, kept as the fork point, is now in main, so it must not be
+/// used again: main writes `other.txt` twice after it, and replaying main's
+/// own commits from it would conflict with main itself. When main moves again
+/// and a review brings the ticket back, the daemon rebases cleanly by itself.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn rebases_a_retargeted_ticket_cleanly_after_the_base_moves_again() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&resolved_rebase_scenario());
+    let (child_pr, branch) = retargeted_through_a_conflict(&mut world).await;
+
+    // main moves again, and a review brings the ticket back to publish.
+    let moved = world
+        .hub
+        .push("me/app", "main", &[("other.txt", "three\n")])
+        .await
+        .unwrap();
+    review(&world, child_pr);
+    world.answered(child_pr).await;
+
+    assert_eq!(
+        kinds(&world),
+        ["implement", "implement", "rebase", "address_review"]
+    );
+    assert!(
+        !world.log().contains("pushing it as it is"),
+        "{}",
+        world.log()
+    );
+    assert!(contains(&world, "bot/app", &branch, &moved).await);
+    let fork = world.hub.repo_path("bot/app");
+    let range = format!("{moved}..{branch}");
+    let ahead = git(&fork, &["rev-list", "--count", &range]).await;
+    assert_eq!(ahead, "2", "the child's commit and the review's on main");
+    let base = world.hub.item("me/app", child_pr).unwrap().pr.unwrap().base;
+    assert_eq!(base, "main");
+    check_invariants(&world);
+}
+
+/// Take a parent to a pull request and a child stacked on it, then, while the
+/// daemon is down, move main in a way the child conflicts with and merge the
+/// parent, so the child first sees both at once. Waits until the child has
+/// retargeted onto main through a rebase turn, and gives back its pull
+/// request and branch.
+async fn retargeted_through_a_conflict(world: &mut World) -> (u64, String) {
+    let (first, parent) = world.issue_to_pull_request().await;
+    let parent_branch = parent["branch"].as_str().unwrap().to_owned();
+    let (second, child_pr) = stacked_on_the_fork(world, first, &parent_branch).await;
+    world.kill().await;
+    let hub = &world.hub;
+    let conflicting = [("second.txt", "theirs\n"), ("other.txt", "one\n")];
+    hub.push("me/app", "main", &conflicting).await.unwrap();
+    hub.push("me/app", "main", &[("other.txt", "two\n")])
+        .await
+        .unwrap();
+    let pr = parent["pr_number"].as_u64().unwrap();
+    hub.merge("me/app", pr).await.unwrap();
+    world.start();
+    world.wait_for(first, "DONE").await;
+    world
+        .until("the child retargets after a rebase turn", |w| {
+            kinds(w).iter().any(|k| k == "rebase")
+        })
+        .await;
+    let child = world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(child["base"], "main", "{child:#}");
+    (child_pr, child["branch"].as_str().unwrap().to_owned())
+}
+
+/// The parent's and the child's implement turns, a rebase turn that resolves
+/// the conflict for the child, and a review round that adds docs.
+fn resolved_rebase_scenario() -> Value {
+    let second_turn = json!({ "when": "implement", "files": { "second.txt": "two\n" } });
+    let rebase = json!({
+        "when": "rebase",
+        "run": ["git rebase --abort 2>/dev/null; git rebase -X theirs upstream/main"],
+    });
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    json!({ "turns": [{ "when": "implement" }, second_turn, rebase, docs] })
+}
+
+/// Open an issue that depends on #`first` and wait for its pull request, on
+/// `parent_branch` in the daemon. From a fork, the pull request already
+/// targets main. Gives back the issue and the pull request numbers.
+async fn stacked_on_the_fork(world: &World, first: u64, parent_branch: &str) -> (u64, u64) {
+    let stacked = Item {
+        body: format!("Depends on #{first}"),
+        ..issue("Add more", &["amaru"])
+    };
+    let second = world.hub.open_issue("me/app", stacked).unwrap();
+    let child = world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(child["base"], parent_branch, "{child:#}");
+    (second, child["pr_number"].as_u64().unwrap())
+}
+
 /// The bot pushes to `me/app` itself: no fork, and write access there.
 fn same_repository(world: &World) {
     let path = world.root().join("project.yaml");
