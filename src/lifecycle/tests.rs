@@ -5408,7 +5408,7 @@ async fn clashing_parents_and_a_child(fake: &Fake) -> (Ticket, Ticket) {
 #[tokio::test]
 async fn the_agent_merges_conflicting_parents_once_and_git_remembers() {
     let fake = Fake::new("").await;
-    let (first, third) = clashing_parents_and_a_child(&fake).await;
+    let (first, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
     let third = drive(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
     assert_eq!(merge_turns(&fake), 1);
@@ -5440,7 +5440,7 @@ async fn the_agent_merges_conflicting_parents_once_and_git_remembers() {
 #[tokio::test]
 async fn an_unfinished_merge_of_the_parents_leaves_the_ticket_waiting() {
     let fake = Fake::new("").await;
-    let (_, third) = clashing_parents_and_a_child(&fake).await;
+    let (_, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
     std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
     let third = drive(&fake, third).await;
     assert_eq!(third.state, State::Waiting, "{:?}", third.reason);
@@ -5455,7 +5455,7 @@ async fn an_unfinished_merge_of_the_parents_leaves_the_ticket_waiting() {
 #[tokio::test]
 async fn a_merge_the_agent_redoes_by_hand_leaves_the_ticket_waiting() {
     let fake = Fake::new("").await;
-    let (_, third) = clashing_parents_and_a_child(&fake).await;
+    let (_, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
     std::fs::write(fake.dir.path().join("agent/redo-merge"), "").unwrap();
     let third = drive(&fake, third).await;
     assert_eq!(third.state, State::Waiting, "{:?}", third.reason);
@@ -5512,7 +5512,7 @@ async fn a_ticket_back_from_cancelled_has_its_conflicting_parents_merged() {
 #[tokio::test]
 async fn a_cancelled_ticket_loses_the_merge_worktree_it_left() {
     let fake = Fake::new("").await;
-    let (_, third) = clashing_parents_and_a_child(&fake).await;
+    let (_, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
     std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
     let third = drive(&fake, third).await;
     // As a daemon stopped during the merge turn would leave it.
