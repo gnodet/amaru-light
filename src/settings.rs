@@ -1321,6 +1321,17 @@ fn validate_github_host(host: &str) -> Result<()> {
     Ok(())
 }
 
+/// A clean command, when set, must say something to run.
+fn validate_workspace(project: &ProjectSettings) -> Result<()> {
+    if let Some(clean) = &project.workspace.clean
+        && clean.run.trim().is_empty()
+    {
+        bail!("{}: workspace.clean.run must not be empty", project.repo);
+    }
+    Ok(())
+}
+
+/// A Jira project needs a project key and an http(s) server address.
 fn validate_jira(repo: &str, jira: &JiraSettings) -> Result<()> {
     let key = &jira.project;
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -1581,11 +1592,7 @@ impl Settings {
             }
         }
         self.validate_effort(project)?;
-        if let Some(clean) = &project.workspace.clean
-            && clean.run.trim().is_empty()
-        {
-            bail!("{repo}: workspace.clean.run must not be empty");
-        }
+        validate_workspace(project)?;
         if let Some(jira) = &project.jira {
             validate_jira(repo, jira)?;
             // A Jira project may be claimed by hand only.
