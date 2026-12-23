@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  withCleanAfter,
+  withCleanRun,
   changedSections,
   cleaned,
   isSpan,
@@ -89,5 +91,28 @@ describe('project settings', () => {
     expect(changedSections(p, next)).toEqual(['repository', 'review'])
     const kept = { ...p, delete_merged_branches: false }
     expect(changedSections(p, kept)).toEqual(['repository'])
+  })
+})
+
+describe('workspace clean command', () => {
+  const plain = { keep_blocked: '7d' }
+
+  it('sets a command with the daemon defaults, and keeps what it had', () => {
+    const set = withCleanRun(plain, 'cargo clean')
+    expect(set).toEqual({
+      keep_blocked: '7d',
+      clean: { run: 'cargo clean', timeout: '10m', after: '1h' },
+    })
+    const tuned = withCleanAfter(set, '1d')
+    expect(withCleanRun(tuned, 'mvn -q clean').clean).toEqual({
+      run: 'mvn -q clean',
+      timeout: '10m',
+      after: '1d',
+    })
+  })
+
+  it('removes it when blank, and has no delay without a command', () => {
+    expect(withCleanRun(withCleanRun(plain, 'cargo clean'), '  ').clean).toBeNull()
+    expect(withCleanAfter(plain, '1d')).toEqual(plain)
   })
 })

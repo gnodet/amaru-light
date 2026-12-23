@@ -30,9 +30,10 @@ import type {
   TicketsWork,
 } from '@/lib/api/types'
 import { accountRefusal, scopeLabel } from '@/lib/agents'
-import { withSource, type Source } from '@/lib/project-settings'
+import { withCleanAfter, withCleanRun, withSource, type Source } from '@/lib/project-settings'
 import { optionLabel } from '@/lib/agents'
 import { items } from '@/lib/setup'
+import { spanLabel } from '@/lib/settings'
 
 export interface FieldsProps {
   value: ProjectSettings
@@ -802,32 +803,82 @@ export function ReviewFields({
 
 const KEEP = ['1d', '3d', '7d', '14d', '30d', 'forever']
 
+const AFTER = ['30m', '1h', '6h', '1d', '3d']
+
 export function WorkspaceFields({ value: p, onChange, disabled }: FieldsProps) {
   const keep = p.workspace.keep_blocked
+  const clean = p.workspace.clean
+  const after = clean?.after ?? '1h'
   return (
-    <div className="sm:max-w-80">
-      <Field
-        id="settings-keep"
-        label="Keep blocked worktrees"
-        hint="Then Disk cleanup may remove them."
-      >
-        <Select
-          value={keep}
-          disabled={disabled}
-          onValueChange={(v) => onChange({ ...p, workspace: { keep_blocked: v } })}
+    <div className="flex flex-col gap-4">
+      <div className="sm:max-w-80">
+        <Field
+          id="settings-keep"
+          label="Keep blocked worktrees"
+          hint="Then Disk cleanup may remove them."
         >
-          <SelectTrigger id="settings-keep" aria-label="Keep blocked worktrees">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {(KEEP.includes(keep) ? KEEP : [keep, ...KEEP]).map((k) => (
-              <SelectItem key={k} value={k}>
-                {k === 'forever' ? 'Forever' : k.replace(/d$/, ' days').replace(/^1 days/, '1 day')}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
+          <Select
+            value={keep}
+            disabled={disabled}
+            onValueChange={(v) =>
+              onChange({ ...p, workspace: { ...p.workspace, keep_blocked: v } })
+            }
+          >
+            <SelectTrigger id="settings-keep" aria-label="Keep blocked worktrees">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(KEEP.includes(keep) ? KEEP : [keep, ...KEEP]).map((k) => (
+                <SelectItem key={k} value={k}>
+                  {k === 'forever'
+                    ? 'Forever'
+                    : k.replace(/d$/, ' days').replace(/^1 days/, '1 day')}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </div>
+      <Pair>
+        <Field
+          id="settings-clean"
+          label="Free build output with"
+          hint="Optional: run in worktrees kept for review or blocked. The checkout and uncommitted work stay."
+        >
+          <Input
+            id="settings-clean"
+            value={clean?.run ?? ''}
+            disabled={disabled}
+            placeholder="cargo clean"
+            className="font-mono"
+            onChange={(e) =>
+              onChange({ ...p, workspace: withCleanRun(p.workspace, e.target.value) })
+            }
+          />
+        </Field>
+        <Field
+          id="settings-clean-after"
+          label="Untouched for"
+          hint="Before the daemon frees it on its own."
+        >
+          <Select
+            value={after}
+            disabled={disabled || !clean}
+            onValueChange={(v) => onChange({ ...p, workspace: withCleanAfter(p.workspace, v) })}
+          >
+            <SelectTrigger id="settings-clean-after" aria-label="Untouched for">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(AFTER.includes(after) ? AFTER : [after, ...AFTER]).map((a) => (
+                <SelectItem key={a} value={a}>
+                  {spanLabel(a)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </Pair>
     </div>
   )
 }

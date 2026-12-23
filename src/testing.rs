@@ -1014,6 +1014,7 @@ impl Fake {
             classifier: None,
             sign_ins: Arc::default(),
             retries: Arc::default(),
+            cleaning: Arc::default(),
             wake: Arc::default(),
             wake_ids: Arc::default(),
         });

@@ -777,6 +777,32 @@ project's Workflows tab, and a live monitor for each run.
 - Worktrees separate changes but are not a sandbox: the agent and the checks
   run with the daemon user's permissions. Run the daemon in a container or a
   VM.
+- Disk is freed in two passes (`src/cleanup.rs`), on every poll and on
+  request (`amaru clean`, `POST /api/worktrees/clean`, the Disk page).
+  `sweep` deletes the worktrees no unfinished ticket uses, and those of
+  blocked tickets with `--blocked`. `free_build` keeps the worktrees of
+  tickets waiting for a review, and of blocked ones still within
+  `workspace.keep_blocked`, and runs the project's `workspace.clean`
+  command in them (`cargo clean`, `mvn -q clean`, `rm -rf node_modules
+  dist`...): only the project knows where its build output lives. The
+  checkout, the branch and uncommitted work stay; the next round builds
+  again. A worktree is skipped while a job runs on its ticket, when nothing
+  happened on the ticket since its build output was last freed (the time in
+  `.amaru/build-cleaned` against the ticket's latest event, its own
+  `BUILD_CLEANED` and `BUILD_CLEAN_FAILED` events left out), and, when the
+  daemon runs it on its own, until the ticket is untouched for
+  `workspace.clean.after`. A command that fails is logged and recorded on
+  the ticket, writes no marker, and the other worktrees still go. While a
+  ticket's build output is freed its id sits in `Services::cleaning`, which
+  the scheduler and the web API share: `dispatch` starts no job on it, and
+  the pass reads the ticket again once it holds it, so a review that comes
+  in waits for the clean instead of building under it. After the command it reads
+  the ticket again and checks the worktree is still there (a merge, the
+  blocked retention or a sweep may remove it meanwhile): if not, it writes
+  no marker and records nothing, and it never recreates the worktree
+  directory, which would make `git worktree add` refuse it later. `amaru clean --build`
+  runs outside the daemon and relies on the tickets' states alone. The
+  daemon runs this pass beside its loop, one at a time.
 - Provider accounts can be kept apart per project. An account, or a
   runtime's default sign-in (`default:<runtime>`), may be limited to
   projects (table `account_projects`; none: any project), and a project may
@@ -812,7 +838,7 @@ project's Workflows tab, and a live monitor for each run.
 | `agent/` | Claude Code, Codex, IBM Bob and OpenCode drivers |
 | `forge/` | GitHub issues and pull requests through `gh`, Jira issues through `curl`, their wiki markup turned into Markdown |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
-| `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
+| `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention, freeing build output and `amaru clean` |
 | `checks.rs`, `process.rs` | Project checks and child processes |
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
 | `settings/stored.rs`, `db/config.rs`, `configure.rs`, `live.rs` | Settings set on the web page: provenance, storage, validated changes and the live snapshot |

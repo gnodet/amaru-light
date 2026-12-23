@@ -62,6 +62,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
         classifier: None,
         sign_ins: Arc::default(),
         retries: Arc::default(),
+        cleaning: Arc::default(),
         wake: Arc::default(),
         wake_ids: Arc::default(),
     };
