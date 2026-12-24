@@ -65,9 +65,12 @@ export function PausedProjects({ info, repo }: { info: Info | undefined; repo?: 
       {waiting.map((p) => {
         const names = p.waiting_for_sign_in.join(' and ')
         const verb = p.waiting_for_sign_in.length === 1 ? 'is' : 'are'
-        const where = [
-          ...new Set(p.waiting_for_sign_in.flatMap((a) => placesOut(p, a)).map((x) => x.name)),
-        ]
+        // Without hosts the daemon's machine is the only place: no need to
+        // name it.
+        const hosted = p.waiting_for_sign_in.some((a) => (p.agent_places[a] ?? []).length > 1)
+        const where = hosted
+          ? [...new Set(p.waiting_for_sign_in.flatMap((a) => placesOut(p, a)).map((x) => x.name))]
+          : []
         return (
           <Callout
             key={p.repo}
