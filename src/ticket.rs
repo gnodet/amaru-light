@@ -3,7 +3,7 @@
 use crate::{
     contract::Reply,
     forge::{Feedback, IssueProvider},
-    settings::{Level, ProjectSettings},
+    settings::{Level, ProjectSettings, ReviewBy},
 };
 pub use amaru_forge::{IssueRef, Kind};
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,28 @@ pub enum Origin {
     Milestone,
     Autonomous,
     Adopted,
+}
+
+/// Whose move a ticket is: see [`Ticket::waiting_on`]. Computed for the
+/// page, never stored.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingOn {
+    /// The user: a request of its workflow run is open, or its pull request
+    /// waits for their review (inside the fork, or in a project whose
+    /// `review.by` is `me`).
+    You,
+    /// Someone else reviews its pull request.
+    Others,
+}
+
+impl WaitingOn {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::You => "you",
+            Self::Others => "others",
+        }
+    }
 }
 
 /// What a ticket's kind says in a project: the kind its dependencies have,
@@ -939,6 +961,31 @@ impl Ticket {
         self.fork_first() && !self.promoted()
     }
 
+    /// Whose move the ticket is, the first rule that matches: none once it
+    /// ended; `you` while its workflow run has a request open for a person
+    /// (`open_request`); awaiting review, `you` while its pull request is
+    /// still inside the fork, else the project's `review.by`; none in any
+    /// other state, `BLOCKED` and `ADDRESSING_REVIEW` included.
+    /// `Store::tickets_page` filters with the same rule in SQL.
+    pub fn waiting_on(&self, review_by: ReviewBy, open_request: bool) -> Option<WaitingOn> {
+        if self.state.is_terminal() {
+            return None;
+        }
+        if open_request {
+            return Some(WaitingOn::You);
+        }
+        if self.state != State::AwaitingReview {
+            return None;
+        }
+        if self.fork_first_unpromoted() {
+            return Some(WaitingOn::You);
+        }
+        Some(match review_by {
+            ReviewBy::Me => WaitingOn::You,
+            ReviewBy::Others => WaitingOn::Others,
+        })
+    }
+
     /// How far promoting the ticket got, once it started.
     pub fn promotion(&self) -> Option<&Promotion> {
         self.impl_data().and_then(|d| d.promotion.as_deref())
@@ -1161,7 +1208,7 @@ pub fn slug(title: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{forge::provider::JiraIssues, settings::JiraSettings};
 
@@ -1209,7 +1256,7 @@ mod tests {
         assert_eq!(saved["stacked_on"], serde_json::json!([3]));
     }
 
-    fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
+    pub(crate) fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
         Ticket {
             repo: "me/app".into(),
             number: 12,
@@ -1217,6 +1264,118 @@ mod tests {
             key: key.map(str::to_owned),
             ..Ticket::default()
         }
+    }
+
+    /// A ticket awaiting review, with what it waits on under `review.by:
+    /// others` and `review.by: me`.
+    pub(crate) type Sample = (&'static str, Ticket, [Option<WaitingOn>; 2]);
+
+    fn awaiting(kind: Kind, key: Option<&str>) -> Ticket {
+        Ticket {
+            state: State::AwaitingReview,
+            ..ticket(kind, key)
+        }
+    }
+
+    /// A fork-first ticket of an upstream issue, before or after its
+    /// upstream pull request opened.
+    fn fork_first(promoted: bool) -> Ticket {
+        let mut t = awaiting(Kind::GitHub, None);
+        t.data = TicketData::Implement(ImplementationData {
+            fork_first: true,
+            promotion: Some(Box::new(Promotion {
+                fork_pr: 7,
+                upstream_pr: promoted.then_some(30),
+                ..Promotion::default()
+            })),
+            ..ImplementationData::default()
+        });
+        t
+    }
+
+    /// A ticket of a fork issue, fork-first by its kind alone.
+    fn fork_issue(promoted: bool) -> Ticket {
+        let mut t = awaiting(Kind::Fork("me/app-fork".into()), None);
+        if promoted {
+            t.data = TicketData::Implement(ImplementationData {
+                promotion: Some(Box::new(Promotion {
+                    fork_pr: 7,
+                    upstream_issue: Some(40),
+                    upstream_pr: Some(41),
+                    ..Promotion::default()
+                })),
+                ..ImplementationData::default()
+            });
+        }
+        t
+    }
+
+    /// A ticket awaiting review of each kind the page can list.
+    pub(crate) fn awaiting_review_samples() -> Vec<Sample> {
+        use WaitingOn::{Others, You};
+        let mut adopted = awaiting(Kind::PullRequest, None);
+        adopted.origin = Origin::Adopted;
+        let upstream = [Some(Others), Some(You)];
+        let external = awaiting(Kind::External("them/lib".into()), None);
+        vec![
+            ("github issue", awaiting(Kind::GitHub, None), upstream),
+            ("fork-first, in the fork", fork_first(false), [Some(You); 2]),
+            ("fork-first, promoted", fork_first(true), upstream),
+            ("fork issue, in the fork", fork_issue(false), [Some(You); 2]),
+            ("fork issue, promoted", fork_issue(true), upstream),
+            ("jira", awaiting(Kind::Jira, Some("APP-12")), upstream),
+            ("tickets_from", external, upstream),
+            ("adopted pull request", adopted, upstream),
+        ]
+    }
+
+    const BY: [ReviewBy; 2] = [ReviewBy::Others, ReviewBy::Me];
+
+    /// Rows 1 and 2: an ended ticket waits on nobody, an open request is
+    /// the user's, whatever the state.
+    #[test]
+    fn waiting_on_puts_an_end_and_an_open_request_first() {
+        use WaitingOn::You;
+        let in_fork = fork_first(false);
+        for (state, expected) in [
+            (State::Done, [None, None]),
+            (State::Cancelled, [None, None]),
+            (State::Blocked, [Some(You), Some(You)]),
+            (State::AwaitingReview, [Some(You), Some(You)]),
+            (State::Implementing, [Some(You), Some(You)]),
+        ] {
+            let t = Ticket {
+                state,
+                ..in_fork.clone()
+            };
+            let got = BY.map(|b| t.waiting_on(b, true));
+            assert_eq!(got, expected, "{state} with an open request");
+        }
+    }
+
+    /// Rows 3 to 5: awaiting review, in the fork it is the user's, else the
+    /// project's `review.by`; any other state waits on nobody.
+    #[test]
+    fn waiting_on_a_review_follows_where_the_pull_request_is() {
+        let samples = awaiting_review_samples();
+        for (name, t, expected) in &samples {
+            let got = BY.map(|b| t.waiting_on(b, false));
+            assert_eq!(&got, expected, "{name}");
+        }
+        for state in [State::Blocked, State::AddressingReview, State::Queued] {
+            for (name, t, _) in &samples {
+                let t = Ticket { state, ..t.clone() };
+                let got = BY.map(|b| t.waiting_on(b, false));
+                assert_eq!(got, [None, None], "{name} {state}");
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_on_reads_as_the_api_names_it() {
+        assert_eq!(serde_json::to_value(WaitingOn::You).unwrap(), "you");
+        assert_eq!(serde_json::to_value(WaitingOn::Others).unwrap(), "others");
+        assert_eq!(WaitingOn::Others.as_str(), "others");
     }
 
     /// How a ticket's subject reads: in logs, in prompts, as a link, and

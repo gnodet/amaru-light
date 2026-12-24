@@ -18,7 +18,17 @@ export const GROUP_STYLE: Record<
   cancelled: { tone: 'muted', icon: CircleSlash, name: 'Cancelled' },
 }
 
-export function StateBadge({ state, className }: { state: TicketState; className?: string }) {
+/** A state's badge; `label` replaces the state's name, with the same tone
+ * and icon (`badgeLabel`: "review in fork"). */
+export function StateBadge({
+  state,
+  label,
+  className,
+}: {
+  state: TicketState
+  label?: string
+  className?: string
+}) {
   const { data: info } = useQuery({ ...infoQuery, refetchInterval: false })
   const group = groupOf(state, info?.states)
   const { tone, icon: Icon } = GROUP_STYLE[group]
@@ -32,7 +42,7 @@ export function StateBadge({ state, className }: { state: TicketState; className
             : undefined
         }
       />
-      {stateLabel(state)}
+      {label ?? stateLabel(state)}
     </Badge>
   )
 }

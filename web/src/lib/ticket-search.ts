@@ -20,6 +20,13 @@ function count(value: unknown): number | undefined {
   return Number.isInteger(n) && n > 1 ? n : undefined
 }
 
+/** The waiting filter; the older address `waiting=true` opens as `you`. */
+function waitingOn(search: Record<string, unknown>): TicketFilters['waiting_on'] {
+  const side = pick(search.waiting_on, ['you', 'others'] as const)
+  if (side) return side
+  return search.waiting === true || search.waiting === 'true' ? 'you' : undefined
+}
+
 /** The ticket list's address: filters, page and order. */
 export function ticketSearch(search: Record<string, unknown>): TicketFilters {
   const perPage = count(search.per_page)
@@ -30,7 +37,7 @@ export function ticketSearch(search: Record<string, unknown>): TicketFilters {
     agent: text(search.agent),
     origin: pick(search.origin, ORIGINS),
     goal: pick(search.goal, GOALS),
-    waiting: search.waiting === true || search.waiting === 'true' ? true : undefined,
+    waiting_on: waitingOn(search),
     page: count(search.page),
     per_page: PAGE_SIZES.find((n) => n === perPage),
     sort: pick(search.sort, SORT_KEYS),

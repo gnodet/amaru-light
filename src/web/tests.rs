@@ -989,6 +989,116 @@ async fn refuses_unknown_list_values() {
     assert_eq!(page["total"], 2);
 }
 
+/// Tickets awaiting review of `me/app` (#1, #2: one still in the fork),
+/// of a project that is gone (#3), and one implementing (#4).
+fn seed_reviews(fake: &Fake) {
+    use crate::ticket::{ImplementationData, State, TicketData};
+    for (repo, number) in [("me/app", 1), ("me/app", 2), ("me/gone", 3), ("me/app", 4)] {
+        let mut t = fake
+            .svc
+            .store
+            .claim(repo, number, "Review me", crate::ticket::Origin::Manual)
+            .unwrap()
+            .unwrap();
+        t.state = if number == 4 {
+            State::Implementing
+        } else {
+            State::AwaitingReview
+        };
+        if number == 2 {
+            t.data = TicketData::Implement(ImplementationData {
+                fork_first: true,
+                ..ImplementationData::default()
+            });
+        }
+        fake.svc.store.save(&mut t).unwrap();
+    }
+}
+
+/// The numbers of the tickets `query` lists, and what each waits on.
+async fn waiting_list(app: &Router, query: &str) -> (StatusCode, Vec<(u64, Value)>) {
+    let (status, page) = call(
+        app,
+        get(&format!("/api/tickets?page=1&sort=id&dir=asc&{query}")),
+    )
+    .await;
+    let tickets = page["tickets"].as_array().cloned().unwrap_or_default();
+    let found = tickets
+        .iter()
+        .map(|t| (t["number"].as_u64().unwrap(), t["waiting_on"].clone()))
+        .collect();
+    (status, found)
+}
+
+/// `waiting` and `waiting_others` of the counts of `query`.
+async fn waiting_counts(app: &Router, query: &str) -> (Value, Value) {
+    let (_, counts) = call(app, get(&format!("/api/tickets/counts{query}"))).await;
+    (counts["waiting"].clone(), counts["waiting_others"].clone())
+}
+
+#[tokio::test]
+async fn lists_and_counts_whose_move_a_ticket_is() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed_reviews(&fake);
+    let (you, others) = (json!("you"), json!("others"));
+    let (status, found) = waiting_list(&app, "waiting_on=you").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found, [(2, you)]);
+    let (_, found) = waiting_list(&app, "waiting_on=others").await;
+    assert_eq!(found, [(1, others.clone()), (3, others)]);
+    let (_, all) = waiting_list(&app, "").await;
+    assert_eq!(all[3], (4, Value::Null));
+    let both = (json!(1), json!(2));
+    assert_eq!(waiting_counts(&app, "").await, both);
+    let one_each = (json!(1), json!(1));
+    assert_eq!(waiting_counts(&app, "?repo=ME/app").await, one_each);
+}
+
+/// `waiting=true` stays the older name of `waiting_on=you`; the ticket and
+/// the plain list say whose move each ticket is too.
+#[tokio::test]
+async fn keeps_the_waiting_alias_and_says_whose_move_on_each_ticket() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed_reviews(&fake);
+    let (_, found) = waiting_list(&app, "waiting_on=you").await;
+    assert_eq!(waiting_list(&app, "waiting=true").await.1, found);
+    let both = waiting_list(&app, "waiting=true&waiting_on=you").await;
+    assert_eq!(both.1, found);
+    for query in ["waiting_on=me", "waiting=true&waiting_on=others"] {
+        let (status, _) = waiting_list(&app, query).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    let kind = crate::ticket::Kind::GitHub;
+    let in_fork = fake.svc.store.open_ticket("me/app", &kind, 2).unwrap();
+    let (_, ticket) = call(&app, get(&format!("/api/tickets/{}", in_fork.unwrap().id))).await;
+    assert_eq!(ticket["waiting_on"], "you");
+    let (_, list) = call(&app, get("/api/tickets")).await;
+    let sides: Vec<&Value> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["waiting_on"])
+        .collect();
+    assert!(sides.contains(&&json!("others")), "{sides:?}");
+}
+
+/// A project whose pull requests the user reviews: its tickets awaiting
+/// review wait for them, and a gone project's still for others.
+#[tokio::test]
+async fn a_project_reviewed_by_me_waits_for_me() {
+    let fake = Fake::with_project("", "review: {by: me}\n").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    seed_reviews(&fake);
+    let you = json!("you");
+    let (_, found) = waiting_list(&app, "waiting_on=you").await;
+    assert_eq!(found, [(1, you.clone()), (2, you.clone())]);
+    let (_, found) = waiting_list(&app, "waiting_on=others").await;
+    assert_eq!(found, [(3, json!("others"))]);
+    assert_eq!(waiting_counts(&app, "").await, (json!(2), json!(1)));
+}
+
 #[tokio::test]
 async fn counts_tickets_and_pages_by_agent() {
     let fake = Fake::new("").await;

@@ -3998,6 +3998,27 @@ async fn merged_upstream(world: &World, number: u64, upstream: u64) {
     check_invariants(world);
 }
 
+/// Which list of the page, waiting for `you` or for `others`, shows
+/// `ticket`, checked against the `waiting_on` of the list and of its page.
+async fn listed_waiting_on(world: &World, ticket: &Value) -> Option<&'static str> {
+    let mut found = None;
+    for side in ["you", "others"] {
+        let path = format!("/api/tickets?page=1&per_page=100&waiting_on={side}");
+        let (status, page) = call(world, "GET", &path, &Value::Null).await;
+        assert_eq!(status, 200, "{page}");
+        let tickets = page["tickets"].as_array().unwrap();
+        if let Some(t) = tickets.iter().find(|t| t["id"] == ticket["id"]) {
+            assert_eq!(found, None, "listed on both sides: {page}");
+            assert_eq!(t["waiting_on"], side, "{t}");
+            found = Some(side);
+        }
+    }
+    let path = format!("/api/tickets/{}", ticket["id"]);
+    let (_, page) = call(world, "GET", &path, &Value::Null).await;
+    assert_eq!(page["waiting_on"], json!(found), "{page}");
+    found
+}
+
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn promotes_an_upstream_issue_after_approval() {
@@ -4006,7 +4027,12 @@ async fn promotes_an_upstream_issue_after_approval() {
     world.scenario(&contributor_turns(&[draft(body)]));
     let (number, ticket) = world.issue_to_pull_request().await;
     let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    // Its pull request is inside the fork: the user reviews it.
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("you"));
     let approval = promote(&world, number, &ticket).await;
+    // The drafts wait for the user's approval.
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("you"));
     assert_eq!(
         approval["request"]["shown"]["prepare_upstream.pr_body"],
         body
@@ -4017,7 +4043,11 @@ async fn promotes_an_upstream_issue_after_approval() {
     );
     answer_approval(&world, &approval, &json!({"approved": true})).await;
     let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    // Upstream, the project's reviewers (`review.by: others`) have it.
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("others"));
     merged_upstream(&world, number, upstream).await;
+    assert_eq!(listed_waiting_on(&world, &ticket).await, None);
+    check_invariants(&world);
 }
 
 /// "Work on the fork first" switched on from the page while the ticket waits

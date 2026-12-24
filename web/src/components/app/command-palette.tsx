@@ -14,6 +14,7 @@ import {
 import { overlayClass } from '@/components/ui/dialog'
 import { infoQuery, ticketPageQuery } from '@/lib/api/queries'
 import { useTheme } from '@/lib/theme'
+import { badgeLabel } from '@/lib/tickets'
 import { isLink, navItems } from './nav'
 import { useShell } from './shell-context'
 import { StateBadge } from './state-badge'
@@ -134,7 +135,7 @@ export function CommandPalette({
                         {t.id}
                       </span>
                       <span className="min-w-0 flex-1 truncate">{t.title || t.reference}</span>
-                      <StateBadge state={t.state} />
+                      <StateBadge state={t.state} label={badgeLabel(t)} />
                     </CommandItem>
                   ))}
                 </CommandGroup>

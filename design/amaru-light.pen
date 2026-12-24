@@ -13402,7 +13402,7 @@
                                   "fill": "$muted-foreground",
                                   "textGrowth": "fixed-width",
                                   "width": "fill_container",
-                                  "content": "Active icon spins at 2.4s except QUEUED and WAITING. Label = stateLabel(state). Daemon /api/info states override the fallback map (lib/tickets.ts:15-42).",
+                                  "content": "Active icon spins at 2.4s except QUEUED and WAITING. Label = stateLabel(state). Daemon /api/info states override the fallback map (lib/tickets.ts:15-42). A ticket awaiting review whose pull request is still inside the fork reads “review in fork”, same tone and icon.",
                                   "fontFamily": "$font-sans",
                                   "fontSize": 12,
                                   "fontWeight": "normal"
@@ -51850,6 +51850,24 @@
                                               "content": "awaiting review"
                                             }
                                           }
+                                        },
+                                        {
+                                          "id": "wSINx",
+                                          "type": "ref",
+                                          "ref": "c3rvlK",
+                                          "variant": {
+                                            "tone": "primary"
+                                          },
+                                          "name": "StateBadgeReviewInFork",
+                                          "descendants": {
+                                            "p8r76": {
+                                              "enabled": true,
+                                              "icon": "eye"
+                                            },
+                                            "nSSvZ": {
+                                              "content": "review in fork"
+                                            }
+                                          }
                                         }
                                       ]
                                     },
@@ -56028,6 +56046,24 @@
                                       }
                                     },
                                     {
+                                      "id": "eYMVl",
+                                      "type": "ref",
+                                      "ref": "Y4ixW",
+                                      "variant": {
+                                        "variant": "outline"
+                                      },
+                                      "name": "TicketFilterWaitingOthersButton",
+                                      "height": 36,
+                                      "descendants": {
+                                        "f1xl6f": {
+                                          "icon": "users"
+                                        },
+                                        "DD88A": {
+                                          "content": "Waiting for others · 3"
+                                        }
+                                      }
+                                    },
+                                    {
                                       "id": "S5qSq7",
                                       "type": "ref",
                                       "ref": "f0kh2",
@@ -56142,7 +56178,7 @@
                                   "content": "features/tickets/ticket-filters.tsx"
                                 },
                                 "yu6sc": {
-                                  "content": "Top of the list card, border-b, p12. Search (search icon, “Search id, issue, title, branch…”, min 224) + Waiting for you toggle (hand icon, outline; primary while on; “· n” from GET /api/tickets/counts waiting; shown only while some ticket waits or it is on; ?waiting=true → GET /api/tickets?waiting=true: tickets whose workflow run has an open request) + selects State (Any state, Open, In progress, Awaiting review, Needs you, Finished, Cancelled), Project and Agent (only with ≥2), Origin (Claimed by hand, From a milestone, Picked up by label), Goal (Implement, Analyze). A set filter gets a primary border; ghost Clear (x) appears. Every value is a URL search param."
+                                  "content": "Top of the list card, border-b, p12. Search (search icon, “Search id, issue, title, branch…”, min 224) + Waiting for you and Waiting for others toggles (hand and users icons, outline; primary while on; exclusive: pressing one releases the other; “· n” from GET /api/tickets/counts waiting and waiting_others; each shown only while some ticket waits that way or it is on; ?waiting_on=you|others → GET /api/tickets?waiting_on=…, the older ?waiting=true opens as you. You: a workflow request is open, or the ticket awaits review with its pull request inside the fork, or upstream in a project whose review.by is me. Others: awaiting review upstream in any other project) + selects State (Any state, Open, In progress, Awaiting review, Needs you, Finished, Cancelled), Project and Agent (only with ≥2), Origin (Claimed by hand, From a milestone, Picked up by label), Goal (Implement, Analyze). A set filter gets a primary border; ghost Clear (x) appears. Every value is a URL search param."
                                 }
                               }
                             }
@@ -87588,6 +87624,56 @@
                                                       ]
                                                     }
                                                   ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "tVTRM",
+                                                  "name": "Row",
+                                                  "width": "fill_container",
+                                                  "gap": 12,
+                                                  "children": [
+                                                    {
+                                                      "type": "frame",
+                                                      "id": "iSSvo",
+                                                      "name": "SelectReviewedBy",
+                                                      "width": "fill_container",
+                                                      "layout": "vertical",
+                                                      "gap": 6,
+                                                      "children": [
+                                                        {
+                                                          "type": "text",
+                                                          "id": "yjObS",
+                                                          "fill": "$foreground",
+                                                          "content": "Reviewed by",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 13,
+                                                          "fontWeight": "500"
+                                                        },
+                                                        {
+                                                          "id": "ZoDZa",
+                                                          "type": "ref",
+                                                          "ref": "f0kh2",
+                                                          "width": "fill_container",
+                                                          "descendants": {
+                                                            "r9TDW": {
+                                                              "content": "Others"
+                                                            }
+                                                          }
+                                                        },
+                                                        {
+                                                          "type": "text",
+                                                          "id": "CeXsf",
+                                                          "fill": "$muted-foreground",
+                                                          "textGrowth": "fixed-width",
+                                                          "width": "fill_container",
+                                                          "content": "Who reviews its pull requests once they are in the project's repository. Only changes what the page lists as waiting for you.",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 12,
+                                                          "fontWeight": "normal"
+                                                        }
+                                                      ]
+                                                    }
+                                                  ]
                                                 }
                                               ]
                                             },
@@ -90332,6 +90418,56 @@
                                                           "textGrowth": "fixed-width",
                                                           "width": "fill_container",
                                                           "content": "Put on each comment the agent picks up.",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 12,
+                                                          "fontWeight": "normal"
+                                                        }
+                                                      ]
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "GuUb3",
+                                                  "name": "Row",
+                                                  "width": "fill_container",
+                                                  "gap": 12,
+                                                  "children": [
+                                                    {
+                                                      "type": "frame",
+                                                      "id": "A4qrw",
+                                                      "name": "SelectReviewedBy",
+                                                      "width": "fill_container",
+                                                      "layout": "vertical",
+                                                      "gap": 6,
+                                                      "children": [
+                                                        {
+                                                          "type": "text",
+                                                          "id": "xox2F",
+                                                          "fill": "$foreground",
+                                                          "content": "Reviewed by",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 13,
+                                                          "fontWeight": "500"
+                                                        },
+                                                        {
+                                                          "id": "OpwLF",
+                                                          "type": "ref",
+                                                          "ref": "f0kh2",
+                                                          "width": "fill_container",
+                                                          "descendants": {
+                                                            "r9TDW": {
+                                                              "content": "Others"
+                                                            }
+                                                          }
+                                                        },
+                                                        {
+                                                          "type": "text",
+                                                          "id": "Slt8A",
+                                                          "fill": "$muted-foreground",
+                                                          "textGrowth": "fixed-width",
+                                                          "width": "fill_container",
+                                                          "content": "Who reviews its pull requests once they are in the project's repository. Only changes what the page lists as waiting for you.",
                                                           "fontFamily": "$font-sans",
                                                           "fontSize": 12,
                                                           "fontWeight": "normal"
@@ -93165,6 +93301,56 @@
                                                           "textGrowth": "fixed-width",
                                                           "width": "fill_container",
                                                           "content": "Put on each comment the agent picks up.",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 12,
+                                                          "fontWeight": "normal"
+                                                        }
+                                                      ]
+                                                    }
+                                                  ]
+                                                },
+                                                {
+                                                  "type": "frame",
+                                                  "id": "52Kvj",
+                                                  "name": "Row",
+                                                  "width": "fill_container",
+                                                  "gap": 12,
+                                                  "children": [
+                                                    {
+                                                      "type": "frame",
+                                                      "id": "D93nc",
+                                                      "name": "SelectReviewedBy",
+                                                      "width": "fill_container",
+                                                      "layout": "vertical",
+                                                      "gap": 6,
+                                                      "children": [
+                                                        {
+                                                          "type": "text",
+                                                          "id": "dvAdy",
+                                                          "fill": "$foreground",
+                                                          "content": "Reviewed by",
+                                                          "fontFamily": "$font-sans",
+                                                          "fontSize": 13,
+                                                          "fontWeight": "500"
+                                                        },
+                                                        {
+                                                          "id": "e26jt",
+                                                          "type": "ref",
+                                                          "ref": "f0kh2",
+                                                          "width": "fill_container",
+                                                          "descendants": {
+                                                            "r9TDW": {
+                                                              "content": "Others"
+                                                            }
+                                                          }
+                                                        },
+                                                        {
+                                                          "type": "text",
+                                                          "id": "d9CFc",
+                                                          "fill": "$muted-foreground",
+                                                          "textGrowth": "fixed-width",
+                                                          "width": "fill_container",
+                                                          "content": "Who reviews its pull requests once they are in the project's repository. Only changes what the page lists as waiting for you.",
                                                           "fontFamily": "$font-sans",
                                                           "fontSize": 12,
                                                           "fontWeight": "normal"

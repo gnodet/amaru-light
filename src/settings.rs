@@ -823,6 +823,23 @@ pub struct ReviewSettings {
     /// comment to a review request.
     #[serde(default = "yes")]
     pub rerequest: bool,
+    /// Who reviews the project's pull requests once they are in the
+    /// project's repository. It only changes what the page shows as waiting
+    /// for you, never what the daemon does with a review.
+    #[serde(default)]
+    pub by: ReviewBy,
+}
+
+/// Who reviews a project's pull requests in the project's repository: see
+/// `ReviewSettings::by` and `Ticket::waiting_on`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBy {
+    /// The user: a ticket awaiting review waits for them.
+    Me,
+    /// Someone else: a ticket awaiting review waits for others.
+    #[default]
+    Others,
 }
 
 impl Default for ReviewSettings {
@@ -837,6 +854,7 @@ impl Default for ReviewSettings {
             resolve_threads: false,
             reaction: Reaction::default(),
             rerequest: true,
+            by: ReviewBy::Others,
         }
     }
 }
@@ -1935,6 +1953,21 @@ mod tests {
         let review = &settings.project("me/demo").unwrap().review;
         assert_eq!(review.reaction.github_name(), None);
         assert!(load(DAEMON, &format!("{PROJECT}review:\n  reaction: '+1'\n")).is_err());
+    }
+
+    #[test]
+    fn reads_who_reviews() {
+        let by = |project: &str| load(DAEMON, project).map(|s| s.projects[0].review.by);
+        assert_eq!(by(PROJECT).unwrap(), ReviewBy::Others);
+        let me = format!("{PROJECT}review:\n  by: me\n");
+        assert_eq!(by(&me).unwrap(), ReviewBy::Me);
+        let others = format!("{PROJECT}review:\n  by: others\n");
+        assert_eq!(by(&others).unwrap(), ReviewBy::Others);
+        let error = by(&format!("{PROJECT}review:\n  by: team\n")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unknown variant"),
+            "{error:#}"
+        );
     }
 
     #[test]
