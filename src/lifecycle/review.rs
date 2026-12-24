@@ -149,7 +149,15 @@ fn resolving_threads(round: &ReviewRound) -> Vec<&str> {
 /// differently. Once a poll has recorded the conflict (its id is in
 /// `addressing_feedback`), honour it through that window: a null read on the
 /// same head commit does not undo the addressing round the poll started.
+///
+/// None for a pull request opened on the project's base by a ticket on an
+/// integration branch (`PrTarget::Base`): the branch is rebuilt from the
+/// base and its parents, so a conflict with the base is a parent's, for its
+/// own ticket to rebase, and a rebase of this branch would not help.
 fn conflict(ticket: &Ticket, pr: &PullRequest) -> Option<Feedback> {
+    if ticket.pr_on_base() && ticket.on_integration() {
+        return None;
+    }
     let id = format!("conflict-{}", pr.head_sha);
     let conflicts = pr.mergeable == Some(false)
         || (pr.mergeable.is_none() && ticket.addressing_feedback.contains(&id));
@@ -361,7 +369,19 @@ fn has_new_feedback(ticket: &Ticket, feedback: &[Feedback]) -> bool {
 }
 
 /// Check a ticket waiting for review: merged, closed, or new feedback.
-pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
+pub async fn poll_review(svc: &Services, ticket: Ticket) -> Result<Ticket> {
+    Box::pin(poll_review_with(svc, ticket, None)).await
+}
+
+/// [`poll_review`], with the issue's dependencies as just read, `blocked_by`,
+/// for a ticket on an integration branch to follow (`dependencies_changed`).
+/// The caller passes those of the issue it already fetched, so following
+/// them costs no forge call.
+pub async fn poll_review_with(
+    svc: &Services,
+    mut ticket: Ticket,
+    blocked_by: Option<&[u64]>,
+) -> Result<Ticket> {
     let project = svc
         .settings
         .project(&ticket.repo)
@@ -375,7 +395,9 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         finish(svc, &mut ticket, &pr.head_sha).await?;
     } else if !pr.open {
         cancel_closed(svc, &mut ticket).await?;
-    } else if ticket.is_stacked() && stacked_base_moved(svc, project, &ticket).await? {
+    } else if dependencies_changed(svc, project, &mut ticket, blocked_by)?
+        || (ticket.is_stacked() && stacked_base_moved(svc, project, &ticket).await?)
+    {
         republish_stacked(svc, &mut ticket)?;
     } else {
         retry_retarget(svc, &mut ticket).await?;
@@ -455,6 +477,38 @@ fn merged_in_fork(svc: &Services, ticket: &mut Ticket, own: &PrRef) -> Result<()
     let payload = json!({ "pr": own.number, "repo": own.repo });
     svc.store
         .save_with_event(ticket, None, "FORK_PR_MERGED", &payload)
+}
+
+/// Whether the parents of a ticket on an integration branch no longer match
+/// its issue's dependencies, `blocked_by` (see `stack::parents_wanted`): its
+/// own job then applies the new list (`Job::follow_dependencies`), which
+/// counts as its base having moved. The list is kept on the ticket either
+/// way, saved when it changed, so that a dependency without a pull request
+/// yet wakes the ticket when it publishes (`Store::dependents`). Store reads
+/// only; nothing for a ticket on one parent or none, or a finished one. A
+/// workflow-driven ticket follows them too: `republish_stacked` has the step
+/// that waits for its review refresh it.
+fn dependencies_changed(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+    blocked_by: Option<&[u64]>,
+) -> Result<bool> {
+    let Some(blocked_by) = blocked_by.filter(|_| ticket.on_integration() && ticket.is_stacked())
+    else {
+        return Ok(false);
+    };
+    if ticket.state.is_terminal() {
+        return Ok(false);
+    }
+    let changed = super::stack::parents_wanted(svc, project, ticket, blocked_by)?.is_some();
+    if ticket.dependencies() != Some(blocked_by) {
+        ticket.follow(blocked_by);
+        if !changed {
+            svc.store.save(ticket)?;
+        }
+    }
+    Ok(changed)
 }
 
 /// The pull request was closed without merging: cancel the ticket and let go.
@@ -542,13 +596,14 @@ async fn stall(
     super::block(svc, project, ticket, &why, None).await
 }
 
-/// A parent this branch is stacked on merged or advanced: publish again so
-/// `freshen` rebuilds the integration branch if there is one, rebases (and
-/// retargets, when the last parent merged) and pushes with a lease. Driving it
-/// through the real publish path keeps idle stacked pull requests up to date
-/// without a reviewer. The step that waits for the review does it
-/// (`Ticket::refresh`): the run stays where it is. A ticket that has no run
-/// yet starts one at its publish step.
+/// A parent this branch is stacked on merged or advanced, or the issue's
+/// dependencies changed: publish again so `freshen` rebuilds the integration
+/// branch if there is one, rebases (and retargets, when the last parent
+/// merged or left) and pushes with a lease. Driving it through the real
+/// publish path keeps idle stacked pull requests up to date without a
+/// reviewer. The step that waits for the review does it (`Ticket::refresh`):
+/// the run stays where it is. A ticket that has no run yet starts one at its
+/// publish step.
 fn republish_stacked(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     if svc.store.active_run(ticket.id)?.is_some() {
         ticket.refresh = Owed::Due;
@@ -1254,6 +1309,31 @@ mod tests {
                 .collect(),
             assumptions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_pull_request_on_the_base_of_an_integration_ticket_has_no_conflict_to_rebase() {
+        let pr = PullRequest {
+            number: 7,
+            url: String::new(),
+            open: true,
+            merged: false,
+            author: String::new(),
+            head_sha: "abc".into(),
+            head_ref: String::new(),
+            head_repo: String::new(),
+            maintainer_can_modify: false,
+            mergeable: Some(false),
+            updated_at: String::new(),
+            review_comments: 0,
+        };
+        let mut ticket = Ticket::default();
+        ticket.branch = Some("b".into());
+        ticket.base = Some("b-base".into());
+        ticket.stacked_on = vec![1, 2];
+        assert!(conflict(&ticket, &pr).is_some(), "its own pull request");
+        ticket.open_pr_on_base();
+        assert!(conflict(&ticket, &pr).is_none());
     }
 
     #[test]

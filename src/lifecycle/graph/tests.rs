@@ -633,7 +633,7 @@ fn approval_beside_b() -> Value {
 /// Drive the ticket, blocking it on an error as the scheduler does.
 async fn drive_or_fail(fake: &Fake, ticket: Ticket) -> Ticket {
     let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
-    if let Err(e) = job.drive().await {
+    if let Err(e) = Box::pin(job.drive()).await {
         job.fail(&e).await.unwrap();
     }
     job.into_ticket()
@@ -800,7 +800,7 @@ async fn retrying_a_cancelled_workflow_ticket_starts_a_new_run() {
     let fake = Fake::new("").await;
     let ticket = run_flow(&fake, &approve_then_b()).await;
     let run = last_run(&fake, &ticket);
-    actions::cancel(&fake.svc, ticket.id).unwrap();
+    actions::cancel(&fake.svc, ticket.id).await.unwrap();
     let retried = actions::retry(&fake.svc, ticket.id).unwrap();
     let ticket = fake.drive(retried).await;
     assert_ne!(last_run(&fake, &ticket).id, run.id);
@@ -2163,7 +2163,7 @@ async fn stacked_pair(fake: &Fake) -> (Ticket, Ticket) {
     let first = fake.drive(fake.claim(1).await).await;
     fake.forge.set_blocked_by(2, vec![1]);
     let second = fake.drive(fake.claim(2).await).await;
-    assert_eq!(second.stacked_on, Some(1));
+    assert_eq!(second.stacked_on, [1]);
     assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
     (first, second)
 }
@@ -2219,7 +2219,7 @@ async fn a_stacked_ticket_retargets_during_the_review_wait() {
     let second = Box::pin(poll_moved(&fake, second)).await;
     let second = fake.drive(second).await;
     waits_for_review(&fake, &second);
-    assert!(second.stacked_on.is_none());
+    assert!(second.stacked_on.is_empty());
     assert_eq!(second.base.as_deref(), Some("main"));
     let retargeted = (second.pr_number().unwrap(), "main".to_owned());
     assert_eq!(fake.forge.state().retargets, [retargeted]);
@@ -2482,4 +2482,117 @@ async fn a_workflow_driven_ticket_is_prepared_on_the_integration_branch_of_two_p
     let forge = fake.forge.state();
     let pr = forge.prs.last().unwrap();
     assert_eq!(pr.base, integration);
+}
+
+#[tokio::test]
+async fn a_ticket_on_two_parents_rebuilds_its_integration_branch_during_the_review_wait() {
+    let fake = Fake::new("").await;
+    map(&fake, "", DEFAULT_ID);
+    let first = fake.drive(fake.claim(1).await).await;
+    fake.drive(fake.claim(2).await).await;
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let third = fake.drive(fake.claim(3).await).await;
+    assert_eq!(third.stacked_on, [1, 2]);
+    let old_tip = third.integration.clone().unwrap().tip;
+    let turns = fake.prompts().len();
+    fake.push_commit(first.branch.as_deref().unwrap(), "parent.txt", "parent\n")
+        .await;
+    let third = Box::pin(poll_moved(&fake, third)).await;
+    let third = fake.drive(third).await;
+    waits_for_review(&fake, &third);
+    assert_eq!(fake.prompts().len(), turns, "no agent turn");
+    let integration = third.integration.clone().unwrap();
+    assert_ne!(
+        integration.tip, old_tip,
+        "the integration branch was rebuilt"
+    );
+    let parent = pushed(&fake, &third, "parent.txt").await;
+    assert_eq!(parent.as_deref(), Some("parent\n"));
+    // Only the ticket's own commit sits on the rebuilt integration branch.
+    let worktree = third.worktree.clone().unwrap();
+    let base_ref = third.base_ref().unwrap();
+    let ahead = fake.svc.workspace.ahead(&worktree, &base_ref).await;
+    assert_eq!(ahead.unwrap(), 1);
+    let base = third.base.clone().unwrap();
+    assert_eq!(fake.forge.state().prs.last().unwrap().base, base);
+}
+
+#[tokio::test]
+async fn a_workflow_driven_ticket_has_its_conflicting_parents_merged_by_the_agent() {
+    let fake = Fake::new("").await;
+    for (n, content) in [(1, "one\n"), (2, "two\n")] {
+        let parent = fake.drive(fake.claim(n).await).await;
+        fake.push_commit(parent.branch.as_deref().unwrap(), "clash.txt", content)
+            .await;
+    }
+    let graph = serde_json::to_value(crate::workflow::builtin::default_graph()).unwrap();
+    map(&fake, "", &publish(&fake, &graph));
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let third = fake.drive(fake.claim(3).await).await;
+    assert_eq!(runs(&fake, &third).len(), 1, "it ran through the workflow");
+    let merges = fake.prompts();
+    let merges = merges
+        .iter()
+        .filter(|p| p.contains("You are merging the work"));
+    assert_eq!(merges.count(), 1);
+    let worktree = third.worktree.clone().unwrap();
+    let clash = std::fs::read_to_string(worktree.join("clash.txt")).unwrap();
+    assert_eq!(clash, "both\n");
+    let events = fake.svc.store.events(third.id, 0).unwrap();
+    assert!(events.iter().any(|e| e.kind == "PARENTS_MERGED"));
+}
+
+/// Issues 1 and 2 in review, and issue 3, which depends on both, driven
+/// through the built-in workflow; with `nothing`, its agent commits nothing.
+async fn a_workflow_ticket_on_two_parents(fake: &Fake, nothing: bool) -> Ticket {
+    fake.drive(fake.claim(1).await).await;
+    fake.drive(fake.claim(2).await).await;
+    let graph = serde_json::to_value(crate::workflow::builtin::default_graph()).unwrap();
+    map(fake, "", &publish(fake, &graph));
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let flag = fake.dir.path().join("agent/no-commit");
+    if nothing {
+        std::fs::write(&flag, "").unwrap();
+    }
+    let third = fake.drive(fake.claim(3).await).await;
+    assert_eq!(runs(fake, &third).len(), 1, "it ran through the workflow");
+    assert_eq!(third.stacked_on, [1, 2]);
+    third
+}
+
+#[tokio::test]
+async fn a_workflow_driven_ticket_that_commits_nothing_opens_its_pull_request_on_the_base() {
+    let fake = Fake::new("").await;
+    let third = Box::pin(a_workflow_ticket_on_two_parents(&fake, true)).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert!(third.pr_on_base());
+    let forge = fake.forge.state();
+    let pr = forge.prs.last().unwrap();
+    assert_eq!(pr.base, "main");
+    assert!(
+        pr.body.contains("It is not meant to be merged."),
+        "{}",
+        pr.body
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_driven_ticket_drops_a_cancelled_parent_when_it_publishes() {
+    let fake = Fake::new("").await;
+    let third = Box::pin(a_workflow_ticket_on_two_parents(&fake, false)).await;
+    let first = fake
+        .svc
+        .store
+        .open_ticket("me/app", &crate::ticket::Kind::GitHub, 1);
+    actions::cancel(&fake.svc, first.unwrap().unwrap().id)
+        .await
+        .unwrap();
+    // The publish preparation of its run follows the dependencies, as the
+    // built-in pipeline does: the cancelled parent leaves.
+    let mut job = Box::new(Job::new(&fake.svc, third, None).unwrap());
+    Box::pin(job.freshen()).await.unwrap();
+    let third = job.into_ticket();
+    assert_eq!(third.stacked_on, [2]);
+    let events = fake.svc.store.events(third.id, 0).unwrap();
+    assert!(events.iter().any(|e| e.kind == "PARENTS_CHANGED"));
 }

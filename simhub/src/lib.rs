@@ -285,6 +285,18 @@ impl Simhub {
         Ok(number)
     }
 
+    /// Replace the body of issue or pull request `number`, as a person
+    /// editing it does: its "Blocked by" and "Depends on" lines are read from
+    /// the body on each fetch, so this changes its dependencies too.
+    pub fn edit_body(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        let mut state = self.hub.lock();
+        let item = state.repo_mut(repo).and_then(|r| r.item_mut(number));
+        let item = item.context("no such issue or pull request")?;
+        item.body = body.into();
+        item.touch();
+        Ok(())
+    }
+
     /// Close issue or pull request `number` without merging it.
     pub fn close(&self, repo: &str, number: u64) -> Result<()> {
         let mut state = self.hub.lock();

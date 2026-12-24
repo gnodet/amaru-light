@@ -594,16 +594,7 @@ fn enqueue(
         fork_first: opts.fork_first(project),
     };
     match svc.store.claim_issue(repo, &new)? {
-        Some(mut ticket) => {
-            if let Some(mode) = opts.adopt_mode {
-                ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
-                svc.store.save(&mut ticket)?;
-            }
-            let mut ticket = setup(svc, ticket, agent)?;
-            // claim's `--plan`/`--no-plan` only ever sets; it never clears.
-            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
-            Ok(Claimed::Queued(ticket))
-        }
+        Some(ticket) => queued(svc, Box::new(ticket), opts, agent),
         None => {
             let existing = svc.store.open_ticket(repo, kind, issue.number)?;
             Ok(Claimed::Exists(Box::new(
@@ -611,6 +602,23 @@ fn enqueue(
             )))
         }
     }
+}
+
+/// Set a newly claimed ticket up as the claim's options say.
+fn queued(
+    svc: &Services,
+    mut ticket: Box<Ticket>,
+    opts: &ClaimOpts<'_>,
+    agent: Option<&str>,
+) -> Result<Claimed> {
+    if let Some(mode) = opts.adopt_mode {
+        ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
+        svc.store.save(&mut ticket)?;
+    }
+    let mut ticket = setup(svc, *ticket, agent)?;
+    // claim's `--plan`/`--no-plan` only ever sets; it never clears.
+    set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan.map(Some))?;
+    Ok(Claimed::Queued(ticket))
 }
 
 /// Give a newly claimed ticket the agent chosen for it. Returns the ticket

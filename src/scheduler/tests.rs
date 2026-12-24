@@ -1863,7 +1863,10 @@ async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> Str
     for _ in 0..3 {
         settle(scheduler).await;
     }
-    assert_eq!(states(fake), [(1, State::AwaitingReview), (2, State::AwaitingReview)]);
+    assert_eq!(
+        states(fake),
+        [(1, State::AwaitingReview), (2, State::AwaitingReview)]
+    );
     let second = open(fake, 2).unwrap();
     let second_branch = second.branch.clone().unwrap();
     fake.push_commit(&second_branch, "feature.txt", "clash\n")
@@ -1872,20 +1875,16 @@ async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> Str
 }
 
 #[tokio::test]
-async fn conflicting_parents_leave_a_ticket_waiting_until_one_moves() {
+async fn parents_the_agent_cannot_merge_leave_a_ticket_waiting_until_one_moves() {
     let fake = Fake::new("").await;
     let scheduler = scheduler(&fake, Intake::Manual);
     let second_branch = two_conflicting_parents(&fake, &scheduler).await;
     let comments = fake.forge.state().comments.len();
+    // The agent gets one turn on the merge, and leaves it unfinished.
+    std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
     fake.claim(3).await;
     settle(&scheduler).await;
-    let waiting = open(&fake, 3).unwrap();
-    assert_eq!(waiting.state, State::Waiting, "{:?}", waiting.stacked_on);
-    let reason = waiting.reason.clone().unwrap();
-    assert!(
-        reason.contains("me/app#1") && reason.contains("me/app#2") && reason.contains("conflict"),
-        "{reason}"
-    );
+    let waiting = waits_on_the_conflict(&fake);
     // Nothing said on the issue, and no event for every poll while the
     // parents stay where they are.
     assert_eq!(comments_on(&fake, 3), 0);
@@ -1895,6 +1894,7 @@ async fn conflicting_parents_leave_a_ticket_waiting_until_one_moves() {
     let still = open(&fake, 3).unwrap();
     assert_eq!(still.state, State::Waiting);
     assert_eq!(fake.svc.store.events(still.id, 0).unwrap().len(), events);
+    assert_eq!(merge_turns(&fake), 1, "the same conflict got another turn");
     // The second parent moves to the first's content: the ticket starts.
     fake.push_commit(&second_branch, "feature.txt", "done\n")
         .await;
@@ -1907,6 +1907,28 @@ async fn conflicting_parents_leave_a_ticket_waiting_until_one_moves() {
     assert!(third.stack_conflict.is_none());
     // The work and the pull request announced.
     assert_eq!(comments_on(&fake, 3), 2);
+}
+
+/// Issue 3 waits on its parents' conflict, after one merge turn.
+fn waits_on_the_conflict(fake: &Fake) -> crate::ticket::Ticket {
+    let waiting = open(fake, 3).unwrap();
+    assert_eq!(waiting.state, State::Waiting, "{:?}", waiting.stacked_on);
+    assert_eq!(merge_turns(fake), 1);
+    let reason = waiting.reason.clone().unwrap();
+    assert!(
+        reason.contains("me/app#1") && reason.contains("me/app#2") && reason.contains("conflict"),
+        "{reason}"
+    );
+    waiting
+}
+
+/// The agent's turns on a merge of two parents, so far.
+fn merge_turns(fake: &Fake) -> usize {
+    let prompts = fake.prompts();
+    prompts
+        .iter()
+        .filter(|p| p.contains("You are merging the work"))
+        .count()
 }
 
 /// The comments posted on issue `number`.

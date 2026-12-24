@@ -80,7 +80,7 @@ case "$prompt" in
   *'"contract": 2'*) d=$(which_diff)
     if [ -n "$d" ]; then files=$(diff_change "$d")
       echo "{\"contract\":2,\"outcome\":\"completed\",\"summary\":\"Made the change\",\"files\":$files}" > .amaru/result.json
-    else echo step >> feature.txt; c add feature.txt; c commit -qm step
+    else if [ ! -f "$dir/no-commit" ]; then echo step >> feature.txt; c add feature.txt; c commit -qm step; fi
       next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
       if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
       else echo '{"contract":2,"outcome":"completed","summary":"Did the step"}' > .amaru/result.json; fi
@@ -105,7 +105,7 @@ case "$prompt" in
   *"You are working on issue"*) d=$(which_diff)
     if [ -n "$d" ]; then files=$(diff_change "$d")
       echo "{\"status\":\"done\",\"summary\":\"Made the change\",\"complete\":true,\"files\":$files}" > .amaru/result.json
-    else echo done >> feature.txt; c add feature.txt; c commit -qm feature
+    else if [ ! -f "$dir/no-commit" ]; then echo done >> feature.txt; c add feature.txt; c commit -qm feature; fi
       if [ -f "$dir/report-blocked" ]; then echo '{"status":"blocked","summary":"Needs a product decision","blocker":{"kind":"decision","detail":"Choose the API"}}' > .amaru/result.json
       elif [ -f "$dir/handover-plan" ]; then rm "$dir/handover-plan"
         echo '{"status":"done","summary":"The change needs design the plan missed","handover":{"to":"plan","reason":"the data model is unclear"}}' > .amaru/result.json
@@ -142,6 +142,13 @@ case "$prompt" in
       fi
     fi
     echo '{"status":"done","summary":"Caught up with the author"}' > .amaru/result.json ;;
+  *"You are merging the work"*) if [ -f "$dir/redo-merge" ]; then
+      c merge --abort; echo both > clash.txt; c add clash.txt; c commit -qm "by hand"
+    elif [ ! -f "$dir/leave-merge" ]; then
+      for f in $(c diff --name-only --diff-filter=U); do echo both > "$f"; c add "$f"; done
+      c commit -q --no-edit
+    fi
+    if [ ! -f "$dir/merge-no-result" ]; then echo '{"status":"done","summary":"Merged the parents"}' > .amaru/result.json; fi ;;
   *"Rebase"*) cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)
     [ -z "$cmd" ] && cmd="rebase upstream/main"
     if [ -f "$dir/merge-instead" ]; then c merge -q --no-edit upstream/main

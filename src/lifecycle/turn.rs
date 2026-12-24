@@ -142,7 +142,7 @@ impl Job<'_> {
     ) -> Result<TurnResult> {
         let agent = Agent::new(self.allowed(agent_name, session)?);
         let mcp = self.mcp_servers(agent_name, &agent, session)?;
-        let cwd = self.worktree()?;
+        let cwd = self.turn_cwd()?;
         let site = self.site();
         let place = self.workplace(site, &cwd);
         let how = session.map_or_else(|| "new session".to_owned(), |s| format!("session {s}"));
@@ -520,6 +520,32 @@ impl Job<'_> {
         Ok(self.with_files(report))
     }
 
+    /// Run a turn of a session of its own in `dir`, a worktree that is not
+    /// the ticket's (the temporary worktree of a merge of its parents), and
+    /// return the result file. Nothing of the ticket's session is kept.
+    pub(super) async fn turn_in(
+        &mut self,
+        dir: std::path::PathBuf,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<Report> {
+        let saved = self.turn_dir.replace(dir);
+        let report = self
+            .turn_reading(agent, prompt, Session::Separate, contract::read)
+            .await;
+        self.turn_dir = saved;
+        report
+    }
+
+    /// Where a turn runs: the ticket's worktree, unless `turn_in` runs it
+    /// elsewhere.
+    pub(super) fn turn_cwd(&self) -> Result<std::path::PathBuf> {
+        match &self.turn_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => self.worktree(),
+        }
+    }
+
     /// Run a workflow step's turn and return its validated step report.
     /// The role comes from the step's profile, not the engineer's prompt.
     pub(super) async fn step_turn(
@@ -584,7 +610,7 @@ impl Job<'_> {
         mode: Session,
         read: fn(&str) -> Result<T>,
     ) -> Result<T> {
-        let worktree = self.worktree()?;
+        let worktree = self.turn_cwd()?;
         self.ensure_remotes().await?;
         contract::clear(self.site(), &worktree).await?;
         let root = self.context_root()?;
@@ -677,15 +703,29 @@ impl Job<'_> {
     }
 
     /// Placeholders that describe the ticket's issue and branch.
-    pub(super) fn issue_vars(&self) -> Vec<(String, String)> {
-        let t = &self.ticket;
-        let subject = t.subject();
-        let latest = self.latest();
-        let conventions = subject.jira_key().map_or_else(String::new, |key| {
+    /// The rules of the project and the branch the agent's commits follow,
+    /// as more items of the prompt's list: the project's rule for commit
+    /// messages, and on an integration branch, that committing nothing is
+    /// fine.
+    fn conventions(&self, subject: &crate::ticket::Subject) -> String {
+        let mut text = subject.jira_key().map_or_else(String::new, |key| {
             format!(
                 "\n- The issue is {key} in Jira. Start the subject of every commit message with `{key}: `, as the project requires."
             )
         });
+        if self.ticket.on_integration() {
+            text.push_str(
+                "\n- The branch already merges the open pull requests this issue depends on. If the issue needs nothing more than that, commit nothing and finish: Amaru then opens a pull request that only merges them.",
+            );
+        }
+        text
+    }
+
+    pub(super) fn issue_vars(&self) -> Vec<(String, String)> {
+        let t = &self.ticket;
+        let subject = t.subject();
+        let latest = self.latest();
+        let conventions = self.conventions(&subject);
         let context_manifest = super::context::manifest(&self.context_files);
         vec![
             ("repo".into(), t.repo.clone()),

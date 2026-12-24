@@ -633,7 +633,9 @@ impl Store {
     }
 
     /// Unfinished tickets stacked on the issue `number` of this kind, as any
-    /// of their parents: a child stacks on issues of its own kind
+    /// of their parents, or following it as a dependency of their integration
+    /// branch that is not a parent yet (`Ticket::dependencies`), so that its
+    /// publish wakes them. A child stacks on issues of its own kind
     /// (`Kind::siblings`), so a fork issue's children are not an upstream
     /// issue's with the same number. A ticket whose kind is not settled yet
     /// matches any kind, as in [`Store::open_ticket`]. `json_each` reads a row
@@ -643,7 +645,8 @@ impl Store {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
              AND (kind = ?2 OR kind IS NULL)
-             AND EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?3)
+             AND (EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?3)
+                  OR EXISTS (SELECT 1 FROM json_each(data, '$.integrating.dependencies') WHERE value = ?3))
              AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
@@ -659,11 +662,20 @@ impl Store {
     /// Whether a ticket for the item reached DONE: its pull request merged.
     /// An unsettled ticket matches any kind, as in [`Store::open_ticket`].
     pub fn was_done(&self, repo: &str, kind: &Kind, number: u64) -> Result<bool> {
+        self.ended_in(repo, kind, number, State::Done)
+    }
+
+    /// Whether a ticket for the item was cancelled, as [`Store::was_done`].
+    pub fn was_cancelled(&self, repo: &str, kind: &Kind, number: u64) -> Result<bool> {
+        self.ended_in(repo, kind, number, State::Cancelled)
+    }
+
+    fn ended_in(&self, repo: &str, kind: &Kind, number: u64, state: State) -> Result<bool> {
         self.with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE
                  AND (kind = ?2 OR kind IS NULL) AND number = ?3 AND state = ?4)",
-                params![repo, kind.name(), number, State::Done.as_str()],
+                params![repo, kind.name(), number, state.as_str()],
                 |r| r.get(0),
             )?)
         })
@@ -1193,12 +1205,28 @@ mod tests {
         two.stacked_on = vec![1, 2];
         store.save(&mut two).unwrap();
         let found = |n| -> Vec<u64> {
-            let deps = store.dependents("me/app", n).unwrap();
+            let deps = store.dependents("me/app", &Kind::GitHub, n).unwrap();
             deps.iter().map(|t| t.number).collect()
         };
         assert_eq!(found(1), [3]);
         assert_eq!(found(2), [3], "found through its second parent");
         assert!(found(3).is_empty());
+    }
+
+    #[test]
+    fn dependents_finds_a_ticket_through_a_pending_dependency() {
+        let (_dir, store) = store();
+        let mut both = store
+            .claim("me/app", 3, "Both", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        both.stacked_on = vec![1, 2];
+        both.follow(&[1, 2, 5]);
+        store.save(&mut both).unwrap();
+        let found = |n| store.dependents("me/app", &Kind::GitHub, n).unwrap().len();
+        assert_eq!(found(5), 1, "found through a dependency not stacked on yet");
+        assert_eq!(found(1), 1, "listed once when it is both");
+        assert_eq!(found(6), 0);
     }
 
     /// Set ticket 4's stored `stacked_on` to the JSON `value`, as rows saved
@@ -1223,7 +1251,7 @@ mod tests {
             .unwrap()
             .unwrap();
         store.save(&mut old).unwrap();
-        let found = |n| store.dependents("me/app", n).unwrap().len();
+        let found = |n| store.dependents("me/app", &Kind::GitHub, n).unwrap().len();
         store_stacked_on(&store, "2");
         assert_eq!(found(2), 1, "an old row with one number");
         assert_eq!(store.get(old.id).unwrap().unwrap().stacked_on, [2]);

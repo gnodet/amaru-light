@@ -62,6 +62,13 @@ pub async fn fetch_head(base: &Path, head: &Path, branch: &str, number: u64) -> 
     Ok(target)
 }
 
+/// How many commits `head` has that the branch `base` of `repo` does not.
+pub async fn ahead(repo: &Path, base: &str, head: &str) -> Result<u64> {
+    let range = format!("refs/heads/{base}..{head}");
+    let count = git(repo, &["rev-list", "--count", &range]).await?;
+    count.parse().context("git rev-list --count gave no number")
+}
+
 /// The tree of merging `head` into `base`, or `None` on a conflict.
 pub async fn merge_tree(repo: &Path, base: &str, head: &str) -> Result<Option<String>> {
     let out = run(repo, &["merge-tree", "--write-tree", base, head]).await?;

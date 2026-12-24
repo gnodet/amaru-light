@@ -327,12 +327,15 @@ PUBLISHING -> AWAITING_REVIEW -> DONE (a human merged the pull request)
                   v      | push and reply
               ADDRESSING_REVIEW
 AWAITING_REVIEW -> PUBLISHING (a stacked ticket one of whose parents moved or
-                   merged: freshen rebuilds its integration branch, if it has
-                   one, rebases, or retargets onto the base, and pushes;
-                   `src/lifecycle/review.rs`; the workflow step that waits
-                   does it, if the ticket has a run, see "Workflows")
+                   merged, or one on an integration branch whose issue's
+                   dependencies changed: freshen rebuilds its integration
+                   branch, if it has one, rebases, or retargets onto the
+                   base, and pushes; `src/lifecycle/review.rs`; the workflow
+                   step that waits does it, if the ticket has a run, see
+                   "Workflows")
 QUEUED -> WAITING (a dependency has no pull request yet, or the dependencies'
-                   pull requests conflict with each other) -> QUEUED
+                   pull requests conflict and the agent's merge did not
+                   resolve it) -> QUEUED
 any state -> BLOCKED (reason posted on the issue) | CANCELLED (issue closed)
 ```
 
@@ -462,32 +465,115 @@ starts from the parent's and its pull request targets it. On several, the
 daemon builds an integration branch, the ticket's branch with `-base`
 appended: the project's base with each parent's branch merged in, in the
 order of the dependencies, pushed to `origin`. The ticket's branch starts
-from it and its pull request targets it, so that its diff is its own; a fork
-project's pull request targets the base branch and says so. The integration
+from it and its pull request targets it, so that its diff is its own; a pull
+request from the fork to upstream targets the base branch and says so, while
+one inside the fork targets the integration branch, which is in the fork too.
+A dependency is looked up among issues of the ticket's own kind
+(`Kind::siblings`): a fork issue's are the fork's, never upstream's with the
+same number. A ticket on a host merges its parents there, in the host's clone,
+and the server pushes the result and deletes it. The integration
 branch is always rebuilt from scratch and force-pushed, never merged into,
-since parents are rebased and squash-merged. Each review poll fetches every
-parent's branch (one `git fetch` each, no forge call). When a parent's tip is
-no longer in the ticket's branch, or a parent's ticket is DONE, the ticket
-goes back to `PUBLISHING`; its own job drops the merged parents, rebuilds
-the integration branch from the base and the parents that remain (even one:
-the base then holds the merged parent's change), and rebases
-`--onto <new tip> <old tip>`. When no parent remains, the ticket retargets
-onto the base branch and the integration branch is deleted, after the pull
-request no longer targets it (a refused retarget keeps it in
-`Ticket::retarget_pending`, tried again on each poll and publish). It is
-deleted too when the ticket ends: merged, or with its pull request closed.
-A cancel (by an operator, or with the issue closed) that leaves the pull
-request open keeps it, since deleting a pull request's base closes it; a
-fork project's pull request targets the base branch, so there it always
-goes. A ticket that comes back from a terminal state builds it again if it
-is gone before its worktree is made, and rebases its branch `--onto` the
-new tip from the old one at once. Parents that conflict with each other
-leave a ticket without
-a worktree `WAITING`, and a published one with its pull request as it is and
-a `STACK_CONFLICT` event; neither is tried again until one of their tips
-moves, and no agent turn is spent on such a conflict. The refresh in review
-is for the built-in pipeline only: a workflow-driven ticket is stacked when
-it is prepared, but its run decides when it publishes again.
+since parents are rebased and squash-merged.
+
+Each review poll fetches every parent's branch (one `git fetch` each, no
+forge call). When a parent's tip is no longer in the ticket's branch, or a
+parent's ticket is DONE, the ticket goes back to `PUBLISHING`. Its own job
+drops the merged parents (`PARENT_MERGED`), rebuilds the integration branch
+from the base and the parents that remain (`INTEGRATION_REBUILT`; even with
+one left, since the base then holds the merged parent's change), and
+rebases `--onto <new tip> <old tip>`. A merged parent's branch may be
+deleted at once (`delete_merged_branches`): the child's pull request
+targets the integration branch, and the merged parent leaves the list
+before any fetch. When no parent remains, the ticket retargets onto the
+base branch (`RETARGETED`) and the integration branch is deleted once the
+pull request no longer targets it: a refused retarget stays in
+`Ticket::retarget_pending`, tried again on each poll and publish.
+
+The integration branch is deleted too when the ticket ends: merged, or with
+its pull request closed. A cancel (by an operator, or with the issue
+closed) that leaves the pull request open keeps it, since deleting a pull
+request's base closes it; a pull request from the fork to upstream
+targets the base branch, so there it always goes. A delete that fails is tried again by
+later polls, up to three times in all (`Integration::failures`). A ticket
+that comes back from a terminal state builds the branch again if it is
+gone before its worktree is made, and rebases its branch `--onto` the new
+tip from the old one at once.
+
+Parents that merge cleanly are merged in the clone, without a worktree.
+When one conflicts with an earlier one, the daemon makes a temporary
+worktree (under `merges/`, beside the tickets' worktrees, which the sweep
+never lists) at the commit built so far and runs a real `git merge` there.
+The clone has `git rerere` on (`src/worktree.rs`), so Git replays a
+resolution recorded at an earlier build, and the daemon commits the merge
+without an agent turn. What is left goes to one agent turn in that worktree
+(`prompts/merge_parents.md`), in a session of its own; the merge counts only
+when it is finished, is a merge of the two expected commits and leaves no
+conflict markers, and Git records its resolution when it is committed. The
+daemon gives the merge commit its own message, without Git's `# Conflicts:`
+lines. A merge turn that would block the ticket (a timeout, no result file)
+leaves the merge unresolved instead, with a `MERGE_TURN_FAILED` event. A
+`PARENTS_MERGED` event names the parents, the files and whether the merge
+was resolved from memory or by the agent. The temporary worktree is removed
+whatever the outcome, and one a stopped daemon left is removed when the same
+ticket builds again or ends. Parents the agent left unresolved, and a parent
+that conflicts with the base alone (for its own ticket to rebase, with no
+turn), leave a ticket without a worktree `WAITING`, and a published one with
+its pull request as it is and a `STACK_CONFLICT` event; neither is tried
+again until one of their tips moves. A ticket back from a terminal state
+blocks on such a conflict, since its worktree cannot be made without its
+base. Since every worktree shares the clone's rerere cache, a rebase that
+conflicts the way an earlier one did gets its resolution staged too, but Git
+still stops: the daemon's own rebases give up as before, and the agent's
+rebase turn finds the resolution in place. The daemon's cherry-picks
+(`cherry_pick_range`) run without rerere, so that a replayed resolution is
+never mistaken for an empty commit. A ticket is stacked when it is
+prepared, and on a workflow the step that waits for the review runs this
+refresh (see "Project workflows").
+
+A ticket on an integration branch follows its issue's dependencies as they
+change. Each review poll compares them ("Blocked by" and "Depends on" lines
+in the body, and GitHub's own dependencies) with the ticket's parents, read
+from the issue the poll already fetched, so it costs no forge call; the
+ticket keeps them as `dependencies`. A dependency added with a pull request
+to stack on, one removed from the issue, or one whose ticket was cancelled
+sends the ticket back to `PUBLISHING`; its own job takes the new list
+(`Job::follow_dependencies`, a `PARENTS_CHANGED` event names the parents
+added and removed), and the integration branch is rebuilt from the base and
+that list, with the old tip as the fork point, as when a parent merges. A
+conflict recorded for the old list does not hold the rebuild back, and
+reordering the dependencies alone rebuilds nothing. A dependency without a
+pull request yet is left out until it has one, and holds nothing back;
+`Store::dependents` finds the ticket through it, so its publish wakes the
+ticket. When the dependencies left are all waiting for their pull request,
+the ticket keeps the parents it has until one of them has one, since a
+ticket that leaves its integration branch never comes back to it. With no
+dependency left the ticket retargets onto the base, as when every parent
+merged. A ticket on one parent, or none, keeps the list it started with.
+The GitHub source lists only open dependencies, so a parent whose pull
+request merged and closed its issue may leave as removed (`PARENTS_CHANGED`)
+before its ticket is DONE; the branch is the same either way.
+
+A ticket on an integration branch may also have nothing of its own: merging
+its parents can be all its issue asks for. Its agent may then end a turn
+with no commit (any other ticket is blocked for it), and its pull request
+opens on the project's base, since GitHub refuses one with no commits
+against the integration branch; it lists the parents and says it is not
+meant to be merged; its body is not rewritten when the parents change. That
+choice is kept on the ticket (`Ticket::pr_on_base`), so that a later commit does
+not move the pull request's base. A conflict of that pull request with the
+base is a parent's, so it is not handed to the agent as review feedback.
+Once no parent is left (they merged, or left the dependencies), such a
+ticket with still no commit of its own would push the base itself, and
+GitHub closes a pull request with no commit ahead of its base: the ticket
+blocks instead, without pushing, with its pull request open, for a person
+to close the issue or guide it to a change of its own. It never ends by
+itself.
+
+A workflow-driven ticket follows its dependencies too: its review poll
+reads them, and a change has the step that waits for the review refresh
+the branch, as a parent that moves or merges does; its publish applies the
+new list. It may end its steps with no commit of its own on an integration
+branch, and its pull request then opens on the base, as above.
 
 Takeover works on a bot-owned branch and opens its own pull request. Its
 body supersedes the original (`ImplementationData::supersedes`); a takeover

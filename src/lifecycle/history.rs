@@ -34,14 +34,7 @@ impl Job<'_> {
     /// branch, so it goes through the checks instead of being pushed.
     pub(super) async fn freshen(&mut self) -> Result<bool> {
         let worktree = self.worktree()?;
-        // A stacked ticket drops its merged parents first. With none left it
-        // retargets itself onto the base, so the rest runs on the non-stacked
-        // path with a fork point; on an integration branch, the branch is
-        // rebuilt when a parent moved or merged, with its old tip as the fork
-        // point.
-        Box::pin(self.drop_merged_parents()).await?;
-        Box::pin(self.finish_retarget()).await?;
-        Box::pin(self.refresh_integration()).await?;
+        Box::pin(self.update_parents()).await?;
         let fork = self.live_fork_point(&worktree).await?;
         let base = self.freshen_base().await?;
         // With a fork point there is always a `--onto` to run, even when the
@@ -70,6 +63,19 @@ impl Job<'_> {
         }
         Box::pin(self.rebase_turn(&base, fork.as_deref())).await?;
         Ok(true)
+    }
+
+    /// Before a stacked ticket is rebased: it drops its merged parents first,
+    /// and on an integration branch follows its issue's dependencies. With
+    /// none left it retargets itself onto the base, so the rest of `freshen`
+    /// runs on the non-stacked path with a fork point; on an integration
+    /// branch, the branch is rebuilt when a parent moved, merged, joined or
+    /// left, with its old tip as the fork point.
+    async fn update_parents(&mut self) -> Result<()> {
+        Box::pin(self.drop_merged_parents()).await?;
+        Box::pin(self.follow_dependencies()).await?;
+        Box::pin(self.finish_retarget()).await?;
+        Box::pin(self.refresh_integration()).await
     }
 
     /// A clean rebase: the fork point and any give-up marker are done with.
@@ -164,7 +170,9 @@ impl Job<'_> {
             return Ok(());
         }
         if numbers.is_empty() {
-            return self.retarget_to_base(&merged).await;
+            return self
+                .retarget_to_base(&format!("{} merged", names(&merged)))
+                .await;
         }
         self.log(&format!(
             "{} merged; still stacked on {}",
@@ -207,13 +215,14 @@ impl Job<'_> {
         })
     }
 
-    /// Every parent merged: retarget onto the project's base branch. The fork
-    /// point, the parent's tip (or the integration commit) the branch's own
-    /// commits sit on, is kept so the rebase uses `--onto` and does not replay
-    /// the parents' now-merged commits. An integration branch is deleted once
-    /// the pull request no longer targets it: GitHub closes a pull request
-    /// whose base branch is deleted.
-    async fn retarget_to_base(&mut self, merged: &[u64]) -> Result<()> {
+    /// Every parent merged, or left the issue's dependencies, as `because`
+    /// says: retarget onto the project's base branch. The fork point, the
+    /// parent's tip (or the integration commit) the branch's own commits sit
+    /// on, is kept so the rebase uses `--onto` and does not replay the
+    /// parents' commits. An integration branch is deleted once the pull
+    /// request no longer targets it: GitHub closes a pull request whose base
+    /// branch is deleted.
+    pub(super) async fn retarget_to_base(&mut self, because: &str) -> Result<()> {
         let old_base = self
             .ticket
             .base
@@ -221,7 +230,7 @@ impl Job<'_> {
             .context("stacked ticket has no base")?;
         let fork = self.retarget_fork(&old_base).await?;
         let integration = self.ticket.integration.clone();
-        if self.record_retarget(merged, fork).await? {
+        if self.record_retarget(because, fork).await? {
             if integration.is_some() && !self.delete_integration(&old_base).await {
                 // Left on the push repository: the ticket's end tries again.
                 self.ticket.integration = integration;
@@ -283,17 +292,15 @@ impl Job<'_> {
     /// point its own commits sit on for the `--onto` rebase, then move the
     /// pull request's base to match. True when the pull request no longer
     /// targets the old base.
-    async fn record_retarget(&mut self, merged: &[u64], fork: String) -> Result<bool> {
+    async fn record_retarget(&mut self, because: &str, fork: String) -> Result<bool> {
         let base = self.project.base_branch.clone();
         let old = self.ticket.base.replace(base.clone());
         self.ticket.unstack();
         self.ticket.rebase_turns = 0;
         self.ticket.fork_point = Some(fork);
-        let retargets = self.project.fork.is_none() || self.pr_in_fork();
         // Saved with the new base, so the parent's branch is never seen as
         // free while the pull request still targets it on the forge.
         self.ticket.retarget_pending = self.pending_retarget(old.clone());
-        let because = format!("{} merged", names(merged));
         self.log(&format!(
             "{because}: retargeted from {} to {base}",
             old.as_deref().unwrap_or("(none)")

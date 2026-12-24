@@ -93,6 +93,7 @@ const KINDS: &[(&str, &str)] = &[
     ("received this feedback", "address_review"),
     // Before "Rebase": the catch-up prompt asks for a rebase onto the author.
     ("pushed new commits to the branch", "catch_up"),
+    ("You are merging the work", "merge_parents"),
     ("Rebase", "rebase"),
     ("must hold only your change", "stray_files"),
 ];

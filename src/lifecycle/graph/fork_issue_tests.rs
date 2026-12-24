@@ -216,7 +216,7 @@ async fn stacked_next_to_upstream(fake: &Fake) -> [Ticket; 3] {
     assert_eq!(upstream.pr(), pr("me/app", 101));
     let child = fake.drive(fake.claim_fork(2).await).await;
     assert_eq!(child.state, State::AwaitingReview, "{:?}", child.reason);
-    assert_eq!(child.stacked_on, Some(1));
+    assert_eq!(child.stacked_on, [1]);
     assert_eq!(child.base, parent.branch, "on the fork #1's branch");
     let body = fake.forge.state().prs[2].body.clone();
     assert!(body.contains("builds on the work for #1,"), "{body}");
@@ -245,6 +245,63 @@ async fn a_fork_ticket_stacks_on_and_is_woken_by_the_fork_issue_it_depends_on() 
     assert_eq!(of_fork.iter().map(|t| t.id).collect::<Vec<_>>(), [child.id]);
     let of_upstream = store.dependents("me/app", &Kind::GitHub, 1).unwrap();
     assert!(of_upstream.is_empty());
+}
+
+/// Fork issues #1 and #2 in review, next to upstream's #1 and #2, and fork
+/// issue #3 that depends on both; with the branches of the fork's two.
+async fn two_fork_parents() -> (Fake, Vec<String>) {
+    let fake = fork_issues().await;
+    for number in [2, 3] {
+        let title = format!("Extend the feature {number}");
+        fake.forge.add_repo_issue("bot/app", number, &title);
+    }
+    fake.forge.state().repo_issues[2].1.blocked_by = vec![1, 2];
+    let mut branches = Vec::new();
+    for number in [1, 2] {
+        let upstream = fake.drive(fake.claim(number).await).await;
+        assert_eq!(upstream.state, State::AwaitingReview);
+        let parent = fake.drive(fake.claim_fork(number).await).await;
+        assert_eq!(parent.state, State::AwaitingReview, "{:?}", parent.reason);
+        branches.push(parent.branch.unwrap());
+    }
+    (fake, branches)
+}
+
+/// Fork issue #3 depends on fork issues #1 and #2, while upstream issues #1
+/// and #2 are in review too: it stacks on the fork's, through an integration
+/// branch its pull request inside the fork targets, which only the fork's
+/// tickets move and which stays while that pull request is open.
+#[tokio::test]
+async fn a_fork_ticket_stacks_on_two_fork_issues() {
+    let (fake, branches) = Box::pin(two_fork_parents()).await;
+    let child = Box::pin(fake.drive(fake.claim_fork(3).await)).await;
+    assert_eq!(child.state, State::AwaitingReview, "{:?}", child.reason);
+    assert_eq!(child.stacked_on, [1, 2]);
+    assert_eq!(
+        child.stacked_branches, branches,
+        "the fork's, not upstream's"
+    );
+    let integration = child.integration_branch().unwrap();
+    assert_eq!(child.base.as_deref(), Some(integration.as_str()));
+    let opened = fake.forge.state().prs.last().unwrap().clone();
+    assert_eq!(opened.base, integration, "so its diff is its own");
+    assert_eq!(child.pr().unwrap().repo, "bot/app");
+    assert!(fake.repo_has("bot/app", &integration).await);
+    assert!(!fake.upstream_has(&integration).await);
+
+    // Each parent finds it by the fork's kind only.
+    let dependents = |kind: &Kind, number| {
+        let found = fake.svc.store.dependents("me/app", kind, number).unwrap();
+        found.iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    for number in [1, 2] {
+        assert_eq!(dependents(&child.kind, number), [child.id]);
+        assert!(dependents(&Kind::GitHub, number).is_empty());
+    }
+
+    // GitHub would close the open pull request with its base.
+    actions::cancel(&fake.svc, child.id).await.unwrap();
+    assert!(fake.repo_has("bot/app", &integration).await);
 }
 
 fn issue_comment(id: &str, author: &str, body: &str) -> (u64, crate::forge::IssueComment) {
@@ -302,7 +359,7 @@ async fn cancelled_after_the_upstream_issue(fake: &Fake) -> Ticket {
     let ticket = stored(fake, job.ticket());
     assert_eq!(ticket.upstream_issue(), Some(201));
     assert!(!ticket.promoted());
-    actions::cancel(&fake.svc, ticket.id).unwrap()
+    actions::cancel(&fake.svc, ticket.id).await.unwrap()
 }
 
 /// Retried into a new run, the ticket drafts again without the upstream

@@ -59,7 +59,7 @@ pub use plan::PLAN_FILE;
 pub use promote::parent_not_done;
 pub use resolve::Resolved;
 use review::release;
-pub use review::{finish, poll_review};
+pub use review::{finish, poll_review, poll_review_with};
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, stack_conflict_holds,
 };
@@ -480,6 +480,9 @@ pub struct Job<'a> {
     timeout: Option<std::time::Duration>,
     /// Files written to `.amaru/context/` by the last `prepare_agent_input()`.
     context_files: Vec<String>,
+    /// Where the agent's turn runs instead of the ticket's worktree: the
+    /// temporary worktree of a merge of the ticket's parents (`turn_in`).
+    turn_dir: Option<PathBuf>,
 }
 
 /// The role text and resource versions a profile's turn used.
@@ -505,6 +508,7 @@ impl<'a> Job<'a> {
             step: None,
             timeout: None,
             context_files: Vec::new(),
+            turn_dir: None,
         })
     }
 
@@ -608,7 +612,9 @@ impl<'a> Job<'a> {
     async fn ensure_remotes(&self) -> Result<()> {
         self.ensure_fork().await?;
         let target = self.target();
-        let worktree = self.ticket.worktree.as_deref();
+        // A turn run elsewhere (`turn_in`) checks where it runs: the ticket's
+        // worktree may be gone, as for a ticket back from a terminal state.
+        let worktree = self.turn_dir.as_deref().or(self.ticket.worktree.as_deref());
         self.svc
             .workspace
             .ensure_remotes(&target, worktree)
@@ -631,7 +637,7 @@ impl<'a> Job<'a> {
             self.site(),
             &state,
             self.ticket.id,
-            self.worktree()?,
+            self.turn_cwd()?,
         ))
     }
 

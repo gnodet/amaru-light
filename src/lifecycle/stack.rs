@@ -5,17 +5,38 @@
 //! the order of the dependencies, and stacks the ticket on that. The
 //! integration branch is the daemon's alone: always rebuilt from scratch and
 //! force-pushed, never merged into, since parents are rebased and
-//! squash-merged.
+//! squash-merged. Two parents that conflict are merged in a temporary
+//! worktree, by the agent the first time; Git remembers the resolution
+//! (`git rerere`, set on the clone) and replays it at the next rebuilds.
 
 use super::{Job, Services, blocked};
 use crate::{
+    contract::Status,
     forge::Target,
     settings::ProjectSettings,
     ticket::{BranchName, Integration, Kind, StackConflict, Ticket},
-    worktree::Merged,
+    worktree::{Merged, Started},
 };
 use anyhow::Result;
 use serde_json::json;
+use std::{future::Future, path::Path, pin::Pin};
+
+/// What building the integration branch came to.
+enum Build {
+    /// The integration commit.
+    Built(String),
+    /// The parents, by their index, that conflict with each other; one index
+    /// alone conflicts with the base.
+    Conflict(Vec<usize>),
+}
+
+/// A parent, `at`, that does not merge onto `onto`, the commit built from the
+/// base and the parents before it, because of the earlier parent `with`.
+struct Clash {
+    onto: String,
+    at: usize,
+    with: usize,
+}
 
 /// The dependencies of `blocked_by` that are tickets of the project with a
 /// pull request to stack on, as their issue number and branch, in order.
@@ -34,12 +55,84 @@ pub(super) fn stackable_parents(
         if parents.iter().any(|(n, _)| *n == dependency) {
             continue;
         }
-        let parent = svc.store.open_ticket(&project.repo, &siblings, dependency)?;
+        let parent = svc
+            .store
+            .open_ticket(&project.repo, &siblings, dependency)?;
         if let Some(branch) = parent.filter(Ticket::has_pr).and_then(|p| p.branch) {
             parents.push((dependency, branch));
         }
     }
     Ok(parents)
+}
+
+/// Whether `parents` are these very `numbers` on these `branches`, in order.
+fn same_parents(numbers: &[u64], branches: &[String], parents: &[(u64, String)]) -> bool {
+    parents.iter().map(|(n, _)| n).eq(numbers.iter()) && parents.iter().map(|(_, b)| b).eq(branches)
+}
+
+/// For a ticket on an integration branch: the parents its issue's
+/// dependencies, `blocked_by`, now call for (`stackable_parents`), when they
+/// differ from the parents it has, in any order: reordering the dependencies
+/// alone rebuilds nothing. Parents that merged are left out of the comparison:
+/// `Job::drop_merged_parents` takes them out, with an event of its own.
+/// None when nothing changed, or for any other ticket, which reads nothing.
+/// None too when no parent would be left but a dependency still waits for
+/// its pull request (`pending`): the parents stay until it has one, since a
+/// ticket that left its integration branch never comes back to it. Store
+/// reads only.
+pub(super) fn parents_wanted(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &Ticket,
+    blocked_by: &[u64],
+) -> Result<Option<Vec<(u64, String)>>> {
+    if !ticket.on_integration() || !ticket.is_stacked() {
+        return Ok(None);
+    }
+    let mut kept = Vec::new();
+    for (number, branch) in ticket.stacked_on.iter().zip(ticket.parent_branches()) {
+        if !svc.store.branch_done(&ticket.repo, &branch)? {
+            kept.push((*number, branch));
+        }
+    }
+    let wanted = stackable_parents(svc, project, &ticket.kind, blocked_by)?;
+    let (mut a, mut b) = (kept, wanted.clone());
+    a.sort();
+    b.sort();
+    if a == b || (wanted.is_empty() && pending(svc, project, &ticket.kind, blocked_by)?) {
+        return Ok(None);
+    }
+    Ok(Some(wanted))
+}
+
+/// Whether one of `blocked_by` waits for its pull request: its ticket is
+/// open without one, or it has no ticket yet and none that merged or was
+/// cancelled.
+fn pending(
+    svc: &Services,
+    project: &ProjectSettings,
+    kind: &Kind,
+    blocked_by: &[u64],
+) -> Result<bool> {
+    let (repo, kind) = (&project.repo, kind.siblings(project));
+    for &dependency in blocked_by {
+        let waits = match svc.store.open_ticket(repo, &kind, dependency)? {
+            Some(ticket) => !ticket.has_pr(),
+            None => {
+                !svc.store.was_done(repo, &kind, dependency)?
+                    && !svc.store.was_cancelled(repo, &kind, dependency)?
+            }
+        };
+        if waits {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The numbers in `a` that are not in `b`.
+fn missing(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().filter(|n| !b.contains(n)).copied().collect()
 }
 
 /// The repository the ticket's branches, and so its parents' and its
@@ -78,18 +171,13 @@ pub async fn stack_conflict_holds(
         return Ok(false);
     };
     let parents = stackable_parents(svc, project, &ticket.kind, blocked_by)?;
-    let same = parents
-        .iter()
-        .map(|(n, _)| *n)
-        .eq(ticket.stacked_on.iter().copied())
-        && parents
-            .iter()
-            .map(|(_, b)| b)
-            .eq(ticket.stacked_branches.iter());
-    if !same {
+    if !same_parents(&ticket.stacked_on, &ticket.stacked_branches, &parents) {
         return Ok(false);
     }
     let target = project_target(project);
+    // Read on the server, whose clone may not exist yet when the ticket's
+    // own is on a host.
+    svc.workspace.ensure_clone(&target).await?;
     match fetch_tips(svc, &target, &ticket.stacked_branches).await {
         Ok(tips) => Ok(tips == conflict.tips),
         Err(e) => {
@@ -103,8 +191,9 @@ pub async fn stack_conflict_holds(
 }
 
 /// How a person reads a conflict between parents, or with the base.
-fn conflict_text(project: &ProjectSettings, conflict: &StackConflict) -> String {
-    let name = |n: &u64| project.issue_name(*n);
+fn conflict_text(project: &ProjectSettings, kind: &Kind, conflict: &StackConflict) -> String {
+    let kind = kind.siblings(project);
+    let name = |n: &u64| kind.issue_name(project, *n);
     match conflict.parents.as_slice() {
         [a, b] => format!(
             "the pull requests for {} and {}, which this issue depends on, conflict with each other",
@@ -122,15 +211,23 @@ fn conflict_text(project: &ProjectSettings, conflict: &StackConflict) -> String 
 
 impl Job<'_> {
     /// Stack the ticket on `parents`: on the one parent's branch, or on an
-    /// integration branch built from several. When the parents conflict, the
-    /// reason the ticket waits; it is tried again once one of them moves.
-    pub(super) async fn stack_on(&mut self, parents: Vec<(u64, String)>) -> Result<Option<String>> {
+    /// integration branch built from several, whose parents then follow the
+    /// issue's dependencies, `blocked_by`, as they change (see
+    /// `follow_dependencies`). When the parents conflict and the agent's
+    /// merge does not resolve it (`merge_all`), the reason the ticket waits;
+    /// it is tried again once one of them moves.
+    pub(super) async fn stack_on(
+        &mut self,
+        parents: Vec<(u64, String)>,
+        blocked_by: &[u64],
+    ) -> Result<Option<String>> {
         let several = parents.len() > 1;
         (self.ticket.stacked_on, self.ticket.stacked_branches) = parents.into_iter().unzip();
         if !several {
             self.ticket.base = self.ticket.stacked_branches.first().cloned();
             return Ok(None);
         }
+        self.ticket.follow(blocked_by);
         self.ticket.base = self.ticket.integration_branch();
         self.ensure_fork().await?;
         self.svc.workspace.sync(&self.target()).await?;
@@ -140,7 +237,7 @@ impl Job<'_> {
         };
         let reason = format!(
             "waiting: {}; it starts again once one of them changes",
-            conflict_text(self.project, &conflict)
+            conflict_text(self.project, &self.ticket.kind, &conflict)
         );
         self.record_conflict(conflict);
         Ok(Some(reason))
@@ -151,12 +248,10 @@ impl Job<'_> {
     /// conflicting parents otherwise, with nothing pushed.
     async fn build_integration(&mut self, tips: Vec<String>) -> Result<Option<StackConflict>> {
         let target = self.target();
-        let base = format!("upstream/{}", self.project.base_branch);
         let branches = self.ticket.stacked_branches.iter().cloned();
         let pairs: Vec<(String, String)> = branches.zip(tips.iter().cloned()).collect();
-        let merged = self.svc.workspace.merge_parents(&target, &base, &pairs);
-        match merged.await? {
-            Merged::Built(tip) => {
+        match self.merge_all(&target, &pairs).await? {
+            Build::Built(tip) => {
                 let branch = self.integration_branch()?;
                 self.svc
                     .workspace
@@ -171,12 +266,173 @@ impl Job<'_> {
                 self.ticket.stack_conflict = None;
                 Ok(None)
             }
-            Merged::Conflict(indexes) => {
+            Build::Conflict(indexes) => {
                 let on = &self.ticket.stacked_on;
                 let parents = indexes.iter().filter_map(|&i| on.get(i).copied()).collect();
                 Ok(Some(StackConflict { parents, tips }))
             }
         }
+    }
+
+    /// Merge `pairs` (each parent's branch and tip) onto the project's base.
+    /// Those that merge cleanly are merged in the clone; a parent that
+    /// conflicts with an earlier one is merged in a temporary worktree, where
+    /// Git replays the resolutions it remembers and the agent resolves what
+    /// is left (`resolve_clash`). A parent that conflicts with the base alone
+    /// is for its own ticket to rebase: no turn is spent on it.
+    async fn merge_all(&mut self, target: &Target, pairs: &[(String, String)]) -> Result<Build> {
+        let base = format!("upstream/{}", self.project.base_branch);
+        let (mut built, mut from) = (base.clone(), 0);
+        loop {
+            let merged = self
+                .svc
+                .workspace
+                .merge_from(target, &base, pairs, (&built, from));
+            match merged.await? {
+                Merged::Built(tip) => return Ok(Build::Built(tip)),
+                Merged::Base(k) => return Ok(Build::Conflict(vec![k])),
+                Merged::Clash { at, with, onto } => {
+                    let clash = Clash { onto, at, with };
+                    let Some(commit) = self.resolve_clash(target, pairs, &clash).await? else {
+                        return Ok(Build::Conflict(vec![with, at]));
+                    };
+                    (built, from) = (commit, at + 1);
+                }
+            }
+        }
+    }
+
+    /// Merge the parent of `clash` in a temporary worktree, and give back the
+    /// merge commit, or `None` when it was left unresolved. The worktree is
+    /// removed whatever the outcome.
+    async fn resolve_clash(
+        &mut self,
+        target: &Target,
+        pairs: &[(String, String)],
+        clash: &Clash,
+    ) -> Result<Option<String>> {
+        let svc = self.svc;
+        let dir = svc
+            .workspace
+            .merge_dir(&target.upstream, &self.integration_branch()?);
+        let merged = self.merge_in(target, &dir, pairs, clash).await;
+        if let Err(e) = svc.workspace.remove(&target.upstream, &dir).await {
+            // Safe to go on: the next merge replaces what is left there.
+            self.log(&format!(
+                "cannot remove the merge worktree {}: {e:#}",
+                dir.display()
+            ));
+        }
+        merged
+    }
+
+    /// Start the merge of `clash` in `dir`; when Git leaves conflicts, one
+    /// agent turn of its own resolves them there. The merge counts only when
+    /// it is finished and is a merge of the two expected commits.
+    async fn merge_in(
+        &mut self,
+        target: &Target,
+        dir: &Path,
+        pairs: &[(String, String)],
+        clash: &Clash,
+    ) -> Result<Option<String>> {
+        let ws = &self.svc.workspace;
+        let (branch, parent) = &pairs[clash.at];
+        let files = ws.conflicting_files(target, &clash.onto, parent).await?;
+        let started = ws.start_merge(target, dir, &clash.onto, (branch, parent));
+        if let Started::Committed(commit) = started.await? {
+            self.parents_merged(clash, &files, "memory")?;
+            return Ok(Some(commit));
+        }
+        // Boxed as `dyn`: the turn's future nests deep under the job's, and
+        // checking that the whole job is `Send` would otherwise go past the
+        // compiler's recursion limit.
+        let turn: Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> =
+            Box::pin(self.merge_turn(dir, &pairs[clash.with].0, branch, clash));
+        if let Err(e) = turn.await {
+            // A turn that would block the ticket (it ran out of time, or
+            // wrote no result) leaves the merge unresolved instead: the
+            // conflict is recorded as when the agent does not finish, and a
+            // published ticket stays in review. Other errors (a cancel, a
+            // signed-out agent, a crash the scheduler retries) go on up.
+            let Some(why) = e.downcast_ref::<super::Blocked>() else {
+                return Err(e);
+            };
+            self.log(&format!("the merge turn stopped: {why}"));
+            self.note_event("MERGE_TURN_FAILED", &json!({ "reason": why.0 }));
+        }
+        let finished = ws.finished_merge(dir, &clash.onto, (branch, parent), &files);
+        let Some(commit) = finished.await? else {
+            self.log(&format!(
+                "the agent did not finish the merge of {branch}: it is left unresolved"
+            ));
+            return Ok(None);
+        };
+        self.parents_merged(clash, &files, "agent")?;
+        Ok(Some(commit))
+    }
+
+    /// The agent's turn on a merge of two parents that Git could not resolve
+    /// from memory: a session of its own, in the temporary worktree `dir`.
+    /// The prompt names branches and issues only, no text of theirs.
+    async fn merge_turn(
+        &mut self,
+        dir: &Path,
+        ours: &str,
+        theirs: &str,
+        clash: &Clash,
+    ) -> Result<()> {
+        self.log(&format!(
+            "{theirs} conflicts with {ours}: the agent merges them"
+        ));
+        let prompt = self.merge_prompt(ours, theirs, clash);
+        let agent = self.agent()?;
+        let report = self.turn_in(dir.to_path_buf(), &agent, &prompt).await?;
+        if report.status != Status::Done {
+            self.log(&format!(
+                "the agent reported {:?} on the merge: {}",
+                report.status, report.summary
+            ));
+        }
+        Ok(())
+    }
+
+    /// The prompt of the merge turn: branch names and issue numbers only.
+    fn merge_prompt(&self, ours: &str, theirs: &str, clash: &Clash) -> String {
+        let name = |i: usize| {
+            self.ticket.stacked_on.get(i).map_or_else(String::new, |n| {
+                let kind = self.ticket.kind.siblings(self.project);
+                kind.issue_name(self.project, *n)
+            })
+        };
+        let filled = [
+            ("issue", self.issue_name()),
+            ("repo", self.project.repo.clone()),
+            ("base", self.project.base_branch.clone()),
+            ("ours", ours.to_owned()),
+            ("ours_issue", name(clash.with)),
+            ("theirs", theirs.to_owned()),
+            ("theirs_issue", name(clash.at)),
+        ];
+        let vars: Vec<(&str, &str)> = filled.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.svc.prompts.render("merge_parents", &vars)
+    }
+
+    /// Record that the parents of `clash` were merged, and how: `memory`
+    /// when Git replayed resolutions it had recorded, `agent` otherwise.
+    fn parents_merged(&self, clash: &Clash, files: &[String], by: &str) -> Result<()> {
+        let on = &self.ticket.stacked_on;
+        let parents: Vec<u64> = [clash.with, clash.at]
+            .iter()
+            .filter_map(|&i| on.get(i).copied())
+            .collect();
+        self.log(&format!(
+            "merged the conflicting parents {parents:?}, resolved by {by}"
+        ));
+        self.event(
+            "PARENTS_MERGED",
+            &json!({ "parents": parents, "files": files, "by": by }),
+        )
     }
 
     fn integration_branch(&self) -> Result<String> {
@@ -187,7 +443,7 @@ impl Job<'_> {
 
     /// Remember the conflict, with an event naming the parents and their tips.
     fn record_conflict(&mut self, conflict: StackConflict) {
-        let text = conflict_text(self.project, &conflict);
+        let text = conflict_text(self.project, &self.ticket.kind, &conflict);
         self.log(&text);
         self.note_event(
             "STACK_CONFLICT",
@@ -199,9 +455,11 @@ impl Job<'_> {
     /// Before a ticket on an integration branch is freshened: rebuild the
     /// branch when a parent moved or merged since it was built, and keep its
     /// old tip as the fork point, so the `--onto` rebase replays only the
-    /// ticket's own commits. When the parents now conflict, the branch stays
-    /// where it is and the conflict is recorded; the rebuild is not tried
-    /// again until one of them moves, and no agent turn is spent on it.
+    /// ticket's own commits. Parents that conflict with each other get a
+    /// merge turn of the agent (`merge_all`); when they are left unresolved,
+    /// or one conflicts with the base, the branch stays where it is and the
+    /// conflict is recorded, and the rebuild is not tried again until one of
+    /// them moves.
     pub(super) async fn refresh_integration(&mut self) -> Result<()> {
         if !self.ticket.on_integration() || !self.ticket.is_stacked() {
             return Ok(());
@@ -275,6 +533,8 @@ impl Job<'_> {
         let branch = self.integration_branch()?;
         match ws.fetch_ref(&self.target(), &branch).await {
             Ok(_) => Ok(false),
+            // The host is gone, which says nothing about the branch.
+            Err(e) if e.is::<crate::site::HostGone>() => Err(e),
             Err(e) => {
                 // Rebuilding is safe whatever the cause: the branch is the
                 // daemon's alone and is always force-pushed from scratch.
@@ -284,12 +544,58 @@ impl Job<'_> {
         }
     }
 
+    /// Make the ticket's parents those its issue's dependencies, as last
+    /// read (`Ticket::dependencies`), call for: a dependency added since,
+    /// with a pull request to stack on, joins; one removed from the issue,
+    /// or whose ticket was cancelled, leaves. Run after the merged parents
+    /// were dropped. A shorter, longer or other list makes
+    /// `refresh_integration` rebuild the integration branch from the base
+    /// and the new list, with the old tip as the fork point; a conflict it
+    /// recorded for the old list is cleared, so the new one is tried. With
+    /// no parent left, the ticket retargets onto the project's base. Store
+    /// reads only, and an event naming the parents added and removed.
+    pub(super) async fn follow_dependencies(&mut self) -> Result<()> {
+        let Some(wanted) = self.dependency_change()? else {
+            return Ok(());
+        };
+        if wanted.is_empty() {
+            return self.retarget_to_base("its dependencies left").await;
+        }
+        (self.ticket.stacked_on, self.ticket.stacked_branches) = wanted.into_iter().unzip();
+        self.ticket.stack_conflict = None;
+        self.save()
+    }
+
+    /// The parents the stored dependencies call for when they differ from
+    /// the ticket's, with a `PARENTS_CHANGED` event; None otherwise.
+    fn dependency_change(&self) -> Result<Option<Vec<(u64, String)>>> {
+        let Some(dependencies) = self.ticket.dependencies() else {
+            return Ok(None);
+        };
+        let Some(wanted) = parents_wanted(self.svc, self.project, &self.ticket, dependencies)?
+        else {
+            return Ok(None);
+        };
+        let numbers: Vec<u64> = wanted.iter().map(|(n, _)| *n).collect();
+        let added = missing(&numbers, &self.ticket.stacked_on);
+        let removed = missing(&self.ticket.stacked_on, &numbers);
+        self.log(&format!(
+            "the issue's dependencies changed: parents {numbers:?} (added {added:?}, removed {removed:?})"
+        ));
+        self.event(
+            "PARENTS_CHANGED",
+            &json!({ "added": added, "removed": removed, "parents": numbers }),
+        )?;
+        Ok(Some(wanted))
+    }
+
     /// Build the integration branch again before the worktree is made from
     /// it, for a ticket that comes back from a terminal state (guidance, a
     /// retry): the branch was deleted when the ticket ended, or is gone for
-    /// another reason. Parents that merged meanwhile leave the list; with
-    /// none left the ticket goes on from the project's base. Parents that now conflict block the ticket,
-    /// since a worktree cannot be made without its base.
+    /// another reason. Parents that merged meanwhile leave the list, and it
+    /// follows the dependencies the issue had when last read; with none left
+    /// the ticket goes on from the project's base. Parents that now conflict
+    /// block the ticket, since a worktree cannot be made without its base.
     pub(super) async fn restore_integration(&mut self) -> Result<()> {
         // The branch the ticket's commits sit on, still in its local branch:
         // the fork point for the `--onto` rebase onto the new base, when no
@@ -297,17 +603,21 @@ impl Job<'_> {
         if self.ticket.fork_point.is_none() {
             self.ticket.fork_point = self.ticket.integration.as_ref().map(|i| i.tip.clone());
         }
-        let split = self.merged_parents()?;
-        (self.ticket.stacked_on, self.ticket.stacked_branches) = (split.numbers, split.branches);
+        let merged = self.restore_parents()?;
         if !self.ticket.is_stacked() {
-            return self.unstack_onto_base(&split.merged).await;
+            let because = if merged.is_empty() {
+                "its dependencies left".to_owned()
+            } else {
+                format!("{merged:?} merged")
+            };
+            return self.unstack_onto_base(&because).await;
         }
         self.ensure_fork().await?;
         let target = self.target();
         self.svc.workspace.sync(&target).await?;
         let tips = fetch_tips(self.svc, &target, &self.ticket.stacked_branches).await?;
         if let Some(conflict) = self.build_integration(tips).await? {
-            let text = conflict_text(self.project, &conflict);
+            let text = conflict_text(self.project, &self.ticket.kind, &conflict);
             self.record_conflict(conflict);
             self.save()?;
             return Err(blocked(format!(
@@ -318,16 +628,29 @@ impl Job<'_> {
         self.save()
     }
 
-    /// Every parent of a ticket without a worktree merged: it goes on from
-    /// the project's base, from the fork point it kept, and its pull request
-    /// moves there too.
-    async fn unstack_onto_base(&mut self, merged: &[u64]) -> Result<()> {
+    /// The parents of a ticket coming back from a terminal state: those that
+    /// did not merge, as the dependencies last read call for. Gives back the
+    /// parents that merged.
+    fn restore_parents(&mut self) -> Result<Vec<u64>> {
+        let split = self.merged_parents()?;
+        (self.ticket.stacked_on, self.ticket.stacked_branches) = (split.numbers, split.branches);
+        if self.ticket.is_stacked()
+            && let Some(wanted) = self.dependency_change()?
+        {
+            (self.ticket.stacked_on, self.ticket.stacked_branches) = wanted.into_iter().unzip();
+        }
+        Ok(split.merged)
+    }
+
+    /// Every parent of a ticket without a worktree merged or left, as
+    /// `because` says: it goes on from the project's base, from the fork
+    /// point it kept, and its pull request moves there too.
+    async fn unstack_onto_base(&mut self, because: &str) -> Result<()> {
         let base = self.project.base_branch.clone();
         let old = self.ticket.base.replace(base.clone());
         self.ticket.unstack();
         self.ticket.rebase_turns = 0;
         self.ticket.retarget_pending = self.pending_retarget(old.clone());
-        let because = format!("{} merged", super::history::names(merged));
         self.log(&format!("{because}: retargeted to {base}"));
         self.event(
             "RETARGETED",
@@ -339,10 +662,14 @@ impl Job<'_> {
 
     /// The pull request still has `old` as its base on the forge until the
     /// retarget goes through (`Ticket::retarget_pending`), so that branch
-    /// stays on the remote. None when there is no pull request to move, or
-    /// in a fork project, whose pull requests already target the base.
+    /// stays on the remote. None when there is no pull request to move, in
+    /// a fork project (except a pull request inside the fork, which targets
+    /// the old base), or for a pull request opened on the project's base
+    /// (`PrTarget::Base`): those already target the base.
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
-        old.filter(|_| self.ticket.pr_number.is_some() && self.project.fork.is_none())
+        let on_base =
+            self.ticket.pr_on_base() || (self.project.fork.is_some() && !self.pr_in_fork());
+        old.filter(|_| self.ticket.has_pr() && !on_base)
             .map(BranchName::boxed)
     }
 
@@ -392,15 +719,18 @@ impl Job<'_> {
 /// Delete the integration branch of a ticket cancelled with its pull request
 /// left open, unless that pull request targets it: deleting a pull request's
 /// base makes GitHub close it, and cancelling leaves it open on purpose, as
-/// `Store::branch_in_use` keeps a cancelled ticket's parent branch. A fork
-/// project's pull request targets the base branch, so its integration
-/// branch, in the fork, always goes. True when the ticket changed.
+/// `Store::branch_in_use` keeps a cancelled ticket's parent branch. A pull
+/// request from the fork to upstream targets the base branch, so its
+/// integration branch, in the fork, always goes; one inside the fork may
+/// target the integration branch, which then stays. True when the ticket changed.
 pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> bool {
-    let in_fork = svc
-        .settings
-        .project(&ticket.repo)
-        .is_some_and(|p| p.fork.is_some());
-    if ticket.pr_number.is_some() && !in_fork && ticket.on_integration() {
+    drop_merge_dir(svc, ticket).await;
+    let from_fork = !ticket.fork_first_unpromoted()
+        && svc
+            .settings
+            .project(&ticket.repo)
+            .is_some_and(|p| p.fork.is_some());
+    if ticket.has_pr() && !from_fork && ticket.on_integration() {
         return false;
     }
     drop_integration(svc, ticket).await
@@ -411,15 +741,39 @@ pub async fn drop_unused_integration(svc: &Services, ticket: &mut Ticket) -> boo
 /// branch is left.
 pub const MAX_DELETE_ATTEMPTS: u8 = 3;
 
+/// Remove the temporary worktree a merge of the ticket's parents left, as a
+/// daemon stopped during the merge turn does: nothing else would, since the
+/// sweep only lists the tickets' worktrees. Best-effort and logged.
+async fn drop_merge_dir(svc: &Services, ticket: &Ticket) {
+    let Some(branch) = ticket.integration_branch() else {
+        return;
+    };
+    let dir = svc.workspace.merge_dir(&ticket.repo, &branch);
+    let removed = match svc.workspace.site().exists(&dir).await {
+        Ok(false) => return,
+        Ok(true) => svc.workspace.remove(&ticket.repo, &dir).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = removed {
+        crate::scheduler::log(&format!(
+            "{}: cannot remove the merge worktree {}: {e:#}",
+            ticket.reference(),
+            dir.display()
+        ));
+    }
+}
+
 /// Delete the integration branch of a ticket whose work is over, if the
-/// daemon pushed one (`Ticket::integration`). True when the ticket changed,
-/// for the caller to save. Once deleted, `integration` is cleared and its tip
-/// kept as the fork point, so that a ticket reopened later builds the branch
-/// again and rebases only its own commits onto it. A failure is logged and
+/// daemon pushed one (`Ticket::integration`), and any merge worktree it
+/// left. True when the ticket changed, for the caller to save. Once
+/// deleted, `integration` is cleared and its tip kept as the fork point, so
+/// that a ticket reopened later builds the branch again and rebases only its
+/// own commits onto it. A failure is logged and
 /// counted (`Integration::failures`), for [`delete_owed_integrations`] to try
 /// again. A plain git push, no forge call. Never rebuilds or pushes the
 /// ticket's own branch.
 pub async fn drop_integration(svc: &Services, ticket: &mut Ticket) -> bool {
+    drop_merge_dir(svc, ticket).await;
     let Some(integration) = ticket.integration.clone() else {
         return false;
     };

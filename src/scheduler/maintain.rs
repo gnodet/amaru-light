@@ -5,7 +5,7 @@ use crate::{
     db::CommentCursor,
     forge::IssueComment,
     lifecycle::{
-        BLOCKED_LABEL, drop_integration, drop_unused_integration, finish, poll_review,
+        BLOCKED_LABEL, drop_integration, drop_unused_integration, finish, poll_review_with,
         stack_conflict_holds, sync_run, try_label, unblock, waiting_for, waits_on_page,
     },
     settings::Retention,
@@ -55,7 +55,10 @@ impl Scheduler {
                 self.take_guidance(ticket.clone())
             }
             State::AwaitingReview => {
-                let t = self.reviewed(ticket).await?;
+                // The issue just read gives the dependencies a ticket on an
+                // integration branch follows, at no extra forge call.
+                let deps = Some(issue.blocked_by.as_slice());
+                let t = self.reviewed(ticket, deps).await?;
                 sync_run(&self.svc(), &t)
             }
             _ => Ok(()),
@@ -63,9 +66,10 @@ impl Scheduler {
     }
 
     /// Poll the review of a ticket, with a host given a short time to answer.
-    async fn reviewed(&self, ticket: &Ticket) -> Result<Ticket> {
+    /// `blocked_by` are its issue's dependencies, when it was just read.
+    async fn reviewed(&self, ticket: &Ticket, blocked_by: Option<&[u64]>) -> Result<Ticket> {
         let svc = self.svc_for(ticket);
-        let poll = Box::pin(poll_review(&svc, ticket.clone()));
+        let poll = Box::pin(poll_review_with(&svc, ticket.clone(), blocked_by));
         self.quick(ticket, poll).await
     }
 
@@ -89,7 +93,7 @@ impl Scheduler {
             State::Blocked => self.clean_up(ticket).await,
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
             State::AwaitingReview => {
-                let ticket = self.reviewed(&ticket).await?;
+                let ticket = self.reviewed(&ticket, None).await?;
                 sync_run(&self.svc(), &ticket)
             }
             _ => Ok(()),
@@ -238,7 +242,10 @@ impl Scheduler {
             Some(pr) => Some(self.svc().forge.pr(&pr.repo, pr.number).await?),
             None => None,
         };
-        if let Some(pr) = pr.as_ref().filter(|pr| pr.merged && !ticket.fork_first_unpromoted()) {
+        if let Some(pr) = pr
+            .as_ref()
+            .filter(|pr| pr.merged && !ticket.fork_first_unpromoted())
+        {
             let svc = self.svc_for(&ticket);
             let stale = ticket.clone();
             let finishing = Box::pin(finish(&svc, &mut ticket, &pr.head_sha));
@@ -253,11 +260,17 @@ impl Scheduler {
         log(&format!("{} was closed; cancelled", ticket.reference()));
         self.svc().store.save(&mut ticket)?;
         sync_run(&self.svc(), &ticket)?;
-        // Saved first, so the delete below never holds a stale copy. A pull
-        // request closed with the issue is no longer a base GitHub would
-        // close; an open one keeps its integration branch.
-        let svc = self.svc();
-        let changed = if pr.is_some_and(|pr| !pr.open) {
+        self.closed_integration(ticket, pr.is_some_and(|pr| !pr.open))
+            .await
+    }
+
+    /// Delete the integration branch of a ticket cancelled with its issue,
+    /// which is saved already, so the delete never holds a stale copy. A
+    /// pull request closed with the issue is no longer a base GitHub would
+    /// close; an open one keeps its integration branch.
+    async fn closed_integration(&self, mut ticket: Ticket, pr_closed: bool) -> Result<()> {
+        let svc = self.svc_for(&ticket);
+        let changed = if pr_closed {
             drop_integration(&svc, &mut ticket).await
         } else {
             drop_unused_integration(&svc, &mut ticket).await

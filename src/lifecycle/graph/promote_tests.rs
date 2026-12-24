@@ -343,7 +343,7 @@ async fn promote_refuses_what_it_cannot_promote() {
     assert!(error.to_string().contains("QUEUED"), "{error}");
     let ticket = fake.drive(ticket).await;
     let mut stacked = stored(&fake, &ticket);
-    stacked.stacked_on = Some(2);
+    stacked.stacked_on = vec![2];
     fake.svc.store.save(&mut stacked).unwrap();
     let mut parent = fake.claim(2).await;
     parent.state = State::AwaitingReview;
@@ -548,7 +548,7 @@ async fn stacked_in_the_fork(fake: &Fake, first: &Ticket) -> Ticket {
     fake.forge.set_blocked_by(2, vec![1]);
     let second = fake.drive(fake.claim(2).await).await;
     assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);
-    assert_eq!(second.stacked_on, Some(1));
+    assert_eq!(second.stacked_on, [1]);
     assert_eq!(own_pr(fake, &second), pr("bot/app", 101));
     let forge = fake.forge.state();
     assert_eq!(
