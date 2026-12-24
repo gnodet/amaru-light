@@ -432,6 +432,7 @@ async fn start_on_issue(
         adopt_mode: None,
         effort: None,
         plan: None,
+        promote: None,
     };
     let ticket = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => t,

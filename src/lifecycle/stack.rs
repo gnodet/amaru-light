@@ -341,7 +341,10 @@ impl Job<'_> {
     /// stays on the remote. None when there is no pull request to move, or
     /// in a fork project, whose pull requests already target the base.
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
-        old.filter(|_| self.ticket.has_pr() && self.project.fork.is_none())
+        // A fork project's pull requests target the base branch already,
+        // except one inside the fork, which targets its parent's branch there.
+        let retargets = self.project.fork.is_none() || self.pr_in_fork();
+        old.filter(|_| self.ticket.has_pr() && retargets)
             .map(BranchName::boxed)
     }
 

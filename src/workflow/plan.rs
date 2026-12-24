@@ -306,6 +306,36 @@ pub fn lookup(steps: &[Step], node: &str, field: &str) -> Option<Value> {
     outcome.outputs.get(field).cloned()
 }
 
+/// Whether some condition edge of `graph` is taken when `node` reports
+/// `field` as `value`, and only then: a branch for that value, not a default
+/// or a condition any value passes. Predicates and CEL expressions are
+/// checked as the planner checks them, on a completed step of `node`.
+pub fn branches_on(graph: &Graph, node: &str, field: &str, value: &Value) -> bool {
+    let reported = |v: &Value| {
+        let mut outcome = Outcome::of(OutcomeKind::Completed);
+        outcome.outputs.insert(field.to_owned(), v.clone());
+        vec![Step {
+            id: 1,
+            node: node.to_owned(),
+            visit: 1,
+            attempt: 1,
+            status: StepStatus::Done,
+            outcome: Some(outcome),
+            from_step: None,
+        }]
+    };
+    let (this, other) = (reported(value), reported(&json!({})));
+    // A CEL expression that fails to evaluate is not taken by the planner
+    // either, so it is no branch for the value.
+    let taken = |e: &super::model::Edge, steps: &[Step]| {
+        edge_holds(e, &|n, f| lookup(steps, n, f), steps).unwrap_or(false)
+    };
+    graph
+        .edges
+        .iter()
+        .any(|e| taken(e, &this) && !taken(e, &other))
+}
+
 /// Whether an edge's condition holds: a predicate, a CEL expression, or
 /// neither (the default branch, handled by the caller). A CEL expression
 /// that fails to compile or evaluate returns `Err` with its message: the

@@ -11,7 +11,7 @@ use crate::{
     lifecycle::{Job, Services},
     ticket::{Goal, Origin, State, Ticket},
     workflow::{
-        builtin::{ADOPT_ID, ANALYSIS_ID, DEFAULT_ID},
+        builtin::{ADOPT_ID, ANALYSIS_ID, CONTRIBUTOR_ID, DEFAULT_ID},
         entry::{before, can_start_at, leads_to},
         model::{Graph, Node, NodeKind, SystemAction},
         plan::{RunStatus, StepStatus},
@@ -261,6 +261,8 @@ impl Job<'_> {
         let workflow = match (self.ticket.origin, self.ticket.goal()) {
             (Origin::Adopted, _) => ADOPT_ID,
             (_, Goal::Analyze) => ANALYSIS_ID,
+            // Default would publish upstream: only Contributor promotes.
+            (_, Goal::Implement) if self.ticket.fork_first() => CONTRIBUTOR_ID,
             (_, Goal::Implement) => DEFAULT_ID,
         };
         self.start_run_at(workflow, &at).map(|(run, _)| run)

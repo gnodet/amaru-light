@@ -666,6 +666,7 @@ async fn claim_with(
         adopt_mode,
         effort: None,
         plan: None,
+        promote: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -778,6 +779,7 @@ async fn claim_takeover(fake: &Fake) -> Ticket {
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
             effort: None,
             plan: None,
+            promote: None,
         },
     )
     .await
@@ -856,6 +858,7 @@ async fn reclaim_pr_100(fake: &Fake, mode: crate::ticket::AdoptMode) -> crate::a
             adopt_mode: Some(mode),
             effort: None,
             plan: None,
+            promote: None,
         },
     )
     .await
@@ -3021,6 +3024,7 @@ async fn adopt_pr_on(fake: &Fake) -> Ticket {
             adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
             effort: None,
             plan: None,
+            promote: None,
         },
     )
     .await
@@ -3712,6 +3716,7 @@ async fn claim_adopted(fake: &Fake, url: &str, mode: crate::ticket::AdoptMode) -
         adopt_mode: Some(mode),
         effort: None,
         plan: None,
+        promote: None,
     };
     let crate::actions::Claimed::Queued(t) =
         crate::actions::claim(&fake.svc, url, opts).await.unwrap()
@@ -4917,6 +4922,7 @@ async fn a_persons_effort_and_plan_skip_triage() {
         adopt_mode: None,
         effort: Some(Level::Max),
         plan: Some(true),
+        promote: None,
     };
     let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
         unreachable!("a new issue is queued");

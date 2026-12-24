@@ -669,3 +669,24 @@ fn only_an_implement_step_has_a_contract() {
     // A blank one is not stored, so it is not a problem either.
     assert!(!has(&with("run_checks", " "), refused));
 }
+
+#[test]
+fn a_human_step_shows_only_outputs_that_exist() {
+    let mut drafting = agent("a");
+    drafting["outputs"] = json!([{ "name": "pr_body" }]);
+    let approve = |show: Value| json!({"id": "ok", "name": "ok", "kind": "human", "prompt": "Approve?", "show": show});
+    let shape = |show: Value| {
+        graph(json!({
+            "start": "a",
+            "nodes": [drafting.clone(), approve(show), end("done")],
+            "edges": [edge("a", "ok"), edge("ok", "done")]
+        }))
+    };
+    assert_eq!(messages(&shape(json!(["a.pr_body"]))), Vec::<String>::new());
+    assert!(has(&shape(json!(["a.title"])), "Nothing reports a.title"));
+    assert!(has(
+        &shape(json!(["missing.pr_body"])),
+        "Nothing reports missing.pr_body"
+    ));
+    assert!(has(&shape(json!(["pr_body"])), "Nothing reports pr_body"));
+}
