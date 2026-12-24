@@ -1,0 +1,310 @@
+//! The routes remote hosts call, and the page's list of hosts.
+//!
+//! `/host/v1/*` sits outside the page's guard: it takes only the host token
+//! (`AMARU_HOST_TOKEN`), never the page's token, and the page's token does
+//! not open it. Each request is a `POST` with a JSON body. An unknown
+//! session gets `410`: the host must say hello again.
+
+use super::{Web, authorized, error};
+use crate::host::{
+    hub::{HelloError, NameTaken, UnknownSession},
+    protocol::{Done, Hello, Lines, PROTOCOL, Poll},
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use std::time::Duration;
+
+/// The environment variable that holds the token hosts present.
+pub const HOST_TOKEN_ENV: &str = "AMARU_HOST_TOKEN";
+
+/// The most a host sends in one request.
+const BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// How long a poll waits for work before it answers with nothing.
+const HOLD: Duration = Duration::from_secs(25);
+
+/// The host token, if the environment sets one.
+pub fn host_token() -> Option<String> {
+    crate::app::env(HOST_TOKEN_ENV)
+}
+
+/// The routes hosts call. Add them outside the page's guard.
+pub fn routes(web: Web) -> Router<Web> {
+    Router::new()
+        .route("/host/v1/hello", post(hello))
+        .route("/host/v1/poll", post(poll))
+        .route("/host/v1/lines", post(lines))
+        .route("/host/v1/done", post(done))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(web, guard))
+}
+
+/// The page's list of hosts, behind the page's guard.
+pub fn api_routes() -> Router<Web> {
+    Router::new().route("/api/hosts", get(list))
+}
+
+/// Accept only the host token, and only when hosts are enabled.
+async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response {
+    if web.svc.hub.is_none() {
+        return disabled();
+    }
+    match &web.host_token {
+        Some(token) if authorized(request.headers(), token) => next.run(request).await,
+        _ => error(StatusCode::UNAUTHORIZED, "a valid host token is required"),
+    }
+}
+
+fn disabled() -> Response {
+    error(StatusCode::NOT_FOUND, "hosts are not enabled")
+}
+
+fn gone(_: UnknownSession) -> Response {
+    error(StatusCode::GONE, "unknown session: say hello again")
+}
+
+async fn list(State(web): State<Web>) -> Response {
+    let hosts = web.svc.hub.as_ref().map(|hub| hub.hosts());
+    Json(hosts.unwrap_or_default()).into_response()
+}
+
+async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
+    let Some(hub) = &web.svc.hub else {
+        return disabled();
+    };
+    if h.protocol != PROTOCOL {
+        let message = format!("protocol {} is not supported, use {PROTOCOL}", h.protocol);
+        return error(StatusCode::UPGRADE_REQUIRED, &message);
+    }
+    match hub.hello(h) {
+        Ok(welcome) => {
+            web.svc.wake.notify_one();
+            Json(welcome).into_response()
+        }
+        Err(HelloError::Taken(NameTaken(name))) => {
+            let message = format!("a host named {name} is already connected");
+            error(StatusCode::CONFLICT, &message)
+        }
+        Err(HelloError::Closed(_)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the daemon is shutting down",
+        ),
+    }
+}
+
+async fn poll(State(web): State<Web>, Json(p): Json<Poll>) -> Response {
+    let Some(hub) = &web.svc.hub else {
+        return disabled();
+    };
+    match hub.poll(p, HOLD).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(e) => gone(e),
+    }
+}
+
+async fn lines(State(web): State<Web>, Json(l): Json<Lines>) -> Response {
+    let Some(hub) = &web.svc.hub else {
+        return disabled();
+    };
+    match hub.lines(l) {
+        Ok(()) => Json(serde_json::json!({})).into_response(),
+        Err(e) => gone(e),
+    }
+}
+
+async fn done(State(web): State<Web>, Json(d): Json<Done>) -> Response {
+    let Some(hub) = &web.svc.hub else {
+        return disabled();
+    };
+    match hub.done(d) {
+        Ok(()) => Json(serde_json::json!({})).into_response(),
+        Err(e) => gone(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ACTION_HEADER, live_router_with};
+    use crate::{
+        host::protocol::{Op, PROTOCOL},
+        live::Live,
+        testing::Fake,
+    };
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use serde_json::{Value, json};
+    use std::{path::PathBuf, sync::Arc};
+    use tower::ServiceExt;
+
+    const WEB: &str = "web-token";
+    const HOST: &str = "host-token";
+
+    async fn app() -> (Router, Arc<crate::host::Hub>) {
+        let fake = Fake::new("").await;
+        let hub = crate::host::Hub::new();
+        let mut svc = Arc::unwrap_or_clone(Arc::clone(&fake.svc));
+        svc.hub = Some(Arc::clone(&hub));
+        let live = Live::new(svc);
+        let router = live_router_with(live, Some(WEB.into()), Some(HOST.into()));
+        (router, hub)
+    }
+
+    async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn post(path: &str, token: Option<&str>, body: &Value) -> Request<Body> {
+        let mut request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(ACTION_HEADER, "1");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn hello_body(name: &str) -> Value {
+        json!({"protocol": PROTOCOL, "name": name, "instance": "i1",
+               "root": "/r", "platform": "p", "version": "v"})
+    }
+
+    async fn say_hello(app: &Router, name: &str) -> String {
+        let (status, body) = send(app, post("/host/v1/hello", Some(HOST), &hello_body(name))).await;
+        assert_eq!(status, StatusCode::OK);
+        body["session"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_web_token_does_not_open_the_host_routes() {
+        let (app, _) = app().await;
+        for token in [Some(WEB), Some("wrong"), None] {
+            for path in ["hello", "poll", "lines", "done"] {
+                let uri = format!("/host/v1/{path}");
+                let (status, _) = send(&app, post(&uri, token, &hello_body("m"))).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with {token:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_token_does_not_open_the_api() {
+        let (app, _) = app().await;
+        let get = |token: &str| {
+            Request::get("/api/hosts")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(send(&app, get(HOST)).await.0, StatusCode::UNAUTHORIZED);
+        let (status, body) = send(&app, get(WEB)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([]));
+        let (status, _) = send(
+            &app,
+            Request::get("/api/tickets").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn hello_poll_lines_and_done_round_trip() {
+        let (app, hub) = app().await;
+        let session = say_hello(&app, "mac").await;
+        let op = Op::Exists {
+            path: PathBuf::from("/x"),
+        };
+        let mut handle = hub.start("mac", op).unwrap();
+        let poll = json!({"session": session, "running": []});
+        let (status, answer) = send(&app, post("/host/v1/poll", Some(HOST), &poll)).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = answer["calls"][0]["id"].as_str().unwrap().to_string();
+        let lines = json!({"session": session, "call": id, "seq": 0, "lines": ["hi"]});
+        let (status, _) = send(&app, post("/host/v1/lines", Some(HOST), &lines)).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = json!({"Ok": {"exists": true}});
+        let done = json!({"session": session, "call": id, "result": result});
+        let (status, _) = send(&app, post("/host/v1/done", Some(HOST), &done)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(matches!(
+            handle.next().await,
+            crate::host::hub::CallEvent::Lines(_)
+        ));
+        assert!(matches!(
+            handle.next().await,
+            crate::host::hub::CallEvent::Done(Ok(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_page_lists_the_hosts() {
+        let (app, _) = app().await;
+        say_hello(&app, "mac").await;
+        let get = Request::get("/api/hosts")
+            .header(header::AUTHORIZATION, format!("Bearer {WEB}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, hosts) = send(&app, get).await;
+        assert_eq!(hosts[0]["name"], "mac");
+        assert_eq!(hosts[0]["online"], true);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_session_gets_410_and_a_bad_protocol_426() {
+        let (app, _) = app().await;
+        let stale = json!({"session": "nope", "running": []});
+        let (status, _) = send(&app, post("/host/v1/poll", Some(HOST), &stale)).await;
+        assert_eq!(status, StatusCode::GONE);
+        let lines = json!({"session": "nope", "call": "c", "seq": 0, "lines": []});
+        let (status, _) = send(&app, post("/host/v1/lines", Some(HOST), &lines)).await;
+        assert_eq!(status, StatusCode::GONE);
+        let mut hello = hello_body("mac");
+        hello["protocol"] = json!(PROTOCOL + 1);
+        let (status, _) = send(&app, post("/host/v1/hello", Some(HOST), &hello)).await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn hello_wakes_the_scheduler() {
+        let fake = Fake::new("").await;
+        let wake = Arc::clone(&fake.svc.wake);
+        let mut svc = Arc::unwrap_or_clone(Arc::clone(&fake.svc));
+        svc.hub = Some(crate::host::Hub::new());
+        let router = live_router_with(Live::new(svc), None, Some(HOST.into()));
+        say_hello(&router, "mac").await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_hub_the_host_routes_do_not_exist() {
+        let fake = Fake::new("").await;
+        let router = live_router_with(
+            Live::new(Arc::unwrap_or_clone(fake.svc)),
+            None,
+            Some(HOST.into()),
+        );
+        let (status, _) = send(
+            &router,
+            post("/host/v1/hello", Some(HOST), &hello_body("m")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

@@ -62,6 +62,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
         retries: Arc::default(),
         wake: Arc::default(),
         wake_ids: Arc::default(),
+        hub: file.daemon.hosts.enabled.then(crate::host::Hub::new),
     };
     let live = Live::with_sources(svc, file, make_source);
     let svc = live.reload()?;

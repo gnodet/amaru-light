@@ -2,6 +2,11 @@ use super::*;
 
 const ID: [&str; 4] = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
 
+/// Git on the daemon's own machine.
+async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    super::git(&LocalSite, cwd, args).await
+}
+
 async fn run(cwd: &Path, args: &[&str]) -> String {
     git(cwd, args).await.unwrap()
 }
@@ -185,10 +190,10 @@ async fn removes_locked_and_unknown_worktrees_and_nothing_else() {
     // A directory git does not know.
     let stray = ws.path_of("me/app", "amaru/9-stray");
     std::fs::create_dir_all(stray.join("target")).unwrap();
-    assert_eq!(ws.worktrees().unwrap().len(), 2);
+    assert_eq!(ws.worktrees().await.unwrap().len(), 2);
     ws.remove("me/app", &stray).await.unwrap();
     assert!(!stray.exists());
-    assert_eq!(ws.worktrees().unwrap(), [("me/app".into(), kept)]);
+    assert_eq!(ws.worktrees().await.unwrap(), [("me/app".into(), kept)]);
     assert!(ws.remove("me/app", &ws.mirror("me/app")).await.is_err());
     let outside = stray.join("../../mirror/x");
     assert!(ws.remove("me/app", &outside).await.is_err());
@@ -847,4 +852,235 @@ async fn names_a_parent_that_conflicts_with_the_base_alone() {
         .await
         .unwrap();
     assert_eq!(merged, Merged::Conflict(vec![1]));
+}
+
+/// A site whose host went to sleep: every process fails with `HostGone`.
+#[derive(Debug)]
+struct Gone;
+
+#[async_trait::async_trait]
+impl Site for Gone {
+    fn run_watched<'a>(
+        &'a self,
+        _spec: &'a process::Spec,
+        _cancel: Option<process::Cancel>,
+        _on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<process::Output>> + Send + 'a>>
+    {
+        Box::pin(async { Err(crate::site::HostGone("laptop".into()).into()) })
+    }
+
+    async fn exists(&self, _: &Path) -> Result<bool> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn read(&self, _: &Path) -> Result<Option<Vec<u8>>> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn write(&self, _: &Path, _: &[u8], _: u32) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn remove(&self, _: &Path) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn make_dir(&self, _: &Path) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn replace_dir(&self, _: &Path, _: Vec<(String, Vec<u8>)>) -> Result<()> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    async fn subdirs(&self, _: &Path) -> Result<Vec<PathBuf>> {
+        Err(crate::site::HostGone("laptop".into()).into())
+    }
+
+    fn host(&self) -> Option<&str> {
+        Some("laptop")
+    }
+}
+
+#[tokio::test]
+async fn a_lost_host_is_an_error_not_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(dir.path());
+    ws.site = Arc::new(Gone);
+    let wt = dir.path().join("wt");
+    let gone = |e: anyhow::Error| e.downcast_ref::<crate::site::HostGone>().is_some();
+
+    let contains = ws.contains(&wt, "abc").await;
+    assert!(gone(contains.unwrap_err()), "contains");
+    let leftovers = ws.commit_leftovers(&wt, "msg", |_| true).await;
+    assert!(gone(leftovers.unwrap_err()), "commit_leftovers");
+    let left_out = ws.leave_out(&wt, "main", &["a".into()], "msg").await;
+    assert!(gone(left_out.unwrap_err()), "leave_out");
+    let rebase = ws.rebase(&wt, "main").await;
+    assert!(gone(rebase.unwrap_err()), "rebase");
+    let onto = ws.rebase_onto(&wt, "main", "abc").await;
+    assert!(gone(onto.unwrap_err()), "rebase_onto");
+    let url = remote_url(&Gone, &wt, "origin", false).await;
+    assert!(gone(url.unwrap_err()), "remote_url");
+}
+
+/// The fixture's workspace on host `mac`, which works in `dir/root`; the
+/// fixture's own workspace is its publisher.
+struct OnHost {
+    fx: Fixture,
+    ws: Workspace,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+async fn on_host() -> OnHost {
+    let fx = fixture().await;
+    let (hub, handle) = crate::host::remote_test::connected(fx.dir.path()).await;
+    let site = Arc::new(crate::host::remote_test::site(&hub));
+    let root = hub.root("mac").unwrap();
+    let ws = fx.ws.on_host(site, &root);
+    OnHost { fx, ws, handle }
+}
+
+/// The commit `branch` points to in the bare repository `repo`.
+async fn tip(fx: &Fixture, repo: &str, branch: &str) -> Option<String> {
+    let bare = fx.dir.path().join("remotes").join(repo);
+    let refname = format!("refs/heads/{branch}");
+    let args = ["rev-parse", "--verify", "--quiet", &refname];
+    git(&bare, &args).await.ok().map(|s| s.trim().to_owned())
+}
+
+/// A worktree on the host with one commit, pushed through the server.
+async fn host_pushed(on: &OnHost, branch: &str) -> (PathBuf, String) {
+    let (fx, ws) = (&on.fx, &on.ws);
+    ws.sync(&fx.target).await.unwrap();
+    let wt = ws
+        .create(&fx.target, branch, "upstream/main")
+        .await
+        .unwrap();
+    let mirror = ws.mirror(&fx.target.upstream);
+    let signing = run(&mirror, &["config", "commit.gpgsign"]).await;
+    assert_eq!(signing.trim(), "false");
+    std::fs::write(wt.join("fix.txt"), "one\n").unwrap();
+    ws.commit_leftovers(&wt, "one", |_| true).await.unwrap();
+    ws.push(&wt, &fx.target, branch).await.unwrap();
+    let first = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_owned();
+    assert_eq!(tip(fx, "bot/app.git", branch).await, Some(first.clone()));
+    assert_eq!(tip(fx, "me/app.git", branch).await, None);
+    (wt, first)
+}
+
+#[tokio::test]
+async fn a_host_pushes_by_url_and_force_pushes_with_a_lease() {
+    let on = on_host().await;
+    let (fx, ws) = (&on.fx, &on.ws);
+    let branch = "amaru/1-fix";
+    let (wt, first) = host_pushed(&on, branch).await;
+    // The server's clone is shared: someone else points its `origin` away.
+    let publisher = fx.dir.path().join("state/repos/me/app/mirror");
+    let away = ["remote", "set-url", "origin", "file:///nowhere"];
+    run(&publisher, &away).await;
+
+    // A rebase rewrites the commit: only a push that expects it goes through.
+    std::fs::write(wt.join("fix.txt"), "two\n").unwrap();
+    commit_all(&wt, "two", true).await;
+    let second = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_owned();
+    let stale = "0000000000000000000000000000000000000001";
+    assert!(ws.force_push(&wt, &fx.target, branch, stale).await.is_err());
+    assert_eq!(tip(fx, "bot/app.git", branch).await, Some(first.clone()));
+    ws.force_push(&wt, &fx.target, branch, &first)
+        .await
+        .unwrap();
+    assert_eq!(tip(fx, "bot/app.git", branch).await, Some(second));
+
+    let incoming = fx.dir.path().join("state/repos/me/app/incoming");
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+    assert!(!wt.join(".amaru/amaru-1-fix.bundle").exists());
+    let refs = run(&publisher, &["for-each-ref", "refs/amaru"]).await;
+    assert_eq!(refs.trim(), "");
+    on.handle.abort();
+}
+
+#[tokio::test]
+async fn a_host_pushes_a_branch_without_commits_of_its_own_without_a_bundle() {
+    let OnHost { fx, ws, handle } = on_host().await;
+    let branch = "amaru/2-nothing";
+    ws.sync(&fx.target).await.unwrap();
+    let wt = ws
+        .create(&fx.target, branch, "upstream/main")
+        .await
+        .unwrap();
+    ws.push(&wt, &fx.target, branch).await.unwrap();
+    let base = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_owned();
+    assert_eq!(tip(&fx, "bot/app.git", branch).await, Some(base));
+    let incoming = fx.dir.path().join("state/repos/me/app/incoming");
+    assert!(!incoming.exists(), "a bundle was made");
+    handle.abort();
+}
+
+async fn host_branch(ws: &Workspace, target: &Target, branch: &str, file: &str) -> PathBuf {
+    let wt = ws.create(target, branch, "upstream/main").await.unwrap();
+    std::fs::write(wt.join(file), format!("{file}\n")).unwrap();
+    ws.commit_leftovers(&wt, file, |_| true).await.unwrap();
+    wt
+}
+
+#[tokio::test]
+async fn two_hosts_publish_at_the_same_time_on_a_first_clone() {
+    let fx = fixture().await;
+    let (hub, handle) = crate::host::remote_test::connected(fx.dir.path()).await;
+    let root = hub.root("mac").unwrap();
+    let site = Arc::new(crate::host::remote_test::site(&hub));
+    let ws = fx.ws.on_host(Arc::clone(&site) as Arc<dyn Site>, &root);
+    ws.sync(&fx.target).await.unwrap();
+    let wt1 = host_branch(&ws, &fx.target, "amaru/1-a", "a.txt").await;
+    let wt2 = host_branch(&ws, &fx.target, "amaru/2-b", "b.txt").await;
+    // Delete the server's mirror so both pushes race on the first clone.
+    let mirror = fx.ws.mirror(&fx.target.upstream);
+    if mirror.exists() {
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+    let (ws1, ws2) = (ws.clone(), ws.clone());
+    let target = fx.target.clone();
+    let (a, b) = tokio::join!(
+        ws1.push(&wt1, &target, "amaru/1-a"),
+        ws2.push(&wt2, &target, "amaru/2-b"),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert!(tip(&fx, "bot/app.git", "amaru/1-a").await.is_some());
+    assert!(tip(&fx, "bot/app.git", "amaru/2-b").await.is_some());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_host_clone_uses_the_servers_identity() {
+    let on = on_host().await;
+    on.ws.sync(&on.fx.target).await.unwrap();
+    let mirror = on.ws.mirror(&on.fx.target.upstream);
+    let name = run(&mirror, &["config", "user.name"]).await;
+    let email = run(&mirror, &["config", "user.email"]).await;
+    let server_mirror = on.fx.ws.mirror(&on.fx.target.upstream);
+    let server_name = run(&server_mirror, &["config", "user.name"]).await;
+    let server_email = run(&server_mirror, &["config", "user.email"]).await;
+    assert_eq!(name.trim(), server_name.trim());
+    assert_eq!(email.trim(), server_email.trim());
+    on.handle.abort();
+}
+
+#[tokio::test]
+async fn server_identity_does_not_fail_without_a_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mirror = dir.path().join("no-such-mirror");
+    let (name, email) = super::server_identity(Some(&mirror)).await;
+    assert!(!name.is_empty());
+    assert!(!email.is_empty());
+}
+
+#[test]
+fn git_never_prompts_on_a_host() {
+    let on_host = git_spec(&Gone, Path::new("/"), &["status"]);
+    assert_eq!(on_host.env.get("GIT_TERMINAL_PROMPT").unwrap(), "0");
+    let local = git_spec(&LocalSite, Path::new("/"), &["status"]);
+    assert!(local.env.is_empty());
 }

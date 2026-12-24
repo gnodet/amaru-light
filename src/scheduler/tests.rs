@@ -8,6 +8,16 @@ use crate::{
 };
 use std::time::Duration;
 
+async fn wait_for_file(path: &std::path::Path) {
+    for _ in 0..200 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(path.exists(), "{} never appeared", path.display());
+}
+
 fn scheduler(fake: &Fake, intake: Intake) -> Arc<Scheduler> {
     let mut scheduler = Scheduler::new(Arc::clone(&fake.svc), intake);
     scheduler.retry_pauses = vec![Duration::ZERO; 4];
@@ -274,12 +284,14 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
     std::fs::write(fake.dir.path().join("agent/stall"), "").unwrap();
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
+    let stall = fake.dir.path().join("agent/stall");
     for _ in 0..200 {
-        if !fake.prompts().is_empty() {
+        if !stall.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(!stall.exists(), "the agent did not start stalling");
     let ticket = open(&fake, 1).unwrap();
     assert_eq!(ticket.state, State::Implementing);
     crate::actions::guide(&fake.svc, ticket.id, "Try the other way", "web")
@@ -299,7 +311,10 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
 
 #[tokio::test]
 async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
-    let fake = Fake::new("sleep 30").await;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("check-running");
+    let check = format!("touch {}; sleep 30", marker.display());
+    let fake = Fake::new(&check).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
@@ -313,6 +328,7 @@ async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
     }
     let ticket = ticket.unwrap();
     assert_eq!(ticket.state, State::Checking);
+    wait_for_file(&marker).await;
     crate::actions::skip_checks(&fake.svc, ticket.id, "web")
         .await
         .unwrap();

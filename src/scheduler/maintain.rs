@@ -66,7 +66,7 @@ impl Scheduler {
         }
         let issue = self.svc().source.issue(&ticket.repo, ticket.number).await?;
         if !issue.open && !self.tests_elsewhere(&ticket) {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         Box::pin(self.maintain_states(&mut ticket, &issue)).await
     }
@@ -95,11 +95,18 @@ impl Scheduler {
                 self.take_guidance(ticket.clone())
             }
             State::AwaitingReview => {
-                Box::pin(poll_review(&self.svc(), ticket.clone())).await?;
+                self.reviewed(ticket).await?;
                 Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    /// Poll the review of a ticket, with a host given a short time to answer.
+    async fn reviewed(&self, ticket: &Ticket) -> Result<Ticket> {
+        let svc = self.svc_for(ticket);
+        let poll = Box::pin(poll_review(&svc, ticket.clone()));
+        self.quick(ticket, poll).await
     }
 
     async fn maintain_adopted(&self, ticket: Ticket) -> Result<()> {
@@ -110,7 +117,7 @@ impl Scheduler {
         };
         let pr = self.svc().forge.pr(&ticket.repo, pr_number).await?;
         if !pr.open {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         let label_removed = ticket.state == State::Blocked
             && ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
@@ -121,7 +128,7 @@ impl Scheduler {
             State::Blocked => Box::pin(self.stays_blocked(ticket)).await,
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
             State::AwaitingReview => {
-                Box::pin(poll_review(&self.svc(), ticket)).await?;
+                self.reviewed(&ticket).await?;
                 Ok(())
             }
             _ => Ok(()),
@@ -292,7 +299,10 @@ impl Scheduler {
             None => None,
         };
         if let Some(pr) = pr.as_ref().filter(|pr| pr.merged) {
-            finish(&self.svc(), &mut ticket, &pr.head_sha).await?;
+            let svc = self.svc_for(&ticket);
+            let stale = ticket.clone();
+            let finishing = Box::pin(finish(&svc, &mut ticket, &pr.head_sha));
+            self.quick(&stale, finishing).await?;
             log(&format!(
                 "{}: pull request merged; done",
                 ticket.reference()
@@ -385,30 +395,38 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Remove the worktree of a ticket blocked for longer than the retention.
-    async fn clean_up(&self, mut ticket: Ticket) -> Result<()> {
+    /// Whether the ticket has been blocked for longer than the retention.
+    fn blocked_too_long(&self, ticket: &Ticket) -> Result<bool> {
         let svc = self.svc();
         let project = svc
             .settings
             .project(&ticket.repo)
             .context("unknown project")?;
         let Retention::For(keep) = project.workspace.keep_blocked else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(since) = ticket.blocked_at.as_deref() else {
-            return Ok(());
+            return Ok(false);
         };
         let since: DateTime<Utc> = since.parse()?;
-        let expired = Utc::now()
-            .signed_duration_since(since)
-            .to_std()
-            .unwrap_or_default()
-            >= keep;
-        if let (true, Some(worktree)) = (expired, ticket.worktree.take()) {
+        let blocked = Utc::now().signed_duration_since(since);
+        Ok(blocked.to_std().unwrap_or_default() >= keep)
+    }
+
+    /// Remove the worktree of a ticket blocked for longer than the retention.
+    async fn clean_up(&self, mut ticket: Ticket) -> Result<()> {
+        // A host that is away keeps its worktree until it is back.
+        let Some(workspace) = self.workspace_of(&ticket) else {
+            return Ok(());
+        };
+        if !self.blocked_too_long(&ticket)? {
+            return Ok(());
+        }
+        if let Some(worktree) = ticket.worktree.take() {
             // Saved first: a save refused as a conflict, as when a job just
             // started on the ticket, leaves the worktree to the job.
             self.svc().store.save(&mut ticket)?;
-            self.svc().workspace.remove(&ticket.repo, &worktree).await?;
+            workspace.remove(&ticket.repo, &worktree).await?;
             log(&format!(
                 "{}: removed the blocked worktree",
                 ticket.reference()

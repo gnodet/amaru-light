@@ -15,11 +15,12 @@ amaru-support = { path = "support" }
 amaru-guard = { path = "guard", default-features = false }
 anyhow = "1"
 async-trait = "0.1.92"
+base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tower-log"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
-nix = { version = "0.32.0", features = ["signal", "process"] }
+nix = { version = "0.32.0", features = ["fs", "signal", "process"] }
 # A lock its holder can take again, for store calls inside a transaction
 # (`Store::together`). Already in the tree through cel.
 parking_lot = "0.12"
@@ -35,6 +36,7 @@ serde_yaml = "0.9"
 # publish (see CEL_OFF_FUNCTIONS in src/workflow/validate.rs).
 cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "signal", "fs"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 
 [features]
 default = ["download-binaries"]
@@ -50,6 +52,8 @@ load-dynamic = ["amaru-guard/load-dynamic"]
 amaru-guard = { path = "guard", default-features = false, features = ["stand-in"] }
 simhub = { path = "simhub" }
 tempfile = "3"
+# Pauses the clock in the hub tests.
+tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

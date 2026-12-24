@@ -54,6 +54,12 @@ agents:
 projects:
   - project.yaml
 
+# Remote hosts: MacBooks that run agent turns and checks for the daemon.
+# When enabled, every new ticket runs on a connected host. The host token
+# comes from the AMARU_HOST_TOKEN environment variable.
+# hosts:
+#   enabled: true
+
 # The prompt guard checks issue text and review comments with a local
 # classifier before an agent reads them. It is on unless `enabled: false`;
 # the first start downloads its model (about 300 MB) into

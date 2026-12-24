@@ -10,6 +10,7 @@ use crate::{
     live::Live,
     mcp::McpSet,
     scheduler::log,
+    site::LocalSite,
     worktree::UPSTREAM_REMOTE,
 };
 use anyhow::Result;
@@ -214,6 +215,7 @@ async fn exec_agent(job: &CronJob, (agent, mcp): CronAgent, prompt: &str, cwd: &
         mcp: mcp.as_ref(),
     };
     let place = Workplace {
+        site: &LocalSite,
         cwd,
         timeout: job_timeout(job),
         idle: None,

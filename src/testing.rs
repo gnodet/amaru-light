@@ -1074,6 +1074,7 @@ impl Fake {
             retries: Arc::default(),
             wake: Arc::default(),
             wake_ids: Arc::default(),
+            hub: None,
         });
         Self { dir, forge, svc }
     }

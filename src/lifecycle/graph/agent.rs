@@ -260,7 +260,8 @@ impl Job<'_> {
         let agent = self.step_agent(t.node)?.context("the step has no agent")?;
         let mode = session(spec.session);
         Box::pin(self.prepare_agent_input()).await?;
-        let prompt = self.step_prompt(t, spec)?;
+        let plan = self.plan_section().await?;
+        let prompt = self.step_prompt(t, spec, plan)?;
         let prompt = self.with_guidance(prompt)?;
         let report = self.step_turn(&agent, &prompt, mode).await?;
         let (report, invalid) = Box::pin(self.challenge((t, spec), &agent, report)).await?;
@@ -354,7 +355,7 @@ impl Job<'_> {
         self.svc.source.comment(&repo, number, &body).await
     }
 
-    fn step_prompt(&self, t: &Task<'_>, spec: &AgentStep) -> Result<String> {
+    fn step_prompt(&self, t: &Task<'_>, spec: &AgentStep, plan: String) -> Result<String> {
         let mut vars = self.issue_vars();
         vars.push(("workflow".into(), t.run.workflow_name.clone()));
         vars.push(("step".into(), t.node.name.clone()));
@@ -362,7 +363,7 @@ impl Job<'_> {
         vars.push(("before".into(), self.before(t)?));
         vars.push(("handover".into(), self.handed_over(t)?));
         vars.push(("answers".into(), self.answers(t)?));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), plan));
         // Last, so a prior output that happens to contain a `{{...}}` of its
         // own is never expanded by a var that follows it.
         vars.extend(self.prior_outputs(t)?);

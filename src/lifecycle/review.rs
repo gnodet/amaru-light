@@ -519,7 +519,7 @@ async fn stacked_base_moved(
             return Ok(true);
         }
     }
-    let Some(worktree) = ticket.worktree.clone().filter(|w| w.exists()) else {
+    let Some(worktree) = present_worktree(svc.workspace.site(), ticket).await? else {
         return Ok(false);
     };
     let Some(tips) = parent_tips(svc, project, ticket, &branches).await? else {
@@ -600,6 +600,21 @@ async fn given_up_on(
         }
     }
     Ok(true)
+}
+
+/// The ticket's worktree, when it exists. A host that is offline has none for
+/// now: the scheduler loop must not wait on it, and looks at the ticket again
+/// when the host is back.
+pub(super) async fn present_worktree(
+    site: &dyn crate::site::Site,
+    ticket: &Ticket,
+) -> Result<Option<std::path::PathBuf>> {
+    match super::worktree_present(site, ticket.worktree.as_deref()).await {
+        Ok(true) => Ok(ticket.worktree.clone()),
+        Ok(false) => Ok(None),
+        Err(e) if e.is::<crate::site::HostGone>() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Fetch the parent branch's tip, or log and return None so the caller can
@@ -695,7 +710,7 @@ impl Job<'_> {
     /// `prepare_input` wrote the rest of its context.
     pub(super) async fn write_review_context(&mut self, feedback: &[Feedback]) -> Result<()> {
         let worktree = self.worktree()?;
-        let dir = super::context::ensure_dir(&worktree)?;
+        let dir = super::context::ensure_dir(&self.context_root()?)?;
         let has_reviews = feedback
             .iter()
             .any(|f| !matches!(f.kind, FeedbackKind::FailedCheck));
@@ -714,6 +729,7 @@ impl Job<'_> {
                 self.context_files.push("pr-diff.md".into());
             }
             Ok(_) => {}
+            Err(e) if e.is::<crate::site::HostGone>() => return Err(e),
             Err(e) => self.skip_context("the diff of the branch", &e)?,
         }
         Ok(())

@@ -672,6 +672,10 @@ pub struct Ticket {
     /// moves the ticket around.
     #[serde(default)]
     pub scope: Box<Scope>,
+    /// The remote host this ticket runs on, by name. `None` for a local
+    /// ticket. Stored as JSON, so there is no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// Whether a workflow step still has work of the daemon's own to do, which a
