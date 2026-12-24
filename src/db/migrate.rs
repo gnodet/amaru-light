@@ -45,6 +45,7 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(FOLLOW_UP_PULL),
     Step::Sql(PLUGINS),
     Step::Sql(MARKETPLACES),
+    Step::Sql(PROMOTE),
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -451,6 +452,9 @@ INSERT INTO marketplaces (repo, created_at)
     VALUES ('amaru-oss/amaru-plugins', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
 ALTER TABLE plugin_versions ADD COLUMN source TEXT NOT NULL DEFAULT '';
 ";
+
+/// When a project promotes the work it does on its fork first upstream.
+const PROMOTE: &str = "ALTER TABLE projects ADD COLUMN promote TEXT;";
 
 /// Bring the schema up to date.
 pub fn migrate(conn: &Connection) -> Result<()> {

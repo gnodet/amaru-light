@@ -367,6 +367,7 @@ const BACK_TO_16: &str = "DROP TABLE marketplaces;
     DROP TABLE notifications;
     ALTER TABLE projects DROP COLUMN attribution;
     ALTER TABLE projects DROP COLUMN backport;
+    ALTER TABLE projects DROP COLUMN promote;
     PRAGMA user_version = 16;";
 
 /// A database from before notifications: one alert for each ticket that waits

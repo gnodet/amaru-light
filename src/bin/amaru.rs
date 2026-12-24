@@ -80,6 +80,14 @@ enum Command {
         /// Do not plan before implementing (used from #29).
         #[arg(long, conflicts_with = "plan")]
         no_plan: bool,
+        /// Work on the project's fork first, and open the upstream pull
+        /// request once promoted and approved.
+        #[arg(long, conflicts_with = "no_promote")]
+        promote: bool,
+        /// Open the pull request upstream directly, whatever the project's
+        /// `promote` says.
+        #[arg(long)]
+        no_promote: bool,
     },
     /// Put a merged pull request on other branches too: one ticket, and one pull
     /// request, for each.
@@ -456,6 +464,8 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         effort,
         plan,
         no_plan,
+        promote,
+        no_promote,
     } = cmd
     else {
         unreachable!("run_claim gets a claim command");
@@ -468,6 +478,7 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         effort,
         plan: plan.then_some(true).or(no_plan.then_some(false)),
         workflow: None,
+        promote: (promote || no_promote).then_some(promote),
     };
     claim(live, &issue, now, opts).await
 }

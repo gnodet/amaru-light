@@ -7,7 +7,9 @@ use crate::{
     lifecycle::Services,
     ticket::{Goal, Kind, Origin, State, Ticket},
     workflow::{
-        builtin::{ADOPT_ID, ANALYSIS_ID, BACKPORT_ID, DEFAULT_ID, FIX_BUILD_ID, REVIEW_ID},
+        builtin::{
+            ADOPT_ID, ANALYSIS_ID, BACKPORT_ID, CONTRIBUTOR_ID, DEFAULT_ID, FIX_BUILD_ID, REVIEW_ID,
+        },
         model::{Graph, SystemAction},
         plan::{Outcome, OutcomeKind, Step, StepStatus, eligible},
         records::Run,
@@ -57,6 +59,8 @@ pub(super) fn give_run(svc: &Services, ticket: &Ticket) -> Result<Run> {
         (_, Goal::Analyze) => ANALYSIS_ID,
         (_, Goal::Review) => REVIEW_ID,
         (_, Goal::Backport) => BACKPORT_ID,
+        // Default would publish upstream: only Contributor promotes.
+        (_, Goal::Implement) if ticket.fork_first() => CONTRIBUTOR_ID,
         (_, Goal::Implement) => DEFAULT_ID,
     };
     svc.store.together(|| {

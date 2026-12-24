@@ -140,13 +140,8 @@ async fn never_deletes_the_branch_of_an_adopted_pull_request() {
         body: "Details".into(),
     });
     let opts = crate::actions::ClaimOpts {
-        analyze: false,
-        review: false,
-        agent: None,
         adopt_mode: Some(crate::ticket::AdoptMode::Takeover),
-        effort: None,
-        plan: None,
-        workflow: None,
+        ..Default::default()
     };
     let url = "https://github.com/me/app/pull/100";
     let crate::actions::Claimed::Queued(ticket) =

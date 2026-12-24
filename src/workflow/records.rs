@@ -222,14 +222,15 @@ impl Intervention {
                 .trim()
                 .to_owned()
         };
+        let round = round(&self.request);
         match self.kind {
             InterventionKind::Approval => format!(
-                "the workflow waits for an approval: {} It is approved or rejected on the web \
+                "the workflow waits for an approval{round}: {} It is approved or rejected on the web \
                  page: guidance, comments and unblocking do not answer it.",
                 sentence(&text("prompt"))
             ),
             InterventionKind::Input if self.has_required() => format!(
-                "the workflow waits for input: {} The form is filled in on the web page: \
+                "the workflow waits for input{round}: {} The form is filled in on the web page: \
                  guidance, comments and unblocking do not answer it.",
                 sentence(&text("prompt"))
             ),
@@ -251,6 +252,14 @@ impl Intervention {
             .as_array()
             .is_some_and(|f| f.iter().any(|f| f["required"].as_bool() == Some(true)))
     }
+}
+
+/// " (round N)" for a step the run asks again, so that its notice is not
+/// the last one word for word; nothing the first time.
+fn round(request: &Value) -> String {
+    request["visit"]
+        .as_u64()
+        .map_or_else(String::new, |v| format!(" (round {v})"))
 }
 
 /// `text` ending as a sentence does, for another one to follow.

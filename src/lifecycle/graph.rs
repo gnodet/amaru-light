@@ -30,7 +30,11 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 pub use entry::stopped_in;
-pub use human::{ReviewEnd, answer, end_retry, end_review, resume_run, suspend_for, waits_on_page};
+pub(crate) use human::rejection_comment;
+pub use human::{
+    ReviewEnd, answer, end_retry, end_review, request_promotion, resume_run, suspend_for,
+    waits_on_page,
+};
 pub use older::give_runs;
 pub use publish::{Taken, take_stopped};
 #[cfg(test)]
@@ -71,7 +75,7 @@ const fn mirror(action: SystemAction) -> State {
         SystemAction::AwaitReview => State::AwaitingReview,
         SystemAction::AddressReview => State::AddressingReview,
         SystemAction::RetryBuild => State::Waiting,
-        SystemAction::ReportBuild => State::Publishing,
+        SystemAction::ReportBuild | SystemAction::Promote => State::Publishing,
     }
 }
 
@@ -87,6 +91,19 @@ pub fn run_graph(svc: &Services, run: &Run) -> Result<Graph> {
 /// Start a run of a published version on a ticket, from its first step.
 pub fn start(svc: &Services, ticket: i64, workflow: &str, version: i64) -> Result<Run> {
     start_at(svc, ticket, (workflow, version), &|_| None).map(|(run, _)| run)
+}
+
+/// Refuse a workflow without a Promote step for a fork-first ticket that
+/// implements: its work would stay inside the fork, with nothing to take it
+/// upstream. Also for a workflow chosen when the ticket is claimed.
+fn refuse_unpromoting(graph: &Graph, ticket: &Ticket, workflow: &str) -> Result<()> {
+    if ticket.fork_first() && ticket.goal() == Goal::Implement && !graph.promotes() {
+        anyhow::bail!(
+            "{} works on the fork first, and the workflow {workflow} has no Promote step to take it upstream",
+            ticket.reference()
+        );
+    }
+    Ok(())
 }
 
 /// Picks the step of a graph a run starts at; none for its first step.
@@ -107,6 +124,7 @@ fn start_at(
         .graph;
     let of = svc.store.get(ticket)?.context("no such ticket")?;
     refuse_other_item(&graph, item_of(&of))?;
+    refuse_unpromoting(&graph, &of, workflow)?;
     let picked = at(&graph);
     let first = picked.as_ref().unwrap_or(&graph.start);
     let run = svc.store.together(|| {
@@ -402,6 +420,10 @@ impl Job<'_> {
         };
         match &node.kind {
             NodeKind::Agent(spec) => Box::pin(self.agent_step(&task, spec)).await,
+            NodeKind::System(s) if s.action == SystemAction::Promote => {
+                Box::pin(self.guide("")).await?;
+                Box::pin(self.promote_step(run, graph)).await
+            }
             NodeKind::System(s) => Box::pin(self.system_step(&task, s)).await,
             NodeKind::Plugin(p) => Box::pin(self.plugin_step(&task, p)).await,
             _ => Ok(Exec::Ended(Box::default())),
@@ -716,3 +738,6 @@ impl Job<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod promote_tests;

@@ -13,6 +13,7 @@
 repo                          other: the repository of the project
 base_branch                   project: baseBranch
 fork                          project: fork
+promote                       dropped: the contract has no promotion of fork-first work yet
 branch_prefix                 project: branchPrefix
 delete_merged_branches        project: deleteMergedBranches
 attribution.author            project: attribution.author
