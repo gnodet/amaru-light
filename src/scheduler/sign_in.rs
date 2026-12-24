@@ -91,6 +91,28 @@ impl Scheduler {
         svc.store.alert_signed_out(agent, detail)
     }
 
+    /// Check the online hosts whose agents were never checked, such as a
+    /// host that just said hello, so that a wake can give them work at once:
+    /// until then they take none (`ready_on`). Hosts already checked wait
+    /// for the next poll, and cost no call here.
+    pub(super) async fn check_new_hosts(self: &Arc<Self>) {
+        let names = self.used_agents();
+        let sign_ins = Arc::clone(&self.svc().sign_ins);
+        let mut set = tokio::task::JoinSet::new();
+        for host in self.online_hosts() {
+            let unchecked = names
+                .iter()
+                .any(|name| sign_ins.found(&sign_in_key(Some(&host), name)).is_none());
+            if unchecked {
+                let (me, names) = (Arc::clone(self), names.clone());
+                set.spawn(async move { me.check_host(&host, &names).await });
+            }
+        }
+        while let Some(done) = set.join_next().await {
+            log_err(done.map_err(Into::into), "sign-in check task");
+        }
+    }
+
     /// The agents a project or an unfinished ticket uses, without those that
     /// only a step of its workflow names, and whether the tickets could be read.
     fn used_agents(&self) -> (BTreeSet<String>, bool) {
