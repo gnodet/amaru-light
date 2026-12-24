@@ -1778,6 +1778,7 @@ impl Fake {
             wake: Arc::default(),
             wake_ids: Arc::default(),
             slots: Arc::default(),
+            hub: None,
         });
         Self { dir, forge, svc }
     }

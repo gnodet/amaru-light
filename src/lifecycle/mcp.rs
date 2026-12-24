@@ -15,6 +15,7 @@ use crate::{
     mcp::{McpLaunch, McpServerSpec, McpSet, McpTransport, active_servers},
     process,
     settings::WanakuSettings,
+    site::Site,
     wanaku,
 };
 use anyhow::Result;
@@ -263,7 +264,7 @@ impl Job<'_> {
         Ok(Some(choice.set))
     }
 
-    /// Leave the turn's MCP servers out when the worktree at `cwd` already
+    /// Leave the turn's MCP servers out when the worktree at `cwd` on `site` already
     /// tracks a file the driver would write for them, outside Amaru's own
     /// `.amaru/`: a repository's `.omp/mcp.json` or `.grok/config.toml` (or, for an adopted pull
     /// request, one its author committed). Amaru must neither overwrite that
@@ -275,6 +276,7 @@ impl Job<'_> {
     pub(super) async fn mcp_off_tracked_files(
         &self,
         agent: &Agent,
+        site: &dyn Site,
         cwd: &Path,
         set: Option<McpSet>,
     ) -> Result<Option<McpSet>> {
@@ -282,7 +284,7 @@ impl Job<'_> {
             return Ok(None);
         };
         // The same check `Agent::run` makes, shared so the two cannot drift.
-        let tracked = agent.tracked_mcp_files(cwd, Some(&set)).await?;
+        let tracked = agent.tracked_mcp_files(site, cwd, Some(&set)).await?;
         if tracked.is_empty() {
             return Ok(Some(set));
         }

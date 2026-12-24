@@ -11,8 +11,9 @@ use crate::{
     lifecycle::Services,
     scheduler::{Place, Resting},
     settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, span_text},
-    ticket::State as TicketState,
+    ticket::{State as TicketState, Ticket},
 };
+use anyhow::Context as _;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -313,7 +314,7 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     let svc = &web.svc;
     let agent = svc.default_agent(p).unwrap_or_else(|_| p.agent.clone());
     let agents = svc.project_agents(p).unwrap_or_default();
-    let waiting: Vec<&String> = agents.iter().filter(|a| !svc.sign_ins.ready(a)).collect();
+    let waiting: Vec<&String> = agents.iter().filter(|a| !agent_ready(svc, a)).collect();
     json!({
         "repo": p.repo,
         "fork": p.fork,
@@ -338,6 +339,20 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
         "access": web.live.access(svc, p),
         "settings": p,
     })
+}
+
+/// Whether `agent` can take work: on the daemon's machine, or on at least
+/// one online host when hosts are enabled.
+fn agent_ready(svc: &Services, agent: &str) -> bool {
+    if let Some(hub) = &svc.hub {
+        let hosts = hub.hosts();
+        let key = |h: &str| crate::scheduler::sign_in_key(Some(h), agent);
+        return hosts
+            .iter()
+            .filter(|h| h.online)
+            .any(|h| svc.sign_ins.ready(&key(&h.name)));
+    }
+    svc.sign_ins.ready(agent)
 }
 
 /// An agent's settings, with the names of its environment variables but
@@ -490,27 +505,49 @@ async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
         .store
         .get(id)?
         .ok_or_else(|| ApiError::not_found(id))?;
-    // A cancelled ticket keeps its `worktree` field after the sweep deleted the
-    // directory; a gone worktree is "no plan", like a missing file, not an error.
-    let text = match ticket.worktree.as_ref().filter(|w| w.exists()) {
-        // A plan the branch tracks (or under a directory linked elsewhere) is
-        // someone else's file on an adopted or reviewed pull request, not the
-        // plan Amaru wrote, like `attempt_details` in escalate.rs.
-        Some(w) if crate::worktree::tracks(w, crate::lifecycle::PLAN_FILE).await? => None,
-        // tokio::fs so the read never blocks a worker thread.
-        Some(w) => match tokio::fs::read_to_string(w.join(crate::lifecycle::PLAN_FILE)).await {
-            Ok(plan) => Some(plan).filter(|p| !p.trim().is_empty()),
-            // No plan written yet, or a recreated worktree lost it: the normal
-            // "no plan" case, like Job::read_plan.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            // A real read error (permissions, invalid UTF-8) is not "no plan":
-            // surface it instead of hiding it behind an empty plan.
-            Err(e) => return Err(anyhow::Error::new(e).context("cannot read the plan").into()),
-        },
-        None => None,
+    // The worktree may be on a host: read it through the ticket's site. A
+    // host that is offline or does not answer soon has no plan to show now;
+    // the page asks again on its next refresh, so "no plan" is safe here.
+    let text = match plan_text(&web, &ticket).await {
+        Ok(text) => text,
+        Err(e) if e.is::<crate::site::HostGone>() => {
+            crate::scheduler::log(&format!("{}: plan not read: {e:#}", ticket.reference()));
+            None
+        }
+        Err(e) => return Err(e.into()),
     };
     Ok(Json(json!({ "plan": text })))
 }
+
+/// The plan in the ticket's worktree, read through the ticket's site.
+async fn plan_text(web: &Web, ticket: &Ticket) -> anyhow::Result<Option<String>> {
+    let Some(w) = ticket.worktree.as_ref() else {
+        return Ok(None);
+    };
+    let svc = web.svc.for_ticket(ticket, PLAN_WAIT)?;
+    let site = svc.workspace.site();
+    // A cancelled ticket keeps its `worktree` field after the sweep deleted the
+    // directory; a gone worktree is "no plan", like a missing file, not an error.
+    if !site.exists(w).await? {
+        return Ok(None);
+    }
+    // A plan the branch tracks (or under a directory linked elsewhere) is
+    // someone else's file on an adopted or reviewed pull request, not the
+    // plan Amaru wrote, like `attempt_details` in escalate.rs.
+    if crate::worktree::tracks(site, w, crate::lifecycle::PLAN_FILE).await? {
+        return Ok(None);
+    }
+    // No plan written yet, or a recreated worktree lost it: the normal "no
+    // plan" case, like Job::read_plan. Invalid UTF-8 is an error, not "no plan".
+    let Some(bytes) = site.read(&w.join(crate::lifecycle::PLAN_FILE)).await? else {
+        return Ok(None);
+    };
+    let plan = String::from_utf8(bytes).context("cannot read the plan")?;
+    Ok(Some(plan).filter(|p| !p.trim().is_empty()))
+}
+
+/// How long the plan endpoint waits for a ticket's host to answer.
+const PLAN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct ClaimBody {

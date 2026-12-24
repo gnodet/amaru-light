@@ -14,6 +14,16 @@ use std::time::Duration;
 /// itself.
 const HELD: &str = "sleep 120";
 
+async fn wait_for_file(path: &std::path::Path) {
+    for _ in 0..200 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(path.exists(), "{} never appeared", path.display());
+}
+
 pub(super) fn scheduler(fake: &Fake, intake: Intake) -> Arc<Scheduler> {
     let mut scheduler = Scheduler::new(Arc::clone(&fake.svc), intake);
     scheduler.retry_pauses = vec![Duration::ZERO; 4];
@@ -548,7 +558,10 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
 
 #[tokio::test]
 async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
-    let fake = Fake::new(HELD).await;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("check-running");
+    let check = format!("touch {}; {HELD}", marker.display());
+    let fake = Fake::new(&check).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
@@ -562,6 +575,7 @@ async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
     }
     let ticket = ticket.unwrap();
     assert_eq!(ticket.state, State::Checking);
+    wait_for_file(&marker).await;
     crate::actions::skip_checks(&fake.svc, ticket.id, "web")
         .await
         .unwrap();

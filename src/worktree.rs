@@ -5,7 +5,11 @@
 //! requests go to and ticket branches start from. A clone's worktrees share
 //! its remotes, so each ticket sets them again before it uses them.
 
-use crate::{forge::Target, process};
+use crate::{
+    forge::Target,
+    process,
+    site::{LocalSite, Site},
+};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
@@ -20,6 +24,34 @@ mod shown;
 pub use attribution::{NewCommit, author_env};
 pub use backport::{Change, Picked};
 pub use shown::Shown;
+
+/// Where a server's clone keeps the commits a host sent in a bundle.
+const INCOMING: &str = "refs/amaru/incoming";
+
+/// What [`Workspace::publish`] pushes, and where.
+struct Publish<'a> {
+    worktree: &'a Path,
+    target: &'a Target,
+    branch: &'a str,
+    /// `--force-with-lease=...` for a rewritten branch.
+    lease: Option<&'a str>,
+}
+
+impl<'a> Publish<'a> {
+    const fn new(
+        worktree: &'a Path,
+        target: &'a Target,
+        branch: &'a str,
+        lease: Option<&'a str>,
+    ) -> Self {
+        Self {
+            worktree,
+            target,
+            branch,
+            lease,
+        }
+    }
+}
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -57,6 +89,11 @@ pub enum Refresh {
     Refused(String),
 }
 
+/// Per-repo lock for the server-side part of a host's push: refresh, fetch
+/// of the bundle and the push itself.
+type PublishLocks =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
 /// Mirrors under `<state>/repos/<owner>/<name>/mirror`, worktrees next to them.
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -66,12 +103,78 @@ pub struct Workspace {
     /// Held while a repository is cloned for the first time: another job must
     /// not take the unfinished clone for one that failed.
     cloning: Arc<tokio::sync::Mutex<()>>,
+    /// Where processes and file access run; default is the daemon's machine.
+    site: Arc<dyn Site>,
+    /// The server's own workspace that pushes for a remote host.
+    publisher: Option<Box<Workspace>>,
+    /// Serializes the server-side part of `publish` per upstream repository,
+    /// so two hosts pushing at the same time do not race on the clone.
+    publish_locks: PublishLocks,
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
-    process::capture("git", args, cwd, GIT_TIMEOUT)
-        .await
-        .map_err(tell_unreachable)
+/// A git command for `site`. On a host git must never wait for someone to
+/// type: no prompt for a password or a passphrase.
+fn git_spec(site: &dyn Site, cwd: &Path, args: &[&str]) -> process::Spec {
+    let mut spec = process::Spec {
+        program: "git".into(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        cwd: cwd.to_path_buf(),
+        timeout: GIT_TIMEOUT,
+        ..process::Spec::default()
+    };
+    if site.host().is_some() {
+        spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    }
+    spec
+}
+
+/// Run git: how it ended and what it printed on stdout.
+async fn git_run(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<(process::Output, String)> {
+    let spec = git_spec(site, cwd, args);
+    let mut text = String::new();
+    let output = site
+        .run_watched(&spec, None, &mut |line| {
+            text.push_str(line);
+            text.push('\n');
+            process::Line::Progress
+        })
+        .await?;
+    Ok((output, text))
+}
+
+async fn git(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<String> {
+    let (output, text) = git_run(site, cwd, args).await?;
+    if !output.success() {
+        let error = anyhow::anyhow!(
+            "git {} failed ({:?}): {}",
+            args.join(" "),
+            output.exit,
+            output.stderr.trim(),
+        );
+        return Err(tell_unreachable(error));
+    }
+    Ok(text)
+}
+
+/// Run git and tell whether it succeeded: its output for exit code 0, `None`
+/// for any other exit code (git said no). Anything else, such as a timeout,
+/// a signal, a cancellation or a lost host, is an error: it answers nothing.
+async fn git_try(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<Option<String>> {
+    let (output, text) = git_run(site, cwd, args).await?;
+    match output.exit {
+        process::Exit::Code(0) => Ok(Some(text)),
+        process::Exit::Code(_) => Ok(None),
+        exit => bail!(
+            "git {} did not finish ({exit:?}): {}",
+            args.join(" "),
+            output.stderr.trim()
+        ),
+    }
+}
+
+/// Whether git exits with 0 (true) or another code (false); see [`git_try`].
+async fn git_ok(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<bool> {
+    Ok(git_try(site, cwd, args).await?.is_some())
 }
 
 /// How git and ssh start the line that says why a remote did not answer.
@@ -107,24 +210,27 @@ fn tell_unreachable(error: anyhow::Error) -> anyhow::Error {
 /// Git output that a person or an agent reads, cut after about `limit` bytes,
 /// and the size of the whole. A line that is not UTF-8, such as one of an old
 /// source file, is kept with what is wrong in it replaced.
-async fn git_text(cwd: &Path, args: &[&str], limit: usize) -> Result<(String, usize)> {
+async fn git_text(
+    site: &dyn Site,
+    cwd: &Path,
+    args: &[&str],
+    limit: usize,
+) -> Result<(String, usize)> {
     let spec = process::Spec {
-        program: "git".into(),
-        args: args.iter().map(|a| (*a).to_owned()).collect(),
-        cwd: cwd.to_path_buf(),
-        timeout: GIT_TIMEOUT,
         lossy: true,
-        ..process::Spec::default()
+        ..git_spec(site, cwd, args)
     };
     let (mut text, mut total) = (String::new(), 0);
-    let output = process::run(&spec, None, &mut |line| {
-        total += line.len() + 1;
-        if text.len() <= limit {
-            text.push_str(line);
-            text.push('\n');
-        }
-    })
-    .await?;
+    let output = site
+        .run_watched(&spec, None, &mut |line| {
+            total += line.len() + 1;
+            if text.len() <= limit {
+                text.push_str(line);
+                text.push('\n');
+            }
+            process::Line::Progress
+        })
+        .await?;
     if !output.success() {
         bail!(
             "git {} failed ({:?}): {}",
@@ -166,23 +272,43 @@ fn lines(out: &str) -> Vec<String> {
 /// link (git lists the link, not what is under it, and writing `path` would
 /// follow the link out of the worktree). An error here is returned, not taken
 /// for "untracked", so a failed check never leads to overwriting the file.
-pub(crate) async fn tracks(cwd: &Path, path: &str) -> Result<bool> {
-    if !git(cwd, &["ls-files", "--", path]).await?.trim().is_empty() {
+/// The worktree is on `site`, so both checks run there.
+pub(crate) async fn tracks(site: &dyn Site, cwd: &Path, path: &str) -> Result<bool> {
+    if !git(site, cwd, &["ls-files", "--", path])
+        .await?
+        .trim()
+        .is_empty()
+    {
         return Ok(true);
     }
     let mut parent = Path::new(path).parent();
     while let Some(dir) = parent {
-        if !dir.as_os_str().is_empty() {
-            let linked = tokio::fs::symlink_metadata(cwd.join(dir))
-                .await
-                .is_ok_and(|m| m.file_type().is_symlink());
-            if linked {
-                return Ok(true);
-            }
+        if !dir.as_os_str().is_empty() && is_link(site, cwd, dir).await? {
+            return Ok(true);
         }
         parent = dir.parent();
     }
     Ok(false)
+}
+
+/// Whether `dir` under `cwd` on `site` is a symbolic link; a missing one is
+/// not. `test` answers 0 or 1; anything else is an error, not a no.
+async fn is_link(site: &dyn Site, cwd: &Path, dir: &Path) -> Result<bool> {
+    let spec = process::Spec {
+        program: "test".into(),
+        args: vec!["-L".into(), dir.display().to_string()],
+        cwd: cwd.to_path_buf(),
+        timeout: GIT_TIMEOUT,
+        ..process::Spec::default()
+    };
+    let output = site
+        .run_watched(&spec, None, &mut |_| process::Line::Progress)
+        .await?;
+    match output.exit {
+        process::Exit::Code(0) => Ok(true),
+        process::Exit::Code(1) => Ok(false),
+        exit => bail!("test -L {} did not finish ({exit:?})", dir.display()),
+    }
 }
 
 /// What `Workspace::commit_leftovers` did.
@@ -200,12 +326,25 @@ impl Workspace {
             root: state_dir.join("repos"),
             url_base: "https://github.com/".into(),
             cloning: Arc::default(),
+            site: Arc::new(LocalSite),
+            publisher: None,
+            publish_locks: PublishLocks::default(),
         }
     }
 
     pub fn with_url_base(mut self, url_base: &str) -> Self {
         url_base.clone_into(&mut self.url_base);
         self
+    }
+
+    /// The site where this workspace runs processes and accesses files.
+    pub fn site(&self) -> &dyn Site {
+        &*self.site
+    }
+
+    /// The server's own workspace that pushes for a remote host, if any.
+    pub fn publisher(&self) -> Option<&Workspace> {
+        self.publisher.as_deref()
     }
 
     fn url(&self, repo: &str) -> String {
@@ -236,21 +375,18 @@ impl Workspace {
     /// that a clone is complete.
     async fn clone_to(&self, mirror: &Path, target: &Target) -> Result<()> {
         let _cloning = self.cloning.lock().await;
-        if mirror.join(".git").is_dir() {
+        if self.site.exists(&mirror.join(".git")).await? {
             return Ok(());
         }
         // What a failed clone left: git refuses to clone into it.
-        match tokio::fs::remove_dir_all(mirror).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("cannot remove {}", mirror.display()));
-            }
-            _ => {}
-        }
+        let removed = self.site.remove(mirror).await;
+        removed.with_context(|| format!("cannot remove {}", mirror.display()))?;
         let parent = mirror.parent().context("mirror has no parent")?;
-        tokio::fs::create_dir_all(parent).await?;
+        self.site.make_dir(parent).await?;
         let dest = mirror.to_string_lossy().into_owned();
         let url = self.url(&target.upstream);
         git(
+            &*self.site,
             parent,
             &["clone", "--quiet", "--origin", UPSTREAM_REMOTE, &url, &dest],
         )
@@ -263,11 +399,35 @@ impl Workspace {
         let mirror = self.mirror(&target.upstream);
         self.clone_to(&mirror, target).await?;
         self.set_remotes(&mirror, target).await?;
-        git(&mirror, &["fetch", "--quiet", "--prune", UPSTREAM_REMOTE]).await?;
-        ensure_identity(&mirror).await?;
-        ensure_comment_char(&mirror).await?;
-        ensure_rerere(&mirror).await?;
+        git(
+            &*self.site,
+            &mirror,
+            &["fetch", "--quiet", "--prune", UPSTREAM_REMOTE],
+        )
+        .await?;
+        ensure_identity(&*self.site, &mirror).await?;
+        ensure_comment_char(&*self.site, &mirror).await?;
+        ensure_rerere(&*self.site, &mirror).await?;
+        if self.site.host().is_some() {
+            let pub_mirror = self.publisher().map(|p| p.mirror(&target.upstream));
+            host_safety(&*self.site, &mirror, pub_mirror.as_deref()).await?;
+        }
         Ok(mirror)
+    }
+
+    /// This workspace on a remote host: its processes and files go through
+    /// `site`, under `root` on the host. `self` stays its publisher: it
+    /// clones, fetches the bundles the host makes and pushes, because the
+    /// host holds no credentials for the forge.
+    pub fn on_host(&self, site: Arc<dyn Site>, root: &Path) -> Self {
+        Self {
+            root: root.join("repos"),
+            url_base: self.url_base.clone(),
+            cloning: Arc::clone(&self.cloning),
+            site,
+            publish_locks: Arc::clone(&self.publish_locks),
+            publisher: Some(Box::new(self.clone())),
+        }
     }
 
     /// Fetch `branch` from the push repository of `target` so that a stacked
@@ -284,22 +444,29 @@ impl Workspace {
         let remote_ref = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
         let refspec = format!("{branch}:{remote_ref}");
         let url = self.url(target.push_repo());
-        git(&mirror, &["fetch", "--quiet", "--force", &url, &refspec])
-            .await
-            .with_context(|| format!("{branch} not found on {}", target.push_repo()))?;
+        git(
+            &*self.site,
+            &mirror,
+            &["fetch", "--quiet", "--force", &url, &refspec],
+        )
+        .await
+        .with_context(|| format!("{branch} not found on {}", target.push_repo()))?;
         Ok(format!("{PUSH_REMOTE}/{branch}"))
     }
 
     /// The commit `rev` resolves to in `dir`.
     pub async fn resolve(&self, dir: &Path, rev: &str) -> Result<String> {
-        Ok(git(dir, &["rev-parse", rev]).await?.trim().to_owned())
+        Ok(git(&*self.site, dir, &["rev-parse", rev])
+            .await?
+            .trim()
+            .to_owned())
     }
 
     /// Fetch the branches of the upstream `repo` into its clone, whose remotes
     /// stay as they are.
     pub async fn fetch_upstream(&self, repo: &str) -> Result<()> {
         let args = ["fetch", "--quiet", "--prune", UPSTREAM_REMOTE];
-        git(&self.mirror(repo), &args).await?;
+        git(&*self.site, &self.mirror(repo), &args).await?;
         Ok(())
     }
 
@@ -322,7 +489,12 @@ impl Workspace {
         if self.resolve(&mirror, &seen).await.is_err() {
             return Ok(false);
         }
-        git(&mirror, &["update-ref", &kept_base(branch), &seen]).await?;
+        git(
+            &*self.site,
+            &mirror,
+            &["update-ref", &kept_base(branch), &seen],
+        )
+        .await?;
         Ok(true)
     }
 
@@ -335,10 +507,15 @@ impl Workspace {
         if self.set_remotes(&mirror, target).await? {
             // A clone from before `upstream` existed has no upstream refs
             // for the ticket's base yet.
-            git(&mirror, &["fetch", "--quiet", "--prune", UPSTREAM_REMOTE]).await?;
+            git(
+                &*self.site,
+                &mirror,
+                &["fetch", "--quiet", "--prune", UPSTREAM_REMOTE],
+            )
+            .await?;
         }
         for dir in std::iter::once(mirror.as_path()).chain(worktree) {
-            let urls = RemoteUrls::read(dir).await?;
+            let urls = RemoteUrls::read(&*self.site, dir).await?;
             for (name, url) in self.remotes(target) {
                 let (fetch, push) = (urls.fetch(name), urls.push(name));
                 if fetch != Some(url.as_str()) || push != Some(url.as_str()) {
@@ -356,24 +533,24 @@ impl Workspace {
 
     /// Set `origin` and `upstream` on the clone; true when anything changed.
     async fn set_remotes(&self, mirror: &Path, target: &Target) -> Result<bool> {
-        let mut changed = migrate_remotes(mirror).await?;
-        let urls = RemoteUrls::read(mirror).await?;
+        let mut changed = migrate_remotes(&*self.site, mirror).await?;
+        let urls = RemoteUrls::read(&*self.site, mirror).await?;
         for (name, url) in self.remotes(target) {
             match urls.fetch(name) {
                 Some(current) if current == url => {}
                 Some(_) => {
-                    git(mirror, &["remote", "set-url", name, &url]).await?;
+                    git(&*self.site, mirror, &["remote", "set-url", name, &url]).await?;
                     changed = true;
                 }
                 None => {
-                    git(mirror, &["remote", "add", name, &url]).await?;
+                    git(&*self.site, mirror, &["remote", "add", name, &url]).await?;
                     changed = true;
                 }
             }
             if urls.own_push(name).is_some_and(|own| own != url) {
                 // A push URL of its own would send pushes elsewhere.
                 let key = format!("remote.{name}.pushurl");
-                let _ = git(mirror, &["config", "--unset-all", &key]).await;
+                git_ok(&*self.site, mirror, &["config", "--unset-all", &key]).await?;
                 changed = true;
             }
         }
@@ -384,11 +561,11 @@ impl Workspace {
     pub async fn create(&self, target: &Target, branch: &str, base_ref: &str) -> Result<PathBuf> {
         let mirror = self.mirror(&target.upstream);
         let path = self.worktree_path(&target.upstream, branch);
-        if !path.join(".git").exists() {
-            ensure_ref(&mirror, base_ref).await?;
-            add_worktree(&mirror, &path, branch, base_ref).await?;
+        if !self.site.exists(&path.join(".git")).await? {
+            ensure_ref(&*self.site, &mirror, base_ref).await?;
+            add_worktree(&*self.site, &mirror, &path, branch, base_ref).await?;
         }
-        exclude_amaru(&mirror).await?;
+        exclude_amaru(&*self.site, &mirror).await?;
         Ok(path)
     }
 
@@ -404,27 +581,28 @@ impl Workspace {
         branch: &str,
         base_ref: &str,
     ) -> Result<Option<String>> {
-        let mirror = self.mirror(&target.upstream);
-        if self
-            .worktree_path(&target.upstream, branch)
-            .join(".git")
-            .exists()
+        let (site, mirror) = (&*self.site, self.mirror(&target.upstream));
+        if site
+            .exists(&self.worktree_path(&target.upstream, branch).join(".git"))
+            .await?
         {
             return Ok(None);
         }
         let local = format!("refs/heads/{branch}");
-        let Ok(tip) = git(&mirror, &["rev-parse", "--verify", "--quiet", &local]).await else {
+        let Ok(tip) = git(site, &mirror, &["rev-parse", "--verify", "--quiet", &local]).await
+        else {
             // No branch yet: `create` makes it from the base.
             return Ok(None);
         };
-        ensure_ref(&mirror, base_ref).await?;
+        ensure_ref(site, &mirror, base_ref).await?;
         let own = git(
+            site,
             &mirror,
             &["rev-list", "--count", &format!("{base_ref}..{local}")],
         )
         .await?;
-        git(&mirror, &["worktree", "prune"]).await?;
-        git(&mirror, &["branch", "--force", branch, base_ref]).await?;
+        git(site, &mirror, &["worktree", "prune"]).await?;
+        git(site, &mirror, &["branch", "--force", branch, base_ref]).await?;
         Ok((own.trim() != "0").then(|| tip.trim().to_owned()))
     }
 
@@ -436,25 +614,19 @@ impl Workspace {
     /// to tracked files, or an untracked file the base would overwrite; other
     /// untracked files stay in place.
     pub async fn move_to_base(&self, path: &Path, branch: &str, base_ref: &str) -> Result<Refresh> {
-        let tracked = git(path, &["status", "--porcelain", "--untracked-files=no"]).await?;
-        if !tracked.trim().is_empty() || overwritten_by(path, base_ref).await? {
+        let site = &*self.site;
+        let tracked = git(
+            site,
+            path,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .await?;
+        if !tracked.trim().is_empty() || overwritten_by(site, path, base_ref).await? {
             return Ok(Refresh::Dirty);
         }
-        let local = format!("refs/heads/{branch}");
-        // Empty when the agent deleted or renamed the branch: `checkout -B`
-        // makes it again, and it had no commits to drop.
-        let tip = git(path, &["for-each-ref", "--format=%(objectname)", &local]).await?;
-        let own = if tip.trim().is_empty() {
-            "0".to_owned()
-        } else {
-            git(
-                path,
-                &["rev-list", "--count", &format!("{base_ref}..{local}")],
-            )
-            .await?
-        };
+        let (tip, own) = branch_tip(site, path, branch, base_ref).await?;
         let checkout = ["checkout", "--quiet", "-B", branch, base_ref];
-        if let Err(e) = git(path, &[&NO_HOOKS, &checkout[..]].concat()).await {
+        if let Err(e) = git(site, path, &[&NO_HOOKS, &checkout[..]].concat()).await {
             // A refused checkout changes nothing in the worktree, and the move
             // is only there to read newer code: answering from the code the
             // worktree has beats failing the turn.
@@ -472,19 +644,19 @@ impl Workspace {
     pub async fn adopt(&self, target: &Target, branch: &str, pr_number: u64) -> Result<PathBuf> {
         let mirror = self.mirror(&target.upstream);
         let path = self.worktree_path(&target.upstream, branch);
-        if !path.join(".git").exists() {
+        if !self.site.exists(&path.join(".git")).await? {
             let refspec = format!("refs/pull/{pr_number}/head:{branch}");
-            if git(&mirror, &["fetch", "--quiet", PUSH_REMOTE, &refspec])
-                .await
-                .is_err()
-            {
-                git(&mirror, &["fetch", "--quiet", UPSTREAM_REMOTE, &refspec]).await?;
-            }
+            self.fetch_pull_ref(&mirror, &refspec).await?;
             let dest = path.to_string_lossy().into_owned();
-            git(&mirror, &["worktree", "prune"]).await?;
-            git(&mirror, &["worktree", "add", "--quiet", &dest, branch]).await?;
+            git(&*self.site, &mirror, &["worktree", "prune"]).await?;
+            git(
+                &*self.site,
+                &mirror,
+                &["worktree", "add", "--quiet", &dest, branch],
+            )
+            .await?;
         }
-        exclude_amaru(&mirror).await?;
+        exclude_amaru(&*self.site, &mirror).await?;
         Ok(path)
     }
 
@@ -495,10 +667,25 @@ impl Workspace {
         let mirror = self.sync(target).await?;
         let kept = format!("refs/amaru/pull/{number}");
         let refspec = format!("+refs/pull/{number}/head:{kept}");
-        git(&mirror, &["fetch", "--quiet", UPSTREAM_REMOTE, &refspec])
-            .await
-            .with_context(|| format!("cannot fetch pull request #{number}"))?;
+        git(
+            &*self.site,
+            &mirror,
+            &["fetch", "--quiet", UPSTREAM_REMOTE, &refspec],
+        )
+        .await
+        .with_context(|| format!("cannot fetch pull request #{number}"))?;
         self.resolve(&mirror, &kept).await
+    }
+
+    /// Fetch `refspec` from the push repository, or from upstream when the
+    /// push repository does not have it.
+    async fn fetch_pull_ref(&self, mirror: &Path, refspec: &str) -> Result<()> {
+        let args = ["fetch", "--quiet", PUSH_REMOTE, refspec];
+        if !git_ok(&*self.site, mirror, &args).await? {
+            let args = ["fetch", "--quiet", UPSTREAM_REMOTE, refspec];
+            git(&*self.site, mirror, &args).await?;
+        }
+        Ok(())
     }
 
     /// The worktree `name` on `head`, a commit someone else wrote, for an agent
@@ -516,29 +703,34 @@ impl Workspace {
     ) -> Result<PathBuf> {
         let mirror = self.mirror(&target.upstream);
         let path = self.worktree_path(&target.upstream, name);
-        if path.join(".git").exists() {
-            start_over(&path, head).await?;
+        if self.site.exists(&path.join(".git")).await? {
+            start_over(&*self.site, &path, head).await?;
         } else {
             let dest = path.to_string_lossy().into_owned();
-            git(&mirror, &["worktree", "prune"]).await?;
+            git(&*self.site, &mirror, &["worktree", "prune"]).await?;
             let add = ["worktree", "add", "--quiet", "--detach", &dest, head];
-            git(&mirror, &[&NO_HOOKS, &add[..]].concat()).await?;
+            git(&*self.site, &mirror, &[&NO_HOOKS, &add[..]].concat()).await?;
         }
-        exclude_amaru(&mirror).await?;
+        exclude_amaru(&*self.site, &mirror).await?;
         let fork = self.merge_base(&path, base_ref, head).await?;
         let mut theirs = self.changed(&path, base_ref).await?;
         theirs.retain(|f| steers_a_review(f));
         // New files go first: one of them can be a link where the base has a
         // directory, or the other way round.
         let (known, new): (Vec<_>, Vec<_>) = {
-            let listed = git(&path, &["ls-tree", "-r", "-z", "--name-only", &fork]).await?;
+            let listed = git(
+                &*self.site,
+                &path,
+                &["ls-tree", "-r", "-z", "--name-only", &fork],
+            )
+            .await?;
             let before: std::collections::HashSet<&str> = listed.split('\0').collect();
             theirs
                 .into_iter()
                 .partition(|f| before.contains(f.as_str()))
         };
         for file in new.iter().chain(&known) {
-            leave_out_file(&path, &fork, file).await?;
+            leave_out_file(&*self.site, &path, &fork, file).await?;
         }
         Ok(path)
     }
@@ -547,7 +739,7 @@ impl Workspace {
     /// no such branch.
     pub async fn pushed(&self, worktree: &Path, branch: &str) -> Result<Option<String>> {
         let name = format!("refs/heads/{branch}");
-        let out = git(worktree, &["ls-remote", PUSH_REMOTE, &name]).await?;
+        let out = git(&*self.site, worktree, &["ls-remote", PUSH_REMOTE, &name]).await?;
         Ok(out
             .lines()
             .find_map(|l| l.split_whitespace().next())
@@ -561,7 +753,13 @@ impl Workspace {
     pub async fn fetch_pushed(&self, worktree: &Path, branch: &str) -> Result<Option<String>> {
         let remote_ref = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
         let refspec = format!("+refs/heads/{branch}:{remote_ref}");
-        if let Err(e) = git(worktree, &["fetch", "--quiet", PUSH_REMOTE, &refspec]).await {
+        if let Err(e) = git(
+            &*self.site,
+            worktree,
+            &["fetch", "--quiet", PUSH_REMOTE, &refspec],
+        )
+        .await
+        {
             // A fetch of a branch that is gone fails: ls-remote tells that
             // apart from a real fetch failure, which must not be swallowed, and
             // keeps git's own error as the cause.
@@ -570,7 +768,7 @@ impl Workspace {
                 Some(_) => Err(e).context(format!("cannot fetch {branch} from {PUSH_REMOTE}")),
             };
         }
-        let sha = git(worktree, &["rev-parse", &remote_ref]).await?;
+        let sha = git(&*self.site, worktree, &["rev-parse", &remote_ref]).await?;
         Ok(Some(sha.trim().to_owned()))
     }
 
@@ -584,7 +782,7 @@ impl Workspace {
         if let Some(exclude) = &exclude_seen {
             args.push(exclude);
         }
-        let out = git(worktree, &args).await?;
+        let out = git(&*self.site, worktree, &args).await?;
         out.trim().parse().context("unexpected rev-list output")
     }
 
@@ -612,7 +810,7 @@ impl Workspace {
         if let Some(exclude) = &exclude_seen {
             args.push(exclude);
         }
-        let out = git(worktree, &args).await?;
+        let out = git(&*self.site, worktree, &args).await?;
         Ok(out
             .lines()
             .filter_map(|line| line.split_once('\0'))
@@ -622,7 +820,7 @@ impl Workspace {
 
     /// The commit the worktree's HEAD points at.
     pub async fn head(&self, worktree: &Path) -> Result<String> {
-        Ok(git(worktree, &["rev-parse", "HEAD"])
+        Ok(git(&*self.site, worktree, &["rev-parse", "HEAD"])
             .await?
             .trim()
             .to_owned())
@@ -631,14 +829,14 @@ impl Workspace {
     /// Commits on the worktree's HEAD that `base_ref` does not have.
     pub async fn ahead(&self, worktree: &Path, base_ref: &str) -> Result<u64> {
         let range = format!("{base_ref}..HEAD");
-        let out = git(worktree, &["rev-list", "--count", &range]).await?;
+        let out = git(&*self.site, worktree, &["rev-list", "--count", &range]).await?;
         out.trim().parse().context("unexpected rev-list output")
     }
 
     /// Whether the branch has commits on top of `base_ref`, or changes to
     /// tracked files that are not committed yet.
     pub async fn has_work(&self, worktree: &Path, base_ref: &str) -> Result<bool> {
-        let uncommitted = git(worktree, &["diff", "--name-only", "HEAD"]).await?;
+        let uncommitted = git(&*self.site, worktree, &["diff", "--name-only", "HEAD"]).await?;
         Ok(!uncommitted.trim().is_empty() || self.ahead(worktree, base_ref).await? > 0)
     }
 
@@ -652,20 +850,18 @@ impl Workspace {
         commit: NewCommit<'_>,
         belongs: impl Fn(&str) -> bool,
     ) -> Result<Leftovers> {
-        git(worktree, &["add", "--update"]).await?;
+        git(&*self.site, worktree, &["add", "--update"]).await?;
         let mut left = Vec::new();
         for file in self.untracked(worktree).await? {
             if belongs(&file) {
-                git(worktree, &["add", "--", &file]).await?;
+                git(&*self.site, worktree, &["add", "--", &file]).await?;
             } else {
                 left.push(file);
             }
         }
-        let staged = git(worktree, &["diff", "--cached", "--quiet"])
-            .await
-            .is_err();
+        let staged = !git_ok(&*self.site, worktree, &["diff", "--cached", "--quiet"]).await?;
         if staged {
-            attribution::commit(worktree, commit).await?;
+            attribution::commit(&*self.site, worktree, commit).await?;
         }
         Ok(Leftovers {
             committed: staged,
@@ -682,7 +878,7 @@ impl Workspace {
             "--others",
             "--exclude-standard",
         ];
-        Ok(lines(&git(worktree, &args).await?))
+        Ok(lines(&git(&*self.site, worktree, &args).await?))
     }
 
     /// Files the branch adds, changes or deletes since it left `base_ref`:
@@ -692,7 +888,7 @@ impl Workspace {
         // `-z`: git quotes a name with a quote or a control character in it
         // otherwise, whatever `core.quotePath` says.
         let args = ["diff", "--name-only", "-z", "--no-renames", &range];
-        let out = git(worktree, &args).await?;
+        let out = git(&*self.site, worktree, &args).await?;
         // The output ends in a line break of its own, after the last NUL.
         let out = out.strip_suffix('\n').unwrap_or(&out);
         let names = out.split('\0').filter(|name| !name.is_empty());
@@ -711,25 +907,33 @@ impl Workspace {
         files: &[String],
         commit: NewCommit<'_>,
     ) -> Result<bool> {
-        let fork = git(worktree, &["merge-base", base_ref, "HEAD"]).await?;
+        let fork = git(&*self.site, worktree, &["merge-base", base_ref, "HEAD"]).await?;
         for file in files {
-            leave_out_file(worktree, fork.trim(), file).await?;
+            leave_out_file(&*self.site, worktree, fork.trim(), file).await?;
         }
-        let staged = git(worktree, &["diff", "--cached", "--quiet"])
-            .await
-            .is_err();
+        let staged = !git_ok(&*self.site, worktree, &["diff", "--cached", "--quiet"]).await?;
         if staged {
-            attribution::commit(worktree, commit).await?;
+            attribution::commit(&*self.site, worktree, commit).await?;
         }
         Ok(staged)
     }
 
     /// Push the worktree's HEAD to `branch` on `origin`, after making sure
-    /// `origin` is still the push repository of `target`.
+    /// `origin` is still the push repository of `target`. For a worktree on
+    /// a host the server pushes, by URL: see [`Workspace::publish`].
     pub async fn push(&self, worktree: &Path, target: &Target, branch: &str) -> Result<()> {
         self.ensure_remotes(target, Some(worktree)).await?;
+        if self.site.host().is_some() {
+            let job = Publish::new(worktree, target, branch, None);
+            return Box::pin(self.publish(&job)).await;
+        }
         let refspec = format!("HEAD:refs/heads/{branch}");
-        git(worktree, &["push", "--quiet", PUSH_REMOTE, &refspec]).await?;
+        git(
+            &*self.site,
+            worktree,
+            &["push", "--quiet", PUSH_REMOTE, &refspec],
+        )
+        .await?;
         Ok(())
     }
 
@@ -745,9 +949,14 @@ impl Workspace {
         expected: &str,
     ) -> Result<()> {
         self.ensure_remotes(target, Some(worktree)).await?;
-        let refspec = format!("HEAD:refs/heads/{branch}");
         let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+        if self.site.host().is_some() {
+            let job = Publish::new(worktree, target, branch, Some(&lease));
+            return Box::pin(self.publish(&job)).await;
+        }
+        let refspec = format!("HEAD:refs/heads/{branch}");
         git(
+            &*self.site,
             worktree,
             &["push", "--quiet", &lease, PUSH_REMOTE, &refspec],
         )
@@ -755,17 +964,158 @@ impl Workspace {
         Ok(())
     }
 
+    /// Push a host worktree's HEAD through the server. The host makes a
+    /// bundle of what upstream lacks, the server reads it, fetches it into
+    /// `refs/amaru/incoming/<branch>` and pushes from there, by URL: the
+    /// server's clone is shared by the tickets of a project, and a babysit
+    /// ticket points its `origin` at another repository. A branch with no
+    /// commits of its own needs no bundle (git refuses an empty one): the
+    /// server has its commit already. Both bundle files are removed at the end.
+    async fn publish(&self, job: &Publish<'_>) -> Result<()> {
+        let publisher = self.publisher().context("a host has no publisher")?;
+        let head = self.head(job.worktree).await?;
+        let own = self.own_commits(job.worktree).await?;
+        let bundle = if own {
+            Some(self.make_bundle(job).await?)
+        } else {
+            None
+        };
+        // Serialize the server-side operations per upstream repo: two hosts
+        // publishing at the same time must not race on the clone.
+        let repo_lock = self.publish_lock(&job.target.upstream);
+        let _guard = repo_lock.lock().await;
+        let mirror = publisher.refresh(job.target).await?;
+        let source = match bundle {
+            Some(ref theirs) => self.carry_bundle(publisher, job, &mirror, theirs).await?,
+            None => head,
+        };
+        self.push_source(publisher, job, &mirror, &source).await
+    }
+
+    async fn own_commits(&self, worktree: &Path) -> Result<bool> {
+        let range = ["--not", "--remotes=upstream"];
+        let args = [&["rev-list", "--count", "HEAD"][..], &range].concat();
+        let out = git(&*self.site, worktree, &args).await?;
+        Ok(out.trim() != "0")
+    }
+
+    async fn push_source(
+        &self,
+        publisher: &Workspace,
+        job: &Publish<'_>,
+        mirror: &Path,
+        source: &str,
+    ) -> Result<()> {
+        let refspec = format!("{source}:refs/heads/{}", job.branch);
+        let url = publisher.url(job.target.push_repo());
+        let mut args = vec!["push", "--quiet"];
+        args.extend(job.lease);
+        args.extend([url.as_str(), refspec.as_str()]);
+        let pushed = git(&*publisher.site, mirror, &args).await;
+        publisher.drop_incoming(mirror, job.branch).await;
+        pushed.map(drop)
+    }
+
+    fn publish_lock(&self, upstream: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .publish_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(locks.entry(upstream.to_owned()).or_default())
+    }
+
+    /// Create the bundle on the host, before the server-side lock.
+    async fn make_bundle(&self, job: &Publish<'_>) -> Result<PathBuf> {
+        let name = format!("{}.bundle", job.branch.replace('/', "-"));
+        let theirs = job.worktree.join(".amaru").join(&name);
+        if let Some(dir) = theirs.parent() {
+            self.site.make_dir(dir).await?;
+        }
+        let path = theirs.to_string_lossy();
+        let args = ["bundle", "create", "--quiet", &path, "HEAD"];
+        let args = [&args[..], &["--not", "--remotes=upstream"]].concat();
+        git(&*self.site, job.worktree, &args).await?;
+        Ok(theirs)
+    }
+
+    /// Copy the bundle to the server, fetch it and return the incoming ref.
+    async fn carry_bundle(
+        &self,
+        publisher: &Self,
+        job: &Publish<'_>,
+        mirror: &Path,
+        theirs: &Path,
+    ) -> Result<String> {
+        let name = format!("{}.bundle", job.branch.replace('/', "-"));
+        let incoming = publisher.root.join(&job.target.upstream).join("incoming");
+        let ours = incoming.join(&name);
+        let moved = self.move_bundle_data(publisher, theirs, &ours).await;
+        let fetched = match moved {
+            Ok(()) => publisher.fetch_bundle(&ours, mirror, job.branch).await,
+            Err(e) => Err(e),
+        };
+        let removed = tokio::join!(self.site.remove(theirs), publisher.site.remove(&ours));
+        for failed in [removed.0, removed.1].into_iter().filter_map(Result::err) {
+            crate::scheduler::log(&format!("cannot remove a bundle: {failed:#}"));
+        }
+        fetched
+    }
+
+    async fn move_bundle_data(&self, publisher: &Self, theirs: &Path, ours: &Path) -> Result<()> {
+        let data = (self.site.read(theirs).await?).context("the host made no bundle")?;
+        publisher.site.write(ours, &data, 0o600).await
+    }
+
+    /// Fetch a bundle into `refs/amaru/incoming/<branch>` of `mirror`.
+    async fn fetch_bundle(&self, bundle: &Path, mirror: &Path, branch: &str) -> Result<String> {
+        let incoming = format!("{INCOMING}/{branch}");
+        let refspec = format!("HEAD:{incoming}");
+        let path = bundle.to_string_lossy();
+        let args = ["fetch", "--quiet", "--force", &path, &refspec];
+        git(&*self.site, mirror, &args).await?;
+        Ok(incoming)
+    }
+
+    /// Remove the ref a bundle was fetched into.
+    async fn drop_incoming(&self, mirror: &Path, branch: &str) {
+        let incoming = format!("{INCOMING}/{branch}");
+        if let Err(e) = git(&*self.site, mirror, &["update-ref", "-d", &incoming]).await {
+            // The ref only keeps objects alive: the next push replaces it.
+            crate::scheduler::log(&format!("cannot remove {incoming}: {e:#}"));
+        }
+    }
+
+    /// The clone of `target` with upstream's branches fetched, without
+    /// touching its remotes: tickets of a project share it, and each one
+    /// sets `origin` for itself.
+    async fn refresh(&self, target: &Target) -> Result<PathBuf> {
+        let mirror = self.mirror(&target.upstream);
+        if !self.site.exists(&mirror.join(".git")).await? {
+            return self.sync(target).await;
+        }
+        let url = self.url(&target.upstream);
+        let spec = format!("+refs/heads/*:refs/remotes/{UPSTREAM_REMOTE}/*");
+        let args = ["fetch", "--quiet", "--force", "--prune", &url, &spec];
+        git(&*self.site, &mirror, &args).await?;
+        Ok(mirror)
+    }
+
     /// Whether `commit` is in the history of the worktree's HEAD: false
     /// when the branch was rewritten, as by a rebase.
     pub async fn contains(&self, worktree: &Path, commit: &str) -> Result<bool> {
         let args = ["merge-base", "--is-ancestor", commit, "HEAD"];
-        Ok(git(worktree, &args).await.is_ok())
+        git_ok(&*self.site, worktree, &args).await
     }
 
     /// Merge commits on the worktree's HEAD that `base_ref` does not have.
     pub async fn merges(&self, worktree: &Path, base_ref: &str) -> Result<u64> {
         let range = format!("{base_ref}..HEAD");
-        let out = git(worktree, &["rev-list", "--merges", "--count", &range]).await?;
+        let out = git(
+            &*self.site,
+            worktree,
+            &["rev-list", "--merges", "--count", &range],
+        )
+        .await?;
         out.trim().parse().context("unexpected rev-list output")
     }
 
@@ -779,8 +1129,8 @@ impl Workspace {
             ("CHERRY_PICK_HEAD", "a cherry-pick"),
             ("REVERT_HEAD", "a revert"),
         ] {
-            let path = git(worktree, &["rev-parse", "--git-path", marker]).await?;
-            if worktree.join(path.trim()).exists() {
+            let path = git(&*self.site, worktree, &["rev-parse", "--git-path", marker]).await?;
+            if self.site.exists(&worktree.join(path.trim())).await? {
                 return Ok(Some(what));
             }
         }
@@ -793,10 +1143,7 @@ impl Workspace {
     /// includes conflicts Git resolved from memory (`rerere`): it still
     /// stops on them, and the daemon never continues it.
     pub async fn rebase(&self, worktree: &Path, base_ref: &str) -> Result<bool> {
-        if git(worktree, &["rebase", "--quiet", base_ref])
-            .await
-            .is_ok()
-        {
+        if git_ok(&*self.site, worktree, &["rebase", "--quiet", base_ref]).await? {
             return Ok(true);
         }
         self.abort(worktree).await?;
@@ -809,9 +1156,12 @@ impl Workspace {
     /// replayed. True when it applied cleanly; a rebase that stops is
     /// aborted, even on conflicts Git resolved from memory.
     pub async fn rebase_onto(&self, worktree: &Path, base_ref: &str, fork: &str) -> Result<bool> {
-        if git(worktree, &["rebase", "--quiet", "--onto", base_ref, fork])
-            .await
-            .is_ok()
+        if git_ok(
+            &*self.site,
+            worktree,
+            &["rebase", "--quiet", "--onto", base_ref, fork],
+        )
+        .await?
         {
             return Ok(true);
         }
@@ -832,6 +1182,7 @@ impl Workspace {
         let tree = format!("{a}^{{tree}}");
         let why = "What a rebase leaves out";
         let out = git(
+            &*self.site,
             worktree,
             &["commit-tree", &tree, "-p", a, "-p", b, "-m", why],
         )
@@ -841,7 +1192,7 @@ impl Workspace {
 
     /// The most recent common ancestor of `a` and `b`, as a commit id.
     pub async fn merge_base(&self, worktree: &Path, a: &str, b: &str) -> Result<String> {
-        let out = git(worktree, &["merge-base", a, b]).await?;
+        let out = git(&*self.site, worktree, &["merge-base", a, b]).await?;
         Ok(out.trim().to_owned())
     }
 
@@ -864,7 +1215,7 @@ impl Workspace {
         const PICK: [&str; 3] = [WITHOUT_RERERE[0], WITHOUT_RERERE[1], "cherry-pick"];
         let mut args: Vec<&str> = [&PICK[..], &[&range[..]]].concat();
         loop {
-            if git(worktree, &args).await.is_ok() {
+            if git_ok(&*self.site, worktree, &args).await? {
                 return Ok(true);
             }
             // A commit that became empty stops the pick with nothing staged;
@@ -885,9 +1236,14 @@ impl Workspace {
     /// it would miss that. A range pick always writes the sequencer, so aborting
     /// on it takes HEAD back in both cases.
     async fn abort_pick(&self, worktree: &Path) -> Result<()> {
-        let sequencer = git(worktree, &["rev-parse", "--git-path", "sequencer"]).await?;
-        if worktree.join(sequencer.trim()).exists() {
-            git(worktree, &["cherry-pick", "--abort"]).await?;
+        let sequencer = git(
+            &*self.site,
+            worktree,
+            &["rev-parse", "--git-path", "sequencer"],
+        )
+        .await?;
+        if self.site.exists(&worktree.join(sequencer.trim())).await? {
+            git(&*self.site, worktree, &["cherry-pick", "--abort"]).await?;
         }
         Ok(())
     }
@@ -899,9 +1255,7 @@ impl Workspace {
         if self.unfinished(worktree).await? != Some("a cherry-pick") {
             return Ok(false);
         }
-        Ok(git(worktree, &["diff", "--cached", "--quiet"])
-            .await
-            .is_ok())
+        git_ok(&*self.site, worktree, &["diff", "--cached", "--quiet"]).await
     }
 
     /// Whether the worktree's HEAD holds, by patch id, every commit in
@@ -909,7 +1263,7 @@ impl Workspace {
     /// is already in HEAD and `+` when it is missing. False when any commit
     /// someone else pushed was dropped or rewritten rather than taken in.
     pub async fn contains_patches(&self, worktree: &Path, tip: &str, base: &str) -> Result<bool> {
-        let out = git(worktree, &["cherry", "HEAD", tip, base]).await?;
+        let out = git(&*self.site, worktree, &["cherry", "HEAD", tip, base]).await?;
         Ok(!out.lines().any(|l| l.starts_with('+')))
     }
 
@@ -923,7 +1277,7 @@ impl Workspace {
             Some("a revert") => "revert",
             _ => return Ok(()),
         };
-        git(worktree, &[command, "--abort"]).await?;
+        git(&*self.site, worktree, &[command, "--abort"]).await?;
         Ok(())
     }
 
@@ -931,13 +1285,20 @@ impl Workspace {
     pub async fn summary(&self, worktree: &Path, base_ref: &str) -> Result<(String, String)> {
         let range = format!("{base_ref}..HEAD");
         let (log, _) = git_text(
+            &*self.site,
             worktree,
             &["log", "--no-show-signature", "--format=- %s", &range],
             usize::MAX,
         )
         .await?;
         let range = format!("{base_ref}...HEAD");
-        let (stat, _) = git_text(worktree, &[&STAT[..], &[&range]].concat(), usize::MAX).await?;
+        let (stat, _) = git_text(
+            &*self.site,
+            worktree,
+            &[&STAT[..], &[&range]].concat(),
+            usize::MAX,
+        )
+        .await?;
         Ok((log, stat))
     }
 
@@ -961,7 +1322,13 @@ impl Workspace {
         range: &str,
         limit: usize,
     ) -> Result<(String, usize)> {
-        git_text(worktree, &["diff", ALL_SUBMODULES, range], limit).await
+        git_text(
+            &*self.site,
+            worktree,
+            &["diff", ALL_SUBMODULES, range],
+            limit,
+        )
+        .await
     }
 
     /// The lines that the diff of the commit `head` since it forked from
@@ -988,7 +1355,7 @@ impl Workspace {
             "--no-renames",
             &range,
         ];
-        let out = git(worktree, &args).await?;
+        let out = git(&*self.site, worktree, &args).await?;
         let mut rows = Vec::new();
         for line in out.lines() {
             let mut cols = line.split('\t');
@@ -1024,22 +1391,19 @@ impl Workspace {
             bail!("{} is not a worktree of this daemon", worktree.display());
         }
         let mirror = self.mirror(repo);
-        let known = mirror.join(".git").is_dir();
+        let known = self.site.exists(&mirror.join(".git")).await?;
         if known {
             let path = worktree.to_string_lossy().into_owned();
             // Twice --force also removes a locked worktree. When git cannot
             // remove it (it may not know it), the files go below.
             let args = ["worktree", "remove", "--force", "--force", &path];
-            let _ = git(&mirror, &args).await;
+            git_ok(&*self.site, &mirror, &args).await?;
         }
-        match tokio::fs::remove_dir_all(worktree).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("cannot delete {}", worktree.display()));
-            }
-            _ => {}
-        }
+        // A worktree that is already gone is not an error.
+        let gone = self.site.remove(worktree).await;
+        gone.with_context(|| format!("cannot delete {}", worktree.display()))?;
         if known {
-            git(&mirror, &["worktree", "prune"]).await?;
+            git(&*self.site, &mirror, &["worktree", "prune"]).await?;
         }
         Ok(())
     }
@@ -1051,21 +1415,27 @@ impl Workspace {
 
     /// Every worktree directory on disk, with its repository `owner/name`,
     /// whether a ticket still uses it or not.
-    pub fn worktrees(&self) -> Result<Vec<(String, PathBuf)>> {
+    pub async fn worktrees(&self) -> Result<Vec<(String, PathBuf)>> {
         let mut found = Vec::new();
-        for owner in subdirs(&self.root)? {
-            for name in subdirs(&owner)? {
+        for owner in self.subdirs(&self.root).await? {
+            for name in self.subdirs(&owner).await? {
                 let (Some(o), Some(n)) = (owner.file_name(), name.file_name()) else {
                     continue;
                 };
                 let repo = format!("{}/{}", o.to_string_lossy(), n.to_string_lossy());
-                for dir in subdirs(&name.join("worktrees"))? {
+                for dir in self.subdirs(&name.join("worktrees")).await? {
                     found.push((repo.clone(), dir));
                 }
             }
         }
         found.sort();
         Ok(found)
+    }
+
+    /// The directories in `dir`, none when it does not exist.
+    async fn subdirs(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let dirs = self.site.subdirs(dir).await;
+        dirs.with_context(|| format!("cannot list {}", dir.display()))
     }
 
     /// The directory that holds every clone and worktree.
@@ -1082,12 +1452,12 @@ impl Workspace {
 /// Put a detached worktree on `head` with nothing an earlier turn left there:
 /// what it changed or staged, and new files, ignored ones too. Only the context
 /// Amaru wrote for every reviewer stays.
-async fn start_over(worktree: &Path, head: &str) -> Result<()> {
-    git(worktree, &["reset", "--quiet", "--hard"]).await?;
+async fn start_over(site: &dyn Site, worktree: &Path, head: &str) -> Result<()> {
+    git(site, worktree, &["reset", "--quiet", "--hard"]).await?;
     let checkout = ["checkout", "--quiet", "--detach", "--force", head];
-    git(worktree, &[&NO_HOOKS, &checkout[..]].concat()).await?;
+    git(site, worktree, &[&NO_HOOKS, &checkout[..]].concat()).await?;
     let clean = ["clean", "-ffdxq", "-e", "/.amaru/context/"];
-    git(worktree, &clean).await?;
+    git(site, worktree, &clean).await?;
     Ok(())
 }
 
@@ -1125,35 +1495,19 @@ fn steers_a_review(path: &str) -> bool {
 
 /// Put `file` back to how it is at `commit`, or delete it if it is new. The
 /// name is not a pattern: a file can be called `*.txt`.
-async fn leave_out_file(worktree: &Path, commit: &str, file: &str) -> Result<()> {
+async fn leave_out_file(site: &dyn Site, worktree: &Path, commit: &str, file: &str) -> Result<()> {
     let spec = format!("{commit}:{file}");
-    let known = git(worktree, &["cat-file", "-e", &spec]).await.is_ok();
+    let known = git(site, worktree, &["cat-file", "-e", &spec])
+        .await
+        .is_ok();
     let command: &[&str] = if known {
         &["checkout", commit, "--", file]
     } else {
         &["rm", "--force", "--quiet", "--ignore-unmatch", "--", file]
     };
     let args = [&NO_HOOKS, &["--literal-pathspecs"][..], command].concat();
-    git(worktree, &args).await?;
+    git(site, worktree, &args).await?;
     Ok(())
-}
-
-/// The directories in `dir`, none when it does not exist.
-fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("cannot list {}", dir.display())),
-    };
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        // A symbolic link is never followed: only real directories count.
-        if entry.file_type()?.is_dir() {
-            dirs.push(entry.path());
-        }
-    }
-    Ok(dirs)
 }
 
 /// Bytes the files under `path` take, not following symbolic links, or the
@@ -1193,10 +1547,45 @@ pub fn disk_usage(path: &Path) -> u64 {
     })
 }
 
+/// The commit `branch` is on in the worktree at `path`, and how many commits it
+/// has that `base_ref` does not.
+async fn branch_tip(
+    site: &dyn Site,
+    path: &Path,
+    branch: &str,
+    base_ref: &str,
+) -> Result<(String, String)> {
+    let local = format!("refs/heads/{branch}");
+    // Empty when the agent deleted or renamed the branch: `checkout -B`
+    // makes it again, and it had no commits to drop.
+    let tip = git(
+        site,
+        path,
+        &["for-each-ref", "--format=%(objectname)", &local],
+    )
+    .await?;
+    let own = if tip.trim().is_empty() {
+        "0".to_owned()
+    } else {
+        git(
+            site,
+            path,
+            &["rev-list", "--count", &format!("{base_ref}..{local}")],
+        )
+        .await?
+    };
+    Ok((tip, own))
+}
+
 /// Whether an untracked file of the worktree at `path` is a file `base_ref`
 /// has, which moving to it would overwrite.
-async fn overwritten_by(path: &Path, base_ref: &str) -> Result<bool> {
-    let untracked = git(path, &["ls-files", "-z", "--others", "--exclude-standard"]).await?;
+async fn overwritten_by(site: &dyn Site, path: &Path, base_ref: &str) -> Result<bool> {
+    let untracked = git(
+        site,
+        path,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )
+    .await?;
     let files: Vec<&str> = untracked.split('\0').filter(|f| !f.is_empty()).collect();
     if files.is_empty() {
         return Ok(false);
@@ -1209,21 +1598,18 @@ async fn overwritten_by(path: &Path, base_ref: &str) -> Result<bool> {
         base_ref,
         "--",
     ];
-    let known = git(path, &[&list[..], &files[..]].concat()).await?;
+    let known = git(site, path, &[&list[..], &files[..]].concat()).await?;
     Ok(!known.trim().is_empty())
 }
 
 /// When `git_ref` does not resolve locally, fetch it from `origin` so that a
 /// stacked ticket's base branch, pushed to the fork, is available.
-async fn ensure_ref(mirror: &Path, git_ref: &str) -> Result<()> {
-    if git(mirror, &["rev-parse", "--verify", "--quiet", git_ref])
-        .await
-        .is_ok()
-    {
+async fn ensure_ref(site: &dyn Site, mirror: &Path, git_ref: &str) -> Result<()> {
+    if git_ok(site, mirror, &["rev-parse", "--verify", "--quiet", git_ref]).await? {
         return Ok(());
     }
     let refspec = format!("{git_ref}:{git_ref}");
-    git(mirror, &["fetch", "--quiet", PUSH_REMOTE, &refspec])
+    git(site, mirror, &["fetch", "--quiet", PUSH_REMOTE, &refspec])
         .await
         .with_context(|| format!("{git_ref} not found locally or on {PUSH_REMOTE}"))?;
     Ok(())
@@ -1232,17 +1618,21 @@ async fn ensure_ref(mirror: &Path, git_ref: &str) -> Result<()> {
 /// Check out `branch` at `path`, creating the branch from `base_ref` if it
 /// does not exist. An existing branch keeps its commits, for example after
 /// the worktree of a blocked ticket was cleaned up.
-async fn add_worktree(mirror: &Path, path: &Path, branch: &str, base_ref: &str) -> Result<()> {
+async fn add_worktree(
+    site: &dyn Site,
+    mirror: &Path,
+    path: &Path,
+    branch: &str,
+    base_ref: &str,
+) -> Result<()> {
     let dest = path.to_string_lossy().into_owned();
     let local = format!("refs/heads/{branch}");
-    git(mirror, &["worktree", "prune"]).await?;
-    if git(mirror, &["rev-parse", "--verify", "--quiet", &local])
-        .await
-        .is_ok()
-    {
-        git(mirror, &["worktree", "add", "--quiet", &dest, branch]).await?;
+    git(site, mirror, &["worktree", "prune"]).await?;
+    if git_ok(site, mirror, &["rev-parse", "--verify", "--quiet", &local]).await? {
+        git(site, mirror, &["worktree", "add", "--quiet", &dest, branch]).await?;
     } else {
         git(
+            site,
             mirror,
             &["worktree", "add", "--quiet", "-b", branch, &dest, base_ref],
         )
@@ -1256,26 +1646,12 @@ async fn add_worktree(mirror: &Path, path: &Path, branch: &str, base_ref: &str) 
 struct RemoteUrls(HashMap<String, String>);
 
 impl RemoteUrls {
-    async fn read(dir: &Path) -> Result<Self> {
+    async fn read(site: &dyn Site, dir: &Path) -> Result<Self> {
         // Read the stored config values, not `git remote get-url`, which
         // applies `url.<base>.insteadOf` rewrites and can return a different
         // scheme than what was written by `git remote set-url`.
         let args = ["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"];
-        let spec = process::Spec {
-            program: "git".into(),
-            args: args.map(str::to_owned).to_vec(),
-            cwd: dir.to_path_buf(),
-            timeout: GIT_TIMEOUT,
-            ..process::Spec::default()
-        };
-        let mut urls = HashMap::new();
-        let output = process::run(&spec, None, &mut |line| {
-            // A later value wins, as it does for Git.
-            if let Some((key, url)) = line.split_once(' ') {
-                urls.insert(key.to_owned(), url.trim().to_owned());
-            }
-        })
-        .await?;
+        let (output, text) = git_run(site, dir, &args).await?;
         // Git exits with 1 when nothing matches: there is no remote.
         if !matches!(output.exit, process::Exit::Code(0 | 1)) {
             bail!(
@@ -1284,6 +1660,13 @@ impl RemoteUrls {
                 output.exit,
                 output.stderr.trim()
             );
+        }
+        let mut urls = HashMap::new();
+        for line in text.lines() {
+            // A later value wins, as it does for Git.
+            if let Some((key, url)) = line.split_once(' ') {
+                urls.insert(key.to_owned(), url.trim().to_owned());
+            }
         }
         Ok(Self(urls))
     }
@@ -1310,29 +1693,39 @@ impl RemoteUrls {
 /// Rename the remotes of a clone made when `origin` was the upstream
 /// repository and `fork` the fork: the upstream becomes `upstream`, keeping
 /// its fetched refs, and the fork becomes `origin`. True when it renamed.
-async fn migrate_remotes(mirror: &Path) -> Result<bool> {
-    let names = git(mirror, &["remote"]).await?;
+async fn migrate_remotes(site: &dyn Site, mirror: &Path) -> Result<bool> {
+    let names = git(site, mirror, &["remote"]).await?;
     let has = |name: &str| names.lines().any(|l| l.trim() == name);
     if !has(OLD_FORK_REMOTE) {
         return Ok(false);
     }
     if has(UPSTREAM_REMOTE) {
-        git(mirror, &["remote", "remove", OLD_FORK_REMOTE]).await?;
+        git(site, mirror, &["remote", "remove", OLD_FORK_REMOTE]).await?;
     } else {
         if has(PUSH_REMOTE) {
-            git(mirror, &["remote", "rename", PUSH_REMOTE, UPSTREAM_REMOTE]).await?;
+            git(
+                site,
+                mirror,
+                &["remote", "rename", PUSH_REMOTE, UPSTREAM_REMOTE],
+            )
+            .await?;
         }
-        git(mirror, &["remote", "rename", OLD_FORK_REMOTE, PUSH_REMOTE]).await?;
+        git(
+            site,
+            mirror,
+            &["remote", "rename", OLD_FORK_REMOTE, PUSH_REMOTE],
+        )
+        .await?;
     }
     Ok(true)
 }
 
 /// Give commits an author when the machine has no git identity configured.
-async fn ensure_identity(mirror: &Path) -> Result<()> {
-    if git(mirror, &["config", "user.email"]).await.is_err() {
-        git(mirror, &["config", "user.name", "Amaru Light"]).await?;
+async fn ensure_identity(site: &dyn Site, mirror: &Path) -> Result<()> {
+    if !git_ok(site, mirror, &["config", "user.email"]).await? {
+        git(site, mirror, &["config", "user.name", "Amaru Light"]).await?;
         let email = "amaru-light@users.noreply.github.com";
-        git(mirror, &["config", "user.email", email]).await?;
+        git(site, mirror, &["config", "user.email", email]).await?;
     }
     Ok(())
 }
@@ -1342,14 +1735,14 @@ async fn ensure_identity(mirror: &Path) -> Result<()> {
 /// up, as `git rebase --continue` does after a conflict: the subject is
 /// dropped, or the commit refused for having no message. A character the
 /// machine's Git configuration already sets stays.
-async fn ensure_comment_char(mirror: &Path) -> Result<()> {
+async fn ensure_comment_char(site: &dyn Site, mirror: &Path) -> Result<()> {
     // Git 2.45 and later also take it as `core.commentString`.
     for key in ["core.commentChar", "core.commentString"] {
-        if git(mirror, &["config", key]).await.is_ok() {
+        if git_ok(site, mirror, &["config", key]).await? {
             return Ok(());
         }
     }
-    git(mirror, &["config", "core.commentChar", ";"]).await?;
+    git(site, mirror, &["config", "core.commentChar", ";"]).await?;
     Ok(())
 }
 
@@ -1367,17 +1760,72 @@ const RERERE_DAYS: &str = "365";
 /// (`rerere.autoUpdate`), but Git still stops: a rebase or merge is never
 /// continued for the daemon. Kept for a year rather than Git's 60 days, so
 /// that an integration branch rebuilt months later still finds it.
-async fn ensure_rerere(mirror: &Path) -> Result<()> {
+async fn ensure_rerere(site: &dyn Site, mirror: &Path) -> Result<()> {
     // The clone's own setting only: one in the user's or the system's
     // configuration says nothing of whether the clone was set up.
-    let kept = git(mirror, &["config", "--local", "--get", "gc.rerereResolved"]).await;
-    if kept.is_ok_and(|days| days.trim() == RERERE_DAYS) {
+    // Not set is a no (exit 1); a lost host is an error.
+    let kept = git_try(
+        site,
+        mirror,
+        &["config", "--local", "--get", "gc.rerereResolved"],
+    )
+    .await?;
+    if kept.is_some_and(|days| days.trim() == RERERE_DAYS) {
         return Ok(());
     }
-    git(mirror, &["config", "rerere.enabled", "true"]).await?;
-    git(mirror, &["config", "rerere.autoUpdate", "true"]).await?;
-    git(mirror, &["config", "gc.rerereResolved", RERERE_DAYS]).await?;
+    git(site, mirror, &["config", "rerere.enabled", "true"]).await?;
+    git(site, mirror, &["config", "rerere.autoUpdate", "true"]).await?;
+    git(site, mirror, &["config", "gc.rerereResolved", RERERE_DAYS]).await?;
     Ok(())
+}
+
+/// Settings that keep git from waiting for a person on a host: commits are
+/// not signed (a passphrase-protected key would hang), and have an author
+/// that matches the server's clone.
+async fn host_safety(site: &dyn Site, mirror: &Path, server_mirror: Option<&Path>) -> Result<()> {
+    git(site, mirror, &["config", "commit.gpgsign", "false"]).await?;
+    let (name, email) = server_identity(server_mirror).await;
+    git(site, mirror, &["config", "user.name", &name]).await?;
+    git(site, mirror, &["config", "user.email", &email]).await?;
+    Ok(())
+}
+
+async fn server_identity(server_mirror: Option<&Path>) -> (String, String) {
+    let fallback_name = "Amaru Light";
+    let fallback_email = "amaru-light@users.noreply.github.com";
+    let has_clone = match server_mirror {
+        Some(m) => tokio::fs::try_exists(m.join(".git")).await.unwrap_or(false),
+        None => false,
+    };
+    let name = read_git_config(server_mirror, has_clone, "user.name", fallback_name).await;
+    let email = read_git_config(server_mirror, has_clone, "user.email", fallback_email).await;
+    (name, email)
+}
+
+async fn read_git_config(
+    mirror: Option<&Path>,
+    has_clone: bool,
+    key: &str,
+    fallback: &str,
+) -> String {
+    let args: Vec<&str> = if has_clone {
+        vec!["config", key]
+    } else {
+        vec!["config", "--global", key]
+    };
+    let cwd = if has_clone {
+        mirror.unwrap_or(Path::new("/tmp"))
+    } else {
+        Path::new("/tmp")
+    };
+    match git_try(&LocalSite, cwd, &args).await {
+        Ok(Some(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Ok(_) => fallback.to_owned(),
+        Err(e) => {
+            crate::scheduler::log(&format!("cannot read git {key}: {e:#}"));
+            fallback.to_owned()
+        }
+    }
 }
 
 /// Paths Amaru writes into a worktree that must never land in a commit: the
@@ -1388,25 +1836,22 @@ async fn ensure_rerere(mirror: &Path) -> Result<()> {
 const EXCLUDED: [&str; 3] = [".amaru/", ".omp/mcp.json", ".grok/config.toml"];
 
 /// Keep Amaru's own files out of commits in every worktree.
-async fn exclude_amaru(mirror: &Path) -> Result<()> {
+async fn exclude_amaru(site: &dyn Site, mirror: &Path) -> Result<()> {
     let file = mirror.join(".git/info/exclude");
     // Only a missing file starts empty: one that cannot be read must not
     // be overwritten with the excludes alone.
-    let current = match tokio::fs::read_to_string(&file).await {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
-    };
+    let read = site.read(&file).await;
+    let bytes = read.with_context(|| format!("cannot read {}", file.display()))?;
+    let current = String::from_utf8(bytes.unwrap_or_default())
+        .with_context(|| format!("{} is not text", file.display()))?;
     let missing: Vec<&str> = EXCLUDED
         .iter()
         .copied()
         .filter(|entry| !current.lines().any(|l| l.trim() == *entry))
         .collect();
     if !missing.is_empty() {
-        if let Some(dir) = file.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        tokio::fs::write(&file, format!("{current}\n{}\n", missing.join("\n"))).await?;
+        let text = format!("{current}\n{}\n", missing.join("\n"));
+        site.write(&file, text.as_bytes(), 0o644).await?;
     }
     Ok(())
 }
