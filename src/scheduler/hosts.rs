@@ -41,8 +41,8 @@ impl Scheduler {
         if self.svc().hub.is_none() {
             return Place::Local;
         }
-        if let Some(host) = &ticket.host {
-            return Place::Host(host.clone());
+        if let Some(host) = ticket.host() {
+            return Place::Host(host.to_owned());
         }
         // A ticket with a worktree but no host started before hosts
         // existed, and finishes where its worktree is.
@@ -135,7 +135,7 @@ impl Scheduler {
         ticket: &Ticket,
         call: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let host = ticket.host.as_deref().filter(|_| self.svc().hub.is_some());
+        let host = ticket.host().filter(|_| self.svc().hub.is_some());
         let Some(host) = host else {
             return call.await;
         };

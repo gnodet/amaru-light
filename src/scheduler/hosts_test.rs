@@ -154,7 +154,13 @@ async fn claimed(fake: &Fake, n: u64) -> Vec<Ticket> {
 }
 
 fn host_of(fake: &Fake, id: i64) -> Option<String> {
-    fake.svc.store.get(id).unwrap().unwrap().host
+    fake.svc
+        .store
+        .get(id)
+        .unwrap()
+        .unwrap()
+        .host()
+        .map(str::to_owned)
 }
 
 /// Record `key` as signed out, as a failed check would.
@@ -221,7 +227,7 @@ async fn two_tickets_go_to_two_hosts_and_a_third_waits() {
 async fn a_ticket_waits_for_its_own_host_while_the_other_is_free() {
     let fake = Fake::new("").await;
     let mut ticket = claimed(&fake, 1).await.remove(0);
-    ticket.host = Some("a".into());
+    ticket.set_host(Some("a"));
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
     hello(&fake, &hub, "a");
@@ -266,7 +272,7 @@ async fn placement_follows_the_ticket_and_the_hub() {
         Place::Local,
         "it started before hosts"
     );
-    ticket.host = Some("a".into());
+    ticket.set_host(Some("a"));
     assert_eq!(hosted.place(&ticket), Place::Host("a".into()));
 }
 
@@ -401,7 +407,7 @@ async fn a_ticket_runs_only_where_its_host_is_signed_in() {
     );
     hello(&fake, &hub, "a");
     assert!(scheduler.can_run(project, &ticket));
-    ticket.host = Some("b".into());
+    ticket.set_host(Some("b"));
     assert!(!scheduler.can_run(project, &ticket), "its host is offline");
     hello(&fake, &hub, "b");
     assert!(scheduler.can_run(project, &ticket));
@@ -411,7 +417,7 @@ async fn a_ticket_runs_only_where_its_host_is_signed_in() {
 async fn a_host_that_is_lost_leaves_the_error_count_at_zero() {
     let fake = Fake::new("").await;
     let mut ticket = claimed(&fake, 1).await.remove(0);
-    ticket.host = Some("a".into());
+    ticket.set_host(Some("a"));
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
     let session = hello(&fake, &hub, "a");
@@ -478,7 +484,7 @@ async fn the_context_of_a_finished_ticket_is_deleted() {
 async fn an_offline_host_gives_host_gone_not_the_server() {
     let fake = Fake::new("").await;
     let mut ticket = claimed(&fake, 1).await.remove(0);
-    ticket.host = Some("a".into());
+    ticket.set_host(Some("a"));
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
     hello(&fake, &hub, "a");
@@ -521,7 +527,7 @@ fn hosted_with_host(
     host: &str,
     seen: bool,
 ) -> (Arc<Hub>, Arc<Scheduler>) {
-    ticket.host = Some(host.to_owned());
+    ticket.set_host(Some(host));
     fake.svc.store.save(ticket).unwrap();
     let (hub, scheduler) = hosted(fake);
     if seen {

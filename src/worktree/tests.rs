@@ -1759,7 +1759,7 @@ impl Site for SlowGit {
         &'a self,
         spec: &'a process::Spec,
         cancel: Option<process::Cancel>,
-        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+        on_line: &'a mut (dyn FnMut(&str) -> process::Line + Send),
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<process::Output>> + Send + 'a>>
     {
         let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();

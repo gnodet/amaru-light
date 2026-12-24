@@ -486,7 +486,7 @@ impl Scheduler {
     /// the tickets that hold the hosts and where it stands.
     fn note_host_wait(&self, ticket: &Ticket, hub: &crate::host::Hub, asked: &Asked) {
         let reference = ticket.reference();
-        let host = ticket.host.as_deref();
+        let host = ticket.host();
         let which = host.map_or_else(|| "a host".to_owned(), |h| format!("host {h}"));
         let holders = self.host_holders(hub);
         let (position, waiting) = asked.standing().unwrap_or((1, 1));
@@ -537,10 +537,10 @@ impl Scheduler {
             let Some(mut ticket) = self.svc().store.get(id)? else {
                 return Ok(());
             };
-            if ticket.host.is_some() || !ticket.state.needs_slot() {
+            if ticket.host().is_some() || !ticket.state.needs_slot() {
                 return Ok(());
             }
-            ticket.host = Some(host.to_owned());
+            ticket.set_host(Some(host));
             let payload = json!({ "host": host });
             match self
                 .svc()
@@ -795,7 +795,7 @@ fn still_wanted(
     hub: &crate::host::Hub,
     cancel: &watch::Receiver<bool>,
 ) -> Result<()> {
-    if let Some(host) = ticket.host.as_deref()
+    if let Some(host) = ticket.host()
         && !hub.online(host)
     {
         return Err(HostGone(format!("{host}: offline")).into());
