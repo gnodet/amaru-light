@@ -55,7 +55,28 @@ fn hosted_with(fake: &Fake, intake: Intake) -> (Arc<Hub>, Arc<Scheduler>) {
     (hub, Arc::new(scheduler))
 }
 
-fn hello(hub: &Hub, name: &str) -> String {
+/// Host `name` says hello, and its agent is recorded as signed in, as the
+/// check that follows a hello would.
+fn hello(fake: &Fake, hub: &Hub, name: &str) -> String {
+    let session = say_hello(hub, name);
+    signed_in(fake, name);
+    session
+}
+
+/// Record the agent as signed in on `host`, as a check would.
+fn signed_in(fake: &Fake, host: &str) {
+    fake.svc.sign_ins.record(
+        &sign_in_key(Some(host), "claude"),
+        crate::login::Readiness {
+            ready: true,
+            detail: String::new(),
+            checked_at: crate::db::now(),
+        },
+    );
+}
+
+/// Host `name` says hello; its sign-in is not checked.
+fn say_hello(hub: &Hub, name: &str) -> String {
     let hello = Hello {
         protocol: 1,
         name: name.into(),
@@ -70,7 +91,7 @@ fn hello(hub: &Hub, name: &str) -> String {
 /// A host that answers every process it is asked to run with success, for
 /// as long as the test lasts.
 fn answering(hub: &Arc<Hub>, name: &str) -> tokio::task::JoinHandle<()> {
-    let (hub, session) = (Arc::clone(hub), hello(hub, name));
+    let (hub, session) = (Arc::clone(hub), say_hello(hub, name));
     tokio::spawn(async move {
         loop {
             let poll = Poll {
@@ -108,7 +129,7 @@ fn restarting(hub: &Arc<Hub>, session: String) -> tokio::task::JoinHandle<()> {
             };
             let answer = hub.poll(poll, Duration::from_millis(50)).await.unwrap();
             if !answer.calls.is_empty() {
-                hello(&hub, "a");
+                say_hello(&hub, "a");
                 return;
             }
         }
@@ -158,8 +179,8 @@ async fn two_tickets_go_to_two_hosts_and_a_third_waits() {
     let fake = Fake::new("").await;
     let tickets = claimed(&fake, 3).await;
     let (hub, scheduler) = hosted(&fake);
-    hello(&hub, "a");
-    hello(&hub, "b");
+    hello(&fake, &hub, "a");
+    hello(&fake, &hub, "b");
     tokio::time::pause();
 
     let first = take_slot(&scheduler, &tickets[0]).await.unwrap();
@@ -188,8 +209,8 @@ async fn a_ticket_waits_for_its_own_host_while_the_other_is_free() {
     ticket.host = Some("a".into());
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
-    hello(&hub, "a");
-    hello(&hub, "b");
+    hello(&fake, &hub, "a");
+    hello(&fake, &hub, "b");
     let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
     tokio::time::pause();
 
@@ -216,7 +237,7 @@ async fn placement_follows_the_ticket_and_the_hub() {
         Place::Local,
         "no host is online, so it runs here"
     );
-    hello(&hub, "a");
+    hello(&fake, &hub, "a");
     assert_eq!(hosted.place(&ticket), Place::Any, "a host could run it");
     sign_out(&fake, &sign_in_key(Some("a"), "claude"));
     assert_eq!(
@@ -264,7 +285,7 @@ async fn a_daemon_with_no_slots_leaves_every_ticket_to_the_hosts() {
         !scheduler.can_work(project),
         "no slot here and no host: nothing can run"
     );
-    hello(&hub, "mac");
+    hello(&fake, &hub, "mac");
     assert!(scheduler.can_work(project), "the host can run it");
 
     scheduler.claim_new().await.unwrap();
@@ -291,7 +312,7 @@ async fn a_daemon_with_a_slot_takes_the_work_the_hosts_cannot() {
     fake.forge.update_issue(1, |_| {});
     let (hub, scheduler) = hosted_with_slots(&fake, 1);
     let project = fake.svc.settings.project("me/app").unwrap();
-    hello(&hub, "mac");
+    hello(&fake, &hub, "mac");
     sign_out(&fake, &sign_in_key(Some("mac"), "claude"));
 
     assert!(scheduler.can_work(project), "its own machine is ready");
@@ -321,7 +342,7 @@ async fn work_is_claimed_with_no_host_online() {
     sign_out(&fake, "claude");
     assert!(!scheduler.can_work(project));
     // A host where the agent is signed in takes over.
-    hello(&hub, "a");
+    hello(&fake, &hub, "a");
     assert!(scheduler.can_work(project));
     // A host where it is signed out too does not count.
     sign_out(&fake, &sign_in_key(Some("a"), "claude"));
@@ -337,7 +358,7 @@ async fn a_host_without_the_cli_does_not_stop_the_daemon() {
     fake.forge.update_issue(1, |_| {});
     let (hub, scheduler) = hosted_with(&fake, Intake::Autonomous);
     let project = fake.svc.settings.project("me/app").unwrap();
-    hello(&hub, "mac");
+    hello(&fake, &hub, "mac");
     sign_out(&fake, &sign_in_key(Some("mac"), "claude"));
 
     assert!(scheduler.can_work(project), "the daemon's machine is ready");
@@ -363,11 +384,11 @@ async fn a_ticket_runs_only_where_its_host_is_signed_in() {
         scheduler.can_run(project, &ticket),
         "no host online, so it runs here"
     );
-    hello(&hub, "a");
+    hello(&fake, &hub, "a");
     assert!(scheduler.can_run(project, &ticket));
     ticket.host = Some("b".into());
     assert!(!scheduler.can_run(project, &ticket), "its host is offline");
-    hello(&hub, "b");
+    hello(&fake, &hub, "b");
     assert!(scheduler.can_run(project, &ticket));
 }
 
@@ -378,7 +399,7 @@ async fn a_host_that_is_lost_leaves_the_error_count_at_zero() {
     ticket.host = Some("a".into());
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
-    let session = hello(&hub, "a");
+    let session = hello(&fake, &hub, "a");
     let restart = restarting(&hub, session);
     let (_stop, cancel) = watch::channel(false);
     let error = Box::pin(scheduler.drive(ticket.clone(), cancel, true, None))
@@ -401,7 +422,7 @@ async fn a_host_that_is_lost_leaves_the_error_count_at_zero() {
 async fn a_host_that_stops_answering_does_not_delay_another_host() {
     let fake = Fake::new("").await;
     let (hub, scheduler) = hosted(&fake);
-    hello(&hub, "silent");
+    say_hello(&hub, "silent");
     let _b = answering(&hub, "b");
     let names: BTreeSet<String> = ["claude".to_owned()].into();
     tokio::time::pause();
@@ -448,7 +469,7 @@ async fn an_offline_host_gives_host_gone_not_the_server() {
     ticket.host = Some("a".into());
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
-    hello(&hub, "a");
+    hello(&fake, &hub, "a");
     tokio::time::pause();
     // Let the host go offline.
     tokio::time::advance(crate::host::hub::ONLINE).await;
@@ -492,7 +513,7 @@ fn hosted_with_host(
     fake.svc.store.save(ticket).unwrap();
     let (hub, scheduler) = hosted(fake);
     if seen {
-        hello(&hub, host);
+        hello(fake, &hub, host);
     }
     (hub, scheduler)
 }
@@ -582,7 +603,7 @@ async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
     ticket.state = State::Checking;
     fake.svc.store.save(&mut ticket).unwrap();
     let (hub, scheduler) = hosted(&fake);
-    hello(&hub, "a");
+    hello(&fake, &hub, "a");
 
     let free_before = scheduler.slots.free();
     let seat = scheduler.seat(&ticket);
@@ -610,6 +631,7 @@ async fn queued_for_busy_host(
     let (hub, scheduler) = hosted_with_host(fake, &mut ticket, "a", false);
     // It answers the main loop's sign-in checks while it is online.
     let host = answering(&hub, "a");
+    signed_in(fake, "a");
     let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
     if paused {
         tokio::time::pause();
@@ -678,4 +700,35 @@ async fn a_ticket_queued_for_a_busy_host_stops_when_cancelled() {
         "the cancelled ticket took no host"
     );
     assert_eq!(host_of(&fake, ticket.id), Some("a".into()));
+}
+
+/// A host that just said hello gets no ticket before its sign-in is checked:
+/// it may have no CLI, and a ticket placed there stays there. The wake that
+/// its hello sends checks it, and then gives it the work.
+#[tokio::test]
+async fn a_new_host_takes_work_only_once_its_sign_in_is_checked() {
+    let fake = Fake::new("").await;
+    let ticket = claimed(&fake, 1).await.remove(0);
+    let (hub, scheduler) = hosted_with_slots(&fake, 0);
+    let _host = answering(&hub, "mac");
+    let project = fake.svc.settings.project("me/app").unwrap();
+    assert!(
+        !scheduler.can_run(project, &ticket),
+        "mac is not checked yet"
+    );
+    scheduler.dispatch().unwrap();
+    assert!(!scheduler.is_running(ticket.id));
+    assert_eq!(host_of(&fake, ticket.id), None);
+
+    scheduler.queue_wake(ticket.id);
+    scheduler.maintain_woken().await;
+    let checked = fake.svc.sign_ins.found(&sign_in_key(Some("mac"), "claude"));
+    assert!(checked.is_some_and(|r| r.ready), "the wake checked mac");
+    for _ in 0..100 {
+        if host_of(&fake, ticket.id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host_of(&fake, ticket.id).as_deref(), Some("mac"));
 }

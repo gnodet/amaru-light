@@ -83,10 +83,16 @@ impl Scheduler {
         self.ready_on(host, &agents)
     }
 
-    /// Whether every agent in `agents` is signed in on `host`.
+    /// Whether every agent in `agents` is signed in on `host`. A host whose
+    /// agent was never checked is not: a host that just said hello may have
+    /// no CLI or no sign-in, and a ticket placed there stays there.
     pub(super) fn ready_on(&self, host: &str, agents: &[String]) -> bool {
         let sign_ins = Arc::clone(&self.svc().sign_ins);
-        let signed = |a: &String| sign_ins.ready(&sign_in_key(Some(host), a));
+        let signed = |a: &String| {
+            sign_ins
+                .found(&sign_in_key(Some(host), a))
+                .is_some_and(|r| r.ready)
+        };
         agents.iter().all(signed)
     }
 

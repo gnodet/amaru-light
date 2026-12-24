@@ -204,6 +204,10 @@ impl Scheduler {
                 log(&format!("ticket update failed: {e:#}"));
             }
         }
+        // A wake may come from a host's hello: check it before it gets work.
+        if self.svc().hub.is_some() {
+            self.check_new_hosts().await;
+        }
         if let Err(e) = self.dispatch() {
             log(&format!("dispatch after wake failed: {e:#}"));
         }

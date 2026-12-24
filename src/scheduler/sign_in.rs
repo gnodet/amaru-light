@@ -22,6 +22,44 @@ impl Scheduler {
     /// With hosts, each online host is asked as well, all at the same time,
     /// and its answers are recorded as `<host>/<agent>`.
     pub(super) async fn check_agents(self: &Arc<Self>) {
+        let names = self.agent_names();
+        let mut set = tokio::task::JoinSet::new();
+        for host in self.online_hosts() {
+            let (me, names) = (Arc::clone(self), names.clone());
+            set.spawn(async move { me.check_host(&host, &names).await });
+        }
+        for name in &names {
+            self.check_agent(name).await;
+        }
+        while let Some(done) = set.join_next().await {
+            super::log_err(done.map_err(Into::into), "sign-in check task");
+        }
+    }
+
+    /// Check the online hosts whose agents were never checked, such as a
+    /// host that just said hello, so that a wake can give them work at once:
+    /// until then they take none (`ready_on`). Hosts already checked wait
+    /// for the next poll, and cost no call here.
+    pub(super) async fn check_new_hosts(self: &Arc<Self>) {
+        let names = self.agent_names();
+        let sign_ins = Arc::clone(&self.svc().sign_ins);
+        let mut set = tokio::task::JoinSet::new();
+        for host in self.online_hosts() {
+            let unchecked = names
+                .iter()
+                .any(|name| sign_ins.found(&sign_in_key(Some(&host), name)).is_none());
+            if unchecked {
+                let (me, names) = (Arc::clone(self), names.clone());
+                set.spawn(async move { me.check_host(&host, &names).await });
+            }
+        }
+        while let Some(done) = set.join_next().await {
+            super::log_err(done.map_err(Into::into), "sign-in check task");
+        }
+    }
+
+    /// The agents the projects and the unfinished tickets use.
+    fn agent_names(&self) -> BTreeSet<String> {
         let settings = &self.svc().settings;
         let mut names: BTreeSet<String> = settings
             .projects
@@ -40,17 +78,7 @@ impl Scheduler {
             }
             Err(e) => log(&format!("cannot read the unfinished tickets: {e:#}")),
         }
-        let mut set = tokio::task::JoinSet::new();
-        for host in self.online_hosts() {
-            let (me, names) = (Arc::clone(self), names.clone());
-            set.spawn(async move { me.check_host(&host, &names).await });
-        }
-        for name in &names {
-            self.check_agent(name).await;
-        }
-        while let Some(done) = set.join_next().await {
-            super::log_err(done.map_err(Into::into), "sign-in check task");
-        }
+        names
     }
 
     /// Check the agents on one host, until it stops answering.
