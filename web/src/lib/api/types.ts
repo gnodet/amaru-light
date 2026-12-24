@@ -167,6 +167,9 @@ export interface Ticket {
   pr_url: string | null
   branch_url: string | null
   agent: string | null
+  /** The remote host the ticket runs on, by name; absent on the daemon's own
+   *  machine. A finished ticket keeps it. */
+  host?: string | null
   /** Blocked for a workflow approval or required form, answered only on the page. */
   answer_on_page: boolean
   /** Works on the fork first and is promoted upstream (always, for a fork issue). */
@@ -185,6 +188,16 @@ export type ReviewBy = 'me' | 'others'
 /** Whose move a ticket is: a request is open for you, or its pull request
  * waits for your review (in the fork, or `review.by: me`) or for others'. */
 export type WaitingOn = 'you' | 'others'
+
+/** `GET /api/hosts` (`HostView` in src/host/hub.rs): a host that said hello
+ *  since the daemon started. Empty when hosts are disabled. */
+export interface HostView {
+  name: string
+  platform: string
+  online: boolean
+  /** The ticket that holds the host. */
+  ticket: number | null
+}
 
 export interface TicketEvent {
   id: number

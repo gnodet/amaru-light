@@ -14,6 +14,12 @@ it('reads state changes', () => {
   expect(v.text).toBe('queued → preparing')
 })
 
+it('names the host a ticket was assigned to', () => {
+  const v = describe(event('HOST_ASSIGNED', { host: 'build-mac' }))
+  expect(v).toMatchObject({ tone: 'state', text: 'Runs on host build-mac' })
+  expect(v.hidden).toBeUndefined()
+})
+
 it('shows tool name and folds input', () => {
   const v = describe(event('AGENT_TOOL', { tool: 'Bash', input: 'cargo test\n--workspace' }))
   expect(v).toMatchObject({ tone: 'tool', text: 'Bash', fold: true, code: true })

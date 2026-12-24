@@ -25,6 +25,8 @@ const SCREENS: Screen[] = [
   { name: 'ticket-promotion-approval', path: '/#/tickets/7' },
   { name: 'ticket-promoted', path: '/#/tickets/8' },
   { name: 'ticket-fork-first-switch', path: '/#/tickets/4' },
+  // Finished on a host the daemon has not seen since it started.
+  { name: 'ticket-host-unknown', path: '/#/tickets/5' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },

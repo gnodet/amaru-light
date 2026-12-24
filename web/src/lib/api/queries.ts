@@ -20,6 +20,7 @@ import type {
   CronLog,
   DefaultAgentResult,
   Deleted,
+  HostView,
   Info,
   InstallResult,
   Level,
@@ -68,6 +69,7 @@ export const keys = {
   pending: (id: number) => ['tickets', id, 'pending'] as const,
   plan: (id: number) => ['tickets', id, 'plan'] as const,
   runtimes: ['runtimes'] as const,
+  hosts: ['hosts'] as const,
   install: (name: string) => ['install', name] as const,
   accounts: ['accounts'] as const,
   accountStatus: (id: string) => ['account-status', id] as const,
@@ -96,6 +98,16 @@ export const infoQuery = queryOptions({
   queryKey: keys.info,
   queryFn: () => api.get<Info>('/api/info'),
   refetchInterval: POLL.list,
+})
+
+/** The daemon sends no notice when a host comes or goes, so the hosts poll. */
+const HOSTS_POLL_MS = 10_000
+
+/** The remote hosts that said hello since the daemon started; `[]` with hosts disabled. */
+export const hostsQuery = queryOptions({
+  queryKey: keys.hosts,
+  queryFn: () => api.get<HostView[]>('/api/hosts'),
+  refetchInterval: HOSTS_POLL_MS,
 })
 
 /** One page of tickets; `params` from `ticketParams`. The old page stays up while the next loads. */
