@@ -849,14 +849,20 @@ pub async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
     let mut item = item;
     let mut mergeable = None;
     if item.open && !sha.is_empty() {
-        // Like GitHub, close a pull request whose head was pushed with no
-        // commit ahead of its base.
-        match Box::pin(merges(hub, &repo.full_name, &pr, number)).await? {
-            Some(merges) => mergeable = Some(merges),
-            None => close_empty(hub, &repo.full_name, &mut item),
-        }
+        mergeable = Box::pin(merges_or_close(hub, &repo.full_name, &pr, &mut item)).await?;
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
+}
+
+/// Whether the head of `pr`, open as `item`, merges without a conflict. Like
+/// GitHub, close it instead when its head has no commit ahead of its base
+/// (None then).
+async fn merges_or_close(hub: &Hub, repo: &str, pr: &Pr, item: &mut Item) -> Result<Option<bool>> {
+    let merges = merges(hub, repo, pr, item.number).await?;
+    if merges.is_none() {
+        close_empty(hub, repo, item);
+    }
+    Ok(merges)
 }
 
 /// Whether the head of `pr`, fetched into `repo`, merges without a conflict.
@@ -1098,13 +1104,16 @@ async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
     if git::head_sha(&hub.path(&holder), &branch).await?.is_empty() {
         return Ok(invalid("Validation Failed: head"));
     }
-    if let Some(refused) = refused_base(hub, repo, &holder, &branch, &req.field("base")).await? {
+    // Boxed, as `merges` is in `pull`, to keep the request future small.
+    let base = req.field("base");
+    let refused = Box::pin(refused_base(hub, repo, &holder, &branch, &base));
+    if let Some(refused) = refused.await? {
         return Ok(refused);
     }
     let pr = Pr {
         head_repo: holder,
         head_ref: branch,
-        base: req.field("base"),
+        base,
         ..Pr::default()
     };
     let number = match record_pull(hub, req, repo, pr)? {
