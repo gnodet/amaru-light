@@ -71,9 +71,19 @@ it('the worktree list polls, so a page left open follows the disk', async () => 
  */
 it('the sizes do not poll with it', async () => {
   mockGet.mockResolvedValue({ path: '/w', bytes: 1 })
-  const { onMount, total } = await fetchesOver(worktreeSizeQuery('/w'), POLL.list * 3)
+  const { onMount, total } = await fetchesOver(
+    worktreeSizeQuery({ host: null, path: '/w' }),
+    POLL.list * 3,
+  )
   expect(onMount).toBe(1)
   expect(total).toBe(onMount)
+})
+
+it('measures a worktree on the machine it is on', () => {
+  const here = worktreeSizeQuery({ host: null, path: '/w' })
+  const there = worktreeSizeQuery({ host: 'mac 1', path: '/w' })
+  // The same path on two machines is two sizes.
+  expect(here.queryKey).not.toEqual(there.queryKey)
 })
 
 it('initial load fetches the last page', async () => {

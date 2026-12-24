@@ -748,6 +748,9 @@ async fn measures_the_worktrees_listed_one_by_one() {
     std::fs::write(worktree.join("big"), vec![0u8; 4096]).unwrap();
     let (_, body) = call(&app, get("/api/worktrees")).await;
     assert!(body["worktrees"][0].get("bytes").is_none());
+    // Without hosts, every worktree is the daemon's and no host is listed.
+    assert_eq!(body["worktrees"][0]["host"], Value::Null);
+    assert_eq!(body["hosts"], json!([]));
     let path = body["worktrees"][0]["path"].as_str().unwrap().to_owned();
     let (status, body) = call(&app, get(&size_of(&path))).await;
     assert_eq!(status, StatusCode::OK);
@@ -793,6 +796,7 @@ async fn lists_and_cleans_worktrees() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["deleted"].as_array().unwrap().len(), 1);
     assert!(body["freed_bytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(body["unknown_sizes"], 0);
     assert!(!worktree.exists());
     let (_, body) = call(&app, get("/api/worktrees")).await;
     assert_eq!(body["worktrees"].as_array().unwrap().len(), 0);

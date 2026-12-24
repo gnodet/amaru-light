@@ -43,6 +43,7 @@ import type {
   TicketCounts,
   TicketPage,
   TicketEvents,
+  Worktree,
   Worktrees,
   WorktreeSize,
 } from './types'
@@ -79,7 +80,8 @@ export const keys = {
   mcpServer: (id: string) => ['mcp-servers', id] as const,
   mcpCatalog: ['mcp-catalog'] as const,
   worktrees: ['worktrees'] as const,
-  worktreeSize: (path: string) => ['worktrees', 'size', path] as const,
+  worktreeSize: (host: string | null, path: string) =>
+    ['worktrees', 'size', host ?? '', path] as const,
   cronJobs: ['cron-jobs'] as const,
   cronLogs: (id: number) => ['cron-logs', id] as const,
 }
@@ -303,17 +305,18 @@ export const worktreesQuery = queryOptions({
 const measuring = limiter(4)
 
 /**
- * The size of one worktree. Measuring walks every file: only on demand. The
- * request is cancelled when no page shows the size any more.
+ * The size of one worktree, measured on the machine it is on. Measuring walks
+ * every file: only on demand. The request is cancelled when no page shows the
+ * size any more.
  */
-export const worktreeSizeQuery = (path: string) =>
+export const worktreeSizeQuery = (w: Pick<Worktree, 'host' | 'path'>) =>
   queryOptions({
-    queryKey: keys.worktreeSize(path),
+    queryKey: keys.worktreeSize(w.host, w.path),
     queryFn: ({ signal }) =>
-      measuring(
-        () => api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(path)}`, signal),
-        signal,
-      ),
+      measuring(() => {
+        const on = w.host === null ? '' : `&host=${enc(w.host)}`
+        return api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(w.path)}${on}`, signal)
+      }, signal),
     staleTime: Infinity,
     retry: false,
   })

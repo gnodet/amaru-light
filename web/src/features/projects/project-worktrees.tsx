@@ -6,7 +6,14 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { USAGE } from '@/features/disk/disk-page'
 import { SizeValue } from '@/features/disk/size-value'
-import { bySize, measuring, progress, total, useWorktreeSizes } from '@/features/disk/sizes'
+import {
+  bySize,
+  measuring,
+  progress,
+  total,
+  useWorktreeSizes,
+  worktreeKey,
+} from '@/features/disk/sizes'
 import { worktreesQuery } from '@/lib/api/queries'
 import type { Worktree } from '@/lib/api/types'
 import { size } from '@/lib/format'
@@ -61,7 +68,7 @@ export function ProjectWorktrees() {
           </p>
           <ul className="flex flex-col divide-y divide-border">
             {mine.map((w) => (
-              <li key={w.path} className="flex items-center gap-3 py-2">
+              <li key={worktreeKey(w)} className="flex items-center gap-3 py-2">
                 <div className="flex min-w-0 flex-1 flex-col">
                   {w.ticket ? (
                     <Link
@@ -78,12 +85,12 @@ export function ProjectWorktrees() {
                     className="truncate font-mono text-caption text-muted-foreground"
                     title={w.path}
                   >
-                    {w.path}
+                    {w.host ? `${w.host}: ${w.path}` : w.path}
                   </span>
                 </div>
                 <Badge tone={USAGE[w.usage].tone}>{USAGE[w.usage].label}</Badge>
                 <span className="w-20 text-right tabular-nums">
-                  <SizeValue path={w.path} sizes={sizes} />
+                  <SizeValue worktree={w} sizes={sizes} />
                 </span>
               </li>
             ))}

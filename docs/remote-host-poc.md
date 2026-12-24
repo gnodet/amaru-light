@@ -187,5 +187,8 @@ GitHub. The GitHub token never leaves the server.
   that has MCP servers (the Wanaku gateway included) fails on a host
   rather than writing the server's `$HOME` or running without the
   gateway. Run such a Bob on the daemon's machine.
-- **Disk page.** The Disk page lists and measures the worktrees on the
-  daemon's machine only; a host's worktrees are not shown there.
+- **Disk page.** The Disk page lists the worktrees and free space of the
+  daemon's machine and of each host, and measures a host's worktrees with
+  `du` on the host. An offline host shows as unavailable. "Delete
+  worktrees" acts on the daemon's machine only: the daemon deletes the
+  left-over worktrees of the online hosts itself on each poll.

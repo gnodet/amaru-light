@@ -519,14 +519,14 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     let (failed, removed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let verb = if dry_run { "would delete" } else { "deleted" };
     for gone in &removed {
-        let size = cleanup::human(gone.bytes);
+        let size = cleanup::human_opt(gone.bytes);
         println!("{verb} {size:>9}  {}", gone.path.display());
     }
     for kept in &failed {
         let error = kept.error.as_deref().unwrap_or_default();
         eprintln!("cannot delete {}: {error}", kept.path.display());
     }
-    let total = cleanup::human(removed.iter().map(|r| r.bytes).sum());
+    let total = cleanup::human_total(&removed);
     println!("{verb} {} worktree(s), {total}", removed.len());
     if !failed.is_empty() {
         bail!("{} worktree(s) could not be deleted", failed.len());
