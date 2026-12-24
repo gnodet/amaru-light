@@ -154,7 +154,7 @@ impl Scheduler {
     async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>, seat: Seat) {
         let id = ticket.id;
         let (worker, bonus) = (seat.worker, seat.bonus);
-        let slot = match Box::pin(self.seated(&ticket, seat)).await {
+        let slot = match Box::pin(self.seated(&ticket, seat, cancel.clone())).await {
             Ok(slot) => slot,
             Err(e) => {
                 // The next poll starts the ticket again.
@@ -244,7 +244,12 @@ impl Scheduler {
 
     /// Wait for what `dispatch` asked for the ticket: a worker slot, or a
     /// host. A ticket that takes no worker waits for nothing.
-    pub(super) async fn seated(&self, ticket: &Ticket, seat: Seat) -> Result<Slot> {
+    pub(super) async fn seated(
+        &self,
+        ticket: &Ticket,
+        seat: Seat,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Slot> {
         Ok(match seat.take {
             Some(Request::Local(take)) => Slot {
                 _local: self.take_slot(ticket, take).await,
@@ -252,7 +257,7 @@ impl Scheduler {
             },
             Some(Request::Host(asked)) => Slot {
                 _local: None,
-                host: Some(self.take_host(ticket, asked).await?),
+                host: Some(self.take_host(ticket, asked, cancel).await?),
             },
             None => Slot::default(),
         })
@@ -323,10 +328,22 @@ impl Scheduler {
     /// one where its agents are signed in, and tell the ticket's page why it
     /// waits. The free hosts go to the waiting jobs by rank, whichever of
     /// them offers. A ticket that had no host gets the one it reserved.
-    async fn take_host(&self, ticket: &Ticket, mut asked: Asked) -> Result<Permit> {
+    ///
+    /// The wait ends without a host when the ticket's own host goes away or
+    /// the job is told to stop (a merged pull request, a closed issue, a
+    /// cancel): the ticket then leaves `running`, so that the main loop can
+    /// finish or cancel it while its host is away. Neither is the ticket's
+    /// fault, and no error is counted; the next poll starts it again.
+    async fn take_host(
+        &self,
+        ticket: &Ticket,
+        mut asked: Asked,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Permit> {
         let hub = self.svc().hub.clone().context("hosts are not enabled")?;
         let mut told = false;
         loop {
+            still_wanted(ticket, &hub, &cancel)?;
             // Enabled before the offer, so that a host freed in between is
             // seen.
             let mut changed = pin!(hub.changed().notified());
@@ -349,6 +366,7 @@ impl Scheduler {
                 }
                 () = &mut changed => {}
                 () = tokio::time::sleep(again) => {}
+                () = stopped(&mut cancel) => {}
             }
         }
     }
@@ -587,6 +605,32 @@ impl Slot {
     /// The host the ticket holds, if it holds one.
     pub(super) fn host(&self) -> Option<&str> {
         self.host.as_ref().map(Permit::host)
+    }
+}
+
+/// Whether a job that waits for a host should go on waiting: not when the
+/// ticket's own host is offline (`HostGone`), nor when it is told to stop.
+fn still_wanted(
+    ticket: &Ticket,
+    hub: &crate::host::Hub,
+    cancel: &watch::Receiver<bool>,
+) -> Result<()> {
+    if let Some(host) = ticket.host.as_deref()
+        && !hub.online(host)
+    {
+        return Err(HostGone(format!("{host}: offline")).into());
+    }
+    if *cancel.borrow() {
+        anyhow::bail!("stopped while waiting for a host");
+    }
+    Ok(())
+}
+
+/// Until the job is told to stop. Without a sender nobody can stop it, and
+/// this never ends.
+async fn stopped(cancel: &mut watch::Receiver<bool>) {
+    if cancel.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

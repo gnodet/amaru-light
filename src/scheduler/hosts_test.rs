@@ -6,6 +6,7 @@ use super::{hosts::Place, *};
 use crate::{
     host::{
         Hub,
+        hub::Permit,
         protocol::{Answer, Done, Hello, Poll},
     },
     process::Exit,
@@ -15,10 +16,12 @@ use crate::{
 };
 use anyhow::Result;
 use std::{collections::BTreeSet, pin::pin, time::Duration};
+use tokio::task::JoinHandle;
 
 async fn take_slot(scheduler: &Arc<Scheduler>, ticket: &Ticket) -> Result<Slot> {
     let seat = scheduler.seat(ticket);
-    scheduler.seated(ticket, seat).await
+    let (_stop, cancel) = watch::channel(false);
+    scheduler.seated(ticket, seat, cancel).await
 }
 
 fn review_feedback(id: &str, body: &str) -> crate::forge::Feedback {
@@ -583,7 +586,8 @@ async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
 
     let free_before = scheduler.slots.free();
     let seat = scheduler.seat(&ticket);
-    let slot = scheduler.seated(&ticket, seat).await.unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    let slot = scheduler.seated(&ticket, seat, cancel).await.unwrap();
     assert!(slot.host().is_none(), "no host should be assigned");
     assert_eq!(
         scheduler.slots.free(),
@@ -594,4 +598,84 @@ async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
         hub.hosts().iter().all(|h| h.ticket.is_none()),
         "the host should not be taken"
     );
+}
+
+/// A ticket dispatched to wait for its own busy host, as `dispatch` does;
+/// with the clock `paused` from then on.
+async fn queued_for_busy_host(
+    fake: &Fake,
+    paused: bool,
+) -> (Arc<Hub>, Arc<Scheduler>, Ticket, Permit, JoinHandle<()>) {
+    let mut ticket = claimed(fake, 1).await.remove(0);
+    let (hub, scheduler) = hosted_with_host(fake, &mut ticket, "a", false);
+    // It answers the main loop's sign-in checks while it is online.
+    let host = answering(&hub, "a");
+    let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
+    if paused {
+        tokio::time::pause();
+    }
+    scheduler.dispatch().unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(scheduler.is_running(ticket.id), "it waits for its host");
+    assert_eq!(events(fake, ticket.id, "WAITING_FOR_SLOT"), 1);
+    (hub, scheduler, ticket, busy, host)
+}
+
+/// Wait, for up to `limit`, until the ticket's job has
+/// ended.
+async fn left_running(scheduler: &Scheduler, id: i64, limit: Duration) {
+    for _ in 0..100 {
+        if !scheduler.is_running(id) {
+            break;
+        }
+        tokio::time::sleep(limit / 100).await;
+    }
+    assert!(!scheduler.is_running(id), "ticket {id} is still running");
+}
+
+/// A queued job that waits for its own host lets go of the ticket when that
+/// host goes away, so the main loop can cancel it although the host is not
+/// back.
+#[tokio::test]
+async fn a_ticket_queued_for_a_host_that_goes_away_can_be_cancelled() {
+    let fake = Fake::new("").await;
+    let (hub, scheduler, ticket, _busy, host) = queued_for_busy_host(&fake, true).await;
+    // The host stops polling.
+    host.abort();
+    tokio::time::advance(crate::host::hub::ONLINE).await;
+    assert!(!hub.online("a"));
+    // The job looks again at least each poll.
+    left_running(&scheduler, ticket.id, Duration::from_secs(10)).await;
+    assert_eq!(
+        events(&fake, ticket.id, "ERROR"),
+        0,
+        "not the ticket's fault"
+    );
+
+    fake.forge.update_issue(1, |i| i.open = false);
+    scheduler.tick().await.unwrap();
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::Cancelled);
+}
+
+/// A ticket cancelled while its job waits for a busy host lets go of the
+/// queue at once, instead of holding its place until the host is free.
+#[tokio::test]
+async fn a_ticket_queued_for_a_busy_host_stops_when_cancelled() {
+    let fake = Fake::new("").await;
+    // In real time: the host stays online for the whole test.
+    let (hub, scheduler, ticket, busy, _host) = queued_for_busy_host(&fake, false).await;
+    crate::actions::cancel(&fake.svc, ticket.id).unwrap();
+    // The wake tells the job to stop, as the web page's cancel does; it lets
+    // go of the ticket.
+    scheduler.queue_wake(ticket.id);
+    scheduler.maintain_woken().await;
+    left_running(&scheduler, ticket.id, Duration::from_millis(500)).await;
+    assert!(hub.online("a"), "the host never went away");
+    drop(busy);
+    assert!(
+        hub.hosts().iter().all(|h| h.ticket.is_none()),
+        "the cancelled ticket took no host"
+    );
+    assert_eq!(host_of(&fake, ticket.id), Some("a".into()));
 }
