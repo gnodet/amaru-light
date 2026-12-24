@@ -20,7 +20,8 @@ the agent CLI and sends the results back.
 
 1. Set `hosts: {enabled: true}` in the daemon file and start `amaru
    serve`. The host protocol runs over the web server, so
-   `web.enabled` must be on (the default).
+   `web.enabled` must be on (the default). `hosts.enabled` is read at the
+   start: a reload (`SIGHUP`) keeps it as it was.
 
    The daemon's machine keeps working on `max_parallel` tickets of its
    own beside the hosts. Set `max_parallel: 0` to leave every ticket to
@@ -140,6 +141,13 @@ The server routes process and file operations through the hub
 (`src/host/hub.rs`), which tracks connected hosts and their calls. A
 `RemoteSite` (`src/host/remote.rs`) implements the `Site` trait so that
 the lifecycle code runs on a host without knowing it.
+
+A host that says hello takes no ticket until the server has checked that
+its agents are signed in there: the wake its hello sends runs that check,
+and each poll checks every online host again (one call per agent per
+host). A job waiting for a host lets go of its ticket when the ticket's
+own host goes offline or the ticket is cancelled, so the main loop can
+still finish or cancel it.
 
 Pushing works through Git bundles: the host creates a bundle of its
 commits, the server fetches it into an incoming ref and pushes to
