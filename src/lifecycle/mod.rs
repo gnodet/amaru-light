@@ -112,12 +112,43 @@ impl Services {
     /// worktree there. Without a host the ticket has not been assigned yet,
     /// and the base services are returned.
     pub fn for_ticket(self: &Arc<Self>, ticket: &Ticket, wait: Duration) -> Result<Arc<Self>> {
+        match ticket.host.as_deref().filter(|_| self.hub.is_some()) {
+            Some(host) => self.on_host(host, wait),
+            None => Ok(Arc::clone(self)),
+        }
+    }
+
+    /// Like [`for_ticket`](Self::for_ticket) but for the main loop, which
+    /// must look after a ticket even when its host is away: a merged pull
+    /// request must still end the ticket, and a closed issue must cancel it.
+    /// For an away host, the returned services have a site that fails each
+    /// call with `HostGone`, so `present_worktree` and `release` handle it
+    /// gracefully.
+    pub fn for_ticket_maintain(self: &Arc<Self>, ticket: &Ticket) -> Arc<Self> {
         let Some(hub) = &self.hub else {
-            return Ok(Arc::clone(self));
+            return Arc::clone(self);
         };
         let Some(host) = ticket.host.as_deref() else {
-            return Ok(Arc::clone(self));
+            return Arc::clone(self);
         };
+        if let Ok(svc) = self.on_host(host, QUICK_WAIT) {
+            return svc;
+        }
+        // The host is away: `on_host` said `HostGone`, and nothing else.
+        let site: Arc<dyn Site> = Arc::new(GoneSite(host.to_owned()));
+        let root = hub.root(host).unwrap_or_default();
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Arc::new(copy)
+    }
+
+    /// The services whose workspace and site are those of `host`, whose
+    /// calls wait up to `wait`: the one place a host's site is made, for a
+    /// ticket's job, the main loop, the sign-in checks and the cleanup alike.
+    /// An offline or unknown host is `HostGone`; without hosts it is an
+    /// error.
+    pub fn on_host(self: &Arc<Self>, host: &str, wait: Duration) -> Result<Arc<Self>> {
+        let hub = self.hub.as_ref().context("hosts are not enabled")?;
         let root = hub
             .root(host)
             .ok_or_else(|| HostGone(format!("{host}: unknown")))?;
@@ -128,31 +159,6 @@ impl Services {
         let mut copy = (**self).clone();
         copy.workspace = self.workspace.on_host(site, &root);
         Ok(Arc::new(copy))
-    }
-
-    /// Like [`for_ticket`](Self::for_ticket) but for the main loop, which
-    /// must look after a ticket even when its host is away: a merged pull
-    /// request must still end the ticket, and a closed issue must cancel it.
-    /// The returned services have a site that fails each call with
-    /// `HostGone`, so `present_worktree` and `release` handle it gracefully.
-    pub fn for_ticket_maintain(self: &Arc<Self>, ticket: &Ticket) -> Arc<Self> {
-        let Some(hub) = &self.hub else {
-            return Arc::clone(self);
-        };
-        let Some(host) = ticket.host.as_deref() else {
-            return Arc::clone(self);
-        };
-        if let Some(root) = hub.root(host).filter(|_| hub.online(host)) {
-            let site: Arc<dyn Site> = Arc::new(RemoteSite::new(Arc::clone(hub), host, QUICK_WAIT));
-            let mut copy = (**self).clone();
-            copy.workspace = self.workspace.on_host(site, &root);
-            return Arc::new(copy);
-        }
-        let site: Arc<dyn Site> = Arc::new(GoneSite(host.to_owned()));
-        let root = hub.root(host).unwrap_or_default();
-        let mut copy = (**self).clone();
-        copy.workspace = self.workspace.on_host(site, &root);
-        Arc::new(copy)
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web
