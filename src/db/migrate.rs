@@ -46,6 +46,7 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(PLUGINS),
     Step::Sql(MARKETPLACES),
     Step::Sql(EVENTS_MOVES),
+    Step::Sql(PROMOTE),
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -459,6 +460,9 @@ const EVENTS_MOVES: &str = "
 CREATE INDEX events_moves ON events (at)
     WHERE kind IN ('STATE', 'UNBLOCKED', 'PUBLISH', 'CANCELLED');
 ";
+
+/// When a project promotes the work it does on its fork first upstream.
+const PROMOTE: &str = "ALTER TABLE projects ADD COLUMN promote TEXT;";
 
 /// Bring the schema up to date.
 pub fn migrate(conn: &Connection) -> Result<()> {

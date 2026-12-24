@@ -2,13 +2,16 @@
 //! steps that stopped with no edge for their outcome. Also where a run
 //! learns what happened to its pull request.
 
-use super::{follow, run_graph, shown, waiting_retries, waiting_reviews};
+use super::{
+    follow, plan_steps, run_graph, shown, system::rejection_is_guidance, waiting_retries,
+    waiting_reviews,
+};
 use crate::{
     db::{Conflict, Finish},
     lifecycle::{Answer, BLOCKED_LABEL, Services, unblock},
     ticket::{State, Ticket},
     workflow::{
-        model::{Graph, HumanKind, NodeKind},
+        model::{Graph, HumanKind, HumanStep, NodeKind, SystemAction},
         plan::{self, Advance, NewStep, Outcome, OutcomeKind, RunStatus, StepStatus},
         records::{Intervention, InterventionKind, InterventionStatus, Run, StepRun},
     },
@@ -73,21 +76,51 @@ pub(super) fn open_for_new_steps(svc: &Services, run: &Run, graph: &Graph) -> Re
         .iter()
         .map(|i| i.step_id)
         .collect();
-    for step in svc.store.steps(run.id)? {
+    let steps = svc.store.steps(run.id)?;
+    for step in &steps {
         let Some(NodeKind::Human(h)) = graph.node(&step.node).map(|n| &n.kind) else {
             continue;
         };
         if step.status != StepStatus::Waiting || asked.contains(&step.id) {
             continue;
         }
-        let kind = match h.ask {
-            HumanKind::Approval => InterventionKind::Approval,
-            HumanKind::Input => InterventionKind::Input,
-        };
-        let request = json!({ "prompt": h.prompt, "fields": h.fields });
+        let (kind, request) = request_of(h, step, &steps);
         ask(svc, run, step.id, kind, &request)?;
     }
     Ok(())
+}
+
+/// What a human step asks: its kind, and the request with what it shows
+/// and, when the run asks it again, which time this is.
+fn request_of(h: &HumanStep, step: &StepRun, steps: &[StepRun]) -> (InterventionKind, Value) {
+    let kind = match h.ask {
+        HumanKind::Approval => InterventionKind::Approval,
+        HumanKind::Input => InterventionKind::Input,
+    };
+    let mut request = json!({ "prompt": h.prompt, "fields": h.fields });
+    if step.visit > 1 {
+        request["visit"] = json!(step.visit);
+    }
+    if !h.show.is_empty() {
+        request["shown"] = shown(&plan_steps(steps), &h.show);
+    }
+    (kind, request)
+}
+
+/// The earlier outputs a human step shows, by their `node.output` path,
+/// from the latest completed run of each node; a path nothing reported yet
+/// is left out.
+fn shown(steps: &[plan::Step], paths: &[String]) -> Value {
+    let mut values = Map::new();
+    for path in paths {
+        let Some((node, field)) = path.split_once('.') else {
+            continue;
+        };
+        if let Some(value) = plan::lookup(steps, node, field).filter(|v| !v.is_null()) {
+            values.insert(path.clone(), value);
+        }
+    }
+    Value::Object(values)
 }
 
 /// A person let the blocked ticket go on: its run goes on at once, as far as
@@ -259,9 +292,42 @@ fn settle_answer(svc: &Services, id: i64, response: &Value, by: &str) -> Result<
             return stay_blocked(svc, ticket, &run, reason);
         }
     }
+    // Given now, before a job runs: guidance that comes during a turn stops it.
+    rejection_as_guidance(svc, (&run, &graph, &i), &next, (response, by))?;
     // Any other request stays open: when the run has nothing else to do, the
     // ticket stops for it again.
     unblock_answered(svc, ticket, by, |_| let_run(svc, &run))
+}
+
+/// A person who rejects an approval with a comment says why: the agent of
+/// the step the rejection goes back to reads it as guidance, as from the web
+/// page (`actions::guide`), when that step takes guidance.
+fn rejection_as_guidance(
+    svc: &Services,
+    (run, graph, i): (&Run, &Graph, &Intervention),
+    next: &Advance,
+    (response, by): (&Value, &str),
+) -> Result<()> {
+    let guided = |n: &NewStep| {
+        graph
+            .node(&n.node)
+            .is_some_and(|n| rejection_is_guidance(&n.kind))
+    };
+    if next.rejection().is_some() || !next.create.iter().any(guided) {
+        return Ok(());
+    }
+    let comment = response["comment"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
+    let rejected = i.kind == InterventionKind::Approval && response["approved"] == json!(false);
+    if !rejected || comment.is_empty() {
+        return Ok(());
+    }
+    let text = format!("A person rejected \"{}\": {comment}", i.node);
+    svc.store.add_guidance(run.ticket_id, by, &text, None)?;
+    let payload = json!({ "by": by, "text": text, "rejected": i.node });
+    svc.store.event(run.ticket_id, "GUIDANCE", &payload)
 }
 
 /// End the run a person rejected while its ticket was blocked for them already:
@@ -316,6 +382,17 @@ fn unblock_answered(
     unblock(&mut ticket);
     shown::go_on(svc, &mut ticket, unblocked, also)?;
     Ok(Settled::Unblocked(ticket))
+}
+
+/// What the person said who rejected an approval and so sent the run back:
+/// the comment of step `from`, the one the step that runs now follows from,
+/// when it was a rejection with one.
+pub(crate) fn rejection_comment(svc: &Services, from: Option<i64>) -> Result<Option<String>> {
+    let from = from.map(|id| svc.store.step(id)).transpose()?.flatten();
+    let outputs = from.and_then(|s| s.outcome).map(|o| o.outputs);
+    let rejected = outputs.filter(|o| o.get("approved") == Some(&json!(false)));
+    let comment = rejected.and_then(|o| Some(o.get("comment")?.as_str()?.trim().to_owned()));
+    Ok(comment.filter(|c| !c.is_empty()))
 }
 
 /// An input form's required fields are filled in.
@@ -478,6 +555,9 @@ pub enum ReviewEnd {
     Closed,
     /// New feedback, or the operator's guidance: the work goes on.
     Changes,
+    /// A person pressed Promote on a fork-first ticket: the upstream texts are
+    /// drafted next.
+    Promote,
 }
 
 impl ReviewEnd {
@@ -487,6 +567,7 @@ impl ReviewEnd {
             Self::Merged => "merged",
             Self::Closed => "closed",
             Self::Changes => "changes",
+            Self::Promote => "promote",
         }
     }
 
@@ -495,9 +576,49 @@ impl ReviewEnd {
         match self {
             Self::Merged => Some(RunStatus::Succeeded),
             Self::Closed => Some(RunStatus::Cancelled),
-            Self::Changes => None,
+            Self::Changes | Self::Promote => None,
         }
     }
+}
+
+/// The review wait of a ticket's run, when it waits in one.
+fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Graph, StepRun)>> {
+    let Some(run) = svc.store.active_run(ticket.id)? else {
+        return Ok(None);
+    };
+    let graph = run_graph(svc, &run)?;
+    let step = svc.store.steps(run.id)?.into_iter().find(|step| {
+        step.status == StepStatus::Waiting
+            && matches!(graph.node(&step.node).map(|n| &n.kind),
+                Some(NodeKind::System(s)) if s.action == SystemAction::AwaitReview)
+    });
+    Ok(step.map(|step| (graph, step)))
+}
+
+/// A person pressed Promote on a fork-first ticket waiting for review: the
+/// review wait ends with `promote`, and the run goes on with the steps that
+/// follow it. The ticket is saved together with its run, in the state the run
+/// then says.
+pub fn request_promotion(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
+    let Some((graph, step)) = review_wait(svc, ticket)? else {
+        bail!(
+            "{} is not waiting in a workflow's review step",
+            ticket.reference()
+        );
+    };
+    let promote = json!("promote");
+    let branches = crate::workflow::plan::branches_on(&graph, &step.node, "result", &promote);
+    if !graph.promotes() || !branches {
+        bail!(
+            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
+            ticket.reference(),
+            step.node
+        );
+    }
+    let payload = json!({ "by": by, "from": State::AwaitingReview });
+    shown::go_on(svc, ticket, ("PROMOTE_REQUESTED", payload), |t| {
+        end_review(svc, t, ReviewEnd::Promote)
+    })
 }
 
 /// End the review wait of a ticket's run with what happened outside it, and the

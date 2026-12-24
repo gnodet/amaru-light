@@ -454,6 +454,8 @@ export interface ProjectSettings {
   attribution?: AttributionSettings
   /** Absent while nothing in it is set. */
   backport?: BackportSettings
+  /** When work done on the fork first is promoted upstream; absent: it is not. */
+  promote?: 'on_ready'
 }
 
 /** How a project frees the build output of the worktrees it keeps (`workspace.clean`). */
