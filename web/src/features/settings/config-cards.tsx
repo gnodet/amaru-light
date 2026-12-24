@@ -63,7 +63,15 @@ function changesOf({ bot_login, ...edits }: Partial<Form>): PolicyChanges {
   return bot_login === undefined ? edits : { ...edits, bot_login: bot_login.trim() || null }
 }
 
-function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) => void }) {
+function PolicyFields({
+  form,
+  set,
+  hostsEnabled,
+}: {
+  form: Form
+  set: (edit: Partial<Form>) => void
+  hostsEnabled: boolean
+}) {
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-4 sm:flex-row">
@@ -74,7 +82,11 @@ function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) =>
             onChange={(e) => set({ poll_interval: e.target.value })}
           />
         </Field>
-        <Field id="p-parallel" label="Tickets at once" hint="1 to 4.">
+        <Field
+          id="p-parallel"
+          label="Tickets at once"
+          hint={hostsEnabled ? '0 to 4. 0 runs every ticket on a host.' : '1 to 4.'}
+        >
           <Select
             value={String(form.max_parallel)}
             onValueChange={(v) => set({ max_parallel: Number(v) })}
@@ -83,6 +95,7 @@ function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) =>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              {hostsEnabled ? <SelectItem value="0">0</SelectItem> : null}
               <SelectItem value="1">1</SelectItem>
               <SelectItem value="2">2</SelectItem>
               <SelectItem value="3">3</SelectItem>
@@ -170,6 +183,7 @@ export function PolicyCard() {
             <PolicyFields
               form={{ ...formOf(view), ...edits }}
               set={(edit) => setEdits({ ...edits, ...edit })}
+              hostsEnabled={view.hosts_enabled}
             />
             <div className="flex justify-end gap-2">
               {edits ? <Button onClick={() => setEdits(null)}>Discard</Button> : null}

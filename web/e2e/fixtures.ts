@@ -101,6 +101,7 @@ const project: Project = {
   reviewers: ['octocat'],
   waiting_for_sign_in: [],
   usage_limits: [limit],
+  agent_places: { claude: [{ name: 'local', ready: true }] },
   jira_token_set: false,
   settings: {
     repo: REPO,

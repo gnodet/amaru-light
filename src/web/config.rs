@@ -255,6 +255,9 @@ fn policy_view(web: &Web) -> Result<Value, ApiError> {
             "guard_timeout": span_text(d.guard.timeout.0),
         },
         "stored": web.svc.store.policy()?,
+        // The page offers 0 tickets at once only when a host could take
+        // them: a daemon with neither would never run anything.
+        "hosts_enabled": d.hosts.enabled,
     }))
 }
 

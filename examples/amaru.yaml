@@ -12,8 +12,10 @@ web:
 # github_host: github.com  # or a GitHub Enterprise host, such as github.example.com
 
 # Remote hosts: MacBooks that run agent turns and checks for the daemon.
-# They are capacity on top of this machine: a new ticket runs on a
-# connected host when one can take it, and here otherwise. The host token
+# They are capacity beside this machine: a new ticket runs on a connected
+# host when one can take it, and here when this machine has a slot of its
+# own (the policy's max_parallel). Set max_parallel to 0 to keep every
+# ticket on the hosts and leave this machine orchestrating. The host token
 # comes from the AMARU_HOST_TOKEN environment variable. Read at start: a
 # change takes effect on the next start.
 #

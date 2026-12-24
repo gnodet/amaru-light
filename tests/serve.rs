@@ -8720,9 +8720,13 @@ async fn a_project_reviews_with_a_workflow_of_its_own() {
 
 // --- Remote host scenarios ---
 
+/// Hosts take every ticket: the daemon's machine works on none of its own
+/// (`max_parallel: 0`), so a scenario does not race the host's first poll
+/// — without it the daemon claims and starts the ticket here before the
+/// host has said hello.
 const HOST_SETUP: Setup = Setup {
     hosts: true,
-    policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 2",
+    policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 0",
     ..DEFAULT
 };
 
@@ -8929,8 +8933,9 @@ async fn a_stopped_host_is_replaced_and_the_ticket_goes_on() {
     check_invariants(&world);
 }
 
-/// Scenario 5: the daemon starts with hosts enabled but no host online.
-/// No work is claimed until a host joins.
+/// Scenario 5: the daemon starts with hosts enabled and no slot of its own
+/// (`max_parallel: 0`, from `HOST_SETUP`), so it is an orchestrator. No
+/// work is claimed until a host joins.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn no_work_is_claimed_until_a_host_joins() {

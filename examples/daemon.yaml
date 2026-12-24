@@ -140,7 +140,8 @@ profiles:
 # The daemon-wide policy. Keys left out have their defaults.
 policy:
   poll_interval: 1m
-  max_parallel: 2              # tickets in progress at once (1 to 4)
+  max_parallel: 2              # tickets this machine works on at once (1 to 4;
+                               # 0 when hosts are on: every ticket goes to a host)
   bot_login: amaru-bot         # its own comments never count as review feedback
   # The time zone people read times in, by its IANA name. Left out: the
   # browser's on the web page, this machine's in the daemon's messages.

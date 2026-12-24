@@ -926,6 +926,11 @@ impl SignIns {
         state.accounts.insert(login.to_owned(), (now, None));
     }
 
+    /// The last check of `name`, or none when it has not been checked.
+    pub fn found(&self, name: &str) -> Option<Readiness> {
+        self.state().by_agent.get(name).cloned()
+    }
+
     /// Every agent checked so far.
     pub fn all(&self) -> BTreeMap<String, Readiness> {
         self.state().by_agent.clone()

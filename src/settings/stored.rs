@@ -125,9 +125,9 @@ impl Policy {
     /// Check the values.
     pub fn validate(&self) -> Result<()> {
         if let Some(n) = self.max_parallel
-            && !(1..=MAX_PARALLEL).contains(&n)
+            && n > MAX_PARALLEL
         {
-            bail!("max_parallel must be between 1 and {MAX_PARALLEL}");
+            bail!("max_parallel must be between 0 and {MAX_PARALLEL}");
         }
         if let Some(login) = &self.bot_login
             && (login.trim().is_empty() || login.contains(char::is_whitespace))
@@ -174,6 +174,17 @@ impl Settings {
                 Policy::default().apply(&mut all.daemon);
                 all.sources.problems.push(format!("policy: {e:#}"));
             }
+        }
+        // `Policy::validate` checks one key at a time and cannot see the
+        // hosts, so the pair is checked here: a daemon that works on no
+        // ticket and has no host would never run anything.
+        if all.daemon.max_parallel == 0 && !all.daemon.hosts.enabled {
+            all.sources.problems.push(
+                "stored policy: max_parallel is 0 and hosts are off: nothing would run a \
+                 ticket; using the default"
+                    .to_owned(),
+            );
+            all.daemon.max_parallel = self.daemon.max_parallel;
         }
         for (name, runtime) in &stored.runtimes {
             match Self::validate_agent(name, runtime) {
