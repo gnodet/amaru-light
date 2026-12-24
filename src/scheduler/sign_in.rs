@@ -11,10 +11,10 @@ use crate::{
     lifecycle::Resolved,
     login::Readiness,
     settings::ProjectSettings,
-    site::{HostGone, Site},
+    site::Site,
     ticket::{State, Ticket},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -96,7 +96,7 @@ impl Scheduler {
     /// until then they take none (`ready_on`). Hosts already checked wait
     /// for the next poll, and cost no call here.
     pub(super) async fn check_new_hosts(self: &Arc<Self>) {
-        let names = self.used_agents();
+        let (names, _) = self.used_agents();
         let sign_ins = Arc::clone(&self.svc().sign_ins);
         let mut set = tokio::task::JoinSet::new();
         for host in self.online_hosts() {
@@ -148,19 +148,12 @@ impl Scheduler {
 
     /// Check the agents on one host, until it stops answering.
     pub(super) async fn check_host(&self, host: &str, names: &BTreeSet<String>) {
-        let svc = self.svc();
-        let Some(hub) = &svc.hub else { return };
-        if !hub.online(host) {
+        let Some(svc) = self.host_svc(host) else {
             return;
-        }
-        let site: Box<dyn Site> = Box::new(crate::host::RemoteSite::new(
-            Arc::clone(hub),
-            host,
-            crate::lifecycle::QUICK_WAIT,
-        ));
+        };
         for name in names {
             let key = sign_in_key(Some(host), name);
-            if let Err(e) = self.check_agent_at(&*site, &key, name).await {
+            if let Err(e) = self.check_agent_at(svc.workspace.site(), &key, name).await {
                 log(&format!("host {host}: cannot check {name}: {e:#}"));
                 return;
             }
@@ -292,17 +285,10 @@ impl Scheduler {
         for name in self.agents_of(project, Some(ticket)) {
             let ready = match self.place(ticket) {
                 Place::Host(host) => {
-                    let hub = svc.hub.as_ref().context("hosts are not enabled")?;
-                    if !hub.online(&host) {
-                        return Err(HostGone(format!("{host}: offline")).into());
-                    }
-                    let site: Box<dyn Site> = Box::new(crate::host::RemoteSite::new(
-                        Arc::clone(hub),
-                        &host,
-                        crate::lifecycle::QUICK_WAIT,
-                    ));
+                    let on_host = svc.on_host(&host, crate::lifecycle::QUICK_WAIT)?;
                     let key = sign_in_key(Some(&host), &name);
-                    self.check_agent_at(&*site, &key, &name).await?
+                    self.check_agent_at(on_host.workspace.site(), &key, &name)
+                        .await?
                 }
                 _ => self.check_agent(&name).await,
             };

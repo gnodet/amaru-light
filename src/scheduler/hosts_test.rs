@@ -72,6 +72,7 @@ fn hello(fake: &Fake, hub: &Hub, name: &str) -> String {
 fn signed_in(fake: &Fake, host: &str) {
     fake.svc.sign_ins.record(
         &sign_in_key(Some(host), &the_agent(fake)),
+        "default:claude",
         crate::login::Readiness {
             ready: true,
             detail: String::new(),
