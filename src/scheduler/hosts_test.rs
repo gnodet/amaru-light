@@ -443,3 +443,21 @@ async fn drain_and_claim_now_are_refused_when_hosts_are_enabled() {
         assert!(said.contains("needs the web page"), "{said}");
     }
 }
+
+#[tokio::test]
+async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
+    let fake = Fake::with_project("", "checks:\n  - {name: ci, run: gh, remote: true}\n").await;
+    let mut ticket = claimed(&fake, 1).await.remove(0);
+    ticket.state = State::Checking;
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (hub, scheduler) = hosted(&fake);
+    hello(&hub, "a");
+
+    let seat = scheduler.seat(&ticket);
+    let slot = scheduler.seated(&ticket, seat).await.unwrap();
+    assert!(slot.host().is_none(), "no host should be assigned");
+    assert!(
+        hub.hosts().iter().all(|h| h.ticket.is_none()),
+        "the host should not be taken"
+    );
+}
