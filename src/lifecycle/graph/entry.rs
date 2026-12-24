@@ -11,7 +11,7 @@ use crate::{
     lifecycle::{Job, Services},
     ticket::{Goal, Origin, State, Ticket},
     workflow::{
-        builtin::{ADOPT_ID, ANALYSIS_ID, DEFAULT_ID},
+        builtin::{ADOPT_ID, ANALYSIS_ID, DEFAULT_ID, DISCUSS_ID},
         entry::{before, can_start_at, leads_to},
         model::{Graph, Node, NodeKind, SystemAction},
         plan::{RunStatus, StepStatus},
@@ -253,8 +253,14 @@ impl Job<'_> {
 
     /// Start the ticket's first run, when none was started while it was
     /// prepared: an older daemon ran it without a workflow. It goes on at the
-    /// step that matches its state.
+    /// step that matches its state. A discussion only ever runs the Discuss
+    /// workflow: one picked up before `start_discussion` started its run gets
+    /// that run here, from its first step, never the Default workflow, which
+    /// would implement, push and open a pull request.
     pub(super) fn run_first(&self) -> Result<Run> {
+        if self.ticket.is_discussion() {
+            return self.start_run(DISCUSS_ID);
+        }
         let past = Past::default();
         let (state, rechecks) = (self.ticket.state, self.ticket.recheck.is_due());
         let at = |graph: &Graph| past.entry(graph, state, rechecks).map(str::to_owned);

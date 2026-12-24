@@ -104,9 +104,11 @@ impl Active {
     }
 
     /// The state of the review the run waits for. A review step whose base moved
-    /// has to publish first.
+    /// has to publish first. A discussion's `await_guidance` step waits for the
+    /// next message the same way.
     fn in_review(&self, svc: &Services, ticket: &Ticket) -> Result<Option<State>> {
         super::reviewing(&self.graph, &self.steps, &self.open)
+            .or_else(|| super::waiting_for_message(&self.graph, &self.steps))
             .and_then(|s| self.graph.node(&s.node))
             .map(|n| step_state(svc, ticket, n))
             .transpose()

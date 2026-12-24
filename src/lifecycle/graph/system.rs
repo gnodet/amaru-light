@@ -36,6 +36,17 @@ fn reported(summary: String) -> Exec {
     }))
 }
 
+/// Whether guidance takes a turn before the action's own work. The implement
+/// step decides that itself; the await actions do no work of their own: they
+/// rest until something outside the run (a review, or the user's next message)
+/// arrives.
+const fn takes_guidance(action: SystemAction) -> bool {
+    !matches!(
+        action,
+        SystemAction::Implement | SystemAction::AwaitReview | SystemAction::AwaitGuidance
+    )
+}
+
 impl Job<'_> {
     pub(super) async fn system_step(&mut self, t: &Task<'_>, step: SystemAction) -> Result<Exec> {
         let action = shown::acting(&self.ticket, step);
@@ -45,9 +56,7 @@ impl Job<'_> {
         let slotless_recheck = self.ticket.recheck.is_due()
             && self.worker == Some(false)
             && matches!(action, SystemAction::SelfReview | SystemAction::Publish);
-        // The implement step decides itself whether guidance takes a turn.
-        let guides = !matches!(action, SystemAction::Implement | SystemAction::AwaitReview);
-        if guides && !slotless_recheck {
+        if takes_guidance(action) && !slotless_recheck {
             // The step's own work follows whatever the guidance changed.
             Box::pin(self.guide("")).await?;
         }
@@ -65,7 +74,7 @@ impl Job<'_> {
                 Box::pin(self.refresh_step()).await
             }
             SystemAction::Publish => Box::pin(self.publish_step()).await,
-            SystemAction::AwaitReview => Ok(Exec::Wait),
+            SystemAction::AwaitReview | SystemAction::AwaitGuidance => Ok(Exec::Wait),
             SystemAction::AddressReview => Box::pin(self.address_step()).await,
             SystemAction::PostAnalysis => Box::pin(self.post_analysis()).await,
         }

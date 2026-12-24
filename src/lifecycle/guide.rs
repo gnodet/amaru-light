@@ -43,8 +43,13 @@ impl Job<'_> {
     /// `implement()` folds the guidance into the implementation prompt via
     /// `with_guidance()` — better context for a cold start. `analyze()` does
     /// the same, except with guidance on a change that is not an answer to
-    /// what stopped the analysis: that goes to the session of the change.
+    /// what stopped the analysis: that goes to the session of the change. A
+    /// discussion never takes a guidance turn: its Discuss run folds each
+    /// message into its agent step.
     pub(super) fn wants_guidance_turn(&self) -> Result<bool> {
+        if self.ticket.is_discussion() {
+            return Ok(false);
+        }
         let guidance = self.pending_guidance()?;
         let guidable = matches!(
             self.ticket.state,

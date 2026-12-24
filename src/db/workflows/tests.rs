@@ -25,7 +25,7 @@ fn spec(name: &str) -> WorkflowSpec {
 fn seeds_the_builtin_workflows_once() {
     let (dir, store) = store();
     let all = store.workflows(None).unwrap();
-    assert_eq!(all.len(), 3);
+    assert_eq!(all.len(), 4);
     assert!(all.iter().all(|w| w.builtin));
     let default = all.iter().find(|w| w.id == builtin::DEFAULT_ID).unwrap();
     assert_eq!(default.published, Some(1));
@@ -34,12 +34,15 @@ fn seeds_the_builtin_workflows_once() {
     assert_eq!(adopt.published, Some(1));
     let analysis = all.iter().find(|w| w.id == builtin::ANALYSIS_ID).unwrap();
     assert_eq!(analysis.published, Some(1));
+    let discuss = all.iter().find(|w| w.id == builtin::DISCUSS_ID).unwrap();
+    assert_eq!(discuss.published, Some(1));
     drop(store);
     let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
-    assert_eq!(again.workflows(None).unwrap().len(), 3);
+    assert_eq!(again.workflows(None).unwrap().len(), 4);
     assert!(again.archive_workflow(builtin::DEFAULT_ID).is_err());
     assert!(again.archive_workflow(builtin::ADOPT_ID).is_err());
     assert!(again.archive_workflow(builtin::ANALYSIS_ID).is_err());
+    assert!(again.archive_workflow(builtin::DISCUSS_ID).is_err());
 }
 
 /// A build that adds a built-in workflow leaves alone one a person made that
@@ -49,6 +52,8 @@ fn a_persons_workflow_is_never_taken_over() {
     let (dir, store) = store();
     let mine = store.create_workflow("me/app", &spec("Analysis"), &builtin::default_graph());
     assert_ne!(mine.unwrap().id, builtin::ANALYSIS_ID);
+    let mine = store.create_workflow("me/app", &spec("Discuss"), &builtin::default_graph());
+    assert_ne!(mine.unwrap().id, builtin::DISCUSS_ID);
     let old = as_an_older_build_left_it(&store, builtin::ADOPT_ID);
     let theirs = "UPDATE workflows SET builtin = 0 WHERE id = ?1";
     store
@@ -138,7 +143,7 @@ fn lists_a_projects_own_and_shared_workflows() {
         .into_iter()
         .map(|w| w.name)
         .collect();
-    assert_eq!(names, ["Adopt", "Analysis", "Default", "Mine"]);
+    assert_eq!(names, ["Adopt", "Analysis", "Default", "Discuss", "Mine"]);
 }
 
 #[test]

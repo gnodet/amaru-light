@@ -255,6 +255,10 @@ mod tests {
                     "PATH".to_owned(),
                     format!("{}:/usr/bin:/bin", dir.join(".local/bin").display()),
                 ),
+                // Empty counts as unset: a prefix in the environment that runs
+                // the tests must not stand in for the default under HOME.
+                ("NPM_CONFIG_PREFIX".to_owned(), String::new()),
+                ("npm_config_prefix".to_owned(), String::new()),
             ]),
             login: None,
             login_with_key: None,

@@ -592,6 +592,16 @@ impl Job<'_> {
         String::new()
     }
 
+    /// How the step prompt's first line names the work: `discussion ~N` for a
+    /// discussion (which has no forge issue), else `issue #N`.
+    fn subject_line(&self) -> String {
+        if self.ticket.is_discussion() {
+            format!("discussion ~{}", self.ticket.number)
+        } else {
+            format!("issue {}", self.issue_name())
+        }
+    }
+
     /// What the agent must know when the ticket's item is in another
     /// repository: that it writes the tests for it, or that it implements
     /// it here. Empty for the project's own items.
@@ -623,6 +633,7 @@ impl Job<'_> {
             ("elsewhere".into(), self.elsewhere()),
             ("number".into(), t.number.to_string()),
             ("issue".into(), self.issue_name()),
+            ("subject".into(), self.subject_line()),
             ("latest".into(), latest),
             ("context_manifest".into(), context_manifest),
             ("conventions".into(), conventions),

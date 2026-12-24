@@ -5,6 +5,7 @@ import { PAGE_SIZES, SORT_KEYS, type TicketFilters } from './tickets'
 export const GROUPS = ['open', 'active', 'review', 'blocked', 'done', 'cancelled'] as const
 const ORIGINS = ['manual', 'milestone', 'autonomous'] as const
 const GOALS = ['implement', 'analyze'] as const
+const KINDS = ['discussion'] as const
 
 export function pick<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
   return allowed.find((a) => a === value)
@@ -30,6 +31,7 @@ export function ticketSearch(search: Record<string, unknown>): TicketFilters {
     agent: text(search.agent),
     origin: pick(search.origin, ORIGINS),
     goal: pick(search.goal, GOALS),
+    kind: pick(search.kind, KINDS),
     waiting: search.waiting === true || search.waiting === 'true' ? true : undefined,
     page: count(search.page),
     per_page: PAGE_SIZES.find((n) => n === perPage),

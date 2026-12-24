@@ -558,7 +558,10 @@ pull request and an issue with the same number are two tickets, while an
 analysis and an implementation of one issue are not (they would share a
 branch and a worktree). A unique index (`tickets_open_item`) holds this
 even when two claims race: the one that loses is told the item is already
-claimed. An issue ticket that took over
+claimed. A discussion is a third kind (`Kind::Discussion`): its numbers
+have their own namespace, so discussion ~1 and issue #1 are two tickets,
+kept apart by `tickets_open_item` and looked up with
+`Store::open_ticket(repo, kind, number)`. An issue ticket that took over
 an existing pull request keeps the issue's number and kind. Tickets from
 before kinds get theirs when the settings load (`Store::settle_kinds`);
 until then they match any kind, and settling them cancels all but the
@@ -578,6 +581,45 @@ An issue claimed for analysis (`intake.analyze_label` or `--analyze`) takes
 the daemon posts it on the issue, and nothing is pushed
 (`src/lifecycle/analyze.rs`). The `analyze` step of a workflow runs the same
 turn.
+
+A discussion is a conversation with the agent about a project topic, started
+from the web page (`POST /api/discussions`) rather than from a forge issue. It
+runs on the built-in **Discuss** workflow (`src/workflow/builtin.rs`): a
+`respond` agent step replies, a `SystemAction::AwaitGuidance` step rests the
+run until the user's next message, and a condition loops back to `respond` or
+ends at a `Closed` terminal. `respond` runs in `SessionMode::Continue`, so every
+turn resumes the ticket's own agent CLI session and the agent keeps the whole
+thread — its earlier replies and the user's earlier messages — rather than only
+the terse per-step summaries a fresh session would see; a workflow agent step
+runs through `step_turn`, which never prepends the implementation role
+(`turn::with_role`), so resuming does not pull that role into the chat. The agent step folds
+each new message in through `with_guidance`; `scheduler::maintain` settles the
+waiting `await_guidance`
+step when a message arrives (`lifecycle::deliver_guidance`) and moves the
+ticket onto a worker slot, and resolving it (`POST /api/tickets/{id}/resolve`,
+`-> DONE`) ends the ticket and its run. A resolved or cancelled discussion
+reopens by message or Retry onto a **fresh** Discuss run (never through `Queued`
+and the classic prepare step), so the agent replies again as the web page
+promises.
+
+A discussion has no forge issue and opens no pull request. Its `Kind::Discussion`
+is its only marker — there is no `Goal::Discuss`; it keeps the default goal and
+data. The kind keeps it apart from the issue that shares its number: `open_ticket`
+and `was_done` separate the two, and every issue comment goes through
+`Job::comment_on_issue` (and labels through `try_label`/`try_unlabel`), which
+return without acting for a discussion, so a reply, a block note or an analysis
+never lands on issue `#N`. Its number comes from its own `kind = 'discussion'`
+namespace: `Store::create_discussion` takes it and writes the complete row
+and its `CREATED` event in one transaction, with no new migration. It reads
+`owner/name ~ N`; the step prompt calls it `discussion ~N`, not `issue #N`, and
+`prepare_input` fetches nothing (the topic is the ticket body). The agent works
+in a local checkout that is never pushed, and its contract asks it not to change
+files — it is asked, not prevented: the worktree is a normal one with the
+runtime's usual permissions. A discussion only ever runs the Discuss
+workflow (`builtin_discuss`): one the scheduler picks up before
+`start_discussion` started its run gets that run from `run_first`, never the
+Default workflow, and a reopened discussion gets its fresh run before it
+leaves `DONE`.
 
 A worker slot (`max_parallel`, at most 4) is held for agent work and for
 local checks: a ticket in `AWAITING_REVIEW` does not use one, nor does one

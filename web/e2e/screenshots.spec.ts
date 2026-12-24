@@ -12,6 +12,9 @@ const SCREENS: Screen[] = [
   { name: 'ticket', path: '/#/tickets/1' },
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },
+  { name: 'discussions', path: '/#/discussions' },
+  { name: 'discussion', path: '/#/tickets/7' },
+  { name: 'new-discussion', path: '/', setup: openDiscussionDialog },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
@@ -188,6 +191,12 @@ async function openConditionEdge(page: Page) {
   })
   // The CEL editor, which only this branch (not the default one) shows.
   await page.getByRole('textbox', { name: 'CEL expression' }).waitFor()
+}
+
+async function openDiscussionDialog(page: Page) {
+  await page.getByRole('button', { name: 'New discussion' }).click()
+  await page.getByLabel('Title').fill('How should we shape the plugin API?')
+  await page.waitForLoadState('networkidle')
 }
 
 for (const screen of SCREENS.filter((s) => !only || only.includes(s.name))) {

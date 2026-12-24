@@ -75,7 +75,16 @@ async fn checks_graphs_and_keeps_the_built_in_workflow() {
     let (_, list) = call(&app, get("/api/workflows?repo=me/app")).await;
     let list = list.as_array().unwrap();
     let ids: Vec<&str> = list.iter().filter_map(|w| w["id"].as_str()).collect();
-    assert_eq!(ids, ["adopt", "builtin_analysis", "default", "review-flow"]);
+    assert_eq!(
+        ids,
+        [
+            "adopt",
+            "builtin_analysis",
+            "default",
+            "builtin_discuss",
+            "review-flow"
+        ]
+    );
 }
 
 #[tokio::test]

@@ -80,8 +80,23 @@ export function describe(e: TicketEvent): EventView {
       return v('state', `${p.from ? `${stateLabel(str(p.from))} → ` : ''}${stateLabel(str(p.to))}`)
     case 'CLAIMED':
       return v('state', `Claimed (${str(p.origin) || '?'})`)
+    case 'CREATED': {
+      // A discussion's opening message from the user: shown like guidance, not
+      // folded away as bookkeeping. The title is the question, the topic detail.
+      const title = str(p.title)
+      return v('operator', title ? `Started the discussion: ${title}` : 'Started the discussion', {
+        detail: str(p.topic) || undefined,
+        markdownDetail: true,
+      })
+    }
     case 'UNBLOCKED':
       return v('state', `Unblocked, continues from ${stateLabel(str(p.to))}`)
+    case 'RESOLVED':
+      // Resolving a discussion is a deliberate close, like a state change: it
+      // belongs in the timeline, not folded into the quiet default tone.
+      return v('state', `Resolved${by(p)}`)
+    case 'REOPENED':
+      return v('state', `Reopened${by(p)}`)
     case 'CANCELLED':
       return v('bad', 'Cancelled by the operator')
     case 'REJECTED':

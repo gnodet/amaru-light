@@ -16,6 +16,7 @@ export type SystemAction =
   | 'await_review'
   | 'address_review'
   | 'post_analysis'
+  | 'await_guidance'
 export type JoinPolicy = 'all' | 'any'
 export type TerminalResult = 'success' | 'failure' | 'cancelled'
 export type Op = 'eq' | 'ne' | 'gt' | 'lt' | 'in' | 'exists'

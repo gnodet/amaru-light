@@ -61,6 +61,9 @@ impl Scheduler {
         if self.is_running(ticket.id) {
             return self.forward_stop(&ticket);
         }
+        if ticket.is_discussion() {
+            return self.maintain_discussion(ticket);
+        }
         if ticket.origin == crate::ticket::Origin::Adopted {
             return Box::pin(self.maintain_adopted(ticket)).await;
         }
@@ -173,6 +176,38 @@ impl Scheduler {
             return Ok(());
         }
         self.clean_up(ticket).await
+    }
+
+    /// Keep a discussion in step with the operator. A discussion has no forge
+    /// issue to poll and no pull request to review: its Discuss workflow run
+    /// rests at `await_guidance` (shown as `AwaitingReview`). When the user
+    /// sends a message, settle that step so the run loops back to the agent, and
+    /// save the ticket in the state the run says (its agent step's, on a worker
+    /// slot) in the same transaction, so the scheduler drives the reply.
+    fn maintain_discussion(&self, mut ticket: Ticket) -> Result<()> {
+        if ticket.state != State::AwaitingReview || !self.has_guidance(&ticket)? {
+            return Ok(());
+        }
+        let svc = self.svc();
+        let from = serde_json::json!({ "from": State::AwaitingReview });
+        let mut idle = false;
+        let saved = go_on(&svc, &mut ticket, ("STATE", from), |t| {
+            idle = !crate::lifecycle::deliver_guidance(&svc, t.id)?;
+            // Nothing waits for the message: write nothing, not even the event.
+            anyhow::ensure!(!idle, "no step waits for a message");
+            Ok(())
+        });
+        if idle {
+            // The run is not at its `await_guidance` step (yet): the message
+            // stays pending for its next turn, and a later poll tries again.
+            return Ok(());
+        }
+        saved?;
+        log(&format!(
+            "{}: a message for the discussion",
+            ticket.reference()
+        ));
+        Ok(())
     }
 
     /// Whether `label` is still on the item the ticket labels: its own
