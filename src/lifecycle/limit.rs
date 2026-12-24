@@ -160,7 +160,9 @@ impl Services {
     fn limit_for(&self, ticket: &Ticket, agent: &str) -> Result<Option<UsageLimit>> {
         let own = ticket.session_agent.as_deref() == Some(agent);
         let pin = ticket.session_pin.as_deref().filter(|_| own);
-        match self.resolve_pinned(agent, pin) {
+        // A host only overrides how the runtime runs, never its account or
+        // model, which the limit is about.
+        match self.resolve_pinned(agent, pin, None) {
             Ok(resolved) => self.limit_on(&resolved),
             Err(_) => Ok(None),
         }

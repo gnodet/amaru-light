@@ -22,6 +22,27 @@ the agent CLI and sends the results back.
    serve`. The host protocol runs over the web server, so
    `web.enabled` must be on (the default).
 
+   The runtimes in the daemon file name paths and variables of the
+   server's own machine. When a host keeps the CLI somewhere else — a
+   Homebrew path on a Mac against a Linux server — or reaches a
+   different endpoint, say so under its `--name`:
+
+   ```yaml
+   hosts:
+     enabled: true
+     hosts:
+       macbook:
+         agents:
+           claude:
+             command: /opt/homebrew/bin/claude
+             env:
+               ANTHROPIC_BASE_URL: http://10.0.0.2:8080
+   ```
+
+   `env` is merged over the runtime's, `command` and `args` replace it;
+   everything else stays the runtime's. Without this the sign-in check on
+   that host reports the CLI as not installed.
+
 2. Generate a shared token and set it on the server:
 
    ```sh
