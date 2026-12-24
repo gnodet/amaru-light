@@ -6,7 +6,7 @@ import { useShell } from '@/components/app/shell-context'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { infoQuery, ticketCountsQuery, ticketPageQuery } from '@/lib/api/queries'
+import { hostsQuery, infoQuery, ticketCountsQuery, ticketPageQuery } from '@/lib/api/queries'
 import { DEFAULT_PAGE_SIZE, PAGE_SIZES, ticketParams, type TicketFilters } from '@/lib/tickets'
 import { FILTER_KEYS, TicketFilterBar } from './ticket-filters'
 import { TicketsTable } from './tickets-table'
@@ -51,6 +51,11 @@ export function TicketList({
     enabled: !filters.group || info !== undefined,
   })
   const data = page.data
+  // Only a page with a ticket on a remote host asks where the hosts are.
+  const { data: hosts } = useQuery({
+    ...hostsQuery,
+    enabled: data?.tickets.some((t) => t.host) ?? false,
+  })
   const filtered = FILTER_KEYS.some((k) => filters[k] && !(fixedRepo && k === 'repo'))
 
   return (
@@ -89,6 +94,8 @@ export function TicketList({
         <div className={page.isPlaceholderData ? 'opacity-60 transition-opacity' : undefined}>
           <TicketsTable
             tickets={data.tickets}
+            hosts={hosts}
+            states={info?.states}
             sort={{ sort: filters.sort, dir: filters.dir }}
             onSort={(next) => onFilters({ ...filters, ...next, page: undefined })}
           />

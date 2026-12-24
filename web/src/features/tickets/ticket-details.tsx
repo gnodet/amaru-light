@@ -1,11 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
+import { CircleHelp, WifiOff } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Markdown } from '@/components/app/markdown'
+import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
-import { infoQuery, ticketCostsQuery } from '@/lib/api/queries'
+import { hostsQuery, infoQuery, ticketCostsQuery } from '@/lib/api/queries'
 import type { Ticket } from '@/lib/api/types'
 import { duration, stamp, tokens, usd } from '@/lib/format'
-import { projectOf, roundsText, stateLabel } from '@/lib/tickets'
+import { hostProblem, hostProblemTone, ticketHost } from '@/lib/hosts'
+import { isFinished, projectOf, roundsText, stateLabel } from '@/lib/tickets'
 
 function Fact({ name, children }: { name: string; children: ReactNode }) {
   if (children === null || children === undefined || children === '' || children === false) {
@@ -46,6 +49,7 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
             {t.stacked_on.length ? t.stacked_on.map((n) => `#${n}`).join(', ') : null}
           </Fact>
           <Fact name="Agent">{t.agent}</Fact>
+          <Fact name="Host">{t.host ? <HostFact ticket={t} /> : null}</Fact>
           <Fact name="Goal">{t.goal === 'analyze' ? 'Analyze and comment' : 'Implement'}</Fact>
           <Fact name="Origin">{ORIGIN[t.origin] ?? t.origin}</Fact>
           <Fact name="Fix rounds">{roundsText(t.fix_rounds, project?.max_fix_rounds)}</Fact>
@@ -79,6 +83,33 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
       ) : null}
       <TicketCostSection id={t.id} />
     </section>
+  )
+}
+
+/** The remote host's name, its platform while online, and a badge when it is lost. */
+function HostFact({ ticket: t }: { ticket: Ticket }) {
+  const { data: info } = useQuery(infoQuery)
+  const { data: hosts } = useQuery(hostsQuery)
+  const host = ticketHost(t, hosts)
+  if (!host) return null
+  const problem = hostProblem(host)
+  const Icon = host.status === 'offline' ? WifiOff : CircleHelp
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      {code(host.name)}
+      {host.status === 'online' && host.platform ? (
+        <span className="text-muted-foreground">{host.platform}</span>
+      ) : null}
+      {problem ? (
+        <Badge
+          tone={hostProblemTone(isFinished(t.state, info?.states))}
+          className="whitespace-normal"
+        >
+          <Icon aria-hidden="true" />
+          {problem}
+        </Badge>
+      ) : null}
+    </span>
   )
 }
 

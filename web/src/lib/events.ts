@@ -100,6 +100,8 @@ export function describe(e: TicketEvent): EventView {
           ? `Agent switched from ${str(p.from)} to ${str(p.agent)}${by(p)}`
           : `Agent: ${str(p.agent)}`,
       )
+    case 'HOST_ASSIGNED':
+      return v('state', `Runs on host ${str(p.host)}`)
     case 'AGENT_SWITCHED':
       return v(
         'quiet',

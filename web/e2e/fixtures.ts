@@ -24,6 +24,7 @@ import type {
   Ticket,
   TicketCostView,
   TicketCounts,
+  HostView,
   TicketEvent,
   TicketEvents,
   TicketPage,
@@ -278,6 +279,7 @@ const tickets: Ticket[] = [
     // Stacked on two dependencies, through its integration branch.
     base: 'amaru/101-base',
     stacked_on: [104, 105],
+    host: 'build-mac',
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
     pr_number: 210,
@@ -295,6 +297,8 @@ const tickets: Ticket[] = [
     pr_number: 198,
     pr_url: `https://github.com/${REPO}/pull/198`,
     complete: true,
+    // A host the daemon has not seen since it started.
+    host: 'old-linux',
   }),
   // Its workflow waits for an approval on this page: no Unblock, no Publish,
   // and guidance waits for the answer.
@@ -305,6 +309,11 @@ const tickets: Ticket[] = [
     blocked_at: at(30),
     answer_on_page: true,
   }),
+]
+
+const hosts: HostView[] = [
+  { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
+  { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: null },
 ]
 
 const counts: TicketCounts = {
@@ -330,6 +339,7 @@ const eventList: TicketEvent[] = [
       waiting: 9,
     },
   },
+  { id: 8, at: at(30), kind: 'HOST_ASSIGNED', payload: { host: 'build-mac' } },
   { id: 3, at: at(30), kind: 'STATE', payload: { from: 'QUEUED', to: 'PREPARING' } },
   { id: 4, at: at(29), kind: 'STATE', payload: { from: 'PREPARING', to: 'IMPLEMENTING' } },
   {
@@ -1166,6 +1176,7 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
   '/api/tickets': page,
   '/api/tickets/counts': counts,
+  '/api/hosts': hosts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
   [`/api/runs/${run.id}/steps/1`]: {

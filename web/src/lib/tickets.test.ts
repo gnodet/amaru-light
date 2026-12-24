@@ -9,6 +9,7 @@ import {
   countsToGroups,
   groupOf,
   groupStates,
+  isFinished,
   selfReviewLabel,
   stateLabel,
   ticketParams,
@@ -85,6 +86,15 @@ group('groupOf', () => {
     expect(groupOf('WAITING')).toBe('active')
     expect(groupStates('active', waiting)).toContain('WAITING')
     expect(groupStates('review', waiting)).not.toContain('WAITING')
+  })
+})
+
+group('isFinished', () => {
+  it('is true only for terminal states', () => {
+    expect(isFinished('DONE', states)).toBe(true)
+    expect(isFinished('CANCELLED')).toBe(true)
+    expect(isFinished('IMPLEMENTING', states)).toBe(false)
+    expect(isFinished('BLOCKED')).toBe(false)
   })
 })
 
