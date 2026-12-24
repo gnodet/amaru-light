@@ -73,15 +73,14 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
     // List the directories before reading the tickets: a ticket records its
     // branch before its worktree is created, so a worktree that exists now
     // belongs to a ticket the read below sees.
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     let keep = in_use(svc, options)?;
     let mut removed = Vec::new();
     for (repo, path) in found {
         if keep.contains(&key(&path)) {
             continue;
         }
-        let measured = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || disk_usage(&measured)).await?;
+        let bytes = swept_bytes(svc, &path).await?;
         let error = if options.dry_run {
             None
         } else {
@@ -99,6 +98,16 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
         svc.store.changes().publish(Notice::Worktrees);
     }
     Ok(removed)
+}
+
+/// Bytes a worktree that `sweep` deletes takes. A remote site reports 0: the
+/// daemon cannot walk the files of another machine, and does not ask it to.
+async fn swept_bytes(svc: &Services, path: &Path) -> Result<u64> {
+    if svc.workspace.site().host().is_some() {
+        return Ok(0);
+    }
+    let measured = path.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || disk_usage(&measured)).await?)
 }
 
 /// The worktree paths to keep. With `options.blocked`, blocked tickets give
@@ -337,8 +346,12 @@ impl Drop for Cleaning<'_> {
 /// worktree, and the others still go; the daemon runs it there again once
 /// the ticket moved, or after [`RETRY_FAILED`], while a person's request
 /// tries at once.
+///
+/// Only the worktrees of `svc.workspace` are freed: on the daemon's own
+/// services, those on its machine. The command and the sizes run on local
+/// paths, so a remote host's worktrees keep their build output.
 pub async fn free_build(svc: &Services, options: &Free) -> Result<Vec<Freed>> {
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     // Only unfinished tickets are ever freed: the others need not be read.
     let owners = unfinished_owners(svc)?;
     let now = Utc::now();
@@ -576,7 +589,7 @@ fn build_of(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<Build>
 /// directories, the store and a marker file, not the files in the
 /// worktrees; [`measure`] sizes them one by one.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     let owners = owners(svc)?;
     let mut all = Vec::new();
     for (repo, path) in found {
@@ -610,13 +623,18 @@ static MEASURING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// The size in bytes of one worktree on disk; `None` when `path` is not one
 /// of the worktrees [`survey`] lists, or is gone by the time its walk starts
-/// (a cleanup deleted it). A file that cannot be read fails the measure
+/// (a cleanup deleted it), and on a remote host's site, whose files the
+/// daemon cannot walk. A file that cannot be read fails the measure
 /// rather than giving a partial size. It walks over every file, so it is
 /// slow on large build trees: call it when asked, not on every poll.
 pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
+    if svc.workspace.site().host().is_some() {
+        return Ok(None);
+    }
     let known = svc
         .workspace
-        .worktrees()?
+        .worktrees()
+        .await?
         .into_iter()
         .any(|(_, p)| p == path);
     if !known {

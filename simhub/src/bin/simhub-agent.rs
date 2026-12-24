@@ -374,6 +374,7 @@ fn log_turn(
         "kind": kind,
         "driver": driver.name(),
         "at": now()?,
+        "pid": std::process::id(),
         "args": args,
         "cwd": std::env::current_dir()?.display().to_string(),
         "mcp": mcp_servers(driver, args),

@@ -11,6 +11,13 @@ web:
 # gh: gh                   # the GitHub CLI; it reads the bot's token from GH_TOKEN
 # github_host: github.com  # or a GitHub Enterprise host, such as github.example.com
 
+# Remote hosts: MacBooks that run agent turns and checks for the daemon.
+# When enabled, every new ticket runs on a connected host. The host token
+# comes from the AMARU_HOST_TOKEN environment variable. Read at start: a
+# change takes effect on the next start.
+# hosts:
+#   enabled: true
+
 # The prompt guard's command and its own settings. Whether it is on is part of
 # the policy.
 # guard:

@@ -1,4 +1,5 @@
 use super::*;
+use crate::{process, site::LocalSite};
 use crate::{
     testing::write_script,
     worktree::tests::{fixture, run},
@@ -30,7 +31,7 @@ async fn commit_as(wt: &Path, name: &str, file: &str, message: &str) -> String {
         message,
         author: Some(&author),
     };
-    commit(wt, new).await.unwrap();
+    commit(&LocalSite, wt, new).await.unwrap();
     run(wt, &["rev-parse", "HEAD"]).await.trim().to_owned()
 }
 

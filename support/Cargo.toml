@@ -10,6 +10,7 @@ anyhow = "1"
 async-trait = "0.1.92"
 chrono = "0.4"
 nix = { version = "0.32.0", features = ["signal", "process"] }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["macros", "process", "io-util", "time", "sync", "rt"] }
 
 [dev-dependencies]
