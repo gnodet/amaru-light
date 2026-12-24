@@ -26,6 +26,7 @@ import type {
   CronLog,
   Deleted,
   FollowUps,
+  HostView,
   Info,
   InstallResult,
   McpCatalogEntry,
@@ -81,6 +82,7 @@ export const keys = {
   followUps: (id: number) => ['tickets', id, 'follow-ups'] as const,
   runtimes: ['runtimes'] as const,
   installs: ['install'] as const,
+  hosts: ['hosts'] as const,
   install: (name: string) => ['install', name] as const,
   accounts: ['accounts'] as const,
   accountStatuses: ['account-status'] as const,
@@ -119,6 +121,16 @@ const enc = encodeURIComponent
 export const infoQuery = queryOptions({
   queryKey: keys.info,
   queryFn: () => api.get<Info>('/api/info'),
+})
+
+/** The daemon sends no notice when a host comes or goes, so the hosts poll. */
+const HOSTS_POLL_MS = 10_000
+
+/** The remote hosts that said hello since the daemon started; `[]` with hosts disabled. */
+export const hostsQuery = queryOptions({
+  queryKey: keys.hosts,
+  queryFn: () => api.get<HostView[]>('/api/hosts'),
+  refetchInterval: HOSTS_POLL_MS,
 })
 
 /** One page of tickets; `params` from `ticketParams`. The old page stays up while the next loads. */
