@@ -1738,3 +1738,48 @@ async fn resolves_a_tickets_from_source_reference() {
 }
 
 mod mcp;
+
+/// With `max_parallel: 0` the daemon's machine runs no ticket, so the page
+/// counts it out as the scheduler does: an agent signed in only there
+/// leaves the project paused. A host that said hello but was never checked
+/// takes no work yet, and is not ready either.
+#[tokio::test]
+async fn the_places_follow_the_scheduler_with_no_slot_here() {
+    let fake = Fake::new("").await;
+    let hub = crate::host::Hub::new();
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.enabled = true;
+    settings.daemon.max_parallel = 0;
+    svc.settings = Arc::new(settings);
+    svc.hub = Some(Arc::clone(&hub));
+    let app = router(Arc::new(svc), None);
+    let (_, info) = call(&app, get("/api/info")).await;
+    let project = &info["projects"][0];
+    assert_eq!(project["agent_places"]["claude"], json!([]));
+    assert_eq!(project["waiting_for_sign_in"], json!(["claude"]));
+
+    say_hello(&hub, "mac");
+    let (_, info) = call(&app, get("/api/info")).await;
+    let places = &info["projects"][0]["agent_places"]["claude"];
+    assert_eq!(places[0]["name"], "mac");
+    assert_eq!(places[0]["ready"], false);
+    assert_eq!(places[0]["detail"], "not checked yet");
+    assert_eq!(
+        info["projects"][0]["waiting_for_sign_in"],
+        json!(["claude"])
+    );
+}
+
+/// Host `name` says hello to `hub`.
+fn say_hello(hub: &crate::host::Hub, name: &str) {
+    let hello = crate::host::protocol::Hello {
+        protocol: 1,
+        name: name.into(),
+        instance: "i1".into(),
+        root: "/root".into(),
+        platform: "test".into(),
+        version: "0".into(),
+    };
+    hub.hello(hello).unwrap();
+}

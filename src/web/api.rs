@@ -237,23 +237,32 @@ fn agent_ready(svc: &Services, agent: &str) -> bool {
     agent_places(svc, agent).iter().any(|p| p.ready)
 }
 
-/// Where `agent` stands in each place: the daemon's machine first, then
-/// every online host. The page names the place a sign-in is missing in,
-/// which a single flag cannot say.
+/// Where `agent` stands in each place that can run a ticket, by the
+/// scheduler's rules (`Scheduler::ready_somewhere`): the daemon's machine
+/// first, unless it works on no ticket (`max_parallel: 0`), then every
+/// online host. The daemon's machine counts as ready until its first check;
+/// a host does not, since it takes no work before that check. The page
+/// names the place a sign-in is missing in, which a single flag cannot say.
 fn agent_places(svc: &Services, agent: &str) -> Vec<Place> {
-    let read = |name: &str, key: &str| {
+    let read = |name: &str, key: &str, unchecked: bool| {
         let found = svc.sign_ins.found(key);
         Place {
             name: name.to_owned(),
-            ready: found.as_ref().is_none_or(|r| r.ready),
-            detail: found.map(|r| r.detail).unwrap_or_default(),
+            ready: found.as_ref().map_or(unchecked, |r| r.ready),
+            detail: found.map_or_else(
+                || if unchecked { "" } else { "not checked yet" }.to_owned(),
+                |r| r.detail,
+            ),
         }
     };
-    let mut places = vec![read(LOCAL_PLACE, agent)];
+    let mut places = Vec::new();
+    if svc.settings.daemon.max_parallel > 0 {
+        places.push(read(LOCAL_PLACE, agent, true));
+    }
     if let Some(hub) = &svc.hub {
         for host in hub.hosts().iter().filter(|h| h.online) {
             let key = crate::scheduler::sign_in_key(Some(&host.name), agent);
-            places.push(read(&host.name, &key));
+            places.push(read(&host.name, &key, false));
         }
     }
     places
