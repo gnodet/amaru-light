@@ -1661,16 +1661,13 @@ async fn frees_the_build_output_of_a_worktree_kept_for_review() {
     world.scenario(&build_output_turns());
     let (number, ticket) = world.issue_to_pull_request().await;
     let worktree = world.root().join(ticket["worktree"].as_str().unwrap());
+    // The command removes `build-out` before the pass measures, marks the
+    // worktree and logs: wait for both.
     world
-        .until("the daemon frees the build output", |_| {
-            !worktree.join("build-out").exists()
+        .until("the daemon frees the build output", |w| {
+            !worktree.join("build-out").exists() && w.log().contains("freed the build output of")
         })
         .await;
-    assert!(
-        world.log().contains("freed the build output of"),
-        "{}",
-        world.log()
-    );
     assert_eq!(
         std::fs::read_to_string(worktree.join("scratch.txt")).unwrap(),
         "kept\n"
