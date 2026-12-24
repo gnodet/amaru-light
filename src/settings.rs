@@ -1302,6 +1302,17 @@ pub struct Settings {
 /// The most tickets the daemon will work on at once.
 pub const MAX_PARALLEL: usize = 4;
 
+/// Refuse a `max_parallel` out of range. 0, a daemon that hands every
+/// ticket to a host, is only allowed with `hosts` on; without hosts the
+/// range is the one it always was.
+pub fn check_max_parallel(n: usize, hosts: bool) -> Result<()> {
+    let low = usize::from(!hosts);
+    if !(low..=MAX_PARALLEL).contains(&n) {
+        bail!("max_parallel must be between {low} and {MAX_PARALLEL}");
+    }
+    Ok(())
+}
+
 /// The daemon file read when none is named.
 pub const DEFAULT_FILE: &str = "amaru.yaml";
 /// The environment variable naming the daemon file.
@@ -1529,12 +1540,10 @@ impl Settings {
     }
 
     fn validate_daemon(&self) -> Result<()> {
-        if self.daemon.max_parallel > MAX_PARALLEL {
-            bail!("max_parallel must be between 0 and {MAX_PARALLEL}");
-        }
         if self.daemon.max_parallel == 0 && !self.daemon.hosts.enabled {
             bail!("max_parallel is 0 and hosts are off: nothing would run a ticket");
         }
+        check_max_parallel(self.daemon.max_parallel, self.daemon.hosts.enabled)?;
         if self
             .daemon
             .web

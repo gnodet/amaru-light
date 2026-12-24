@@ -208,6 +208,27 @@ async fn the_policy_leaves_the_file_keys_alone() {
     assert_eq!(live.reload().unwrap().settings.daemon.max_parallel, 1);
 }
 
+/// Without hosts the page cannot store `max_parallel: 0`, as before hosts
+/// existed: nothing would run a ticket. With hosts it may.
+#[tokio::test]
+async fn the_policy_refuses_no_slot_without_hosts() {
+    let fake = Fake::new("").await;
+    let none = Policy {
+        max_parallel: Some(0),
+        ..Policy::default()
+    };
+    let error = save_policy(&fake.svc, &none).unwrap_err();
+    assert_eq!(format!("{error:#}"), "max_parallel must be between 1 and 4");
+    assert_eq!(fake.svc.store.policy().unwrap().max_parallel, None);
+
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.enabled = true;
+    svc.settings = std::sync::Arc::new(settings);
+    save_policy(&svc, &none).unwrap();
+    assert_eq!(svc.store.policy().unwrap().max_parallel, Some(0));
+}
+
 #[tokio::test]
 async fn secrets_are_named_like_variables() {
     let fake = Fake::new("").await;

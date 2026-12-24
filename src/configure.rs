@@ -319,6 +319,10 @@ pub fn save_policy(svc: &Services, policy: &Policy) -> Result<()> {
     if !clash.is_empty() {
         bail!("the daemon file sets {}; change it there", clash.join(", "));
     }
+    // `Policy::validate` sees one key at a time; 0 also needs the hosts.
+    if let Some(n) = policy.max_parallel {
+        crate::settings::check_max_parallel(n, svc.settings.daemon.hosts.enabled)?;
+    }
     policy.validate()?;
     svc.store.save_policy(policy)?;
     log("settings: policy saved from the web page");
