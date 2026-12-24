@@ -1084,3 +1084,82 @@ fn git_never_prompts_on_a_host() {
     let local = git_spec(&LocalSite, Path::new("/"), &["status"]);
     assert!(local.env.is_empty());
 }
+
+/// The daemon's own machine, where git `rebase` and `worktree remove` time
+/// out; every other process runs.
+#[derive(Debug)]
+struct SlowGit;
+
+#[async_trait::async_trait]
+impl Site for SlowGit {
+    fn run_watched<'a>(
+        &'a self,
+        spec: &'a process::Spec,
+        cancel: Option<process::Cancel>,
+        on_line: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<process::Output>> + Send + 'a>>
+    {
+        let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        let slow = matches!(
+            args.as_slice(),
+            ["rebase", "--quiet", ..] | ["worktree", "remove", ..]
+        );
+        if slow {
+            let out = process::Output {
+                exit: process::Exit::TimedOut,
+                stderr: String::new(),
+            };
+            return Box::pin(async { Ok(out) });
+        }
+        LocalSite.run_watched(spec, cancel, on_line)
+    }
+
+    async fn exists(&self, path: &Path) -> Result<bool> {
+        LocalSite.exists(path).await
+    }
+
+    async fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        LocalSite.read(path).await
+    }
+
+    async fn write(&self, path: &Path, data: &[u8], mode: u32) -> Result<()> {
+        LocalSite.write(path, data, mode).await
+    }
+
+    async fn remove(&self, path: &Path) -> Result<()> {
+        LocalSite.remove(path).await
+    }
+
+    async fn make_dir(&self, path: &Path) -> Result<()> {
+        LocalSite.make_dir(path).await
+    }
+
+    async fn replace_dir(&self, dir: &Path, files: Vec<(String, Vec<u8>)>) -> Result<()> {
+        LocalSite.replace_dir(dir, files).await
+    }
+
+    async fn subdirs(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        LocalSite.subdirs(dir).await
+    }
+}
+
+/// A git that times out is a failed rebase, aborted, and a removal that
+/// still deletes the files, as before sites existed: only a host that went
+/// away is an error (`a_lost_host_is_an_error_not_an_answer`).
+#[tokio::test]
+async fn a_git_that_times_out_is_a_no_not_an_error() {
+    let Fixture {
+        dir: _dir,
+        mut ws,
+        target,
+    } = fixture().await;
+    let wt = ws
+        .create(&target, "amaru/1-fix", "upstream/main")
+        .await
+        .unwrap();
+    ws.site = Arc::new(SlowGit);
+    assert!(!ws.rebase(&wt, "upstream/main").await.unwrap());
+    assert!(!ws.rebase_onto(&wt, "upstream/main", "HEAD").await.unwrap());
+    ws.remove("me/app", &wt).await.unwrap();
+    assert!(!wt.exists());
+}
