@@ -2,6 +2,10 @@
 //! them. Everything here asks a host with a short wait
 //! ([`MAINTAIN_BOUND`]) and asks the hosts at the same time, so a host that
 //! stops answering, such as a sleeping laptop, holds up only its own tickets.
+//! One exception is bounded apart: the cleanup measures each left-over
+//! worktree it deletes on a host with `du`, one after the other, up to 15
+//! seconds each (`cleanup::SWEEP_MEASURE_TIMEOUT`), and past it logs the size
+//! as unknown and deletes the worktree anyway.
 
 use super::{Scheduler, lock, log, log_err, sign_in_key};
 use crate::{
@@ -159,8 +163,10 @@ impl Scheduler {
         self.svc().on_host(host, crate::lifecycle::QUICK_WAIT).ok()
     }
 
-    /// Delete the worktrees no unfinished ticket uses, build output and all,
-    /// on the daemon's machine and on every online host at the same time.
+    /// Delete the worktrees no unfinished ticket on the same machine uses,
+    /// build output and all, on the daemon's machine and on every online
+    /// host at the same time. A host's sweep takes up to 15 seconds more per
+    /// worktree it deletes, for `du` to measure it.
     /// The first poll after a start also catches what older versions left.
     pub(super) async fn sweep(self: &Arc<Self>) -> Result<()> {
         let running: Vec<i64> = lock(&self.running).keys().copied().collect();

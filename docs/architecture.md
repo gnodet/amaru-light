@@ -312,16 +312,23 @@ poll (`Scheduler::sweep`). The Disk page (`/api/worktrees`,
 `src/web/disk.rs`) lists the worktrees of the daemon's machine and of each
 host the hub knows, each with its machine (`host`), and the free space of
 each machine (`hosts`). A host that is offline or does not answer within
-10 seconds shows as unavailable and never holds up the rest. A worktree is
+10 seconds shows as unavailable and never holds up the rest. Each poll of
+the list asks an online host for one directory listing of its root, one
+per owner and one per repository; its free space (`df`) is read again at
+most once a minute. A worktree is
 named by its host and path, since two machines can have the same path, and
 its size is measured on its machine (`/api/worktrees/size?host=…`). On a
 host the sizes and the free space come from `du -sk` and `df -Pk` run there
 through `Op::Run`, not a protocol operation of their own, so hosts already
 deployed answer them. `du` counts blocks rather than file lengths, so a
 size can differ a little from the same files on the daemon's machine. A
-size that cannot be measured is unknown, on the page and in the log, never
-0 B. Deleting from the page (and `amaru clean`) acts on the daemon's
-machine only.
+file deleted during its walk counts as 0, as on the daemon's machine, but
+a directory it cannot read, or a host without `du` or `df`, gives an
+unknown size: on the page and in the log, never 0 B. The cleanup measures
+what it deletes on a host the same way, up to 15 seconds per worktree. A
+worktree is in use only for the tickets of its own machine, in the list and
+in the cleanup alike. Deleting from the page (and `amaru clean`) acts on
+the daemon's machine only.
 
 See [remote-host-poc.md](remote-host-poc.md) for setup and operation.
 

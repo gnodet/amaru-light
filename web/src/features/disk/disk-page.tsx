@@ -73,9 +73,9 @@ function sizeOf(ws: readonly Worktree[], sizes: Sizes): string {
   return t.partial && ws.length ? `≥ ${size(t.bytes)}` : size(t.bytes)
 }
 
-/** The name of a machine on the page. */
+/** The name of a machine on the page; the daemon's is "Server", not the reader's computer. */
 export function machineName(host: string | null): string {
-  return host ?? 'This machine'
+  return host ?? 'Server'
 }
 
 /**
@@ -117,7 +117,7 @@ function CleanCard({
           </span>
           {hosts ? (
             <span className="mt-1 block text-muted-foreground">
-              Deletes the worktrees on this machine. The daemon deletes the left-over worktrees on
+              Deletes the worktrees on the server. The daemon deletes the left-over worktrees on
               hosts on its next poll.
             </span>
           ) : null}

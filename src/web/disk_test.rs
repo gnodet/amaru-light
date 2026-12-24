@@ -250,3 +250,32 @@ async fn sweeping_a_host_measures_what_it_deletes_or_says_it_cannot() {
     assert_eq!(cleanup::human_opt(bytes(&unreadable)), "size unknown");
     client.abort();
 }
+
+#[tokio::test]
+async fn a_worktree_listed_as_left_over_is_one_the_sweep_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    // The daemon and the host share a root: a ticket on the host uses the
+    // path, so it is in use on the host and left over on the daemon's machine.
+    let root = dir.path().canonicalize().unwrap();
+    let (hub, client) = connected_at(&root).await;
+    let fake = Fake::new("").await;
+    let path = worktree_in(&root, "amaru-1-fix", 16);
+    on_host(&fake, 1, "mac", &path).await;
+    let mut svc = hosted(&fake, &hub);
+    svc.workspace = Workspace::new(&root);
+    let svc = Arc::new(svc);
+    let app = router(Arc::clone(&svc), None);
+
+    let (_, body) = call(&app, "/api/worktrees").await;
+    assert_eq!(entries(&body, None)[0]["usage"], "leftover", "{body}");
+    assert_eq!(entries(&body, Some("mac"))[0]["usage"], "active", "{body}");
+    let dry = Sweep {
+        dry_run: true,
+        ..Sweep::default()
+    };
+    let here = cleanup::sweep(&svc, &dry).await.unwrap();
+    assert_eq!(here.iter().map(|r| &r.path).collect::<Vec<_>>(), [&path]);
+    let on = svc.on_host("mac", QUICK_WAIT).unwrap();
+    assert!(cleanup::sweep(&on, &dry).await.unwrap().is_empty());
+    client.abort();
+}

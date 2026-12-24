@@ -108,8 +108,16 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
 /// `None`, and the worktree still goes.
 async fn swept_bytes(svc: &Services, path: &Path) -> Result<Option<u64>> {
     let site = svc.workspace.site();
-    if site.host().is_some() {
-        return Ok(du(site, path, SWEEP_MEASURE_TIMEOUT).await.ok());
+    if let Some(host) = site.host() {
+        return Ok(match du(site, path, SWEEP_MEASURE_TIMEOUT).await {
+            Ok(bytes) => Some(bytes),
+            // The worktree still goes: its size only goes into the log.
+            Err(e) => {
+                let at = path.display();
+                crate::scheduler::log(&format!("size of {at} on host {host} unknown: {e:#}"));
+                None
+            }
+        });
     }
     let measured = path.to_path_buf();
     Ok(Some(
@@ -120,11 +128,39 @@ async fn swept_bytes(svc: &Services, path: &Path) -> Result<Option<u64>> {
 /// The bytes `du -sk` gives for one worktree on `site`, run in the worktree
 /// itself so that a host refuses a path outside its root. `du` counts the
 /// blocks the files take, so it can differ a little from the walk on the
-/// daemon's machine, which adds up file lengths. A `du` that fails, even
-/// in part, gives no size.
+/// daemon's machine, which adds up file lengths. Like the walk there, a
+/// file deleted during the walk (a build running in the worktree) counts as
+/// 0; any other failure, such as a directory it cannot read, gives no size.
 async fn du(site: &dyn Site, path: &Path, timeout: Duration) -> Result<u64> {
-    let out = site::capture(site, "du", &["-sk", "."], path, timeout).await?;
-    parse_du(&out).with_context(|| format!("du gave no size for {}", path.display()))
+    let spec = crate::process::Spec {
+        program: "du".into(),
+        args: vec!["-sk".into(), ".".into()],
+        cwd: path.to_path_buf(),
+        timeout,
+        ..crate::process::Spec::default()
+    };
+    let mut out = String::new();
+    let output = site
+        .run_watched(&spec, None, &mut |line| {
+            out.push_str(line);
+            out.push('\n');
+            true
+        })
+        .await?;
+    du_size(output.success(), &out, &output.stderr)
+        .with_context(|| format!("du gave no size for {}", path.display()))
+}
+
+/// The size a `du -sk` run gives: its total when it succeeded, or when it
+/// failed only because entries vanished during its walk.
+fn du_size(success: bool, stdout: &str, stderr: &str) -> Result<u64> {
+    let vanished = |line: &str| line.trim_end().ends_with("No such file or directory");
+    let mut errors = stderr.lines().filter(|l| !l.trim().is_empty()).peekable();
+    let only_vanished = errors.peek().is_some() && errors.all(vanished);
+    if !success && !only_vanished {
+        anyhow::bail!("du failed: {}", stderr.trim());
+    }
+    parse_du(stdout).context("no total in its output")
 }
 
 /// The first field of `du -sk`, in KiB, as bytes.
@@ -141,9 +177,15 @@ fn parse_du(out: &str) -> Option<u64> {
 
 /// The worktree paths to keep. With `options.blocked`, blocked tickets give
 /// theirs up, and forget them.
+/// Only the tickets of the machine being swept count, as in [`survey`]: a
+/// worktree the Disk page lists as left over is one this deletes.
 fn in_use(svc: &Services, options: &Sweep) -> Result<HashSet<String>> {
+    let here = svc.workspace.site().host();
     let mut keep = HashSet::new();
     for ticket in svc.store.unfinished()? {
+        if machine_of(svc, &ticket) != here {
+            continue;
+        }
         let running = options.running.contains(&ticket.id);
         let forget = options.blocked && ticket.state == State::Blocked && !running;
         if forget
@@ -154,7 +196,9 @@ fn in_use(svc: &Services, options: &Sweep) -> Result<HashSet<String>> {
         keep.extend(paths(svc, &ticket));
     }
     for id in &options.running {
-        if let Some(ticket) = svc.store.get(*id)? {
+        if let Some(ticket) = svc.store.get(*id)?
+            && machine_of(svc, &ticket) == here
+        {
             keep.extend(paths(svc, &ticket));
         }
     }
@@ -291,13 +335,7 @@ pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
     }
     let site = svc.workspace.site();
     if let Some(host) = site.host() {
-        let limit = {
-            let mut limits = crate::scheduler::lock(&HOST_MEASURING);
-            let limit = limits.entry(host.to_owned());
-            Arc::clone(limit.or_insert_with(|| Arc::new(Semaphore::new(HOST_MEASURES))))
-        };
-        let _permit = limit.acquire().await?;
-        return du(site, path, MEASURE_TIMEOUT).await.map(Some);
+        return measure_on_host(site, host, path).await.map(Some);
     }
     let measured = path.to_path_buf();
     match walk(&MEASURING, move || measure_usage(&measured)).await? {
@@ -305,6 +343,26 @@ pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
         // Only the root reports `NotFound`: the worktree is gone.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::Error::new(e).context(format!("measuring {}", path.display()))),
+    }
+}
+
+/// [`measure`] on a host: `du` once one of the host's permits is free. The
+/// wait starts then, not in the queue.
+async fn measure_on_host(site: &dyn Site, host: &str, path: &Path) -> Result<u64> {
+    let limit = {
+        let mut limits = crate::scheduler::lock(&HOST_MEASURING);
+        let limit = limits.entry(host.to_owned());
+        Arc::clone(limit.or_insert_with(|| Arc::new(Semaphore::new(HOST_MEASURES))))
+    };
+    let _permit = limit.acquire().await?;
+    let wait = MEASURE_TIMEOUT + Duration::from_secs(15);
+    match tokio::time::timeout(wait, du(site, path, MEASURE_TIMEOUT)).await {
+        Ok(bytes) => bytes,
+        Err(_) => anyhow::bail!(
+            "measuring {} on host {host} timed out after {} s",
+            path.display(),
+            wait.as_secs()
+        ),
     }
 }
 
@@ -497,6 +555,21 @@ mod tests {
                   /dev/disk1 1000 400 600 40% /\n";
         assert_eq!(parse_df(df), Some((1000 * 1024, 600 * 1024)));
         assert_eq!(parse_df("Filesystem\n"), None);
+    }
+
+    #[test]
+    fn du_tolerates_entries_that_vanish_during_its_walk() {
+        assert_eq!(du_size(true, "8\t.\n", "").unwrap(), 8192);
+        // GNU and BSD wording for a file a build deleted under du.
+        let gnu = "du: cannot access './target/x.o': No such file or directory\n";
+        let bsd = "du: ./target/x.o: No such file or directory\n";
+        assert_eq!(du_size(false, "8\t.\n", gnu).unwrap(), 8192);
+        assert_eq!(du_size(false, "8\t.\n", bsd).unwrap(), 8192);
+        // A directory it cannot read gives no size, even beside a vanished file.
+        let denied = format!("{gnu}du: cannot read directory './locked': Permission denied\n");
+        assert!(du_size(false, "8\t.\n", &denied).is_err());
+        assert!(du_size(false, "8\t.\n", "").is_err());
+        assert!(du_size(true, "", "").is_err());
     }
 
     #[test]

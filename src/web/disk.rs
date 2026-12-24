@@ -19,15 +19,42 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::time::Instant;
 
 /// The longest the list waits for one host: a host slower than that shows
 /// as unavailable, and the rest of the page comes.
 const HOST_LIST_WAIT: Duration = Duration::from_secs(10);
 
-/// What a measure on a host may take, `du` and the listing it checks the
-/// path against, before the size counts as unknown.
-const HOST_MEASURE_WAIT: Duration = Duration::from_secs(150);
+/// How long a host's free space is reused before `df` runs there again.
+/// The list polls every few seconds while a page shows it, and the host
+/// logs each program it runs.
+const HOST_DISK_TTL: Duration = Duration::from_secs(60);
+
+/// A host's size and free bytes, and when they were read.
+type ReadDisk = (Instant, (u64, u64));
+
+/// Each host's free space, by name.
+static HOST_DISKS: LazyLock<Mutex<HashMap<String, ReadDisk>>> = LazyLock::new(Mutex::default);
+
+/// A host's free space: the one read within [`HOST_DISK_TTL`], else `df`
+/// on the host. A `df` that fails is asked again on the next poll.
+async fn host_disk(svc: &Services, host: &str) -> Option<(u64, u64)> {
+    let cached = crate::scheduler::lock(&HOST_DISKS).get(host).copied();
+    if let Some((at, disk)) = cached
+        && at.elapsed() < HOST_DISK_TTL
+    {
+        return Some(disk);
+    }
+    let disk = cleanup::disk(svc).await?;
+    crate::scheduler::lock(&HOST_DISKS).insert(host.to_owned(), (Instant::now(), disk));
+    Some(disk)
+}
 
 pub(super) fn routes() -> Router<Web> {
     Router::new()
@@ -120,7 +147,7 @@ async fn survey_host(svc: &Arc<Services>, name: String, online: bool) -> (HostDi
     }
     let read = async {
         let on = svc.on_host(&name, HOST_LIST_WAIT)?;
-        let (worktrees, disk) = tokio::join!(cleanup::survey(&on), cleanup::disk(&on));
+        let (worktrees, disk) = tokio::join!(cleanup::survey(&on), host_disk(&on, &name));
         anyhow::Ok((worktrees?, disk))
     };
     match tokio::time::timeout(HOST_LIST_WAIT, read).await {
@@ -162,8 +189,9 @@ async fn size(State(web): State<Web>, Query(q): Query<SizeQuery>) -> ApiResult<V
 }
 
 /// Measure `path` on `host`: `None` when it is not one of that host's
-/// worktrees, or hosts are off; 503 when the host is offline or does not
-/// answer in time.
+/// worktrees, or hosts are off; 503 when the host is offline. A `du` that
+/// takes too long once its turn came is an error of its own (500), not an
+/// offline host.
 async fn measure_on(
     svc: &Arc<Services>,
     host: &str,
@@ -182,11 +210,10 @@ async fn measure_on(
         let on = svc.on_host(host, cleanup::MEASURE_TIMEOUT)?;
         cleanup::measure(&on, path).await
     };
-    match tokio::time::timeout(HOST_MEASURE_WAIT, measured).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) if e.is::<HostGone>() => Err(offline(&format!("{e:#}"))),
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(offline(&format!("{host}: no answer in time"))),
+    match measured.await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.is::<HostGone>() => Err(offline(&format!("{e:#}"))),
+        Err(e) => Err(e.into()),
     }
 }
 
