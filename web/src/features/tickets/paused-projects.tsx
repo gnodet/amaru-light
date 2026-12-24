@@ -65,12 +65,27 @@ export function PausedProjects({ info, repo }: { info: Info | undefined; repo?: 
       {waiting.map((p) => {
         const names = p.waiting_for_sign_in.join(' and ')
         const verb = p.waiting_for_sign_in.length === 1 ? 'is' : 'are'
+        const places = p.waiting_for_sign_in.flatMap((a) => p.agent_places[a] ?? [])
         // Without hosts the daemon's machine is the only place: no need to
         // name it.
-        const hosted = p.waiting_for_sign_in.some((a) => (p.agent_places[a] ?? []).length > 1)
+        const hosted = places.some((place) => place.name !== 'local')
         const where = hosted
           ? [...new Set(p.waiting_for_sign_in.flatMap((a) => placesOut(p, a)).map((x) => x.name))]
           : []
+        if (!places.length) {
+          // `max_parallel: 0` and no host online: nothing can run a ticket.
+          return (
+            <Callout
+              key={p.repo}
+              tone="destructive"
+              icon={PauseCircle}
+              title={`Not taking work for ${p.repo}`}
+            >
+              No host is online, and this machine works on no ticket of its own (max_parallel is 0).
+              Start a host; the daemon picks work up on its next poll.
+            </Callout>
+          )
+        }
         return (
           <Callout
             key={p.repo}
