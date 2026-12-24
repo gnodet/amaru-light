@@ -15,6 +15,7 @@ import {
   predicateRows,
   quickIssues,
   rowsPredicate,
+  shownItems,
   toFlow,
   valueText,
   withAction,
@@ -211,5 +212,33 @@ describe('layout', () => {
     expect(at.get('b')).toEqual({ x: 300, y: 0 })
     expect(at.get('c')).toEqual({ x: 300, y: 120 })
     expect(at.get('d')).toEqual({ x: 600, y: 0 })
+  })
+})
+
+describe('shownItems', () => {
+  it('names the promotion drafts and puts them in reading order', () => {
+    const items = shownItems({
+      prompt: 'Approve the upstream text',
+      shown: {
+        'prepare_upstream.pr_body': 'Fixes the login',
+        'prepare_upstream.upstream_body': 'The login fails',
+        'prepare_upstream.upstream_title': 'Login fails',
+      },
+    })
+    expect(items.map((i) => [i.label, i.text])).toEqual([
+      ['Upstream issue title', 'Login fails'],
+      ['Upstream issue', 'The login fails'],
+      ['Upstream pull request', 'Fixes the login'],
+    ])
+  })
+
+  it('keeps other outputs by their path, as text', () => {
+    const items = shownItems({ shown: { 'plan.risk': { level: 2 }, 'plan.note': null } })
+    expect(items).toEqual([{ path: 'plan.risk', label: 'plan.risk', text: '{\n  "level": 2\n}' }])
+  })
+
+  it('shows nothing for a request without shown outputs', () => {
+    expect(shownItems({ prompt: 'Approve?' })).toEqual([])
+    expect(shownItems({ shown: ['x'] })).toEqual([])
   })
 })

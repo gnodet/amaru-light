@@ -110,7 +110,8 @@ const PORT_BLOCK: u16 = 200;
 /// The next block. Below the ports the system picks by itself.
 static NEXT_BLOCK: AtomicU16 = AtomicU16::new(20_000);
 
-/// A port where it and the next two are free, and so are their Wanaku ports;
+/// A port where it and the next two are free, and so are their Wanaku ports
+/// and the one `wanakus_port_is_the_web_port_plus_the_offset` uses (+7);
 /// the middle one is then held, so the second bot must skip it. No two calls
 /// return ports of the same block: amaru-bot binds a port to see if it is
 /// free, so tests sharing one would now and then find it in use.
@@ -120,7 +121,7 @@ fn ports() -> (u16, TcpListener) {
     let free = |port: u16| TcpStream::connect(("127.0.0.1", port)).is_err();
     for _ in 0..50 {
         let first = NEXT_BLOCK.fetch_add(PORT_BLOCK, Ordering::Relaxed) + 1;
-        let all_free = (first - 1..first + 3).all(|p| free(p) && free(p + 100));
+        let all_free = (first - 1..first + 3).all(|p| free(p) && free(p + 100)) && free(first + 7);
         if all_free && let Ok(held) = TcpListener::bind(("127.0.0.1", first + 1)) {
             return (first, held);
         }

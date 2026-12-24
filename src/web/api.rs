@@ -41,6 +41,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/skip-checks", post(skip_checks))
         .route("/api/tickets/{id}/publish", post(publish))
         .route("/api/tickets/{id}/promote", post(promote))
+        .route("/api/tickets/{id}/fork-first", post(fork_first))
         .route("/api/tickets/{id}/retry", post(retry))
         .route("/api/tickets/{id}/cancel", post(cancel))
         .route("/api/tickets/{id}/agent", post(choose_agent))
@@ -123,6 +124,15 @@ pub(super) struct TicketView {
     /// the web page settles (an approval, a required form): unblocking,
     /// publishing and guidance do not let it go on.
     answer_on_page: bool,
+    /// The ticket works on the fork first and is promoted upstream
+    /// (`Ticket::fork_first`, also true for every fork issue).
+    fork_first: bool,
+    /// Why the Promote button cannot send the ticket on now, for a fork-first
+    /// ticket not promoted yet: `actions::promote_refusal`.
+    promote_refusal: Option<String>,
+    /// Why the ticket cannot switch between the fork and upstream now:
+    /// `actions::fork_first_refusal`. Not said for a ticket that ended.
+    fork_first_refusal: Option<String>,
 }
 
 /// The page of what the ticket works on; for a Jira issue without the
@@ -146,6 +156,7 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         .pr()
         .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number));
     let branch_url = branch_url(svc, t, &web);
+    let (promote_refusal, fork_first_refusal) = fork_refusals(svc, t);
     let agent = svc
         .settings
         .project(&t.repo)
@@ -155,6 +166,9 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         reference: listed.ticket.reference(),
         agent,
         answer_on_page: answer_on_page(svc, t),
+        fork_first: t.fork_first(),
+        promote_refusal,
+        fork_first_refusal,
         listed: Box::new(listed),
         issue_url,
         pr_url,
@@ -173,6 +187,32 @@ fn branch_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> Option<St
         .unwrap_or_else(|| t.repo.clone());
     let branch = t.head_ref.as_ref().or(t.branch.as_ref())?;
     Some(format!("{web}/{push_repo}/tree/{branch}"))
+}
+
+/// What keeps the page's Promote button and fork-first switch from
+/// acting now; nothing for a ticket that ended, where neither shows.
+fn fork_refusals(svc: &Services, t: &crate::ticket::Ticket) -> (Option<String>, Option<String>) {
+    if t.state.is_terminal() {
+        return (None, None);
+    }
+    // A reason that cannot be read is logged and left out: the action
+    // itself checks again and refuses with it.
+    let said = |what: &str, reason: anyhow::Result<Option<String>>| {
+        reason.unwrap_or_else(|e| {
+            let reference = t.reference();
+            crate::scheduler::log(&format!("{reference}: cannot tell whether {what}: {e:#}"));
+            None
+        })
+    };
+    let promote = t
+        .fork_first_unpromoted()
+        .then(|| said("it can be promoted", actions::promote_refusal(svc, t)))
+        .flatten();
+    let fork_first = said(
+        "it can change where it works",
+        actions::fork_first_refusal(svc, t),
+    );
+    (promote, fork_first)
 }
 
 /// Whether the blocked ticket waits for an answer on the web page. Only a
@@ -445,6 +485,22 @@ async fn publish(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticke
 async fn promote(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
     load(&web, id)?;
     actions::promote(&web.svc, id, "web").map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+#[derive(Deserialize)]
+struct ForkFirstBody {
+    fork_first: bool,
+}
+
+async fn fork_first(
+    State(web): State<Web>,
+    Path(id): Path<i64>,
+    Json(body): Json<ForkFirstBody>,
+) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::set_fork_first(&web.svc, id, body.fork_first, "web")
+        .map_err(|e| ApiError::rejected(&e))?;
     Ok(Json(load(&web, id)?))
 }
 

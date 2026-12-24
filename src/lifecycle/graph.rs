@@ -17,7 +17,7 @@ mod system;
 use super::{Answer, Blocked, Cancelled, Job, Services, Why, review::release, say_why};
 use crate::{
     db::Finish,
-    ticket::State,
+    ticket::{State, Ticket},
     workflow::{
         model::{Graph, Node, NodeKind, SystemAction},
         plan::{self, Advance, Handover, Outcome, OutcomeKind, RunStatus, Step, StepStatus},
@@ -29,7 +29,8 @@ use serde_json::json;
 
 pub use entry::stopped_in;
 pub use human::{
-    ReviewEnd, answer, end_review, request_promotion, resume_run, suspend_for, waits_on_page,
+    ReviewEnd, answer, end_review, promotion_blocked, request_promotion, resume_run, suspend_for,
+    waits_on_page,
 };
 pub use publish::{Taken, take_stopped};
 pub use shown::{disagreement, go_on};
@@ -81,16 +82,36 @@ pub fn run_graph(svc: &Services, run: &Run) -> Result<Graph> {
 
 /// Start a run of a published version on a ticket, from its first step.
 pub fn start(svc: &Services, ticket: i64, workflow: &str, version: i64) -> Result<Run> {
-    start_at(svc, ticket, (workflow, version), &|_| None).map(|(run, _)| run)
+    start_at(svc, On::Id(ticket), (workflow, version), &|_| None).map(|(run, _)| run)
 }
 
 /// Picks the step of a graph a run starts at; none for its first step.
 type Entry<'a> = &'a dyn Fn(&Graph) -> Option<String>;
 
+/// The ticket a run starts on.
+#[derive(Clone, Copy)]
+enum On<'a> {
+    /// Any ticket, by its id.
+    Id(i64),
+    /// The ticket a job holds: the run starts only while nobody saved the
+    /// ticket since the job read it (`Store::start_run_at`).
+    Held(&'a Ticket),
+}
+
+impl On<'_> {
+    fn start_run(self, svc: &Services, wf: (&str, i64), first: &Advance) -> Result<Run> {
+        let ((workflow, version), store) = (wf, &svc.store);
+        match self {
+            Self::Id(ticket) => store.start_run(ticket, workflow, version, first),
+            Self::Held(ticket) => store.start_run_at(ticket, workflow, version, first),
+        }
+    }
+}
+
 /// Start a run at the step `at` picks, and say whether it picked one.
 fn start_at(
     svc: &Services,
-    ticket: i64,
+    on: On<'_>,
     (workflow, version): (&str, i64),
     at: Entry<'_>,
 ) -> Result<(Run, bool)> {
@@ -102,12 +123,11 @@ fn start_at(
         .graph;
     let picked = at(&graph);
     let first = picked.as_ref().unwrap_or(&graph.start);
+    let advance = plan::start_at(&graph, first);
     let run = svc.store.together(|| {
-        let run = svc
-            .store
-            .start_run(ticket, workflow, version, &plan::start_at(&graph, first))?;
+        let run = on.start_run(svc, (workflow, version), &advance)?;
         svc.store.run_event(
-            ticket,
+            run.ticket_id,
             (run.id, None),
             "RUN_STARTED",
             &json!({ "workflow": workflow, "name": run.workflow_name, "version": version,
@@ -198,7 +218,7 @@ impl Job<'_> {
         let version = flow
             .published
             .with_context(|| format!("{} has no published version", flow.name))?;
-        let started = start_at(self.svc, self.ticket.id, (workflow, version), at)?;
+        let started = start_at(self.svc, On::Held(&self.ticket), (workflow, version), at)?;
         self.log(&format!("runs workflow {} v{version}", flow.name));
         Ok(started)
     }

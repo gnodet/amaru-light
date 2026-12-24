@@ -27,6 +27,7 @@ import { toast } from '@/components/ui/toast'
 import { useAnswer, useRetryStep } from '@/lib/api/workflow-queries'
 import type { Field, Intervention } from '@/lib/api/workflow-types'
 import { relative, stamp } from '@/lib/format'
+import { shownItems } from '@/lib/workflows'
 import { cn } from '@/lib/utils'
 
 const KIND: Record<Intervention['kind'], { icon: LucideIcon; label: string; tone: string }> = {
@@ -114,6 +115,31 @@ function FieldInput({
   )
 }
 
+/** Earlier outputs the request shows, such as the upstream drafts of a promotion: read-only. */
+function Shown({ request }: { request: Intervention['request'] }) {
+  const items = shownItems(request)
+  if (items.length === 0) return null
+  return (
+    <div className="flex flex-col gap-3">
+      {items.map((item) => (
+        <section
+          key={item.path}
+          aria-label={item.label}
+          className="flex flex-col gap-1.5 rounded-sm border border-border bg-muted p-3"
+        >
+          <h4
+            className="text-caption font-semibold tracking-wide text-muted-foreground uppercase"
+            title={item.path}
+          >
+            {item.label}
+          </h4>
+          <Markdown className="text-body-sm">{item.text}</Markdown>
+        </section>
+      ))}
+    </div>
+  )
+}
+
 /** What a person is asked, and the form to answer it. `name` is the step's name. */
 export function InterventionForm({ request: i, name }: { request: Intervention; name?: string }) {
   const answer = useAnswer()
@@ -172,6 +198,7 @@ export function InterventionForm({ request: i, name }: { request: Intervention; 
           {text(i.request.summary)}
         </Markdown>
       ) : null}
+      <Shown request={i.request} />
       {i.kind === 'unblock' && text(i.request.reason) ? (
         <Markdown className="text-body-sm text-muted-foreground">{text(i.request.reason)}</Markdown>
       ) : null}

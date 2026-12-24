@@ -596,7 +596,7 @@ impl ReviewEnd {
 }
 
 /// The review wait of a ticket's run, when it waits in one.
-fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Graph, StepRun)>> {
+fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<ReviewWait>> {
     let Some(run) = svc.store.active_run(ticket.id)? else {
         return Ok(None);
     };
@@ -609,25 +609,44 @@ fn review_wait(svc: &Services, ticket: &Ticket) -> Result<Option<(Graph, StepRun
     Ok(step.map(|step| (graph, step)))
 }
 
+/// The graph of a run waiting in a review step, and the waiting step.
+type ReviewWait = (Graph, StepRun);
+
+/// The review wait Promote would end, or why the ticket's workflow cannot
+/// promote it: it does not wait in a review step, or has no Promote step or
+/// no branch for the `promote` review result after that step.
+fn promotable_wait(svc: &Services, ticket: &Ticket) -> Result<Result<ReviewWait, String>> {
+    let Some((graph, step)) = review_wait(svc, ticket)? else {
+        let reference = ticket.reference();
+        return Ok(Err(format!(
+            "{reference} is not waiting in a workflow's review step"
+        )));
+    };
+    let promote = json!("promote");
+    let branches = crate::workflow::plan::branches_on(&graph, &step.node, "result", &promote);
+    if !graph.promotes() || !branches {
+        return Ok(Err(format!(
+            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
+            ticket.reference(),
+            step.node
+        )));
+    }
+    Ok(Ok((graph, step)))
+}
+
+/// Why the ticket's workflow cannot take Promote now, or `None` when it can
+/// (`actions::promote_refusal` shows it on the page).
+pub fn promotion_blocked(svc: &Services, ticket: &Ticket) -> Result<Option<String>> {
+    Ok(promotable_wait(svc, ticket)?.err())
+}
+
 /// A person pressed Promote on a fork-first ticket waiting for review: the
 /// review wait ends with `promote`, and the run goes on with the steps that
 /// follow it. The ticket is saved together with its run, in the state the run
 /// then says.
 pub fn request_promotion(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> {
-    let Some((graph, step)) = review_wait(svc, ticket)? else {
-        bail!(
-            "{} is not waiting in a workflow's review step",
-            ticket.reference()
-        );
-    };
-    let promote = json!("promote");
-    let branches = crate::workflow::plan::branches_on(&graph, &step.node, "result", &promote);
-    if !graph.promotes() || !branches {
-        bail!(
-            "{}'s workflow cannot promote it: it needs a Promote step and a branch for the `promote` review result after step {}",
-            ticket.reference(),
-            step.node
-        );
+    if let Err(reason) = promotable_wait(svc, ticket)? {
+        bail!("{reason}");
     }
     let payload = json!({ "by": by, "from": State::AwaitingReview });
     shown::go_on(svc, ticket, ("PROMOTE_REQUESTED", payload), |t| {

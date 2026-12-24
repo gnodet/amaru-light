@@ -320,6 +320,8 @@ direction is in the [audit](audit.md#components-to-standardize).
 | Event timeline | `web/src/features/tickets/timeline.tsx`, `web/src/features/projects/project-activity.tsx` | Dot + eyebrow + text. Tone map `DOT`/`TEXT` (`timeline.tsx:17-34`) |
 | Project section | `web/src/features/projects/section.tsx` | Requires an icon. Differs from `Section` in `settings-list.tsx` |
 | Detail facts | `web/src/features/tickets/ticket-details.tsx:14` | Label/value grid with a `7.5rem` column |
+| Fork → upstream | `web/src/features/tickets/ticket-details.tsx` (`ForkFlow`) | Detail facts for a fork-first ticket: each place a link once it exists, else muted text saying what makes it |
+| Shown outputs | `web/src/features/workflows/intervention-form.tsx` (`Shown`) | Earlier outputs an approval shows (`request.shown`), read-only, each in a muted box under a caption |
 | Stat tiles | `web/src/features/disk/disk-page.tsx` | Free space, total, left over, blocked |
 | Pairs editor | `web/src/features/agents/mcp-spec-form.tsx` (`PairsEditor`) | Name and value rows for variables and headers; a plain credential shows a warning with **Move to secrets**. The key-value sibling of `ListEditor` |
 | Link search and table | `web/src/features/agents/role-resources.tsx`, `role-mcp-servers.tsx` | Search to link, a filtered table to review or unlink |
