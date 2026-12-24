@@ -458,6 +458,11 @@ pub fn save_policy(svc: &Services, changes: Map<String, Value>) -> Result<()> {
         let before = svc.store.policy()?;
         let policy = before.with(changes)?;
         policy.validate()?;
+        // Only the daemon file can turn hosts on, so the pair is checked here: a
+        // daemon that works on no ticket and has no host would never run anything.
+        if policy.max_parallel == Some(0) && !svc.settings.daemon.hosts.enabled {
+            bail!("max_parallel is 0 and hosts are off: nothing would run a ticket");
+        }
         // One that was stored before, as from the daemon file, may be shorter.
         let polls = policy.poll_interval != before.poll_interval;
         if polls && policy.poll_interval.is_some_and(|i| i.0 < MIN_POLL) {

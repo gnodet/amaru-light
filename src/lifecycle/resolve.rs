@@ -7,10 +7,10 @@
 use super::Services;
 use crate::{
     agents::{AgentKey, DEFAULT_ACCOUNT_PREFIX, Profile, Role, account_dir},
+    login::without_emails,
     settings::{AgentSettings, ProjectSettings},
     ticket::{SessionPin, Ticket},
 };
-use amaru_support::without_emails;
 use anyhow::{Context, Result, bail};
 
 /// What an agent key stands for.
@@ -161,6 +161,7 @@ impl Services {
         let Some(pin) = ticket.session_pin.as_deref().filter(|_| own) else {
             return Ok(None);
         };
+        // A host only changes how the runtime runs, never its login.
         let session = self.resolve_pinned(agent, Some(pin), None)?;
         let now = self.resolve(agent)?.login();
         Ok(Some(session).filter(|s| s.login() != now))
@@ -202,16 +203,10 @@ impl Services {
         let dir = account_dir(&self.settings.state_dir(), id)?;
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("cannot create {}", dir.display()))?;
-        let cli = settings.driver.cli();
-        settings
-            .env
-            .insert(cli.account_variable.to_owned(), dir.display().to_string());
-        // The variables the CLI follows before the account's (OpenCode reads
-        // XDG_DATA_HOME before HOME). An empty value is one it takes as not set,
-        // and it wins over the runtime's own value and the daemon's.
-        for name in cli.account_without {
-            settings.env.insert((*name).to_owned(), String::new());
-        }
+        settings.env.insert(
+            settings.driver.cli().account_variable.to_owned(),
+            dir.display().to_string(),
+        );
         Ok(())
     }
 
