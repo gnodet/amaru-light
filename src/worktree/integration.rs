@@ -5,7 +5,7 @@
 //! one would replay their old commits.
 
 use super::{PUSH_REMOTE, Workspace, git};
-use crate::{forge::Target, process};
+use crate::{forge::Target, process, site::Site};
 use anyhow::{Result, bail};
 use std::path::Path;
 
@@ -23,7 +23,7 @@ pub enum Merged {
 /// `None` when it exits 1, which git uses for a "no" answer (a conflict, not
 /// an ancestor, no such commit); an error for anything else, such as a
 /// repository it cannot read.
-async fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>> {
+async fn answer(site: &dyn Site, dir: &Path, args: &[&str]) -> Result<Option<String>> {
     let spec = process::Spec {
         program: "git".into(),
         args: args.iter().map(|s| (*s).to_owned()).collect(),
@@ -32,12 +32,14 @@ async fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>> {
         ..process::Spec::default()
     };
     let mut first = None;
-    let out = process::run(&spec, None, &mut |line| {
-        if first.is_none() {
-            first = Some(line.trim().to_owned());
-        }
-    })
-    .await?;
+    let out = site
+        .run_watched(&spec, None, &mut |line| {
+            if first.is_none() {
+                first = Some(line.trim().to_owned());
+            }
+            true
+        })
+        .await?;
     match out.exit {
         process::Exit::Code(0) => Ok(Some(first.unwrap_or_default())),
         process::Exit::Code(1) => Ok(None),
@@ -46,26 +48,27 @@ async fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>> {
 }
 
 /// The tree of merging `b` into `a`, or `None` on a conflict.
-async fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<Option<String>> {
-    answer(dir, &["merge-tree", "--write-tree", a, b]).await
+async fn merge_tree(site: &dyn Site, dir: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    answer(site, dir, &["merge-tree", "--write-tree", a, b]).await
 }
 
 impl Workspace {
     /// Merge each of `parents` (a branch name and its commit), in order, onto
     /// `base` (a ref of the clone of `target`, such as `upstream/main`), and
     /// return the integration commit; or which parents conflict. Nothing is
-    /// pushed.
+    /// pushed. It runs where the workspace's clone is, on its site.
     pub async fn merge_parents(
         &self,
         target: &Target,
         base: &str,
         parents: &[(String, String)],
     ) -> Result<Merged> {
+        let site = self.site();
         let mirror = self.mirror(&target.upstream);
         let mut tip = self.resolve(&mirror, base).await?;
         for (k, (branch, parent)) in parents.iter().enumerate() {
-            let Some(tree) = merge_tree(&mirror, &tip, parent).await? else {
-                return Ok(Merged::Conflict(culprits(&mirror, parents, k).await?));
+            let Some(tree) = merge_tree(site, &mirror, &tip, parent).await? else {
+                return Ok(Merged::Conflict(culprits(site, &mirror, parents, k).await?));
             };
             let message = format!("Merge {branch} into the integration branch");
             let args = [
@@ -78,7 +81,7 @@ impl Workspace {
                 "-m",
                 &message,
             ];
-            tip = git(&mirror, &args).await?.trim().to_owned();
+            tip = git(site, &mirror, &args).await?.trim().to_owned();
         }
         Ok(Merged::Built(tip))
     }
@@ -95,9 +98,9 @@ impl Workspace {
         let mirror = self.mirror(&target.upstream);
         let url = self.url(target.push_repo());
         let refspec = format!("+{commit}:refs/heads/{branch}");
-        git(&mirror, &["push", "--quiet", &url, &refspec]).await?;
+        git(self.site(), &mirror, &["push", "--quiet", &url, &refspec]).await?;
         let tracking = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
-        git(&mirror, &["update-ref", &tracking, commit]).await?;
+        git(self.site(), &mirror, &["update-ref", &tracking, commit]).await?;
         Ok(())
     }
 
@@ -106,20 +109,21 @@ impl Workspace {
     /// already gone is left so, which makes a second delete (an operator's
     /// cancel, then the job's own end) harmless.
     pub async fn delete_remote_branch(&self, target: &Target, branch: &str) -> Result<()> {
+        let site = self.site();
         let mirror = self.mirror(&target.upstream);
         let url = self.url(target.push_repo());
         let head = format!("refs/heads/{branch}");
-        if !git(&mirror, &["ls-remote", "--heads", &url, &head])
+        if !git(site, &mirror, &["ls-remote", "--heads", &url, &head])
             .await?
             .trim()
             .is_empty()
         {
             let refspec = format!(":{head}");
-            git(&mirror, &["push", "--quiet", &url, &refspec]).await?;
+            git(site, &mirror, &["push", "--quiet", &url, &refspec]).await?;
         }
         let tracking = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
         if self.has_commit(&mirror, &tracking).await? {
-            git(&mirror, &["update-ref", "-d", &tracking]).await?;
+            git(site, &mirror, &["update-ref", "-d", &tracking]).await?;
         }
         Ok(())
     }
@@ -128,23 +132,28 @@ impl Workspace {
     /// commit git does not know is an error, not a "no".
     pub async fn is_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
         let args = ["merge-base", "--is-ancestor", ancestor, descendant];
-        Ok(answer(dir, &args).await?.is_some())
+        Ok(answer(self.site(), dir, &args).await?.is_some())
     }
 
     /// Whether `rev` names a commit in `dir`.
     pub async fn has_commit(&self, dir: &Path, rev: &str) -> Result<bool> {
         let rev = format!("{rev}^{{commit}}");
         let args = ["rev-parse", "--verify", "--quiet", &rev];
-        Ok(answer(dir, &args).await?.is_some())
+        Ok(answer(self.site(), dir, &args).await?.is_some())
     }
 }
 
 /// Which parents to name when parent `k` does not merge onto the others: the
 /// first earlier parent it conflicts with, or `k` alone when it conflicts
 /// with the base itself.
-async fn culprits(mirror: &Path, parents: &[(String, String)], k: usize) -> Result<Vec<usize>> {
+async fn culprits(
+    site: &dyn Site,
+    mirror: &Path,
+    parents: &[(String, String)],
+    k: usize,
+) -> Result<Vec<usize>> {
     for j in 0..k {
-        if merge_tree(mirror, &parents[j].1, &parents[k].1)
+        if merge_tree(site, mirror, &parents[j].1, &parents[k].1)
             .await?
             .is_none()
         {

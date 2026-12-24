@@ -455,7 +455,7 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), self.plan_section().await?));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars)) + &brief.notes;
         let prompt = self.with_guidance(prompt)?;
         self.assess_default_effort()?;
@@ -593,7 +593,7 @@ impl Job<'_> {
                 continue;
             }
             let cancel = self.cancel.clone();
-            if let Some(failure) = checks::run_one(check, worktree, cancel).await? {
+            if let Some(failure) = checks::run_one(self.site(), check, worktree, cancel).await? {
                 return Ok(Some(failure));
             }
             progress.pass(check);
@@ -646,7 +646,8 @@ impl Job<'_> {
         }
         self.log(&format!("running `{}` again", failure.name));
         let worktree = self.worktree()?;
-        let again = checks::run(&checks[at..], &worktree, self.cancel.clone()).await?;
+        let cancel = self.cancel.clone();
+        let again = checks::run(self.site(), &checks[at..], &worktree, cancel).await?;
         if again.is_none() {
             self.log(&format!("`{}` passed the second time: flaky", failure.name));
             self.event("CHECK_FLAKY", &serde_json::json!({ "check": failure.name }))?;
@@ -870,7 +871,7 @@ impl Job<'_> {
             branch: branch.to_owned(),
             base: base.unwrap_or_else(|| self.project.base_branch.clone()),
             title: self.pr_title(),
-            body: self.pr_body(&log),
+            body: self.pr_body(&log, &self.read_plan().await?),
         })
     }
 
@@ -893,7 +894,7 @@ impl Job<'_> {
         Subject::Issue(provider.issue(number)).markdown(Some(&*provider))
     }
 
-    fn pr_body(&self, log: &str) -> String {
+    fn pr_body(&self, log: &str, plan: &str) -> String {
         let t = &self.ticket;
         let subject = t.subject();
         // A takeover of a pull request supersedes it; one that came from an
@@ -915,7 +916,7 @@ impl Job<'_> {
         format!(
             "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
             subject.markdown(Some(&*self.project.provider())),
-            self.effort_section(),
+            self.effort_section(plan),
             self.verification(),
         )
     }
@@ -952,13 +953,13 @@ impl Job<'_> {
     /// The effort the ticket ran at and whether it was planned, for the pull
     /// request. Shown only when a project opted into the effort or plan phase,
     /// so a project that did not keeps today's pull request body.
-    fn effort_section(&self) -> String {
+    fn effort_section(&self, plan: &str) -> String {
         let opted_in = self.project.plan != crate::settings::Adaptive::Off
             || self.project.effort != crate::settings::EffortSettings::default();
         if !opted_in {
             return String::new();
         }
-        let planned = !self.read_plan().trim().is_empty();
+        let planned = !plan.trim().is_empty();
         let Some(effort) = self.ticket.effort.as_deref() else {
             return String::new();
         };

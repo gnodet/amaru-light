@@ -16,6 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::sync::Arc;
 
 /// A stopped agent step whose work the operator publishes as it is.
 #[derive(Debug)]
@@ -74,11 +75,16 @@ fn runs_again(graph: &Graph, node: &Node, ticket: &Ticket) -> Result<()> {
 
 /// The branch has work on it. Without any, the stopped step would count as done
 /// and unblocking the ticket could never give the agent another turn at it.
+/// The worktree is read where it is: on the ticket's host, if it has one.
 async fn check_work(svc: &Services, ticket: &Ticket) -> Result<()> {
     let (Some(worktree), Some(base)) = (&ticket.worktree, ticket.base_ref()) else {
         return Ok(());
     };
-    if ticket.pr_number.is_some() || !worktree.exists() {
+    if ticket.pr_number.is_some() {
+        return Ok(());
+    }
+    let svc = Arc::new(svc.clone()).for_ticket(ticket, crate::lifecycle::QUICK_WAIT)?;
+    if !svc.workspace.site().exists(worktree).await? {
         return Ok(());
     }
     if !svc.workspace.has_work(worktree, &base).await? {

@@ -71,6 +71,7 @@ const project: Project = {
   self_review: 'same_agent',
   reviewers: ['octocat'],
   waiting_for_sign_in: [],
+  agent_places: { claude: [{ name: 'local', ready: true }] },
   jira_token_set: false,
   settings: {
     repo: REPO,

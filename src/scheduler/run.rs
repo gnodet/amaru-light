@@ -1,16 +1,23 @@
 //! Running tickets on the worker slots.
 
 use super::{
-    Scheduler, lock, log, log_err,
+    Scheduler,
+    host_queue::Asked,
+    hosts::Place,
+    lock, log, log_err,
     slots::{SlotGuard, Take, Waiting, step_rank},
 };
 use crate::{
+    db::Conflict,
+    host::hub::Permit,
     lifecycle::{Job, Outranked, Services},
+    site::HostGone,
     ticket::Ticket,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 use std::{
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,12 +26,28 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// What a running ticket holds: a worker slot of the daemon's machine, or a
+/// host. Dropping it gives it back.
+#[derive(Debug, Default)]
+pub(super) struct Slot {
+    _local: Option<SlotGuard>,
+    host: Option<Permit>,
+}
+
+/// The request for what a ticket that takes a worker runs on.
+enum Request {
+    /// A worker slot of the daemon's machine.
+    Local(Take),
+    /// A host: the ticket's own, or any one.
+    Host(Asked),
+}
+
 /// What a dispatched job needs about its worker slot.
-struct Seat {
+pub(super) struct Seat {
     /// Whether the ticket takes a slot.
     worker: bool,
     /// The request for it, made in `dispatch`.
-    take: Option<Take>,
+    take: Option<Request>,
     /// The ticket's extra rank as a stack parent.
     bonus: u32,
 }
@@ -69,13 +92,10 @@ impl Scheduler {
 
     /// Whether the ticket takes a slot, and its request for one (inside
     /// the open batch) when it does.
-    fn seat(&self, ticket: &Ticket) -> Seat {
+    pub(super) fn seat(&self, ticket: &Ticket) -> Seat {
         let worker = self.uses_worker(ticket);
         let bonus = if worker { self.stack_bonus(ticket) } else { 0 };
-        let take = worker.then(|| {
-            let rank = step_rank(ticket.state) + bonus;
-            self.slots.acquire(ticket.id, ticket.state, rank)
-        });
+        let take = worker.then(|| self.request(ticket, step_rank(ticket.state) + bonus));
         Seat {
             worker,
             take,
@@ -83,15 +103,40 @@ impl Scheduler {
         }
     }
 
+    /// Ask for what the ticket runs on: a worker slot of the daemon's
+    /// machine, or with hosts the ticket's own host, or any one. The jobs
+    /// that wait for a host have no batch to open: none of them is offered
+    /// a host before the jobs of `dispatch` start, after every request.
+    fn request(&self, ticket: &Ticket, rank: u32) -> Request {
+        let sticky = match self.place(ticket) {
+            Place::Local => {
+                return Request::Local(self.slots.acquire(ticket.id, ticket.state, rank));
+            }
+            Place::Host(host) => Some(host),
+            Place::Any => None,
+        };
+        Request::Host(self.host_queue.ask(ticket.clone(), rank, sticky))
+    }
+
     /// Asked by a job at each state change: whether its ticket (with its
-    /// stack `bonus`) should give its slot to a waiting job that outranks
-    /// the new step. A yes is noted in `yielded`, so that the job is
-    /// started again at once.
-    fn outranked(&self, bonus: u32, yielded: &Arc<AtomicBool>) -> Outranked {
+    /// stack `bonus`) should give its slot, or the `host` it holds, to a
+    /// waiting job that outranks the new step. A yes is noted in `yielded`,
+    /// so that the job is started again at once.
+    fn outranked(
+        self: &Arc<Self>,
+        bonus: u32,
+        yielded: &Arc<AtomicBool>,
+        host: Option<&str>,
+    ) -> Outranked {
         let slots = Arc::clone(&self.slots);
         let yielded = Arc::clone(yielded);
+        let on_host = host.map(|host| (Arc::clone(self), host.to_owned()));
         Arc::new(move |state| {
-            let outranked = slots.outranked(step_rank(state) + bonus);
+            let rank = step_rank(state) + bonus;
+            let outranked = match &on_host {
+                Some((me, host)) => me.outranked_on(host, rank),
+                None => slots.outranked(rank),
+            };
             if outranked {
                 yielded.store(true, Ordering::SeqCst);
             }
@@ -99,15 +144,27 @@ impl Scheduler {
         })
     }
 
+    /// Whether a job that waits for `host`, and whose agents are signed in
+    /// there, ranks above `rank`.
+    fn outranked_on(&self, host: &str, rank: u32) -> bool {
+        self.host_queue
+            .outranked(host, rank, &|waiting| self.usable_by(waiting, host))
+    }
+
     async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>, seat: Seat) {
         let id = ticket.id;
-        let worker = seat.worker;
-        let slot = match seat.take {
-            Some(take) => self.take_slot(&ticket, take).await,
-            None => None,
+        let (worker, bonus) = (seat.worker, seat.bonus);
+        let slot = match Box::pin(self.seated(&ticket, seat, cancel.clone())).await {
+            Ok(slot) => slot,
+            Err(e) => {
+                // The next poll starts the ticket again.
+                log(&format!("{}: no slot: {e:#}", ticket.reference()));
+                self.done_with(id);
+                return;
+            }
         };
         let yielded = Arc::new(AtomicBool::new(false));
-        let outranked = worker.then(|| self.outranked(seat.bonus, &yielded));
+        let outranked = worker.then(|| self.outranked(bonus, &yielded, slot.host()));
         // The ticket may have waited for the slot for a long time; work on
         // it as it is now, not as it was when it was dispatched.
         match self.svc().store.get(id) {
@@ -185,6 +242,27 @@ impl Scheduler {
         u32::from(parent)
     }
 
+    /// Wait for what `dispatch` asked for the ticket: a worker slot, or a
+    /// host. A ticket that takes no worker waits for nothing.
+    pub(super) async fn seated(
+        &self,
+        ticket: &Ticket,
+        seat: Seat,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Slot> {
+        Ok(match seat.take {
+            Some(Request::Local(take)) => Slot {
+                _local: self.take_slot(ticket, take).await,
+                host: None,
+            },
+            Some(Request::Host(asked)) => Slot {
+                _local: None,
+                host: Some(self.take_host(ticket, asked, cancel).await?),
+            },
+            None => Slot::default(),
+        })
+    }
+
     /// Wait for the worker slot asked for in `dispatch`, and tell the
     /// ticket's page why it waits. None only if the queue lets go of the
     /// job without a slot, which it does not do.
@@ -246,6 +324,142 @@ impl Scheduler {
             .collect()
     }
 
+    /// Wait for the host asked for in `dispatch`: the ticket's own, or any
+    /// one where its agents are signed in, and tell the ticket's page why it
+    /// waits. The free hosts go to the waiting jobs by rank, whichever of
+    /// them offers. A ticket that had no host gets the one it reserved.
+    ///
+    /// The wait ends without a host when the ticket's own host goes away or
+    /// the job is told to stop (a merged pull request, a closed issue, a
+    /// cancel): the ticket then leaves `running`, so that the main loop can
+    /// finish or cancel it while its host is away. Neither is the ticket's
+    /// fault, and no error is counted; the next poll starts it again.
+    async fn take_host(
+        &self,
+        ticket: &Ticket,
+        mut asked: Asked,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Permit> {
+        let hub = self.svc().hub.clone().context("hosts are not enabled")?;
+        let mut told = false;
+        loop {
+            still_wanted(ticket, &hub, &cancel)?;
+            // Enabled before the offer, so that a host freed in between is
+            // seen.
+            let mut changed = pin!(hub.changed().notified());
+            changed.as_mut().enable();
+            self.host_queue
+                .offer(&|waiting, sticky| self.reserve(&hub, waiting, sticky));
+            if let Some(permit) = asked.taken() {
+                return self.assigned(ticket, permit);
+            }
+            // A job that got a free host did not wait: say nothing.
+            if !std::mem::replace(&mut told, true) {
+                self.note_host_wait(ticket, &hub, &asked);
+            }
+            // Sign-ins change without the hub knowing: look again each poll.
+            let again = self.svc().settings.daemon.poll_interval.0;
+            tokio::select! {
+                granted = asked.granted() => {
+                    let permit = granted.context("the queue of the hosts let go of the job")?;
+                    return self.assigned(ticket, permit);
+                }
+                () = &mut changed => {}
+                () = tokio::time::sleep(again) => {}
+                () = stopped(&mut cancel) => {}
+            }
+        }
+    }
+
+    /// The host kept for `ticket`, recorded as its own.
+    fn assigned(&self, ticket: &Ticket, permit: Permit) -> Result<Permit> {
+        self.assign_host(ticket.id, permit.host())?;
+        Ok(permit)
+    }
+
+    /// Keep a free host for `ticket`: `sticky`, its own, or any one where
+    /// its agents are signed in.
+    fn reserve(
+        &self,
+        hub: &Arc<crate::host::Hub>,
+        ticket: &Ticket,
+        sticky: Option<&str>,
+    ) -> Option<Permit> {
+        hub.reserve(ticket.id, sticky, &|host| self.usable_by(ticket, host))
+    }
+
+    /// Log that the ticket waits for a host, and record it on its page with
+    /// the tickets that hold the hosts and where it stands.
+    fn note_host_wait(&self, ticket: &Ticket, hub: &crate::host::Hub, asked: &Asked) {
+        let reference = ticket.reference();
+        let host = ticket.host();
+        let which = host.map_or_else(|| "a host".to_owned(), |h| format!("host {h}"));
+        let holders = self.host_holders(hub);
+        let (position, waiting) = asked.standing().unwrap_or((1, 1));
+        log(&format!(
+            "{reference}: waiting for {which} ({position} of {waiting}; held by {})",
+            holders.join(", ")
+        ));
+        // The event log is best effort.
+        log_err(
+            self.svc().store.event(
+                ticket.id,
+                "WAITING_FOR_SLOT",
+                &json!({
+                    "state": ticket.state,
+                    "host": host,
+                    "holders": holders,
+                    "position": position,
+                    "waiting": waiting,
+                }),
+            ),
+            &format!("{reference}: cannot record WAITING_FOR_SLOT"),
+        );
+    }
+
+    /// The tickets that hold a host, as `owner/name#N (state) on host`.
+    fn host_holders(&self, hub: &crate::host::Hub) -> Vec<String> {
+        // Only the log and the event name the holders: one that cannot be
+        // read is named by its id.
+        let held = hub
+            .hosts()
+            .into_iter()
+            .filter_map(|h| Some((h.ticket?, h.name)));
+        held.map(|(id, host)| match self.svc().store.get(id) {
+            Ok(Some(t)) => format!("{} ({}) on {host}", t.reference(), t.state),
+            Ok(None) => format!("ticket {id} on {host}"),
+            Err(e) => {
+                log(&format!("ticket {id}: cannot read it: {e:#}"));
+                format!("ticket {id} on {host}")
+            }
+        })
+        .collect()
+    }
+
+    /// Record the host a ticket runs on, from the stored ticket and before
+    /// the job starts. A ticket that has one keeps it.
+    fn assign_host(&self, id: i64, host: &str) -> Result<()> {
+        for _ in 0..3 {
+            let Some(mut ticket) = self.svc().store.get(id)? else {
+                return Ok(());
+            };
+            if ticket.host().is_some() || !ticket.state.needs_slot() {
+                return Ok(());
+            }
+            ticket.set_host(Some(host));
+            let payload = json!({ "host": host });
+            match self
+                .svc()
+                .store
+                .save_with_event(&mut ticket, None, "HOST_ASSIGNED", &payload)
+            {
+                Err(e) if e.is::<Conflict>() => {}
+                result => return result,
+            }
+        }
+        anyhow::bail!("ticket {id} kept changing; it has no host yet")
+    }
+
     async fn run_ticket(
         &self,
         ticket: Ticket,
@@ -266,7 +480,7 @@ impl Scheduler {
     }
 
     /// Drive the ticket; after repeated errors, block it with the last one.
-    async fn drive(
+    pub(super) async fn drive(
         &self,
         ticket: Ticket,
         cancel: watch::Receiver<bool>,
@@ -275,22 +489,27 @@ impl Scheduler {
     ) -> Result<crate::ticket::State> {
         let id = ticket.id;
         // The job keeps the services it starts with, settings and all.
-        let svc = self.svc();
+        // With a host, the workspace routes through the hub.
+        let svc = match svc_for_ticket(&self.svc(), &ticket) {
+            Ok(svc) => svc,
+            Err(e) if e.is::<HostGone>() => return Err(self.waiting_for_host(id, e)),
+            Err(e) => return Err(e),
+        };
         // Boxed, and built outside this future: a job is large, and this
         // future holds two.
         let mut job = new_job(&svc, ticket, Some(cancel), Some(worker), outranked)?;
         let Err(error) = Box::pin(job.drive()).await else {
             return Ok(job.into_ticket().state);
         };
+        // A host that went away is not the ticket's fault either: it waits
+        // for the host, and asking the same host again would only wait more.
+        if error.is::<HostGone>() {
+            return Err(self.waiting_for_host(id, error));
+        }
         // An agent signed out mid-run is not the ticket's fault: do not count
         // the error, and start the ticket again once the agent is signed in.
-        if !Box::pin(self.still_signed_in(job.ticket())).await {
-            self.svc().store.event(
-                id,
-                "WAITING_FOR_SIGN_IN",
-                &serde_json::json!({ "error": format!("{error:#}") }),
-            )?;
-            return Err(error.context("the agent is not signed in; the ticket waits for it"));
+        if let Some(wait) = Box::pin(self.signed_out(job.ticket(), &error)).await? {
+            return Err(wait);
         }
         let pause = self.count_error(id, &error)?;
         if pause.is_none() {
@@ -305,6 +524,43 @@ impl Scheduler {
             lock(&self.errors).remove(&id);
         }
         Err(error)
+    }
+
+    /// Whether the error is an agent or a host that went away, and not the
+    /// ticket's fault: the error to return, after recording the wait.
+    async fn signed_out(
+        &self,
+        ticket: &Ticket,
+        error: &anyhow::Error,
+    ) -> Result<Option<anyhow::Error>> {
+        let id = ticket.id;
+        match self.still_signed_in(ticket).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let payload = json!({ "error": format!("{error:#}") });
+                self.svc()
+                    .store
+                    .event(id, "WAITING_FOR_SIGN_IN", &payload)?;
+                let context = "the agent is not signed in; the ticket waits for it";
+                return Ok(Some(anyhow::anyhow!("{error:#}").context(context)));
+            }
+            Err(e) if e.is::<HostGone>() => return Ok(Some(self.waiting_for_host(id, e))),
+            // The check failed: go on as if the agent were signed in.
+            Err(e) => log(&format!("ticket {id}: cannot check the sign-in: {e:#}")),
+        }
+        Ok(None)
+    }
+
+    /// Record that the ticket waits for its host: no error is counted, and
+    /// the ticket is not blocked. It starts again once the host is back.
+    fn waiting_for_host(&self, id: i64, error: anyhow::Error) -> anyhow::Error {
+        let payload = json!({ "error": format!("{error:#}") });
+        // The event log is best effort.
+        log_err(
+            self.svc().store.event(id, "WAITING_FOR_HOST", &payload),
+            &format!("ticket {id}: cannot record WAITING_FOR_HOST"),
+        );
+        error.context("the host is gone; the ticket waits for it")
     }
 
     /// Count one more error in a row for the ticket, record it, and set when
@@ -345,6 +601,39 @@ impl Scheduler {
     }
 }
 
+impl Slot {
+    /// The host the ticket holds, if it holds one.
+    pub(super) fn host(&self) -> Option<&str> {
+        self.host.as_ref().map(Permit::host)
+    }
+}
+
+/// Whether a job that waits for a host should go on waiting: not when the
+/// ticket's own host is offline (`HostGone`), nor when it is told to stop.
+fn still_wanted(
+    ticket: &Ticket,
+    hub: &crate::host::Hub,
+    cancel: &watch::Receiver<bool>,
+) -> Result<()> {
+    if let Some(host) = ticket.host()
+        && !hub.online(host)
+    {
+        return Err(HostGone(format!("{host}: offline")).into());
+    }
+    if *cancel.borrow() {
+        anyhow::bail!("stopped while waiting for a host");
+    }
+    Ok(())
+}
+
+/// Until the job is told to stop. Without a sender nobody can stop it, and
+/// this never ends.
+async fn stopped(cancel: &mut watch::Receiver<bool>) {
+    if cancel.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// A job for `ticket`, on the heap.
 fn new_job(
     svc: &Services,
@@ -361,4 +650,10 @@ fn new_job(
         job = job.yield_to(outranked);
     }
     Ok(Box::new(job))
+}
+
+/// A `Services` whose workspace routes through the host, when the ticket
+/// has one. An offline host is `HostGone`.
+fn svc_for_ticket(svc: &Arc<Services>, ticket: &Ticket) -> Result<Arc<Services>> {
+    svc.for_ticket(ticket, crate::lifecycle::HOST_WAIT)
 }

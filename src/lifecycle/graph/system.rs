@@ -118,6 +118,7 @@ impl Job<'_> {
             }
             PlanEnd::Skipped => Ok(ended(&[])),
             PlanEnd::Planned => {
+                let plan = self.read_plan().await?;
                 let (level, plan_needed) = self.ticket.effort.as_deref().map_or_else(
                     || (self.project.effort.default, false),
                     |e| (e.level, e.plan_needed.unwrap_or(false)),
@@ -125,7 +126,7 @@ impl Job<'_> {
                 Ok(ended(&[
                     ("level", json!(level)),
                     ("plan_needed", json!(plan_needed)),
-                    ("plan", json!(self.read_plan())),
+                    ("plan", json!(plan)),
                 ]))
             }
         }
@@ -217,7 +218,7 @@ impl Job<'_> {
     /// Post what the agent steps found on the issue.
     async fn post_analysis(&mut self) -> Result<Exec> {
         let worktree = self.worktree()?;
-        let file = read_analysis(&worktree)?;
+        let file = read_analysis(self.site(), &worktree).await?;
         let text = if file.trim().is_empty() {
             self.ticket.summary.clone().unwrap_or_default()
         } else {

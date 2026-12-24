@@ -222,48 +222,56 @@ impl Job<'_> {
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
-            self.save_plan(plan)?;
+            self.save_plan(plan).await?;
             self.event("PLAN_WRITTEN", &json!({ "summary": report.summary }))?;
             self.log("wrote a plan for the implementation");
         }
         Ok(None)
     }
 
-    /// Write the plan to the worktree, outside the branch, for later turns.
-    fn save_plan(&self, plan: &str) -> Result<()> {
-        let dir = self.worktree()?.join(".amaru");
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("plan.md"), format!("{}\n", plan.trim()))?;
-        Ok(())
+    /// Write the plan to the worktree, outside the branch, for later turns:
+    /// through the ticket's site, as the worktree may be on a host.
+    async fn save_plan(&self, plan: &str) -> Result<()> {
+        let file = self.worktree()?.join(PLAN_FILE);
+        let text = format!("{}\n", plan.trim());
+        self.site().write(&file, text.as_bytes(), 0o644).await
     }
 
     /// The plan an earlier turn wrote, if there is one. A missing plan is the
     /// normal case (no plan was written, or a recreated worktree lost it, so the
     /// turn goes on without one); any other read error is logged, not hidden.
-    pub(super) fn read_plan(&self) -> String {
+    /// Read through the ticket's site; a lost host is an error like the
+    /// turn's other reads.
+    pub(super) async fn read_plan(&self) -> Result<String> {
         let Ok(worktree) = self.worktree() else {
-            return String::new();
+            return Ok(String::new());
         };
-        match std::fs::read_to_string(worktree.join(PLAN_FILE)) {
-            Ok(plan) => plan,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        match self.site().read(&worktree.join(PLAN_FILE)).await {
+            Ok(plan) => Ok(plan
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
+                .unwrap_or_default()),
+            Err(e) if e.is::<crate::site::HostGone>() => Err(e),
             Err(e) => {
                 self.log(&format!("cannot read {PLAN_FILE}: {e}"));
-                String::new()
+                Ok(String::new())
             }
         }
     }
 
     /// The `## The plan` section for an implement or step prompt, empty when
     /// there is no plan.
-    pub(super) fn plan_section(&self) -> String {
-        let plan = self.read_plan();
-        if plan.trim().is_empty() {
-            return String::new();
-        }
-        format!(
-            "\n## The plan\n\n{}\n\nFollow this plan; if it is wrong, say where in your summary.\n",
-            plan.trim()
-        )
+    pub(super) async fn plan_section(&self) -> Result<String> {
+        Ok(plan_section(&self.read_plan().await?))
     }
+}
+
+/// The `## The plan` section for `plan`, empty when there is none.
+fn plan_section(plan: &str) -> String {
+    if plan.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n## The plan\n\n{}\n\nFollow this plan; if it is wrong, say where in your summary.\n",
+        plan.trim()
+    )
 }

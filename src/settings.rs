@@ -412,6 +412,9 @@ pub struct DaemonSettings {
     /// off unless `enabled: true` or `AMARU_WANAKU=1`.
     #[serde(default)]
     pub wanaku: WanakuSettings,
+    /// Remote hosts that run agent turns and checks.
+    #[serde(default)]
+    pub hosts: HostsSettings,
 }
 
 impl DaemonSettings {
@@ -436,7 +439,78 @@ impl Default for DaemonSettings {
             web: WebSettings::default(),
             guard: GuardSettings::default(),
             wanaku: WanakuSettings::default(),
+            hosts: HostsSettings::default(),
         }
+    }
+}
+
+/// Remote hosts that run agent turns and checks for the daemon.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsSettings {
+    /// Off by default: the daemon runs everything locally.
+    #[serde(default)]
+    pub enabled: bool,
+    /// What each host runs an agent with, by the host's `--name`. The
+    /// daemon file's runtimes name paths of the daemon's own machine, so a
+    /// host with the CLI elsewhere, or reaching a different endpoint, says
+    /// so here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, HostSettings>,
+}
+
+impl HostsSettings {
+    /// What `agent` runs with on `host`: the runtime's settings with the
+    /// host's overrides applied, or the runtime's own when the host names
+    /// none.
+    pub fn on_host(&self, host: &str, agent: &str, settings: &AgentSettings) -> AgentSettings {
+        let Some(over) = self.hosts.get(host).and_then(|h| h.agents.get(agent)) else {
+            return settings.clone();
+        };
+        over.apply(settings)
+    }
+}
+
+/// One host's own settings.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSettings {
+    /// What this host runs each agent with, by runtime name. A runtime the
+    /// host does not name runs with the daemon file's settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentOverride>,
+}
+
+/// What one host changes about one runtime. Everything else — the driver,
+/// the login commands, the model — stays the runtime's.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOverride {
+    /// The executable on this host, when it is not the runtime's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra arguments on this host, replacing the runtime's when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// Environment variables merged over the runtime's: a name the runtime
+    /// also sets takes this value, the rest are added. An endpoint the
+    /// daemon reaches on a private network belongs here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl AgentOverride {
+    /// `settings` as this host runs them.
+    fn apply(&self, settings: &AgentSettings) -> AgentSettings {
+        let mut out = settings.clone();
+        if let Some(command) = &self.command {
+            out.command.clone_from(command);
+        }
+        if let Some(args) = &self.args {
+            out.args.clone_from(args);
+        }
+        out.env.extend(self.env.clone());
+        out
     }
 }
 
@@ -1228,6 +1302,17 @@ pub struct Settings {
 /// The most tickets the daemon will work on at once.
 pub const MAX_PARALLEL: usize = 4;
 
+/// Refuse a `max_parallel` out of range. 0, a daemon that hands every
+/// ticket to a host, is only allowed with `hosts` on; without hosts the
+/// range is the one it always was.
+pub fn check_max_parallel(n: usize, hosts: bool) -> Result<()> {
+    let low = usize::from(!hosts);
+    if !(low..=MAX_PARALLEL).contains(&n) {
+        bail!("max_parallel must be between {low} and {MAX_PARALLEL}");
+    }
+    Ok(())
+}
+
 /// The daemon file read when none is named.
 pub const DEFAULT_FILE: &str = "amaru.yaml";
 /// The environment variable naming the daemon file.
@@ -1455,9 +1540,10 @@ impl Settings {
     }
 
     fn validate_daemon(&self) -> Result<()> {
-        if !(1..=MAX_PARALLEL).contains(&self.daemon.max_parallel) {
-            bail!("max_parallel must be between 1 and {MAX_PARALLEL}");
+        if self.daemon.max_parallel == 0 && !self.daemon.hosts.enabled {
+            bail!("max_parallel is 0 and hosts are off: nothing would run a ticket");
         }
+        check_max_parallel(self.daemon.max_parallel, self.daemon.hosts.enabled)?;
         if self
             .daemon
             .web
@@ -1471,6 +1557,9 @@ impl Settings {
             );
         }
         validate_github_host(&self.daemon.github_host)?;
+        if self.daemon.hosts.enabled && !self.daemon.web.enabled {
+            bail!("hosts.enabled needs web.enabled: the host protocol runs over the web server");
+        }
         self.daemon.wanaku.validate()
     }
 
@@ -1858,6 +1947,23 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_works_on_no_ticket_needs_hosts() {
+        // 0 is the orchestrator: every ticket runs on a host. Without
+        // hosts nothing would ever run it, so the file is refused.
+        let err = load(&format!("{DAEMON}max_parallel: 0\n"), PROJECT).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("nothing would run a ticket"),
+            "{err:#}"
+        );
+        let with_hosts = load(
+            &format!("{DAEMON}max_parallel: 0\nhosts:\n  enabled: true\n"),
+            PROJECT,
+        )
+        .unwrap();
+        assert_eq!(with_hosts.daemon.max_parallel, 0);
+    }
+
+    #[test]
     fn checks_take_a_worker_slot_unless_all_run_elsewhere() {
         let checking = |checks: &str, failed: bool| {
             let settings = load(DAEMON, &format!("{PROJECT}{checks}")).unwrap();
@@ -2051,5 +2157,41 @@ mod example_tests {
         assert!(settings.projects[0].delete_merged_branches);
         let minimal = Settings::load(&path.with_file_name("amaru.yaml")).unwrap();
         assert!(minimal.projects.is_empty() && minimal.daemon.agents.is_empty());
+    }
+
+    /// The hosts block of `examples/daemon.yaml` is commented out, so this
+    /// checks the shape the comment shows actually parses and applies.
+    #[test]
+    fn the_documented_host_override_parses_and_applies() {
+        let hosts: HostsSettings = serde_yaml::from_str(
+            "enabled: true\n\
+             hosts:\n  \
+               macbook:\n    \
+                 agents:\n      \
+                   claude:\n        \
+                     command: /opt/homebrew/bin/claude\n        \
+                     env:\n          \
+                       ANTHROPIC_BASE_URL: http://10.0.0.2:8080\n",
+        )
+        .unwrap();
+        let mut settings = AgentSettings::bare(DriverKind::Claude, "/usr/bin/claude");
+        settings.args = vec!["--print".to_owned()];
+        settings.env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "http://localhost".to_owned(),
+        );
+        settings.env.insert("KEEP".to_owned(), "mine".to_owned());
+
+        let on_mac = hosts.on_host("macbook", "claude", &settings);
+        assert_eq!(on_mac.command, "/opt/homebrew/bin/claude");
+        assert_eq!(on_mac.args, settings.args, "args it does not name are kept");
+        assert_eq!(on_mac.env["ANTHROPIC_BASE_URL"], "http://10.0.0.2:8080");
+        assert_eq!(on_mac.env["KEEP"], "mine", "env is merged, not replaced");
+
+        // A host or a runtime the block does not name runs as configured.
+        let elsewhere = hosts.on_host("linux-box", "claude", &settings);
+        assert_eq!(elsewhere.command, settings.command);
+        let other = hosts.on_host("macbook", "codex", &settings);
+        assert_eq!(other.command, settings.command);
     }
 }

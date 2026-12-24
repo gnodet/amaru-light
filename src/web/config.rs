@@ -219,6 +219,9 @@ fn policy_view(web: &Web) -> Result<Value, ApiError> {
         },
         "stored": web.svc.store.policy()?,
         "file_keys": settings.sources.policy,
+        // The page offers 0 tickets at once only when a host could take
+        // them: a daemon with neither would never run anything.
+        "hosts_enabled": d.hosts.enabled,
     }))
 }
 

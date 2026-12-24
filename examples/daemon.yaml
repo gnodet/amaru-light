@@ -2,7 +2,8 @@
 # The bot account's token is read by `gh` from the GH_TOKEN environment variable.
 state_dir: data          # relative to this file
 poll_interval: 60s
-max_parallel: 2          # tickets in progress at once (1 to 4)
+max_parallel: 2          # tickets this machine works on at once (0 to 4;
+                         # 0 needs hosts, and leaves every ticket to them)
 gh: gh
 github_host: github.com  # or a GitHub Enterprise host, such as github.example.com
 bot_login: amaru-bot     # optional; its own comments never count as review feedback
@@ -53,6 +54,28 @@ agents:
 
 projects:
   - project.yaml
+
+# Remote hosts: MacBooks that run agent turns and checks for the daemon.
+# They are capacity beside this machine: a new ticket runs on a connected
+# host when one can take it, and here when this machine has a slot of its
+# own (max_parallel above). Set max_parallel to 0 to keep every ticket on
+# the hosts and leave this machine orchestrating. The host token comes
+# from the AMARU_HOST_TOKEN environment variable.
+#
+# The runtimes above name paths and variables of THIS machine. A host that
+# keeps the CLI elsewhere, or reaches a different endpoint, says so under
+# its own --name; `env` is merged over the runtime's, `command` and `args`
+# replace it. Everything else — the driver, the login commands, the model —
+# stays the runtime's.
+# hosts:
+#   enabled: true
+#   hosts:
+#     macbook:
+#       agents:
+#         claude:
+#           command: /opt/homebrew/bin/claude
+#           env:
+#             ANTHROPIC_BASE_URL: http://10.0.0.2:8080
 
 # The prompt guard checks issue text and review comments with a local
 # classifier before an agent reads them. It is on unless `enabled: false`;

@@ -261,9 +261,13 @@ fn terminal_states() -> String {
         .join(",")
 }
 
-/// A ticket from its row's `data` and `version`.
+/// A ticket from its row's `data` and `version`. Its host is read on its
+/// own: see `Ticket::host`.
 fn decode(data: &str, version: i64) -> Result<Ticket> {
     let mut ticket: Ticket = serde_json::from_str(data).context("corrupt ticket row")?;
+    let placed: crate::ticket::TicketHost =
+        serde_json::from_str(data).context("corrupt ticket row")?;
+    ticket.set_host(placed.host.as_deref());
     ticket.version = version;
     Ok(ticket)
 }
@@ -1298,6 +1302,25 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_ticket_keeps_its_host_through_the_store() {
+        let (_dir, store) = store();
+        let mut ticket = store
+            .claim("me/app", 5, "Remote", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.host(), None);
+        ticket.set_host(Some("laptop"));
+        store.save(&mut ticket).unwrap();
+        let read = store.get(ticket.id).unwrap().unwrap();
+        assert_eq!(read.host(), Some("laptop"));
+        assert_eq!(store.unfinished().unwrap()[0].host(), Some("laptop"));
+        let mut local = read;
+        local.set_host(None);
+        store.save(&mut local).unwrap();
+        assert_eq!(store.get(ticket.id).unwrap().unwrap().host(), None);
     }
 
     #[test]
