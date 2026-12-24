@@ -215,6 +215,8 @@ pub fn gateway_launch(wanaku: &WanakuSettings, headers: BTreeMap<String, String>
 impl Job<'_> {
     /// The servers for a turn of `agent` (`Services::mcp_choice`). Each
     /// server left out gets an `MCP_SERVER_FAILED` event that says why.
+    /// On a host, the gateway is left out when its `mcp_url` is a loopback
+    /// address, since the host cannot reach `127.0.0.1` on the server.
     pub(super) fn mcp_servers(
         &self,
         agent_name: &str,
@@ -222,9 +224,10 @@ impl Job<'_> {
         session: Option<&str>,
     ) -> Result<Option<McpSet>> {
         let resolved = self.resolved(agent_name, session)?;
-        let Some(choice) = self.svc.mcp_choice(&resolved, agent, &self.project.repo)? else {
+        let Some(mut choice) = self.svc.mcp_choice(&resolved, agent, &self.project.repo)? else {
             return Ok(None);
         };
+        self.drop_loopback_gateway(&mut choice);
         for (key, why) in &choice.left_out {
             self.mcp_failed(key, why);
         }
@@ -239,11 +242,81 @@ impl Job<'_> {
         Ok(Some(choice.set))
     }
 
+    /// On a host, remove the gateway entry when its `mcp_url` is a loopback
+    /// address the host cannot reach.
+    fn drop_loopback_gateway(&self, choice: &mut McpChoice) {
+        if self.site().host().is_none() {
+            return;
+        }
+        let Some(wanaku) = self.svc.settings.daemon.wanaku.on() else {
+            return;
+        };
+        if !is_loopback_url(&wanaku.mcp_url) {
+            return;
+        }
+        choice.set.launches.retain(|l| l.key != wanaku::GATEWAY_KEY);
+        choice.through_gateway.clear();
+        choice.left_out.push((
+            wanaku::GATEWAY_KEY.to_owned(),
+            format!(
+                "the Wanaku gateway at {} is a loopback address that the host \
+                 cannot reach; set wanaku.mcp_url to an address the hosts can reach",
+                wanaku.mcp_url
+            ),
+        ));
+    }
+
     fn mcp_failed(&self, server: &str, reason: &str) {
         self.log(&format!("MCP server {server} left out: {reason}"));
         self.note_event(
             "MCP_SERVER_FAILED",
             &json!({ "server": server, "reason": reason }),
         );
+    }
+}
+
+/// Whether `url` names a loopback address: `127.x.x.x`, `[::1]`, or
+/// `localhost`.
+fn is_loopback_url(url: &str) -> bool {
+    let authority = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    // `[::1]:8080` keeps its brackets; `127.0.0.1:8080` loses its port.
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::is_loopback_url;
+
+    #[test]
+    fn tells_a_loopback_address_from_one_a_host_can_reach() {
+        for url in [
+            "http://127.0.0.1:18081/amaru/mcp",
+            "http://localhost:18081",
+            "https://LOCALHOST/mcp",
+            "http://[::1]:18081/mcp",
+            "http://127.1.2.3",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.100:18081",
+            "https://wanaku.example.com/mcp",
+            "http://[2001:db8::1]:18081",
+        ] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! End-to-end lifecycle tests: a fake forge, a fake agent CLI and real git.
 
 use super::*;
-use crate::testing::Fake;
+use crate::testing::{Fake, MemorySite};
 use crate::{
     forge::{Feedback, FeedbackKind},
     ticket::{Goal, Origin},
@@ -2452,6 +2452,66 @@ async fn with_wanaku_a_runtime_without_a_profile_gets_the_gateway_and_keeps_its_
     assert_eq!(
         config["mcpServers"]["wanaku"]["url"],
         "http://127.0.0.1:18081/amaru/mcp"
+    );
+}
+
+#[tokio::test]
+async fn on_a_host_the_loopback_gateway_is_left_out() {
+    let fake = Fake::with_wanaku().await;
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(MemorySite::default());
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, Path::new("/host"));
+    let svc = std::sync::Arc::new(copy);
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+    let agent_settings = svc.settings.agent("claude").unwrap().clone();
+    let agent = crate::agent::Agent::new(agent_settings);
+    let choice = job.mcp_servers("claude", &agent, None).unwrap();
+    let set = choice.unwrap();
+    assert!(
+        set.launches.is_empty(),
+        "the gateway should not be in the launches: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_a_host_a_non_loopback_gateway_is_kept() {
+    let fake = Fake::with_daemon(
+        "",
+        "",
+        "wanaku: {enabled: true, api_url: \"http://192.168.1.100:8080\", mcp_url: \"http://192.168.1.100:18081\"}\n",
+    )
+    .await;
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(MemorySite::default());
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, Path::new("/host"));
+    let svc = std::sync::Arc::new(copy);
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+    let agent_settings = svc.settings.agent("claude").unwrap().clone();
+    let agent = crate::agent::Agent::new(agent_settings);
+    let choice = job.mcp_servers("claude", &agent, None).unwrap();
+    let set = choice.unwrap();
+    assert!(
+        set.launches.iter().any(|l| l.key == "wanaku"),
+        "the gateway should be kept: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_the_server_the_loopback_gateway_is_kept() {
+    let fake = Fake::with_wanaku().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let config: serde_json::Value = serde_json::from_str(&fake.mcp_config(0).unwrap()).unwrap();
+    assert!(
+        config["mcpServers"]["wanaku"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1"),
+        "the gateway should be kept on the server"
     );
 }
 
