@@ -926,8 +926,10 @@ export interface Worktree {
   reference: string | null
   state: TicketState | null
   usage: WorktreeUsage
-  /** Its build output, when its project sets `workspace.clean` and the worktree stays. */
+  /** Its build output, when its project sets `workspace.clean` and the worktree stays on the daemon's machine. */
   build: WorktreeBuild | null
+  /** The remote host it is on; `null` for the daemon's machine. */
+  host: string | null
 }
 
 export interface WorktreeBuild {
@@ -937,20 +939,40 @@ export interface WorktreeBuild {
   cleaned_at: string | null
 }
 
+export interface DiskSpace {
+  size_bytes: number
+  free_bytes: number
+}
+
+/** A remote host on the Disk page. */
+export interface HostDisk {
+  name: string
+  /** Whether its worktrees and disk could be read. */
+  available: boolean
+  disk: DiskSpace | null
+  /** Why it is unavailable. */
+  error: string | null
+}
+
 export interface Worktrees {
   worktrees: Worktree[]
-  disk: { size_bytes: number; free_bytes: number } | null
+  /** The daemon's machine. */
+  disk: DiskSpace | null
+  /** Each remote host the daemon knows; empty with hosts off. */
+  hosts: HostDisk[]
 }
 
 export interface WorktreeSize {
   path: string
+  host: string | null
   bytes: number
 }
 
 export interface Removed {
   repo: string
   path: string
-  bytes: number
+  /** `null` when it could not be measured. */
+  bytes: number | null
   error: string | null
 }
 
@@ -975,7 +997,10 @@ export interface BuildFreed {
 export interface Cleaned {
   deleted: Removed[]
   failed: Removed[]
+  /** The bytes of the worktrees deleted whose size is known. */
   freed_bytes: number
+  /** How many worktrees deleted have no known size. */
+  unknown_sizes: number
 }
 
 /** One page of `GET /api/tickets?page=…`. */
