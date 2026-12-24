@@ -46,19 +46,22 @@ interface RowContext {
   states?: StateInfo[]
 }
 
+/** The whole caption in a tooltip when the host is lost: a narrow row cuts its end off first. */
+function captionTitle(t: Ticket, context: RowContext): string | undefined {
+  const host = ticketHost(t, context.hosts)
+  const problem = hostProblem(host)
+  return host && problem ? `Runs on host ${host.name}, ${problem}` : undefined
+}
+
 /** " · on build-mac", and " · host offline" in the warning colour while the ticket runs. */
 function HostCaption({ ticket: t, context }: { ticket: Ticket; context: RowContext }) {
   const host = ticketHost(t, context.hosts)
   if (!host) return null
-  const problem = hostProblem(host)
   return (
     <>
       {` · on ${host.name}`}
-      {problem ? (
-        <span
-          title={`Host ${problem}`}
-          className={isFinished(t.state, context.states) ? undefined : 'text-warning'}
-        >
+      {hostProblem(host) ? (
+        <span className={isFinished(t.state, context.states) ? undefined : 'text-warning'}>
           {` · host ${host.status === 'offline' ? 'offline' : 'unknown'}`}
         </span>
       ) : null}
@@ -85,7 +88,10 @@ const makeColumns = (context: RowContext) =>
           >
             {t.title || '(untitled)'}
           </Link>
-          <span className="truncate font-mono text-caption text-muted-foreground">
+          <span
+            title={captionTitle(t, context)}
+            className="truncate font-mono text-caption text-muted-foreground"
+          >
             {t.reference}
             {t.agent ? ` · ${t.agent}` : ''}
             {t.goal === 'analyze' ? ' · analyze' : ''}

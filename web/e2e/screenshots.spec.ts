@@ -12,6 +12,8 @@ const SCREENS: Screen[] = [
   { name: 'ticket', path: '/#/tickets/1' },
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },
+  // Still in progress on a host that went offline: the warning badge.
+  { name: 'ticket-host-offline', path: '/#/tickets/3' },
   // Finished on a host the daemon has not seen since it started.
   { name: 'ticket-host-unknown', path: '/#/tickets/5' },
   { name: 'projects', path: '/#/projects' },

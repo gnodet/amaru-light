@@ -291,6 +291,8 @@ const tickets: Ticket[] = [
     reason: 'The checks fail on a test that also fails on main.',
     blocked_from: 'CHECKING',
     blocked_at: at(90),
+    // A host that said hello and then went away.
+    host: 'spare-linux',
   }),
   ticket(4, 'QUEUED', 'Document the export command', 120),
   ticket(5, 'DONE', 'Fix the pagination of the search results', 600, {
@@ -313,7 +315,7 @@ const tickets: Ticket[] = [
 
 const hosts: HostView[] = [
   { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
-  { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: null },
+  { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: 3 },
 ]
 
 const counts: TicketCounts = {
@@ -339,7 +341,6 @@ const eventList: TicketEvent[] = [
       waiting: 9,
     },
   },
-  { id: 8, at: at(30), kind: 'HOST_ASSIGNED', payload: { host: 'build-mac' } },
   { id: 3, at: at(30), kind: 'STATE', payload: { from: 'QUEUED', to: 'PREPARING' } },
   { id: 4, at: at(29), kind: 'STATE', payload: { from: 'PREPARING', to: 'IMPLEMENTING' } },
   {
@@ -364,7 +365,15 @@ const eventList: TicketEvent[] = [
   },
 ]
 
-const events: TicketEvents = { events: eventList, has_more: false }
+/** A ticket's events: the shared list, with `HOST_ASSIGNED` for its own host when it has one. */
+function eventsOf(t: Ticket): TicketEvents {
+  const assigned: TicketEvent[] = t.host
+    ? [{ id: 8, at: at(30), kind: 'HOST_ASSIGNED', payload: { host: t.host } }]
+    : []
+  // After the wait for a slot, before the ticket starts preparing.
+  const events = [...eventList.slice(0, 3), ...assigned, ...eventList.slice(3)]
+  return { events, has_more: false }
+}
 
 const pending: Pending = { guidance: [], check_skips: [] }
 
@@ -1236,7 +1245,7 @@ export const ANSWERS: Record<string, Answer> = {
         `/api/tickets/${t.id}/events`,
         (url: URL) => {
           const noAfter = !url.searchParams.has('after')
-          return noAfter ? events : { events: [], has_more: false }
+          return noAfter ? eventsOf(t) : { events: [], has_more: false }
         },
       ],
       [`/api/costs/tickets/${t.id}`, costs],
