@@ -22,8 +22,9 @@ pub use read_only::{ReadOnly, refused};
 
 use crate::{
     mcp::{McpArgs, McpSet},
-    process::{self, Cancel, Exit, Line, Spec},
+    process::{Cancel, Exit, Line, Spec},
     settings::AgentSettings,
+    site::{LocalSite, Site},
 };
 use anyhow::{Context, Result};
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -189,6 +190,9 @@ impl std::fmt::Debug for Agent {
 /// Where a turn runs and how long it may take.
 #[derive(Clone, Debug)]
 pub struct Workplace<'a> {
+    /// Where the process and the MCP files are: the daemon's machine or a
+    /// remote host.
+    pub site: &'a dyn Site,
     pub cwd: &'a Path,
     pub timeout: Duration,
     /// Stop the turn once the agent prints nothing for this long.
@@ -206,9 +210,10 @@ pub struct Workplace<'a> {
 }
 
 impl<'a> Workplace<'a> {
-    /// A turn in `cwd` with only a time limit.
+    /// A turn in `cwd`, on the daemon's machine, with only a time limit.
     pub const fn new(cwd: &'a Path, timeout: Duration) -> Self {
         Self {
+            site: &LocalSite,
             cwd,
             timeout,
             idle: None,
@@ -217,6 +222,12 @@ impl<'a> Workplace<'a> {
             without: Vec::new(),
             env: BTreeMap::new(),
         }
+    }
+
+    /// The same turn on `site`: a remote host, or the daemon's machine.
+    #[must_use]
+    pub fn on(self, site: &'a dyn Site) -> Self {
+        Self { site, ..self }
     }
 }
 
@@ -270,6 +281,7 @@ impl Agent {
     /// [`run`]: Agent::run
     pub(crate) async fn tracked_mcp_files(
         &self,
+        site: &dyn Site,
         cwd: &Path,
         mcp: Option<&McpSet>,
     ) -> Result<Vec<String>> {
@@ -278,7 +290,7 @@ impl Agent {
         };
         let mut tracked = Vec::new();
         for (path, _) in self.mcp(set).files {
-            if !path.starts_with(".amaru/") && crate::worktree::tracks(cwd, &path).await? {
+            if !path.starts_with(".amaru/") && crate::worktree::tracks(site, cwd, &path).await? {
                 tracked.push(path);
             }
         }
@@ -289,13 +301,28 @@ impl Agent {
     /// worktree, which go after the turn. [`run`] has already dropped the turn's
     /// servers (and so their files) when the repository tracks one they would be
     /// written to ([`guarded_spec`]), so every file reaching here is Amaru's to
-    /// write.
+    /// write. The worktree's files go through `site`. The CLI's own settings
+    /// files in `$HOME` cannot be written on a remote host, so such a turn fails
+    /// rather than writing them on the daemon's machine or running without
+    /// them, which would bypass Wanaku.
     ///
     /// [`run`]: Agent::run
     /// [`guarded_spec`]: Agent::guarded_spec
-    async fn put_files(&self, cwd: &Path, mcp: McpArgs) -> Result<Vec<(String, String)>> {
+    async fn put_files(
+        &self,
+        site: &dyn Site,
+        cwd: &Path,
+        mcp: McpArgs,
+    ) -> Result<Vec<(String, String)>> {
+        if let Some(host) = site.host()
+            && !mcp.home_files.is_empty()
+        {
+            anyhow::bail!(
+                "the agent's CLI reads its MCP servers from its settings in $HOME, which Amaru cannot write on host {host}; run this agent without MCP servers there, or on the daemon's machine"
+            );
+        }
         put_home_files(crate::setup::home(&self.settings), mcp.home_files).await?;
-        write_files(cwd, &mcp.files).await?;
+        write_files(site, cwd, &mcp.files).await?;
         Ok(mcp.files)
     }
 
@@ -310,7 +337,9 @@ impl Agent {
         turn: &Turn<'_>,
         place: &Workplace<'_>,
     ) -> Result<(Spec, McpArgs)> {
-        let tracked = self.tracked_mcp_files(place.cwd, turn.mcp).await?;
+        let tracked = self
+            .tracked_mcp_files(place.site, place.cwd, turn.mcp)
+            .await?;
         if tracked.is_empty() {
             return Ok(self.spec(turn, place));
         }
@@ -334,28 +363,35 @@ impl Agent {
         on_event: &mut (dyn FnMut(&AgentEvent) + Send),
     ) -> Result<TurnResult> {
         let (spec, mcp) = self.guarded_spec(turn, &place).await?;
-        let files = Box::pin(self.put_files(place.cwd, mcp)).await?;
+        let files = Box::pin(self.put_files(place.site, place.cwd, mcp)).await?;
         let mut result = TurnResult {
             session_id: turn.session.map(str::to_owned),
             ..TurnResult::default()
         };
-        let report = place.report.map(|file| place.cwd.join(file));
+        // Read where the daemon runs: on a host the file is out of reach, and
+        // the turn then waits for the CLI to exit, as it did before reports.
+        let report = place
+            .report
+            .filter(|_| place.site.host().is_none())
+            .map(|file| place.cwd.join(file));
         // One left by an earlier turn says nothing about this one.
         let before = report.as_deref().and_then(written);
-        let output = process::run_watched(&spec, place.cancel, &mut |line| {
-            let events = self.driver.parse(line, &mut result);
-            let shows = shown_by(&events, self.driver.chats(), || {
-                let now = report.as_deref().and_then(written);
-                now.is_some() && now != before
-            });
-            for event in &events {
-                result.tools += u32::from(matches!(event, AgentEvent::Tool { .. }));
-                on_event(event);
-            }
-            shows
-        })
-        .await;
-        remove_files(place.cwd, &files).await;
+        let output = place
+            .site
+            .run_watched(&spec, place.cancel, &mut |line| {
+                let events = self.driver.parse(line, &mut result);
+                let shows = shown_by(&events, self.driver.chats(), || {
+                    let now = report.as_deref().and_then(written);
+                    now.is_some() && now != before
+                });
+                for event in &events {
+                    result.tools += u32::from(matches!(event, AgentEvent::Tool { .. }));
+                    on_event(event);
+                }
+                shows
+            })
+            .await;
+        remove_files(place.site, place.cwd, &files).await;
         let output = output?;
         result.exit = Some(output.exit);
         result.stderr = output.stderr;
@@ -424,15 +460,10 @@ fn merge(base: &mut serde_json::Value, over: serde_json::Value) {
 }
 
 /// Write the files a turn's CLI reads, readable by the owner only.
-async fn write_files(cwd: &Path, files: &[(String, String)]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+async fn write_files(site: &dyn Site, cwd: &Path, files: &[(String, String)]) -> Result<()> {
     for (path, content) in files {
-        let path = cwd.join(path);
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        tokio::fs::write(&path, content).await?;
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+        site.write(&cwd.join(path), content.as_bytes(), 0o600)
+            .await?;
     }
     Ok(())
 }
@@ -528,10 +559,10 @@ fn with_servers(old: Option<&str>, servers: &serde_json::Value) -> Result<String
 /// turn cannot steer a later one: Claude Code reads `.amaru/mcp.json` only when
 /// `--mcp-config` names it, and omp's every turn passes `--only-mcp`, which
 /// names a server no leftover `.omp/mcp.json` holds (`mcp::omp`).
-async fn remove_files(cwd: &Path, files: &[(String, String)]) {
+async fn remove_files(site: &dyn Site, cwd: &Path, files: &[(String, String)]) {
     for (path, _) in files {
         let path = cwd.join(path);
-        if let Err(e) = tokio::fs::remove_file(&path).await {
+        if let Err(e) = site.remove(&path).await {
             crate::scheduler::log(&format!("cannot remove {}: {e}", path.display()));
         }
     }
@@ -882,5 +913,133 @@ mod tests {
             std::fs::read_to_string(root.join(".omp/mcp.json")).unwrap(),
             FETCH_FILE
         );
+    }
+
+    /// A site that counts what a turn asks of it and does it locally.
+    #[derive(Debug, Default)]
+    struct Recording {
+        calls: std::sync::Mutex<Vec<String>>,
+        /// The host it stands for; the daemon's machine when `None`.
+        host: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Site for Recording {
+        fn run_watched<'a>(
+            &'a self,
+            spec: &'a Spec,
+            cancel: Option<Cancel>,
+            on_line: &'a mut (dyn FnMut(&str) -> Line + Send),
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<crate::process::Output>> + Send + 'a>,
+        > {
+            self.calls.lock().unwrap().push("run".into());
+            LocalSite.run_watched(spec, cancel, on_line)
+        }
+        async fn exists(&self, path: &Path) -> Result<bool> {
+            LocalSite.exists(path).await
+        }
+        async fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+            LocalSite.read(path).await
+        }
+        async fn write(&self, path: &Path, data: &[u8], mode: u32) -> Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("write {name} {mode:o}"));
+            LocalSite.write(path, data, mode).await
+        }
+        async fn remove(&self, path: &Path) -> Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy();
+            self.calls.lock().unwrap().push(format!("remove {name}"));
+            LocalSite.remove(path).await
+        }
+        async fn make_dir(&self, path: &Path) -> Result<()> {
+            LocalSite.make_dir(path).await
+        }
+        async fn replace_dir(&self, dir: &Path, files: Vec<(String, Vec<u8>)>) -> Result<()> {
+            LocalSite.replace_dir(dir, files).await
+        }
+        async fn subdirs(&self, dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+            LocalSite.subdirs(dir).await
+        }
+        fn host(&self) -> Option<&str> {
+            self.host.as_deref()
+        }
+    }
+
+    /// One HTTP MCP server, not the gateway.
+    fn docs_server() -> McpSet {
+        use crate::mcp::{McpLaunch, McpServerSpec, McpTransport};
+        let launches = vec![McpLaunch {
+            key: "docs".into(),
+            spec: McpServerSpec {
+                name: "docs".into(),
+                transport: McpTransport::Http,
+                url: "https://mcp.example.test/mcp".into(),
+                ..McpServerSpec::default()
+            },
+        }];
+        McpSet {
+            launches,
+            exclusive: true,
+            gateway: false,
+        }
+    }
+
+    /// The process and the MCP files of a turn go through the site, in order:
+    /// the file is written first, the process runs, the file is removed.
+    #[tokio::test]
+    async fn the_process_and_the_mcp_files_go_through_the_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake_claude(dir.path());
+        let servers = docs_server();
+        let site = Recording::default();
+        let place = Workplace::new(dir.path(), Duration::from_secs(10)).on(&site);
+        let turn = Turn {
+            prompt: "do it",
+            session: None,
+            mcp: Some(&servers),
+            read_only: None,
+        };
+        let result = agent.run(&turn, place, &mut |_| {}).await.unwrap();
+        assert!(result.succeeded());
+        assert_eq!(
+            *site.calls.lock().unwrap(),
+            ["write mcp.json 600", "run", "remove mcp.json"]
+        );
+        assert!(!dir.path().join(".amaru/mcp.json").exists());
+    }
+
+    /// IBM Bob reads its servers from a settings file in `$HOME`, which
+    /// Amaru cannot write on a remote host: the turn fails before the CLI
+    /// runs, and the daemon's own `$HOME` is left alone.
+    #[tokio::test]
+    async fn a_turn_that_needs_home_files_fails_on_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let mut settings = fake_claude(dir.path()).settings;
+        settings.driver = DriverKind::Bob;
+        settings
+            .env
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+        let agent = Agent::new(settings);
+        let servers = gateway_set();
+        let site = Recording {
+            host: Some("laptop".into()),
+            ..Recording::default()
+        };
+        let place = Workplace::new(dir.path(), Duration::from_secs(10)).on(&site);
+        let turn = Turn {
+            prompt: "do it",
+            session: None,
+            mcp: Some(&servers),
+            read_only: None,
+        };
+        let error = agent.run(&turn, place, &mut |_| {}).await.unwrap_err();
+        assert!(format!("{error:#}").contains("laptop"), "{error:#}");
+        assert!(site.calls.lock().unwrap().is_empty());
+        assert!(!home.join(".bob/settings/mcp.json").exists());
     }
 }

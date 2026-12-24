@@ -292,6 +292,7 @@ pub fn program(program: &str, args: &[String], env: &BTreeMap<String, String>) -
         .envs(process::child_env())
         .envs(env)
         .env("NO_COLOR", "1")
+        .env_remove("AMARU_HOST_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)

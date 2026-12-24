@@ -1,7 +1,7 @@
 //! Putting the change of a merged pull request on another branch.
 
 use super::{WITHOUT_RERERE, Workspace, git, git_text, lines};
-use crate::forge::PullCommit;
+use crate::{forge::PullCommit, site::Site};
 use anyhow::{Context, Result, bail};
 use std::{collections::HashSet, path::Path};
 
@@ -65,11 +65,18 @@ impl Workspace {
         merge: &str,
         own: &[PullCommit],
     ) -> Result<Change> {
-        let line = git(worktree, &["rev-list", "--parents", "-n", "1", merge]).await?;
+        let line = git(
+            &*self.site,
+            worktree,
+            &["rev-list", "--parents", "-n", "1", merge],
+        )
+        .await?;
         let ids: Vec<&str> = line.split_whitespace().collect();
         match ids.as_slice() {
-            [merge, first, second] => merge_commit(worktree, [merge, first, second]).await,
-            [merge, _] => one_parent(worktree, merge, own).await,
+            [merge, first, second] => {
+                merge_commit(&*self.site, worktree, [merge, first, second]).await
+            }
+            [merge, _] => one_parent(&*self.site, worktree, merge, own).await,
             _ => bail!("{merge} is not a commit that merges a pull request"),
         }
     }
@@ -86,7 +93,7 @@ impl Workspace {
         self.abort(worktree).await?;
         self.abort_pick(worktree).await?;
         let range = format!("{base_ref}..HEAD");
-        let log = git(worktree, &["log", "--format=%B", &range]).await?;
+        let log = git(&*self.site, worktree, &["log", "--format=%B", &range]).await?;
         let mut left = change.clone();
         left.commits
             .retain(|c| !log.contains(&format!("(cherry picked from commit {c})")));
@@ -106,11 +113,11 @@ impl Workspace {
             // agent, would come back staged with nothing unmerged, and read
             // here as a failure instead of the conflict it is.
             let run = [&WITHOUT_RERERE[..], &args[..]].concat();
-            let Err(error) = git(worktree, &run).await else {
+            let Err(error) = git(&*self.site, worktree, &run).await else {
                 return Ok(Picked::Clean);
             };
             let unmerged = ["diff", "--name-only", "--diff-filter=U"];
-            let files = lines(&git(worktree, &unmerged).await?);
+            let files = lines(&git(&*self.site, worktree, &unmerged).await?);
             if files.is_empty() && self.stopped_on_empty(worktree).await? {
                 args = vec!["cherry-pick", "--skip"];
                 continue;
@@ -136,7 +143,7 @@ impl Workspace {
     ) -> Result<(String, usize)> {
         let range = format!("{}..{}", change.before, change.after);
         let touched = ["diff", "--name-only", "--no-renames", "-z", &range];
-        let touched = git(worktree, &touched).await?;
+        let touched = git(&*self.site, worktree, &touched).await?;
         let files: Vec<&str> = touched.split('\0').filter(|f| !f.is_empty()).collect();
         if files.is_empty() {
             return Ok((String::new(), 0));
@@ -149,21 +156,31 @@ impl Workspace {
             &change.before,
             "--",
         ];
-        git_text(worktree, &[&options[..], &files].concat(), limit).await
+        git_text(
+            &*self.site,
+            worktree,
+            &[&options[..], &files].concat(),
+            limit,
+        )
+        .await
     }
 }
 
 /// A merge commit brings the commits of its second parent. They are picked one by
 /// one, unless some are merges themselves: then the merge commit is, as one.
-async fn merge_commit(worktree: &Path, [merge, first, second]: [&str; 3]) -> Result<Change> {
+async fn merge_commit(
+    site: &dyn Site,
+    worktree: &Path,
+    [merge, first, second]: [&str; 3],
+) -> Result<Change> {
     let range = format!("{first}..{second}");
-    let merges = git(worktree, &["rev-list", "--merges", "--count", &range]).await?;
+    let merges = git(site, worktree, &["rev-list", "--merges", "--count", &range]).await?;
     let is_merge = merges.trim() != "0";
     let commits = if is_merge {
         vec![merge.to_owned()]
     } else {
         let order = ["rev-list", "--reverse", "--topo-order", &range];
-        lines(&git(worktree, &order).await?)
+        lines(&git(site, worktree, &order).await?)
     };
     Ok(Change {
         commits,
@@ -182,10 +199,15 @@ struct Pushed {
 }
 
 /// The last `count` commits up to `merge`, newest first.
-async fn history(worktree: &Path, merge: &str, count: &str) -> Result<Vec<Pushed>> {
+async fn history(
+    site: &dyn Site,
+    worktree: &Path,
+    merge: &str,
+    count: &str,
+) -> Result<Vec<Pushed>> {
     let format = "--format=%H%x09%P%x09%at%x09%ae";
     let log = ["log", "--first-parent", "-n", count, format, merge];
-    let log = git(worktree, &log).await?;
+    let log = git(site, worktree, &log).await?;
     let read = |line: &str| {
         let mut parts = line.splitn(4, '\t');
         let (id, parents) = (parts.next()?, parts.next()?);
@@ -203,10 +225,15 @@ async fn history(worktree: &Path, merge: &str, count: &str) -> Result<Vec<Pushed
 /// A commit with one parent is the whole pull request squashed, or the last of
 /// its commits after a rebase merge or a push. Those keep who wrote each and when,
 /// which a squash does not.
-async fn one_parent(worktree: &Path, merge: &str, own: &[PullCommit]) -> Result<Change> {
+async fn one_parent(
+    site: &dyn Site,
+    worktree: &Path,
+    merge: &str,
+    own: &[PullCommit],
+) -> Result<Change> {
     let count = own.len().max(1).to_string();
     let own: HashSet<Written> = own.iter().map(written).collect::<Result<_>>()?;
-    let log = history(worktree, merge, &count).await?;
+    let log = history(site, worktree, merge, &count).await?;
     let mut commits = Vec::new();
     let mut before = String::new();
     for Pushed { id, parents, by } in log {

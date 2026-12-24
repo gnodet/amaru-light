@@ -390,7 +390,7 @@ impl Job<'_> {
             ),
         ));
         vars.push(("answers".into(), self.answers(t)?));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), self.plan_section().await?));
         // Last, so a prior output that happens to contain a `{{...}}` of its
         // own is never expanded by a var that follows it.
         vars.extend(self.prior_outputs(t)?);
