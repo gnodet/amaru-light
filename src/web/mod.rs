@@ -221,4 +221,6 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 
 #[cfg(test)]
+mod disk_test;
+#[cfg(test)]
 mod tests;

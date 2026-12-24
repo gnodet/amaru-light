@@ -10,7 +10,8 @@ vi.mock('@/lib/api/client', () => ({
 }))
 
 // Import after the mock is in place.
-const { eventsQuery, installQuery, loginQuery, loadOlderEvents, keys } = await import('./queries')
+const { eventsQuery, installQuery, loginQuery, loadOlderEvents, keys, worktreeSizeQuery } =
+  await import('./queries')
 const { liveStatus } = await import('./live')
 const { followStatus } = await import('./notices')
 
@@ -104,6 +105,13 @@ it('asks again until every event since the last seen one is there', async () => 
   const result = await callQueryFn(7)
   expect(mockGet).toHaveBeenLastCalledWith('/api/tickets/7/events?after=1001')
   expect(result.events.map((e) => e.id)).toEqual(Array.from({ length: 1_002 }, (_, i) => i + 1))
+})
+
+it('measures a worktree on the machine it is on', () => {
+  const here = worktreeSizeQuery({ host: null, path: '/w' })
+  const there = worktreeSizeQuery({ host: 'mac 1', path: '/w' })
+  // The same path on two machines is two sizes.
+  expect(here.queryKey).not.toEqual(there.queryKey)
 })
 
 it('initial load fetches the last page', async () => {
