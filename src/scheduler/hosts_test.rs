@@ -39,10 +39,15 @@ fn review_feedback(id: &str, body: &str) -> crate::forge::Feedback {
 
 /// A scheduler of `fake`'s services with a hub.
 fn hosted(fake: &Fake) -> (Arc<Hub>, Arc<Scheduler>) {
+    hosted_with(fake, Intake::Manual)
+}
+
+/// A scheduler of `fake`'s services with a hub, taking work as `intake`.
+fn hosted_with(fake: &Fake, intake: Intake) -> (Arc<Hub>, Arc<Scheduler>) {
     let hub = Hub::new();
     let mut svc = (*fake.svc).clone();
     svc.hub = Some(Arc::clone(&hub));
-    let mut scheduler = Scheduler::new(Arc::new(svc), Intake::Manual);
+    let mut scheduler = Scheduler::new(Arc::new(svc), intake);
     scheduler.retry_pauses = vec![Duration::ZERO; 4];
     (hub, Arc::new(scheduler))
 }
@@ -121,6 +126,18 @@ fn host_of(fake: &Fake, id: i64) -> Option<String> {
     fake.svc.store.get(id).unwrap().unwrap().host
 }
 
+/// Record `key` as signed out, as a failed check would.
+fn sign_out(fake: &Fake, key: &str) {
+    fake.svc.sign_ins.record(
+        key,
+        crate::login::Readiness {
+            ready: false,
+            detail: "signed out".into(),
+            checked_at: crate::db::now(),
+        },
+    );
+}
+
 fn events(fake: &Fake, id: i64, kind: &str) -> usize {
     let all = fake.svc.store.events(id, 0).unwrap();
     all.iter().filter(|e| e.kind == kind).count()
@@ -188,10 +205,22 @@ async fn a_ticket_waits_for_its_own_host_while_the_other_is_free() {
 async fn placement_follows_the_ticket_and_the_hub() {
     let fake = Fake::new("").await;
     let mut ticket = claimed(&fake, 1).await.remove(0);
-    let (_hub, hosted) = hosted(&fake);
+    let (hub, hosted) = hosted(&fake);
     let plain = Scheduler::new(Arc::clone(&fake.svc), Intake::Manual);
     assert_eq!(plain.place(&ticket), Place::Local, "no hub is local");
-    assert_eq!(hosted.place(&ticket), Place::Any);
+    assert_eq!(
+        hosted.place(&ticket),
+        Place::Local,
+        "no host is online, so it runs here"
+    );
+    hello(&hub, "a");
+    assert_eq!(hosted.place(&ticket), Place::Any, "a host could run it");
+    sign_out(&fake, &sign_in_key(Some("a"), "claude"));
+    assert_eq!(
+        hosted.place(&ticket),
+        Place::Local,
+        "the only host is signed out"
+    );
     ticket.worktree = Some("/work/tree".into());
     assert_eq!(
         hosted.place(&ticket),
@@ -202,27 +231,123 @@ async fn placement_follows_the_ticket_and_the_hub() {
     assert_eq!(hosted.place(&ticket), Place::Host("a".into()));
 }
 
+/// A scheduler of `fake`'s services with a hub, whose own machine works on
+/// `max_parallel` tickets.
+fn hosted_with_slots(fake: &Fake, slots: usize) -> (Arc<Hub>, Arc<Scheduler>) {
+    let hub = Hub::new();
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.max_parallel = slots;
+    svc.settings = Arc::new(settings);
+    svc.hub = Some(Arc::clone(&hub));
+    let mut scheduler = Scheduler::new(Arc::new(svc), Intake::Autonomous);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    (hub, Arc::new(scheduler))
+}
+
+/// `max_parallel: 0` makes the daemon an orchestrator: it keeps claiming
+/// and looking after tickets, but every one of them runs on a host, and
+/// none falls back to its own machine however long the hosts are away.
 #[tokio::test]
-async fn nothing_is_claimed_with_no_host_online() {
+async fn a_daemon_with_no_slots_leaves_every_ticket_to_the_hosts() {
     let fake = Fake::new("").await;
     fake.forge.update_issue(1, |_| {});
-    let (hub, scheduler) = hosted(&fake);
-    scheduler.tick().await.unwrap();
-    assert!(fake.svc.store.recent(10).unwrap().is_empty());
+    let (hub, scheduler) = hosted_with_slots(&fake, 0);
     let project = fake.svc.settings.project("me/app").unwrap();
-    assert!(!scheduler.can_work(project));
 
+    // Signed in here, but the daemon works on no ticket of its own, so
+    // only a host can answer for the project.
+    assert!(
+        !scheduler.can_work(project),
+        "no slot here and no host: nothing can run"
+    );
+    hello(&hub, "mac");
+    assert!(scheduler.can_work(project), "the host can run it");
+
+    scheduler.claim_new().await.unwrap();
+    let claimed = fake.svc.store.recent(10).unwrap();
+    assert_eq!(claimed.len(), 1, "the issue is claimed");
+    let ticket = fake.svc.store.get(claimed[0].id).unwrap().unwrap();
+    assert_eq!(scheduler.place(&ticket), Place::Any, "it waits for a host");
+
+    // The host goes away: the ticket still does not run here.
+    sign_out(&fake, &sign_in_key(Some("mac"), "claude"));
+    assert_eq!(
+        scheduler.place(&ticket),
+        Place::Any,
+        "a daemon with no slots never takes it back"
+    );
+    assert!(!scheduler.can_work(project));
+}
+
+/// The same daemon with a slot of its own does take the work back, so the
+/// two modes differ only by `max_parallel`.
+#[tokio::test]
+async fn a_daemon_with_a_slot_takes_the_work_the_hosts_cannot() {
+    let fake = Fake::new("").await;
+    fake.forge.update_issue(1, |_| {});
+    let (hub, scheduler) = hosted_with_slots(&fake, 1);
+    let project = fake.svc.settings.project("me/app").unwrap();
+    hello(&hub, "mac");
+    sign_out(&fake, &sign_in_key(Some("mac"), "claude"));
+
+    assert!(scheduler.can_work(project), "its own machine is ready");
+    scheduler.claim_new().await.unwrap();
+    let claimed = fake.svc.store.recent(10).unwrap();
+    let ticket = fake.svc.store.get(claimed[0].id).unwrap().unwrap();
+    assert_eq!(
+        scheduler.place(&ticket),
+        Place::Local,
+        "the host cannot take it, so it runs here"
+    );
+}
+
+#[tokio::test]
+async fn work_is_claimed_with_no_host_online() {
+    let fake = Fake::new("").await;
+    fake.forge.update_issue(1, |_| {});
+    let (hub, scheduler) = hosted_with(&fake, Intake::Autonomous);
+    let project = fake.svc.settings.project("me/app").unwrap();
+    // Hosts are capacity on top of the daemon's machine: a host that is
+    // asleep does not stop an issue being claimed.
+    assert!(scheduler.can_work(project), "the daemon's machine can work");
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(fake.svc.store.recent(10).unwrap().len(), 1);
+
+    // Signed out here, and no host: nowhere to run.
+    sign_out(&fake, "claude");
+    assert!(!scheduler.can_work(project));
+    // A host where the agent is signed in takes over.
     hello(&hub, "a");
     assert!(scheduler.can_work(project));
-    // A host where the agent is signed out does not count.
-    let key = sign_in_key(Some("a"), "claude");
-    let found = crate::login::Readiness {
-        ready: false,
-        detail: "signed out".into(),
-        checked_at: crate::db::now(),
-    };
-    fake.svc.sign_ins.record(&key, found);
+    // A host where it is signed out too does not count.
+    sign_out(&fake, &sign_in_key(Some("a"), "claude"));
     assert!(!scheduler.can_work(project));
+}
+
+/// A host that cannot run the agent at all — the CLI is missing there, as
+/// a Linux path sent to a Mac is — used to stop the daemon taking any work
+/// for every project, although its own machine was signed in.
+#[tokio::test]
+async fn a_host_without_the_cli_does_not_stop_the_daemon() {
+    let fake = Fake::new("").await;
+    fake.forge.update_issue(1, |_| {});
+    let (hub, scheduler) = hosted_with(&fake, Intake::Autonomous);
+    let project = fake.svc.settings.project("me/app").unwrap();
+    hello(&hub, "mac");
+    sign_out(&fake, &sign_in_key(Some("mac"), "claude"));
+
+    assert!(scheduler.can_work(project), "the daemon's machine is ready");
+    scheduler.claim_new().await.unwrap();
+    let claimed = fake.svc.store.recent(10).unwrap();
+    assert_eq!(claimed.len(), 1, "the issue is claimed");
+    let ticket = fake.svc.store.get(claimed[0].id).unwrap().unwrap();
+    assert_eq!(
+        scheduler.place(&ticket),
+        Place::Local,
+        "it runs here, not on the host that cannot take it"
+    );
+    assert!(scheduler.can_run(project, &ticket));
 }
 
 #[tokio::test]
@@ -231,7 +356,10 @@ async fn a_ticket_runs_only_where_its_host_is_signed_in() {
     let mut ticket = claimed(&fake, 1).await.remove(0);
     let (hub, scheduler) = hosted(&fake);
     let project = fake.svc.settings.project("me/app").unwrap();
-    assert!(!scheduler.can_run(project, &ticket), "no host is online");
+    assert!(
+        scheduler.can_run(project, &ticket),
+        "no host online, so it runs here"
+    );
     hello(&hub, "a");
     assert!(scheduler.can_run(project, &ticket));
     ticket.host = Some("b".into());

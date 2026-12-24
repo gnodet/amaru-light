@@ -97,7 +97,7 @@ function PolicyFields({
         <Field
           id="p-parallel"
           label={<Labelled owned={owned('max_parallel')}>Tickets at once</Labelled>}
-          hint="1 to 4."
+          hint={view.hosts_enabled ? '0 to 4. 0 runs every ticket on a host.' : '1 to 4.'}
         >
           <Select
             value={String(form.max_parallel)}
@@ -108,6 +108,7 @@ function PolicyFields({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              {view.hosts_enabled ? <SelectItem value="0">0</SelectItem> : null}
               <SelectItem value="1">1</SelectItem>
               <SelectItem value="2">2</SelectItem>
               <SelectItem value="3">3</SelectItem>

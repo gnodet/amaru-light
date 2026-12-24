@@ -370,16 +370,6 @@ impl Scheduler {
         hub.reserve(ticket.id, sticky, &|host| self.usable_by(ticket, host))
     }
 
-    /// Whether the agents of `ticket` are signed in on `host`.
-    fn usable_by(&self, ticket: &Ticket, host: &str) -> bool {
-        let svc = self.svc();
-        let Some(project) = svc.settings.project(&ticket.repo) else {
-            return false;
-        };
-        let agents = self.agents_of(project, Some(ticket));
-        self.ready_on(host, &agents)
-    }
-
     /// Log that the ticket waits for a host, and record it on its page with
     /// the tickets that hold the hosts and where it stands.
     fn note_host_wait(&self, ticket: &Ticket, hub: &crate::host::Hub, asked: &Asked) {

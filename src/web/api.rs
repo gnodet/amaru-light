@@ -191,14 +191,27 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     let svc = &web.svc;
     let agent = svc.default_agent(p).unwrap_or_else(|_| p.agent.clone());
     let agents = svc.project_agents(p).unwrap_or_default();
+    let places: serde_json::Map<String, Value> = agents
+        .iter()
+        .map(|a| (a.clone(), json!(agent_places(svc, a))))
+        .collect();
     let waiting: Vec<&String> = agents.iter().filter(|a| !agent_ready(svc, a)).collect();
+    let mut view = project_settings(web, p, &agent);
+    view["waiting_for_sign_in"] = json!(waiting);
+    view["agent_places"] = Value::Object(places);
+    view
+}
+
+/// The project's settings as the page reads them, without the sign-in view.
+fn project_settings(web: &Web, p: &ProjectSettings, agent: &str) -> Value {
+    let svc = &web.svc;
     json!({
         "repo": p.repo,
         "fork": p.fork,
         "jira": p.jira.as_ref().map(|j| format!("{} ({})", j.project, j.url)),
         "tickets_from": p.tickets_from,
         "base_branch": p.base_branch,
-        "agent_detail": super::profiles::detail(svc, &agent),
+        "agent_detail": super::profiles::detail(svc, agent),
         "agent": agent,
         "configured_agent": p.agent,
         "own_accounts_only": p.own_accounts_only,
@@ -210,7 +223,6 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
         "reviewers": p.review.reviewers,
         "plan": p.plan,
         "effort": p.effort,
-        "waiting_for_sign_in": waiting,
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
         "source": if svc.settings.sources.file_project(&p.repo) { "file" } else { "web" },
         "access": web.live.access(svc, p),
@@ -218,18 +230,46 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     })
 }
 
-/// Whether `agent` can take work: on the daemon's machine, or on at least
-/// one online host when hosts are enabled.
+/// Whether `agent` can take work anywhere: on the daemon's machine, or on
+/// an online host. Hosts are capacity on top of the daemon's machine, so a
+/// host that is asleep or has no CLI does not make the agent unavailable.
 fn agent_ready(svc: &Services, agent: &str) -> bool {
+    agent_places(svc, agent).iter().any(|p| p.ready)
+}
+
+/// Where `agent` stands in each place: the daemon's machine first, then
+/// every online host. The page names the place a sign-in is missing in,
+/// which a single flag cannot say.
+fn agent_places(svc: &Services, agent: &str) -> Vec<Place> {
+    let read = |name: &str, key: &str| {
+        let found = svc.sign_ins.found(key);
+        Place {
+            name: name.to_owned(),
+            ready: found.as_ref().is_none_or(|r| r.ready),
+            detail: found.map(|r| r.detail).unwrap_or_default(),
+        }
+    };
+    let mut places = vec![read(LOCAL_PLACE, agent)];
     if let Some(hub) = &svc.hub {
-        let hosts = hub.hosts();
-        let key = |h: &str| crate::scheduler::sign_in_key(Some(h), agent);
-        return hosts
-            .iter()
-            .filter(|h| h.online)
-            .any(|h| svc.sign_ins.ready(&key(&h.name)));
+        for host in hub.hosts().iter().filter(|h| h.online) {
+            let key = crate::scheduler::sign_in_key(Some(&host.name), agent);
+            places.push(read(&host.name, &key));
+        }
     }
-    svc.sign_ins.ready(agent)
+    places
+}
+
+/// The name the page gives the daemon's own machine among the places.
+const LOCAL_PLACE: &str = "local";
+
+/// One place an agent may be signed in: the daemon's machine, or a host.
+#[derive(Debug, Serialize)]
+struct Place {
+    name: String,
+    ready: bool,
+    /// What the last check said; empty when it has not run yet.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
 }
 
 /// An agent's settings, with the names of its environment variables but
@@ -257,6 +297,7 @@ fn daemon(d: &DaemonSettings) -> Value {
         "state_dir": d.state_dir,
         "poll_interval": span_text(d.poll_interval.0),
         "max_parallel": d.max_parallel,
+        "hosts_enabled": d.hosts.enabled,
         "gh": d.gh,
         "github_host": d.github_host,
         "bot_login": d.bot_login,
