@@ -8,7 +8,7 @@
 use crate::{
     forge::Target,
     process,
-    site::{LocalSite, Site},
+    site::{HostGone, LocalSite, Site},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -169,6 +169,18 @@ async fn git_try(site: &dyn Site, cwd: &Path, args: &[&str]) -> Result<Option<St
             args.join(" "),
             output.stderr.trim()
         ),
+    }
+}
+
+/// `result` of a git call whose failure the caller goes on after (a rebase
+/// that then aborts, a removal that then deletes the files): any failure is
+/// false, as it always was, except a host that went away, which answers
+/// nothing and must reach the scheduler.
+fn answered(result: Result<bool>) -> Result<bool> {
+    match result {
+        Err(e) if e.is::<HostGone>() => Err(e),
+        Err(_) => Ok(false),
+        ok => ok,
     }
 }
 
@@ -1143,7 +1155,8 @@ impl Workspace {
     /// includes conflicts Git resolved from memory (`rerere`): it still
     /// stops on them, and the daemon never continues it.
     pub async fn rebase(&self, worktree: &Path, base_ref: &str) -> Result<bool> {
-        if git_ok(&*self.site, worktree, &["rebase", "--quiet", base_ref]).await? {
+        let rebased = git_ok(&*self.site, worktree, &["rebase", "--quiet", base_ref]).await;
+        if answered(rebased)? {
             return Ok(true);
         }
         self.abort(worktree).await?;
@@ -1156,13 +1169,8 @@ impl Workspace {
     /// replayed. True when it applied cleanly; a rebase that stops is
     /// aborted, even on conflicts Git resolved from memory.
     pub async fn rebase_onto(&self, worktree: &Path, base_ref: &str, fork: &str) -> Result<bool> {
-        if git_ok(
-            &*self.site,
-            worktree,
-            &["rebase", "--quiet", "--onto", base_ref, fork],
-        )
-        .await?
-        {
+        let args = ["rebase", "--quiet", "--onto", base_ref, fork];
+        if answered(git_ok(&*self.site, worktree, &args).await)? {
             return Ok(true);
         }
         self.abort(worktree).await?;
@@ -1397,7 +1405,7 @@ impl Workspace {
             // Twice --force also removes a locked worktree. When git cannot
             // remove it (it may not know it), the files go below.
             let args = ["worktree", "remove", "--force", "--force", &path];
-            git_ok(&*self.site, &mirror, &args).await?;
+            answered(git_ok(&*self.site, &mirror, &args).await)?;
         }
         // A worktree that is already gone is not an error.
         let gone = self.site.remove(worktree).await;
