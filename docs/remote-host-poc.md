@@ -174,3 +174,10 @@ GitHub. The GitHub token never leaves the server.
   turn on a host skips the gateway and logs `MCP_SERVER_FAILED` with the
   reason. Set `wanaku.mcp_url` to an address the hosts can reach — for
   example, the same reverse proxy that serves the daemon's web page.
+- **IBM Bob with MCP servers.** Bob reads its MCP servers from a settings
+  file in `$HOME`, which the server cannot write on a host. A Bob turn
+  that has MCP servers (the Wanaku gateway included) fails on a host
+  rather than writing the server's `$HOME` or running without the
+  gateway. Run such a Bob on the daemon's machine.
+- **Disk page.** The Disk page lists and measures the worktrees on the
+  daemon's machine only; a host's worktrees are not shown there.
