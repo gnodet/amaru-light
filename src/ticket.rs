@@ -519,7 +519,7 @@ pub struct Ticket {
     /// rebase would only conflict the same way); it waits for a parent to
     /// move past it. Cleared once the branch sits on its base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rebase_given_up_at: Option<String>,
+    pub rebase_given_up_at: Option<Box<str>>,
     /// The branch still to be deleted from the repository it was pushed to,
     /// once the pull request merged (`delete_merged_branches`). Set while
     /// another ticket still needs it (`Store::branch_in_use`), such as a
@@ -672,9 +672,28 @@ pub struct Ticket {
     /// moves the ticket around.
     #[serde(default)]
     pub scope: Box<Scope>,
-    /// The remote host this ticket runs on, by name. `None` for a local
-    /// ticket. Stored as JSON, so there is no migration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The remote host this ticket runs on: read it with [`Ticket::host`].
+    /// Stored in the ticket's JSON, so there is no migration, but read back
+    /// by the store with [`TicketHost`], not by the derived `Deserialize`.
+    /// `Ticket` and its `Deserialize` are at clippy's `large_stack_frames`
+    /// limit: another field in that `Deserialize` takes it over whatever its
+    /// type, and every byte of `Ticket` counts many times in the frames that
+    /// hold one (boxed here, and `rebase_given_up_at` is a `Box<str>` to make
+    /// room for the box).
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Box<HostName>>,
+}
+
+/// A remote host's name, boxed in [`Ticket`].
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct HostName(pub String);
+
+/// The part of a stored ticket that [`Ticket`]'s derived `Deserialize`
+/// leaves out: see `Ticket::host`.
+#[derive(Deserialize)]
+pub struct TicketHost {
+    #[serde(default)]
     pub host: Option<String>,
 }
 
@@ -724,6 +743,17 @@ pub struct ReviewRound {
 }
 
 impl Ticket {
+    /// The remote host this ticket runs on, by name; `None` for a local
+    /// ticket.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref().map(|h| h.0.as_str())
+    }
+
+    /// Run the ticket on `host`, or here with `None`.
+    pub fn set_host(&mut self, host: Option<&str>) {
+        self.host = host.map(|h| Box::new(HostName(h.to_owned())));
+    }
+
     /// Whether a check failed on the branch's commit and the agent has not
     /// finished a turn to fix it yet.
     pub fn fixing_checks(&self) -> bool {

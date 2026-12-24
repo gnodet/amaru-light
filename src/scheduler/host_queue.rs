@@ -198,7 +198,7 @@ mod tests {
 
     fn ticket_on_host(id: i64, host: &str) -> Ticket {
         let mut t = ticket(id);
-        t.host = Some(host.into());
+        t.set_host(Some(host));
         t
     }
 

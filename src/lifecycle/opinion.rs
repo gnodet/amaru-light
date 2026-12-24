@@ -18,7 +18,7 @@ impl Job<'_> {
         let own = self.agent()?;
         let agents = &self.svc.settings.daemon.agents;
         let reviewer = self.project.review.reviewer_agent.iter();
-        let host = self.ticket.host.as_deref();
+        let host = self.ticket.host();
         for a in reviewer.chain(agents.keys()) {
             let key = crate::scheduler::sign_in_key(host, a);
             if *a == own || !agents.contains_key(a) || !self.svc.sign_ins.ready(&key) {

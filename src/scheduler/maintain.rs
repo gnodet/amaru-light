@@ -299,15 +299,7 @@ impl Scheduler {
             None => None,
         };
         if let Some(pr) = pr.as_ref().filter(|pr| pr.merged) {
-            let svc = self.svc_for(&ticket);
-            let stale = ticket.clone();
-            let finishing = Box::pin(finish(&svc, &mut ticket, &pr.head_sha));
-            self.quick(&stale, finishing).await?;
-            log(&format!(
-                "{}: pull request merged; done",
-                ticket.reference()
-            ));
-            return Ok(());
+            return self.merged_closed(ticket, &pr.head_sha).await;
         }
         ticket.state = State::Cancelled;
         log(&format!("{} was closed; cancelled", ticket.reference()));
@@ -326,6 +318,20 @@ impl Scheduler {
         if changed {
             svc.store.save(&mut ticket)?;
         }
+        Ok(())
+    }
+
+    /// The issue closed because its pull request merged, at `head`: the
+    /// ticket is done.
+    async fn merged_closed(&self, mut ticket: Ticket, head: &str) -> Result<()> {
+        let svc = self.svc_for(&ticket);
+        let stale = ticket.clone();
+        let finishing = Box::pin(finish(&svc, &mut ticket, head));
+        self.quick(&stale, finishing).await?;
+        log(&format!(
+            "{}: pull request merged; done",
+            ticket.reference()
+        ));
         Ok(())
     }
 

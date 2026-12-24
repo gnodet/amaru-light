@@ -344,7 +344,7 @@ impl Job<'_> {
     async fn record_given_up(&mut self, worktree: &Path, base: &str) -> Result<()> {
         let at = self.svc.workspace.resolve(worktree, base).await?;
         if self.ticket.rebase_given_up_at.as_deref() != Some(at.as_str()) {
-            self.ticket.rebase_given_up_at = Some(at);
+            self.ticket.rebase_given_up_at = Some(at.into());
             self.save()?;
         }
         Ok(())

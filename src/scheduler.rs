@@ -251,7 +251,7 @@ impl Scheduler {
         let unfinished = self.svc().store.unfinished()?;
         lock(&self.apart).retain(|id, _| unfinished.iter().any(|t| t.id == *id));
         for ticket in unfinished {
-            let host = ticket.host.clone().filter(|_| hosts);
+            let host = ticket.host().map(str::to_owned).filter(|_| hosts);
             groups.entry(host).or_default().push(ticket);
         }
         let mut set = tokio::task::JoinSet::new();

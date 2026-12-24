@@ -112,7 +112,7 @@ impl Services {
     /// worktree there. Without a host the ticket has not been assigned yet,
     /// and the base services are returned.
     pub fn for_ticket(self: &Arc<Self>, ticket: &Ticket, wait: Duration) -> Result<Arc<Self>> {
-        match ticket.host.as_deref().filter(|_| self.hub.is_some()) {
+        match ticket.host().filter(|_| self.hub.is_some()) {
             Some(host) => self.on_host(host, wait),
             None => Ok(Arc::clone(self)),
         }
@@ -128,7 +128,7 @@ impl Services {
         let Some(hub) = &self.hub else {
             return Arc::clone(self);
         };
-        let Some(host) = ticket.host.as_deref() else {
+        let Some(host) = ticket.host() else {
             return Arc::clone(self);
         };
         if let Ok(svc) = self.on_host(host, QUICK_WAIT) {

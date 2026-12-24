@@ -402,6 +402,11 @@ fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
         setup.daemon.replace("{wanaku}", &hub.wanaku_url())
     );
     std::fs::write(root.join("daemon.yaml"), daemon).unwrap();
+    write_project(root, setup, jira);
+}
+
+fn write_project(root: &Path, setup: &Setup, jira: &str) {
+    let driver = setup.driver;
     let fork = if setup.fork.is_empty() {
         String::new()
     } else {
