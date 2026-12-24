@@ -499,8 +499,10 @@ impl Scheduler {
     /// Remove the worktree of a ticket blocked for longer than the retention.
     async fn clean_up(&self, mut ticket: Ticket) -> Result<()> {
         // A host that is away keeps its worktree until it is back.
-        let Some(workspace) = self.workspace_of(&ticket) else {
-            return Ok(());
+        let svc = match self.svc().for_ticket(&ticket, crate::lifecycle::QUICK_WAIT) {
+            Ok(svc) => svc,
+            Err(e) if e.is::<crate::site::HostGone>() => return Ok(()),
+            Err(e) => return Err(e),
         };
         if !self.blocked_too_long(&ticket)? {
             return Ok(());
@@ -509,7 +511,7 @@ impl Scheduler {
             // Saved first: a save refused as a conflict, as when a job just
             // started on the ticket, leaves the worktree to the job.
             self.svc().store.save(&mut ticket)?;
-            workspace.remove(&ticket.repo, &worktree).await?;
+            svc.workspace.remove(&ticket.repo, &worktree).await?;
             // The Disk page may still show the worktree from before the removal.
             self.svc().store.changes().publish(Notice::Worktrees);
             log(&format!(

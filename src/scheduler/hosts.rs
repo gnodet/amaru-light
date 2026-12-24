@@ -9,7 +9,6 @@ use crate::{
     lifecycle::Services,
     site::HostGone,
     ticket::Ticket,
-    worktree::Workspace,
 };
 use anyhow::Result;
 use std::{future::Future, sync::Arc, time::Duration};
@@ -154,29 +153,10 @@ impl Scheduler {
         self.svc().for_ticket_maintain(ticket)
     }
 
-    /// The workspace where the ticket's worktree is, or none when its host is
-    /// not online.
-    pub(super) fn workspace_of(&self, ticket: &Ticket) -> Option<Workspace> {
-        match (&ticket.host, self.svc().hub.is_some()) {
-            (Some(host), true) => self.host_workspace(host),
-            _ => Some(self.svc().workspace.clone()),
-        }
-    }
-
-    /// The workspace on `host`, or none when the host is not online.
-    pub(super) fn host_workspace(&self, host: &str) -> Option<Workspace> {
-        let svc = self.svc();
-        let hub = svc.hub.as_ref()?;
-        let root = hub.root(host)?;
-        if !hub.online(host) {
-            return None;
-        }
-        let site: Arc<dyn crate::site::Site> = Arc::new(crate::host::RemoteSite::new(
-            Arc::clone(hub),
-            host,
-            crate::lifecycle::QUICK_WAIT,
-        ));
-        Some(svc.workspace.on_host(site, &root))
+    /// The services on `host` for the main loop (the short wait), or none
+    /// when the host is not online.
+    pub(super) fn host_svc(&self, host: &str) -> Option<Arc<Services>> {
+        self.svc().on_host(host, crate::lifecycle::QUICK_WAIT).ok()
     }
 
     /// Delete the worktrees no unfinished ticket uses, build output and all,
@@ -202,11 +182,9 @@ impl Scheduler {
     }
 
     async fn sweep_host(&self, host: &str, options: &Sweep) {
-        let Some(workspace) = self.host_workspace(host) else {
+        let Some(svc) = self.host_svc(host) else {
             return;
         };
-        let mut svc = (*self.svc()).clone();
-        svc.workspace = workspace;
         log_err(
             report(&svc, Some(host), options).await,
             &format!("worktree cleanup on host {host} failed"),
