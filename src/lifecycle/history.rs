@@ -133,7 +133,7 @@ impl Job<'_> {
         if ws.contains(&worktree, &at).await? {
             return Ok(None);
         }
-        if now == at {
+        if *now == *at {
             let why = format!(
                 "the agent gave up after {MAX_REBASE_TURNS} turns, and `{base}` has not moved since"
             );
@@ -166,7 +166,7 @@ impl Job<'_> {
         ));
         let in_a_row = self.next_give_up(worktree).await?;
         let at = self.svc.workspace.resolve(worktree, base).await?;
-        self.ticket.rebase_given_up_at = Some(at);
+        self.ticket.rebase_given_up_at = Some(at.into());
         let run = self.step.map(|(run, step)| (run, Some(step)));
         let payload = json!({ "onto": base, "in_a_row": in_a_row });
         self.svc

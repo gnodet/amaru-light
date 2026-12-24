@@ -370,7 +370,7 @@ impl Scheduler {
         let mut groups: BTreeMap<Option<String>, Vec<crate::ticket::Ticket>> = BTreeMap::new();
         let hosts = self.svc().hub.is_some();
         for ticket in self.svc().store.unfinished()? {
-            let host = ticket.host.clone().filter(|_| hosts);
+            let host = ticket.host().map(str::to_owned).filter(|_| hosts);
             groups.entry(host).or_default().push(ticket);
         }
         let mut set = tokio::task::JoinSet::new();
