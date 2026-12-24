@@ -265,6 +265,18 @@ impl World {
         serde_json::from_slice(&out.stdout).unwrap_or_default()
     }
 
+    /// GET a page API with its query parameters URL-encoded.
+    async fn api_get(&self, path: &str, query: &[(&str, &str)]) -> Value {
+        let url = format!("http://127.0.0.1:{}{path}", self.port);
+        let mut curl = Command::new("curl");
+        curl.args(["-sS", "--noproxy", "*", "--max-time", "60", "-G"]);
+        for (key, value) in query {
+            curl.args(["--data-urlencode", &format!("{key}={value}")]);
+        }
+        let out = curl.arg(&url).output().await.unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    }
+
     /// Wait until the ticket for issue `number` is in `state`.
     async fn wait_for(&self, number: u64, state: &str) -> Value {
         let what = format!("ticket {number} reaches {state}");
@@ -4105,6 +4117,63 @@ async fn two_hosts_work_two_issues_at_the_same_time() {
     );
     assert_ne!(t1["host"], t2["host"], "each ticket on its own host");
     assert_eq!(world.hub.pulls("me/app").len(), 2);
+    check_invariants(&world);
+}
+
+/// The path of `ticket`'s worktree as the Disk page lists it on `host`,
+/// with the host available and its free space known.
+async fn listed_on_host(world: &World, host: &str, ticket: &Value) -> String {
+    let page = world.api_get("/api/worktrees", &[]).await;
+    let worktrees = page["worktrees"].as_array().unwrap();
+    let entry = (worktrees.iter())
+        .find(|w| w["host"] == host && w["ticket"] == ticket["id"])
+        .unwrap_or_else(|| panic!("the host's worktree is not listed: {page:#}"));
+    assert_eq!(entry["usage"], "active");
+    assert!(
+        worktrees.iter().all(|w| w["host"] == host),
+        "the server has no worktree: {page:#}"
+    );
+    assert_eq!(page["hosts"][0]["name"], host);
+    assert_eq!(page["hosts"][0]["available"], true);
+    assert!(page["hosts"][0]["disk"]["free_bytes"].as_u64().unwrap() > 0);
+    entry["path"].as_str().unwrap().to_owned()
+}
+
+/// Scenario: the Disk page lists the worktree of a ticket on a host, with
+/// its size measured on the host and the host's free space.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_hosts_worktree_shows_on_the_disk_page_with_a_size() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let big = "x".repeat(20_000);
+    let files = json!({ "feature.txt": "feature\n", "big.txt": big });
+    let turn = json!({ "when": "implement", "files": files });
+    world.scenario(&json!({ "turns": [turn] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+
+    let path = listed_on_host(&world, "mac1", &ticket).await;
+    let query = [("path", path.as_str()), ("host", "mac1")];
+    let size = world.api_get("/api/worktrees/size", &query).await;
+    assert_eq!(size["host"], "mac1", "{size:#}");
+    assert!(size["bytes"].as_u64().unwrap() >= 20_000, "{size:#}");
+
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    assert_worktree_gone(&world, &ticket).await;
+    assert!(
+        !world.log().contains("(0 B)"),
+        "a size logged as 0 B:\n{}",
+        world.log()
+    );
     check_invariants(&world);
 }
 

@@ -1,20 +1,33 @@
-//! The worktrees on disk under `/api/worktrees`: what takes the space, and
-//! the cleanup `amaru clean` does.
+//! The worktrees on disk under `/api/worktrees`: what takes the space, on
+//! the daemon's machine and on each remote host, and the cleanup
+//! `amaru clean` does.
 
 use super::{
     Web,
     api::{ApiError, ApiResult},
 };
-use crate::cleanup::{self, Sweep};
+use crate::{
+    cleanup::{self, Sweep, Worktree},
+    lifecycle::Services,
+    site::HostGone,
+};
 use axum::{
     Json, Router,
     extract::{Query, State},
     http::StatusCode,
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+/// The longest the list waits for one host: a host slower than that shows
+/// as unavailable, and the rest of the page comes.
+const HOST_LIST_WAIT: Duration = Duration::from_secs(10);
+
+/// What a measure on a host may take, `du` and the listing it checks the
+/// path against, before the size counts as unknown.
+const HOST_MEASURE_WAIT: Duration = Duration::from_secs(150);
 
 pub(super) fn routes() -> Router<Web> {
     Router::new()
@@ -23,31 +36,158 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/worktrees/clean", post(clean))
 }
 
-/// Every worktree with its ticket, and the disk they are on. Quick: the
-/// sizes come one by one from `/api/worktrees/size`.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Disk {
+    size_bytes: u64,
+    free_bytes: u64,
+}
+
+impl Disk {
+    fn of(found: Option<(u64, u64)>) -> Option<Self> {
+        found.map(|(size_bytes, free_bytes)| Self {
+            size_bytes,
+            free_bytes,
+        })
+    }
+}
+
+/// One remote host on the Disk page.
+#[derive(Debug, Serialize)]
+struct HostDisk {
+    name: String,
+    /// Whether its worktrees and disk could be read.
+    available: bool,
+    disk: Option<Disk>,
+    /// Why it is unavailable.
+    error: Option<String>,
+}
+
+/// Every worktree with its ticket, and the disk they are on, for the
+/// daemon's machine (`disk`) and each host the hub knows (`hosts`). Quick:
+/// the sizes come one by one from `/api/worktrees/size`. A host that is
+/// offline or slow is unavailable, and never holds up the rest.
 async fn list(State(web): State<Web>) -> ApiResult<Value> {
-    let worktrees = cleanup::survey(&web.svc).await?;
-    let disk = cleanup::disk(&web.svc)
-        .await
-        .map(|(size, free)| json!({ "size_bytes": size, "free_bytes": free }));
+    let server = async {
+        let (worktrees, disk) = tokio::join!(cleanup::survey(&web.svc), cleanup::disk(&web.svc));
+        (worktrees, disk)
+    };
+    let ((worktrees, disk), hosts) = tokio::join!(server, survey_hosts(&web.svc));
+    let mut worktrees = worktrees?;
+    let mut views = Vec::new();
+    for (view, found) in hosts {
+        worktrees.extend(found);
+        views.push(view);
+    }
     Ok(Json(json!({
         "worktrees": worktrees,
-        "disk": disk,
+        "disk": Disk::of(disk),
+        "hosts": views,
     })))
+}
+
+/// Each host the hub knows, by name, surveyed at the same time. None
+/// without hosts.
+async fn survey_hosts(svc: &Arc<Services>) -> Vec<(HostDisk, Vec<Worktree>)> {
+    let Some(hub) = &svc.hub else {
+        return Vec::new();
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for host in hub.hosts() {
+        let svc = Arc::clone(svc);
+        set.spawn(async move { survey_host(&svc, host.name, host.online).await });
+    }
+    let mut all = Vec::new();
+    while let Some(done) = set.join_next().await {
+        match done {
+            Ok(surveyed) => all.push(surveyed),
+            // A survey that panicked leaves its host out; the page still comes.
+            Err(e) => crate::scheduler::log(&format!("web: a host survey failed: {e}")),
+        }
+    }
+    all.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    all
+}
+
+async fn survey_host(svc: &Arc<Services>, name: String, online: bool) -> (HostDisk, Vec<Worktree>) {
+    let unavailable = |name: String, error: String| HostDisk {
+        name,
+        available: false,
+        disk: None,
+        error: Some(error),
+    };
+    if !online {
+        return (unavailable(name, "offline".into()), Vec::new());
+    }
+    let read = async {
+        let on = svc.on_host(&name, HOST_LIST_WAIT)?;
+        let (worktrees, disk) = tokio::join!(cleanup::survey(&on), cleanup::disk(&on));
+        anyhow::Ok((worktrees?, disk))
+    };
+    match tokio::time::timeout(HOST_LIST_WAIT, read).await {
+        Ok(Ok((worktrees, disk))) => {
+            let view = HostDisk {
+                name,
+                available: true,
+                disk: Disk::of(disk),
+                error: None,
+            };
+            (view, worktrees)
+        }
+        Ok(Err(e)) => (unavailable(name, format!("{e:#}")), Vec::new()),
+        Err(_) => (unavailable(name, "no answer in time".into()), Vec::new()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct SizeQuery {
     path: PathBuf,
+    /// The host the worktree is on; none for the daemon's machine.
+    host: Option<String>,
 }
 
-/// The size of one worktree that `/api/worktrees` lists.
+/// The size of one worktree that `/api/worktrees` lists, on the machine
+/// it is on: two machines can have the same path.
 async fn size(State(web): State<Web>, Query(q): Query<SizeQuery>) -> ApiResult<Value> {
-    let Some(bytes) = cleanup::measure(&web.svc, &q.path).await? else {
+    let measured = match &q.host {
+        None => cleanup::measure(&web.svc, &q.path).await?,
+        Some(host) => measure_on(&web.svc, host, &q.path).await?,
+    };
+    let Some(bytes) = measured else {
         let message = format!("{} is not a worktree on disk", q.path.display());
         return Err(ApiError::new(StatusCode::NOT_FOUND, message));
     };
-    Ok(Json(json!({ "path": q.path, "bytes": bytes })))
+    Ok(Json(
+        json!({ "path": q.path, "host": q.host, "bytes": bytes }),
+    ))
+}
+
+/// Measure `path` on `host`: `None` when it is not one of that host's
+/// worktrees, or hosts are off; 503 when the host is offline or does not
+/// answer in time.
+async fn measure_on(
+    svc: &Arc<Services>,
+    host: &str,
+    path: &std::path::Path,
+) -> Result<Option<u64>, ApiError> {
+    if svc.hub.is_none() {
+        return Ok(None);
+    }
+    let offline = |why: &dyn std::fmt::Display| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("host offline: {why}"),
+        )
+    };
+    let measured = async {
+        let on = svc.on_host(host, cleanup::MEASURE_TIMEOUT)?;
+        cleanup::measure(&on, path).await
+    };
+    match tokio::time::timeout(HOST_MEASURE_WAIT, measured).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) if e.is::<HostGone>() => Err(offline(&format!("{e:#}"))),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(offline(&format!("{host}: no answer in time"))),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,7 +197,8 @@ struct CleanBody {
     blocked: bool,
 }
 
-/// Delete the worktrees no unfinished ticket uses, as `amaru clean` does.
+/// Delete the worktrees no unfinished ticket uses on the daemon's machine,
+/// as `amaru clean` does. The main loop deletes those of the hosts.
 async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResult<Value> {
     let options = Sweep {
         blocked: body.unwrap_or_default().blocked,
@@ -67,9 +208,9 @@ async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResu
         .await
         .map_err(|e| ApiError::rejected(&e))?;
     let (failed, deleted): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
-    let freed: u64 = deleted.iter().map(|r| r.bytes).sum();
+    let (freed, unknown) = cleanup::known_total(&deleted);
     for r in &deleted {
-        let size = cleanup::human(r.bytes);
+        let size = cleanup::human_opt(r.bytes);
         crate::scheduler::log(&format!(
             "web: removed the worktree {} ({size})",
             r.path.display()
@@ -79,5 +220,6 @@ async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResu
         "deleted": deleted,
         "failed": failed,
         "freed_bytes": freed,
+        "unknown_sizes": unknown,
     })))
 }

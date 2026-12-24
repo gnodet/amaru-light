@@ -1,25 +1,35 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { Worktree } from '@/lib/api/types'
-import { bySize, measuring, progress, type Sizes, total } from './sizes'
+import type { Worktree, Worktrees } from '@/lib/api/types'
+import { SizeValue } from './size-value'
+import { byMachine, bySize, measuring, progress, type Sizes, total, worktreeKey } from './sizes'
 
-const wt = (path: string): Worktree => ({
+const wt = (path: string, host: string | null = null): Worktree => ({
   repo: 'acme/widgets',
   path,
   ticket: null,
   reference: null,
   state: null,
   usage: 'leftover',
+  host,
 })
 
+/** The key of a worktree on the daemon's machine. */
+const key = (path: string) => worktreeKey({ host: null, path })
+
+/** Sizes of worktrees on the daemon's machine, by path. */
 const sizes = (
   bytes: Record<string, number>,
   pending: string[] = [],
   failed: string[] = [],
-): Sizes => ({
-  bytes: new Map(Object.entries(bytes)),
-  pending: new Set(pending),
-  failed: new Set(failed),
-})
+): Sizes => {
+  return {
+    bytes: new Map(Object.entries(bytes).map(([p, b]) => [key(p), b])),
+    pending: new Set(pending.map(key)),
+    failed: new Set(failed.map(key)),
+  }
+}
 
 describe('worktree sizes', () => {
   const ws = [wt('a'), wt('b'), wt('c'), wt('d')]
@@ -57,5 +67,68 @@ describe('worktree sizes', () => {
 
   it('counts the sizes settled, measured or failed, out of all', () => {
     expect(progress(ws, sizes({ b: 10 }, ['a', 'c'], ['d']))).toEqual({ done: 2, of: 4 })
+  })
+})
+
+const data = (worktrees: Worktree[]): Worktrees => ({
+  worktrees,
+  disk: { size_bytes: 100, free_bytes: 40 },
+  hosts: [
+    { name: 'mac', available: true, disk: { size_bytes: 50, free_bytes: 10 }, error: null },
+    { name: 'away', available: false, disk: null, error: 'offline' },
+  ],
+})
+const measured = (entries: [Worktree, number][], failed: Worktree[] = []): Sizes => ({
+  bytes: new Map(entries.map(([w, b]) => [worktreeKey(w), b])),
+  pending: new Set(),
+  failed: new Set(failed.map(worktreeKey)),
+})
+
+describe('worktrees on several machines', () => {
+  it('totals each machine apart, the daemon first', () => {
+    const [a, b, c] = [wt('/w/a'), wt('/w/b', 'mac'), wt('/w/c', 'mac')]
+    const s = measured([
+      [a, 5],
+      [b, 7],
+      [c, 11],
+    ])
+    const machines = byMachine(data([b, a, c]), [b, a, c])
+    expect(machines.map((m) => m.host)).toEqual([null, 'mac', 'away'])
+    expect(machines.map((m) => total(m.worktrees, s))).toEqual([
+      { bytes: 5, partial: false },
+      { bytes: 18, partial: false },
+      { bytes: 0, partial: false },
+    ])
+    expect(machines[1]?.disk).toEqual({ size_bytes: 50, free_bytes: 10 })
+  })
+
+  it('counts the same path on two machines twice, each with its size', () => {
+    const [here, there] = [wt('/w/same'), wt('/w/same', 'mac')]
+    expect(worktreeKey(here)).not.toBe(worktreeKey(there))
+    const s = measured([
+      [here, 5],
+      [there, 7],
+    ])
+    expect(total([here, there], s)).toEqual({ bytes: 12, partial: false })
+  })
+
+  it('shows an unavailable host with no worktrees and no disk', () => {
+    const away = byMachine(data([wt('/w/a')]), [wt('/w/a')])[2]
+    expect(away).toMatchObject({ host: 'away', available: false, disk: null, error: 'offline' })
+    expect(away?.worktrees).toEqual([])
+  })
+
+  it('never counts a size it could not measure as 0', () => {
+    const [ok, lost] = [wt('/w/a', 'mac'), wt('/w/b', 'mac')]
+    const s = measured([[ok, 7]], [lost])
+    expect(total([ok, lost], s)).toEqual({ bytes: 7, partial: true })
+    const html = renderToStaticMarkup(createElement(SizeValue, { worktree: lost, sizes: s }))
+    expect(html).toContain('Size unknown')
+    expect(html).not.toContain('0 B')
+    // The same path on the daemon's machine is not the host's failure.
+    const mine = renderToStaticMarkup(
+      createElement(SizeValue, { worktree: { host: null, path: '/w/b' }, sizes: s }),
+    )
+    expect(mine).not.toContain('Size unknown')
   })
 })

@@ -307,6 +307,22 @@ endpoint, overrides them under `hosts.hosts.<name>.agents.<runtime>`;
 `Services::resolve_at` and `resolve_pinned` apply it, so the sign-in check
 and the turn agree on what a host runs.
 
+The main loop deletes the left-over worktrees of every online host on each
+poll (`Scheduler::sweep`). The Disk page (`/api/worktrees`,
+`src/web/disk.rs`) lists the worktrees of the daemon's machine and of each
+host the hub knows, each with its machine (`host`), and the free space of
+each machine (`hosts`). A host that is offline or does not answer within
+10 seconds shows as unavailable and never holds up the rest. A worktree is
+named by its host and path, since two machines can have the same path, and
+its size is measured on its machine (`/api/worktrees/size?host=…`). On a
+host the sizes and the free space come from `du -sk` and `df -Pk` run there
+through `Op::Run`, not a protocol operation of their own, so hosts already
+deployed answer them. `du` counts blocks rather than file lengths, so a
+size can differ a little from the same files on the daemon's machine. A
+size that cannot be measured is unknown, on the page and in the log, never
+0 B. Deleting from the page (and `amaru clean`) acts on the daemon's
+machine only.
+
 See [remote-host-poc.md](remote-host-poc.md) for setup and operation.
 
 ## Ticket lifecycle
@@ -1021,7 +1037,7 @@ project's Workflows tab, and a live monitor for each run.
 | `agent/` | Claude Code, Codex, IBM Bob and OpenCode drivers |
 | `contract.rs`, `prompts.rs` | The result file and the prompts |
 | `host/`, `site.rs` | Remote hosts: the hub, protocol, client and `RemoteSite` |
-| `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean` |
+| `worktree.rs`, `cleanup.rs` | Mirror clone, worktrees, disk retention and `amaru clean`; sizes and free space on a host through `du` and `df` |
 | `checks.rs` | Project checks |
 | `db.rs`, `ticket.rs`, `settings.rs` | State, ticket states and configuration |
 | `settings/stored.rs`, `db/config.rs`, `configure.rs`, `live.rs` | Settings set on the web page: provenance, storage, validated changes and the live snapshot |
@@ -1030,7 +1046,7 @@ project's Workflows tab, and a live monitor for each run.
 | `guard.rs` | Running the prompt guard on untrusted text |
 | `agents.rs`, `db/agents.rs`, `lifecycle/profile.rs` | Roles, versioned resources, agent profiles and accounts; what a profile adds to a turn |
 | `mcp.rs`, `mcp/`, `db/mcp.rs`, `agent/mcp.rs`, `lifecycle/mcp.rs`, `wanaku.rs` | MCP servers: the spec and secret references, the catalog, the test, the store, each CLI's configuration, the servers of a turn, and the Wanaku forwards and gateway |
-| `web/` | The web page and its JSON API: the setup (`/api/setup`), projects, runtimes, policy, secrets, accounts, roles, resources, profiles, MCP servers and their catalog, workflows, runs and requests under `/api/...`, the disk page; the first-start token (`web/token.rs`) |
+| `web/` | The web page and its JSON API: the setup (`/api/setup`), projects, runtimes, policy, secrets, accounts, roles, resources, profiles, MCP servers and their catalog, workflows, runs and requests under `/api/...`, the disk page (the worktrees of the daemon's machine and of each host); the first-start token (`web/token.rs`) |
 | `login.rs`, `setup.rs`, `install.rs` | Signing agent CLIs in, running their setup steps, installing them |
 | `init.rs` | Process 1 in a container: reaping orphaned processes |
 | `testing.rs` | Test doubles: an in-memory forge, a scripted agent CLI and local Git remotes |

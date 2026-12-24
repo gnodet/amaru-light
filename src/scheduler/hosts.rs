@@ -226,7 +226,7 @@ async fn report(svc: &Services, host: Option<&str>, options: &Sweep) -> Result<(
             Some(e) => log(&format!("cannot remove the worktree {path}{at}: {e}")),
             None => log(&format!(
                 "removed the worktree {path}{at} ({})",
-                cleanup::human(gone.bytes)
+                cleanup::human_opt(gone.bytes)
             )),
         }
     }

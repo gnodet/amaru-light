@@ -1,20 +1,28 @@
 import { Skeleton } from '@/components/ui/skeleton'
+import type { Worktree } from '@/lib/api/types'
 import { size } from '@/lib/format'
-import type { Sizes } from './sizes'
+import { type Sizes, worktreeKey } from './sizes'
 
 /** One worktree's size: a placeholder while it is measured the first time. */
-export function SizeValue({ path, sizes }: { path: string; sizes: Sizes }) {
-  const again = sizes.pending.has(path)
-  // A failed measure, even one that left an old size behind.
-  if (sizes.failed.has(path) && !again) {
+export function SizeValue({
+  worktree,
+  sizes,
+}: {
+  worktree: Pick<Worktree, 'host' | 'path'>
+  sizes: Sizes
+}) {
+  const key = worktreeKey(worktree)
+  const again = sizes.pending.has(key)
+  // A failed measure, even one that left an old size behind: unknown, never 0.
+  if (sizes.failed.has(key) && !again) {
     return (
-      <span className="text-muted-foreground" title="Could not measure this worktree">
+      <span className="text-muted-foreground" title="Size unknown">
         <span aria-hidden="true">—</span>
-        <span className="sr-only">Could not measure this worktree</span>
+        <span className="sr-only">Size unknown</span>
       </span>
     )
   }
-  const bytes = sizes.bytes.get(path)
+  const bytes = sizes.bytes.get(key)
   if (bytes !== undefined) {
     // Measured before and being measured again: the old size, dimmed.
     return (

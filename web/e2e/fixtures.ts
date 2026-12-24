@@ -574,9 +574,69 @@ const worktrees: Worktrees = {
       reference: `${REPO}#101`,
       state: 'IMPLEMENTING',
       usage: 'active',
+      host: null,
     },
   ],
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },
+  hosts: [],
+}
+
+/** The Disk page with remote hosts: one online, one offline. */
+const HOSTED_FAILS = '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-98-flaky-test'
+const hostedWorktrees: Worktrees = {
+  worktrees: [
+    ...worktrees.worktrees,
+    {
+      repo: REPO,
+      path: '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-104-dark-mode',
+      ticket: 4,
+      reference: `${REPO}#104`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      host: 'studio-mac',
+    },
+    {
+      repo: REPO,
+      path: '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-97-old-fix',
+      ticket: null,
+      reference: null,
+      state: null,
+      usage: 'leftover',
+      host: 'studio-mac',
+    },
+    {
+      repo: REPO,
+      path: HOSTED_FAILS,
+      ticket: null,
+      reference: null,
+      state: null,
+      usage: 'leftover',
+      host: 'studio-mac',
+    },
+  ],
+  disk: worktrees.disk,
+  hosts: [
+    {
+      name: 'studio-mac',
+      available: true,
+      disk: { size_bytes: 1_000_000_000_000, free_bytes: 120_000_000_000 },
+      error: null,
+    },
+    { name: 'travel-laptop', available: false, disk: null, error: 'offline' },
+  ],
+}
+
+/** What the Disk page with hosts gets, besides `ANSWERS`. */
+export const HOSTED_DISK: Record<string, Answer> = {
+  '/api/worktrees': hostedWorktrees,
+  '/api/worktrees/size': (url: URL) =>
+    url.searchParams.get('path') === HOSTED_FAILS
+      ? new Refused(503, 'host offline: studio-mac: no answer in time')
+      : {
+          path: url.searchParams.get('path'),
+          host: url.searchParams.get('host'),
+          bytes: 184_000_000,
+        },
 }
 
 /** An error answer: the status and the message the daemon sends. */
@@ -1175,7 +1235,11 @@ export const ANSWERS: Record<string, Answer> = {
     interventions: [],
   },
   '/api/worktrees': worktrees,
-  '/api/worktrees/size': (url: URL) => ({ path: url.searchParams.get('path'), bytes: 184_000_000 }),
+  '/api/worktrees/size': (url: URL) => ({
+    path: url.searchParams.get('path'),
+    host: null,
+    bytes: 184_000_000,
+  }),
   '/api/resolve': (url: URL) => {
     const ref = url.searchParams.get('ref') ?? ''
     if (ref === `${FILE_REPO}#7`)
