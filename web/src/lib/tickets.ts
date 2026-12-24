@@ -42,6 +42,12 @@ export function groupOf(state: TicketState, states?: StateInfo[]): Group {
   return state === 'BLOCKED' ? 'blocked' : 'review'
 }
 
+/** Whether the state is terminal: done or cancelled. */
+export function isFinished(state: TicketState, states?: StateInfo[]): boolean {
+  const group = groupOf(state, states)
+  return group === 'done' || group === 'cancelled'
+}
+
 /** `SELF_REVIEW` reads as "self review". */
 export function stateLabel(state: string): string {
   return state.toLowerCase().replace(/_/g, ' ')

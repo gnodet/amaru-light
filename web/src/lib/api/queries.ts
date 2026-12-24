@@ -19,6 +19,7 @@ import type {
   CronLog,
   DefaultAgentResult,
   Deleted,
+  HostView,
   Info,
   InstallResult,
   McpCatalogEntry,
@@ -64,6 +65,7 @@ export const keys = {
   events: (id: number) => ['tickets', id, 'events'] as const,
   pending: (id: number) => ['tickets', id, 'pending'] as const,
   runtimes: ['runtimes'] as const,
+  hosts: ['hosts'] as const,
   install: (name: string) => ['install', name] as const,
   accounts: ['accounts'] as const,
   accountStatus: (id: string) => ['account-status', id] as const,
@@ -91,6 +93,13 @@ const enc = encodeURIComponent
 export const infoQuery = queryOptions({
   queryKey: keys.info,
   queryFn: () => api.get<Info>('/api/info'),
+  refetchInterval: POLL.list,
+})
+
+/** The remote hosts that said hello since the daemon started; `[]` with hosts disabled. */
+export const hostsQuery = queryOptions({
+  queryKey: keys.hosts,
+  queryFn: () => api.get<HostView[]>('/api/hosts'),
   refetchInterval: POLL.list,
 })
 
