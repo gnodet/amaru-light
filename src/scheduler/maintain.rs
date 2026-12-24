@@ -67,7 +67,7 @@ impl Scheduler {
         let item = ticket.forge_item().context("the ticket has no issue")?;
         let issue = self.svc().source.issue(&item.repo, item.number).await?;
         if !issue.open && !self.tests_elsewhere(&ticket) {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         Box::pin(self.maintain_states(&mut ticket, &issue)).await
     }
@@ -112,7 +112,7 @@ impl Scheduler {
         };
         let pr = self.svc().forge.pr(&repo, number).await?;
         if !pr.open {
-            return self.closed(ticket).await;
+            return Box::pin(self.closed(ticket)).await;
         }
         let label_removed = ticket.state == State::Blocked
             && ticket.labels.iter().any(|l| l == BLOCKED_LABEL)
@@ -298,7 +298,9 @@ impl Scheduler {
             Some(own) => Some(self.svc().forge.pr(&own.repo, own.number).await?),
             None => None,
         };
-        if let Some(pr) = pr.as_ref().filter(|pr| pr.merged) {
+        // A merge inside the fork takes nothing upstream: not done.
+        let unpromoted = ticket.fork_first_unpromoted();
+        if let Some(pr) = pr.as_ref().filter(|pr| pr.merged && !unpromoted) {
             finish(&self.svc(), &mut ticket, &pr.head_sha).await?;
             log(&format!(
                 "{}: pull request merged; done",

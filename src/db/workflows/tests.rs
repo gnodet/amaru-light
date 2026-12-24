@@ -25,7 +25,7 @@ fn spec(name: &str) -> WorkflowSpec {
 fn seeds_the_builtin_workflows_once() {
     let (dir, store) = store();
     let all = store.workflows(None).unwrap();
-    assert_eq!(all.len(), 3);
+    assert_eq!(all.len(), 4);
     assert!(all.iter().all(|w| w.builtin));
     let default = all.iter().find(|w| w.id == builtin::DEFAULT_ID).unwrap();
     assert_eq!(default.published, Some(1));
@@ -34,12 +34,18 @@ fn seeds_the_builtin_workflows_once() {
     assert_eq!(adopt.published, Some(1));
     let analysis = all.iter().find(|w| w.id == builtin::ANALYSIS_ID).unwrap();
     assert_eq!(analysis.published, Some(1));
+    let contributor = all
+        .iter()
+        .find(|w| w.id == builtin::CONTRIBUTOR_ID)
+        .unwrap();
+    assert_eq!(contributor.published, Some(1));
     drop(store);
     let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
-    assert_eq!(again.workflows(None).unwrap().len(), 3);
+    assert_eq!(again.workflows(None).unwrap().len(), 4);
     assert!(again.archive_workflow(builtin::DEFAULT_ID).is_err());
     assert!(again.archive_workflow(builtin::ADOPT_ID).is_err());
     assert!(again.archive_workflow(builtin::ANALYSIS_ID).is_err());
+    assert!(again.archive_workflow(builtin::CONTRIBUTOR_ID).is_err());
 }
 
 /// A build that adds a built-in workflow leaves alone one a person made that
@@ -60,6 +66,37 @@ fn a_persons_workflow_is_never_taken_over() {
     assert_eq!(kept.published, Some(1));
     let version = again.version(builtin::ADOPT_ID, 1).unwrap().unwrap();
     assert_eq!(version.graph, old);
+}
+
+/// A database made before the Contributor workflow existed gets it the next
+/// time it opens, and keeps its other workflows as they were.
+#[test]
+fn seeds_a_builtin_workflow_added_later_into_an_existing_database() {
+    let (dir, store) = store();
+    store
+        .with(|c| {
+            c.execute(
+                "DELETE FROM workflow_versions WHERE workflow_id = ?1",
+                [builtin::CONTRIBUTOR_ID],
+            )?;
+            c.execute(
+                "DELETE FROM workflows WHERE id = ?1",
+                [builtin::CONTRIBUTOR_ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.workflows(None).unwrap().len(), 3);
+    drop(store);
+    let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+    let contributor = again.workflow(builtin::CONTRIBUTOR_ID).unwrap().unwrap();
+    assert_eq!(contributor.published, Some(1));
+    let graph = again
+        .version(builtin::CONTRIBUTOR_ID, 1)
+        .unwrap()
+        .unwrap()
+        .graph;
+    assert_eq!(graph, builtin::contributor_graph());
 }
 
 #[test]
@@ -138,7 +175,10 @@ fn lists_a_projects_own_and_shared_workflows() {
         .into_iter()
         .map(|w| w.name)
         .collect();
-    assert_eq!(names, ["Adopt", "Analysis", "Default", "Mine"]);
+    assert_eq!(
+        names,
+        ["Adopt", "Analysis", "Contributor", "Default", "Mine"]
+    );
 }
 
 #[test]

@@ -361,20 +361,23 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
+    Box::pin(retry_fork_close(svc, project, &mut ticket)).await?;
     // Scoped to the fetch: held across the awaits below, it would push this
     // future over the size limit.
     let pr = {
         let own = ticket.pr().context("ticket has no pull request")?;
         svc.forge.pr(&own.repo, own.number).await?
     };
-    if pr.merged {
-        finish(svc, &mut ticket, &pr.head_sha).await?;
+    if pr.merged && ticket.fork_first_unpromoted() {
+        merged_in_fork(svc, &mut ticket)?;
+    } else if pr.merged {
+        Box::pin(finish(svc, &mut ticket, &pr.head_sha)).await?;
     } else if !pr.open {
-        cancel_closed(svc, &mut ticket).await?;
-    } else if ticket.is_stacked() && stacked_base_moved(svc, project, &ticket).await? {
+        Box::pin(cancel_closed(svc, &mut ticket)).await?;
+    } else if ticket.is_stacked() && Box::pin(stacked_base_moved(svc, project, &ticket)).await? {
         republish_stacked(svc, &mut ticket)?;
     } else {
-        retry_retarget(svc, &mut ticket).await?;
+        Box::pin(retry_retarget(svc, &mut ticket)).await?;
         let own = ticket.pr().context("ticket has no pull request")?;
         // Boxed to keep `poll_review`'s own future small: it holds the grown
         // `PullRequest` across this await, like the other review sub-futures.
@@ -414,6 +417,45 @@ async fn retry_retarget(svc: &Services, ticket: &mut Ticket) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// A promoted ticket whose fork pull request could not be closed tries
+/// again: two more GitHub calls per poll until it is closed.
+async fn retry_fork_close(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+) -> Result<()> {
+    let Some(p) = ticket.promotion().filter(|p| !p.fork_pr_closed) else {
+        return Ok(());
+    };
+    let Some(upstream) = p.upstream_pr else {
+        return Ok(());
+    };
+    let closing = super::promote::Closing {
+        fork_pr: p.fork_pr,
+        upstream,
+    };
+    super::promote::close_fork_pr(svc, project, ticket, closing).await
+}
+
+/// The pull request inside the fork was merged there, as by mistake: the
+/// work is not upstream, so the ticket is not done. It keeps waiting for
+/// Promote, and says so once.
+fn merged_in_fork(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+    let own = ticket.pr().context("ticket has no pull request")?;
+    let reason = format!(
+        "the pull request {}#{} was merged inside the fork, which takes nothing upstream; press Promote to open the upstream pull request",
+        own.repo, own.number
+    );
+    if ticket.reason.as_deref() == Some(reason.as_str()) {
+        return Ok(());
+    }
+    crate::scheduler::log(&format!("{}: {reason}", ticket.reference()));
+    ticket.reason = Some(reason);
+    let payload = json!({ "pr": own.number, "repo": own.repo });
+    svc.store
+        .save_with_event(ticket, None, "FORK_PR_MERGED", &payload)
 }
 
 /// The pull request was closed without merging: cancel the ticket and let go.
@@ -1124,7 +1166,10 @@ mod tests {
         );
         ticket.impl_data_mut_or_err().unwrap().supersedes = Some(50);
         ticket.set_pr(100);
-        let own = ticket.pr().unwrap();
+        let own = PrRef {
+            repo: "me/app".into(),
+            number: 100,
+        };
         let mut feedback = item("c1", FeedbackKind::Comment, "rev", false);
         assert_eq!(reply_target(&ticket, &own, &feedback).unwrap(), own);
         feedback.on_pr = Some(50);

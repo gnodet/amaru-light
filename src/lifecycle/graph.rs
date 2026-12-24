@@ -28,7 +28,9 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 pub use entry::stopped_in;
-pub use human::{ReviewEnd, answer, end_review, resume_run, suspend_for, waits_on_page};
+pub use human::{
+    ReviewEnd, answer, end_review, request_promotion, resume_run, suspend_for, waits_on_page,
+};
 pub use publish::{Taken, take_stopped};
 pub use shown::{disagreement, go_on};
 
@@ -60,7 +62,9 @@ const fn mirror(action: SystemAction) -> State {
         SystemAction::Analyze => State::Analyzing,
         SystemAction::RunChecks => State::Checking,
         SystemAction::SelfReview => State::SelfReview,
-        SystemAction::Publish | SystemAction::PostAnalysis => State::Publishing,
+        SystemAction::Publish | SystemAction::PostAnalysis | SystemAction::Promote => {
+            State::Publishing
+        }
         SystemAction::AwaitReview => State::AwaitingReview,
         SystemAction::AddressReview => State::AddressingReview,
     }
@@ -327,6 +331,10 @@ impl Job<'_> {
         };
         match &node.kind {
             NodeKind::Agent(spec) => Box::pin(self.agent_step(&task, spec)).await,
+            NodeKind::System(s) if s.action == SystemAction::Promote => {
+                Box::pin(self.guide("")).await?;
+                Box::pin(self.promote_step(run, graph)).await
+            }
             NodeKind::System(s) => Box::pin(self.system_step(&task, s.action)).await,
             _ => Ok(Exec::Ended(Box::default())),
         }
@@ -596,3 +604,6 @@ impl Job<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod promote_tests;

@@ -12,6 +12,7 @@ mod mcp;
 mod opinion;
 mod plan;
 mod profile;
+mod promote;
 mod resolve;
 mod review;
 mod scope;
@@ -44,12 +45,13 @@ use tokio::sync::Notify;
 
 pub use branch::delete_owed;
 pub use graph::{
-    ReviewEnd, Taken, answer, disagreement, end_review, go_on, resume_run, run_graph,
-    start as start_run, stopped_in, take_stopped, waits_on_page,
+    ReviewEnd, Taken, answer, disagreement, end_review, go_on, request_promotion, resume_run,
+    run_graph, start as start_run, stopped_in, take_stopped, waits_on_page,
 };
 pub use item::comment_on;
 use item::{add_label_on, remove_label_on};
 pub use mcp::McpChoice;
+pub use promote::parent_not_done;
 pub use resolve::Resolved;
 use review::release;
 pub use review::{finish, poll_review};
@@ -454,6 +456,25 @@ impl<'a> Job<'a> {
             None => self.project.fork.clone(),
         };
         Target { upstream, fork }
+    }
+
+    /// Where the ticket's pull request is opened: inside the fork, from a
+    /// branch of the fork, for a fork-first ticket not promoted yet;
+    /// otherwise [`Job::target`]. `target` itself stays the real upstream:
+    /// the remotes and `freshen` rebase on upstream's base either way.
+    fn pr_target(&self) -> Target {
+        match self.ticket.fork() {
+            Some(fork) if self.ticket.fork_first_unpromoted() => Target {
+                upstream: fork.to_owned(),
+                fork: None,
+            },
+            _ => self.target(),
+        }
+    }
+
+    /// Whether the ticket's pull request is the one inside the fork.
+    fn pr_in_fork(&self) -> bool {
+        self.pr_target() != self.target()
     }
 
     /// Make sure the project's fork exists, creating it when it is missing.

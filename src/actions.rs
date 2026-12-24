@@ -112,6 +112,36 @@ pub struct ClaimOpts<'a> {
     pub effort: Option<Level>,
     /// Whether the ticket plans before implementing (used from #29).
     pub plan: Option<bool>,
+    /// Work on the fork first and be promoted upstream (`Some(true)`), or
+    /// not (`Some(false)`); `None` follows the project's `promote`.
+    pub promote: Option<bool>,
+}
+
+impl ClaimOpts<'_> {
+    /// The fork a claimed issue works on first, if it does.
+    fn fork_first(&self, project: &ProjectSettings) -> Option<String> {
+        let promote = !self.analyze && self.promote.unwrap_or(project.promote.is_some());
+        project.fork.clone().filter(|_| promote)
+    }
+}
+
+/// Refuse `--promote` where nothing can be promoted: promotion opens an
+/// upstream pull request for a GitHub issue of the project, from its fork.
+fn check_promote(project: &ProjectSettings, opts: &ClaimOpts<'_>) -> Result<()> {
+    if opts.promote != Some(true) {
+        return Ok(());
+    }
+    let repo = &project.repo;
+    if project.fork.is_none() {
+        bail!("{repo} has no fork to work on first: --promote needs `fork`");
+    }
+    if project.provider().kind() != Kind::GitHub {
+        bail!("--promote works on GitHub issues of {repo} only, not with jira or tickets_from");
+    }
+    if opts.analyze || opts.adopt_mode.is_some() {
+        bail!("--promote cannot be combined with --analyze, --babysit or --takeover");
+    }
+    Ok(())
 }
 
 /// Queue an issue or adopt a PR. Accepts `owner/name#42`, a GitHub issue
@@ -130,6 +160,7 @@ pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Resu
         bail!("--analyze cannot be combined with --babysit or --takeover");
     }
     let r = resolve_ref(svc, reference)?;
+    check_promote(r.project, &opts)?;
     if let Some(agent) = opts.agent {
         let agent = known_agent(svc, agent)?;
         svc.check_agent_account(r.project, agent)?;
@@ -143,7 +174,17 @@ pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Resu
 /// Claim what nothing claimed yet: the pull request, or the issue.
 async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<Claimed> {
     let agent = opts.agent.map(|a| known_agent(svc, a)).transpose()?;
+    let promoted_pr = || {
+        anyhow::anyhow!(
+            "{}#{} is a pull request: only an issue can be worked on the fork and promoted",
+            r.project.repo,
+            r.number
+        )
+    };
     if r.hint == RefHint::PullRequest {
+        if opts.promote == Some(true) {
+            return Err(promoted_pr());
+        }
         let pr_result = claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await;
         if !is_not_found(&pr_result) {
             return wake_on_queued(svc, pr_result);
@@ -152,6 +193,7 @@ async fn claim_new(svc: &Services, r: &Ref<'_>, opts: &ClaimOpts<'_>) -> Result<
     let result = match try_issue(svc, r.project, r.number, opts, agent).await {
         IssueResult::Claimed(c) => Ok(*c),
         IssueResult::Closed => bail!("{} is closed", r.project.issue_name(r.number)),
+        IssueResult::NotFound(_) if opts.promote == Some(true) => Err(promoted_pr()),
         IssueResult::NotFound(_) if r.hint != RefHint::PullRequest => {
             claim_pr(svc, r.project, r.number, agent, opts.adopt_mode).await
         }
@@ -452,6 +494,7 @@ fn enqueue(
         issue,
         goal,
         origin: Origin::Manual,
+        fork_first: opts.fork_first(project),
     };
     // Boxed at once: a `Ticket` on the stack here, and another in `Claimed`,
     // go over the `large_stack_frames` threshold.
@@ -819,6 +862,37 @@ fn save_published(
     })
 }
 
+/// End the review of a fork-first ticket's pull request inside the fork:
+/// its workflow goes on to draft the upstream texts and ask for their
+/// approval before anything is public. Refused, with the reason, for a
+/// ticket that is not fork-first or is promoted already, one not waiting
+/// for review, and one stacked on a parent that is not done.
+pub fn promote(svc: &Services, id: i64, by: &str) -> Result<Ticket> {
+    let mut ticket = svc.store.get(id)?.context("no such ticket")?;
+    let project = svc
+        .settings
+        .project(&ticket.repo)
+        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
+    if !ticket.fork_first() {
+        bail!("ticket {id} does not work on the fork first: there is nothing to promote");
+    }
+    if ticket.promoted() {
+        bail!("ticket {id} is promoted already");
+    }
+    if ticket.state != State::AwaitingReview {
+        bail!(
+            "ticket {id} is {}: it can be promoted while it waits for review",
+            ticket.state
+        );
+    }
+    if let Some(reason) = crate::lifecycle::parent_not_done(svc, project, &ticket)? {
+        bail!("ticket {id} cannot be promoted yet: {reason}");
+    }
+    crate::lifecycle::request_promotion(svc, &mut ticket, by)?;
+    svc.queue_wake(id);
+    Ok(ticket)
+}
+
 /// `name` when the daemon file defines a runtime by that name, or it names
 /// an agent profile whose runtime it defines.
 fn known_agent<'a>(svc: &Services, name: &'a str) -> Result<&'a str> {
@@ -979,6 +1053,7 @@ mod tests {
             adopt_mode,
             effort: None,
             plan: None,
+            promote: None,
         }
     }
 
@@ -992,6 +1067,66 @@ mod tests {
         assert!(on_push_repo("", "me/app"));
         // A fork: an external contribution.
         assert!(!on_push_repo("contributor/app", "me/app"));
+    }
+
+    fn promoting(promote: Option<bool>) -> ClaimOpts<'static> {
+        ClaimOpts {
+            promote,
+            ..opts(None, None)
+        }
+    }
+
+    async fn claimed(fake: &Fake, reference: &str, promote: Option<bool>) -> Ticket {
+        match claim(&fake.svc, reference, promoting(promote))
+            .await
+            .unwrap()
+        {
+            Claimed::Queued(t) => *t,
+            Claimed::Exists(_) => unreachable!("a new issue is queued"),
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_fork_first_as_the_project_or_the_person_says() {
+        let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+        assert!(claimed(&fake, "me/app#7", None).await.fork_first());
+        assert!(!claimed(&fake, "me/app#8", Some(false)).await.fork_first());
+        let fake = Fake::with_project("", "fork: bot/app\n").await;
+        assert!(!claimed(&fake, "me/app#7", None).await.fork_first());
+        assert!(claimed(&fake, "me/app#8", Some(true)).await.fork_first());
+    }
+
+    #[tokio::test]
+    async fn refuses_promote_where_nothing_can_be_promoted() {
+        let refused = |fake: &Fake, reference: &'static str, opts: ClaimOpts<'static>| {
+            let svc = fake.svc.clone();
+            async move {
+                claim(&svc, reference, opts)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let fake = Fake::new("").await;
+        let error = refused(&fake, "me/app#7", promoting(Some(true))).await;
+        assert!(error.contains("--promote needs `fork`"), "{error}");
+        let fake = Fake::with_project("", "fork: bot/app\n").await;
+        let analyze = ClaimOpts {
+            analyze: true,
+            ..promoting(Some(true))
+        };
+        let error = refused(&fake, "me/app#7", analyze).await;
+        assert!(error.contains("cannot be combined"), "{error}");
+        let url = "https://github.com/me/app/pull/7";
+        let error = refused(&fake, url, promoting(Some(true))).await;
+        assert!(
+            error.contains("only an issue can be worked on the fork"),
+            "{error}"
+        );
+        let fake = Fake::with_project("", "fork: bot/app\ntickets_from: org/lib\n").await;
+        let error = refused(&fake, "org/lib#7", promoting(Some(true))).await;
+        assert!(error.contains("not with jira or tickets_from"), "{error}");
     }
 
     #[tokio::test]
@@ -1026,6 +1161,7 @@ mod tests {
                 adopt_mode: None,
                 effort: None,
                 plan: None,
+                promote: None,
             },
         )
         .await

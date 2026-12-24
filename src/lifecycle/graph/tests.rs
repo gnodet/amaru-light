@@ -3540,7 +3540,7 @@ async fn a_rebase_the_agent_stopped_after_is_checked_before_the_push() {
 // Tickets that an older daemon ran without a workflow.
 
 /// Make the ticket one that an older daemon ran: its work is there, but no run.
-fn forget_runs(fake: &Fake) {
+pub(super) fn forget_runs(fake: &Fake) {
     let db = fake.svc.settings.state_dir().join("amaru.db");
     let sql = "UPDATE events SET run_id = NULL, step_id = NULL;
                DELETE FROM interventions; DELETE FROM step_runs; DELETE FROM workflow_runs;";

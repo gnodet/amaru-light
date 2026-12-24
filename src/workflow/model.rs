@@ -28,6 +28,13 @@ impl Graph {
         self.edges.iter().filter(move |e| e.from == id)
     }
 
+    /// Whether a run of the graph can promote fork-first work upstream.
+    pub fn promotes(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(&n.kind, NodeKind::System(s) if s.action == SystemAction::Promote))
+    }
+
     /// The edges that enter a node.
     pub fn incoming<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> + 'a {
         self.edges.iter().filter(move |e| e.to == id)
@@ -239,6 +246,9 @@ pub struct HumanStep {
     /// What the person is asked, shown on the page and the issue.
     pub prompt: String,
     pub fields: Vec<Field>,
+    /// Outputs of earlier steps to show the person, read-only, as
+    /// `node.output` paths: the request carries them under `shown`.
+    pub show: Vec<String>,
 }
 
 /// The daemon's own work.
@@ -259,7 +269,8 @@ pub enum SystemAction {
     /// Push the branch and open or update the pull request.
     Publish,
     /// Wait for review feedback, a merge or a close. Outputs `result`:
-    /// `changes`, `merged` or `closed`.
+    /// `changes`, `merged`, `closed`, or `promote` when a person pressed
+    /// Promote on a fork-first ticket.
     AwaitReview,
     /// Answer the review feedback in the ticket's session.
     AddressReview,
@@ -268,6 +279,9 @@ pub enum SystemAction {
     /// Have the ticket's agent analyze the issue without changing code, and
     /// post what it wrote on the issue, as an analysis ticket does.
     Analyze,
+    /// Open the upstream pull request for work done on the fork, after the
+    /// user approved it. Outputs `pull_request`.
+    Promote,
 }
 
 impl SystemAction {
@@ -277,6 +291,7 @@ impl SystemAction {
             Self::Plan => &["level", "plan_needed", "plan"],
             Self::RunChecks => &["passed"],
             Self::AwaitReview => &["result"],
+            Self::Promote => &["pull_request"],
             _ => &[],
         }
     }
@@ -285,7 +300,7 @@ impl SystemAction {
     pub const fn is_exclusive(self) -> bool {
         matches!(
             self,
-            Self::Publish | Self::AwaitReview | Self::AddressReview
+            Self::Publish | Self::AwaitReview | Self::AddressReview | Self::Promote
         )
     }
 }
