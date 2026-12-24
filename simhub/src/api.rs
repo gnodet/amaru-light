@@ -692,7 +692,9 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
     let mut item = item;
     let mut mergeable = None;
     if item.open && !sha.is_empty() {
-        mergeable = open_head(hub, &repo.full_name, &pr, &mut item).await?;
+        // Boxed: the fetch and count would push every request's future past
+        // clippy's size limit.
+        mergeable = Box::pin(open_head(hub, &repo.full_name, &pr, &mut item)).await?;
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
 }
@@ -879,13 +881,16 @@ async fn open_pull(hub: &Hub, req: &Req, repo: &str) -> Result<Answer> {
     if git::head_sha(&hub.path(&holder), &branch).await?.is_empty() {
         return Ok(invalid("Validation Failed: head"));
     }
-    if let Some(refused) = refused_base(hub, repo, &holder, &branch, &req.field("base")).await? {
+    // Boxed, as `open_head` is in `pull`, to keep the request future small.
+    let base = req.field("base");
+    let refused = Box::pin(refused_base(hub, repo, &holder, &branch, &base));
+    if let Some(refused) = refused.await? {
         return Ok(refused);
     }
     let pr = Pr {
         head_repo: holder,
         head_ref: branch,
-        base: req.field("base"),
+        base,
         ..Pr::default()
     };
     let number = match record_pull(hub, req, repo, pr)? {
