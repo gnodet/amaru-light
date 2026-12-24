@@ -2236,10 +2236,48 @@ async fn a_profile_runs_its_runtime_with_its_model_and_account() {
     spec.account = Some("home".into());
     fake.svc.store.update_profile(&profile.id, &spec).unwrap();
     let var = |r: &crate::lifecycle::Resolved| r.settings.env["CLAUDE_CONFIG_DIR"].clone();
-    let pinned = fake.svc.resolve_pinned(&profile.key, Some(&pin)).unwrap();
+    let pinned = fake
+        .svc
+        .resolve_pinned(&profile.key, Some(&pin), None)
+        .unwrap();
     assert_eq!(var(&pinned), work_dir.display().to_string());
     let fresh = fake.svc.resolve(&profile.key).unwrap();
     assert!(var(&fresh).ends_with("accounts/home"));
+}
+
+/// The daemon file's runtimes name paths of the daemon's own machine. A
+/// host that keeps the CLI elsewhere overrides them, and the override must
+/// survive the session pin: a pinned session still has to find its CLI.
+#[tokio::test]
+async fn a_host_runs_an_agent_with_its_own_command() {
+    let mut fake = Fake::new("").await;
+    let mut over = crate::settings::AgentOverride {
+        command: Some("/opt/homebrew/bin/claude".into()),
+        ..Default::default()
+    };
+    over.env
+        .insert("ANTHROPIC_BASE_URL".into(), "http://10.0.0.2:8080".into());
+    let mut host = crate::settings::HostSettings::default();
+    host.agents.insert("claude".into(), over);
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.hosts.insert("macbook".into(), host);
+    svc.settings = std::sync::Arc::new(settings);
+    fake.svc = std::sync::Arc::new(svc);
+
+    let here = fake.svc.resolve_at("claude", None).unwrap();
+    let there = fake.svc.resolve_at("claude", Some("macbook")).unwrap();
+    assert_ne!(here.settings.command, "/opt/homebrew/bin/claude");
+    assert_eq!(there.settings.command, "/opt/homebrew/bin/claude");
+    assert_eq!(
+        there.settings.env["ANTHROPIC_BASE_URL"],
+        "http://10.0.0.2:8080"
+    );
+    assert_eq!(there.runtime, here.runtime, "it is the same runtime");
+
+    // An unknown host, and a host that names no override, run as configured.
+    let elsewhere = fake.svc.resolve_at("claude", Some("linux-box")).unwrap();
+    assert_eq!(elsewhere.settings.command, here.settings.command);
 }
 
 fn stdio(name: &str) -> crate::mcp::McpServerSpec {

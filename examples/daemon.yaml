@@ -55,10 +55,24 @@ projects:
   - project.yaml
 
 # Remote hosts: MacBooks that run agent turns and checks for the daemon.
-# When enabled, every new ticket runs on a connected host. The host token
+# They are capacity on top of this machine: a new ticket runs on a
+# connected host when one can take it, and here otherwise. The host token
 # comes from the AMARU_HOST_TOKEN environment variable.
+#
+# The runtimes above name paths and variables of THIS machine. A host that
+# keeps the CLI elsewhere, or reaches a different endpoint, says so under
+# its own --name; `env` is merged over the runtime's, `command` and `args`
+# replace it. Everything else — the driver, the login commands, the model —
+# stays the runtime's.
 # hosts:
 #   enabled: true
+#   hosts:
+#     macbook:
+#       agents:
+#         claude:
+#           command: /opt/homebrew/bin/claude
+#           env:
+#             ANTHROPIC_BASE_URL: http://10.0.0.2:8080
 
 # The prompt guard checks issue text and review comments with a local
 # classifier before an agent reads them. It is on unless `enabled: false`;

@@ -451,6 +451,67 @@ pub struct HostsSettings {
     /// Off by default: the daemon runs everything locally.
     #[serde(default)]
     pub enabled: bool,
+    /// What each host runs an agent with, by the host's `--name`. The
+    /// daemon file's runtimes name paths of the daemon's own machine, so a
+    /// host with the CLI elsewhere, or reaching a different endpoint, says
+    /// so here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, HostSettings>,
+}
+
+impl HostsSettings {
+    /// What `agent` runs with on `host`: the runtime's settings with the
+    /// host's overrides applied, or the runtime's own when the host names
+    /// none.
+    pub fn on_host(&self, host: &str, agent: &str, settings: &AgentSettings) -> AgentSettings {
+        let Some(over) = self.hosts.get(host).and_then(|h| h.agents.get(agent)) else {
+            return settings.clone();
+        };
+        over.apply(settings)
+    }
+}
+
+/// One host's own settings.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSettings {
+    /// What this host runs each agent with, by runtime name. A runtime the
+    /// host does not name runs with the daemon file's settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentOverride>,
+}
+
+/// What one host changes about one runtime. Everything else — the driver,
+/// the login commands, the model — stays the runtime's.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOverride {
+    /// The executable on this host, when it is not the runtime's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra arguments on this host, replacing the runtime's when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// Environment variables merged over the runtime's: a name the runtime
+    /// also sets takes this value, the rest are added. An endpoint the
+    /// daemon reaches on a private network belongs here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl AgentOverride {
+    /// `settings` as this host runs them.
+    fn apply(&self, settings: &AgentSettings) -> AgentSettings {
+        let mut out = settings.clone();
+        if let Some(command) = &self.command {
+            out.command.clone_from(command);
+        }
+        if let Some(args) = &self.args {
+            out.args.clone_from(args);
+        }
+        out.env.extend(self.env.clone());
+        out
+    }
 }
 
 /// Untrusted text the guard checks before an agent reads it.
@@ -2067,5 +2128,41 @@ mod example_tests {
         assert!(settings.projects[0].delete_merged_branches);
         let minimal = Settings::load(&path.with_file_name("amaru.yaml")).unwrap();
         assert!(minimal.projects.is_empty() && minimal.daemon.agents.is_empty());
+    }
+
+    /// The hosts block of `examples/daemon.yaml` is commented out, so this
+    /// checks the shape the comment shows actually parses and applies.
+    #[test]
+    fn the_documented_host_override_parses_and_applies() {
+        let hosts: HostsSettings = serde_yaml::from_str(
+            "enabled: true\n\
+             hosts:\n  \
+               macbook:\n    \
+                 agents:\n      \
+                   claude:\n        \
+                     command: /opt/homebrew/bin/claude\n        \
+                     env:\n          \
+                       ANTHROPIC_BASE_URL: http://10.0.0.2:8080\n",
+        )
+        .unwrap();
+        let mut settings = AgentSettings::bare(DriverKind::Claude, "/usr/bin/claude");
+        settings.args = vec!["--print".to_owned()];
+        settings.env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "http://localhost".to_owned(),
+        );
+        settings.env.insert("KEEP".to_owned(), "mine".to_owned());
+
+        let on_mac = hosts.on_host("macbook", "claude", &settings);
+        assert_eq!(on_mac.command, "/opt/homebrew/bin/claude");
+        assert_eq!(on_mac.args, settings.args, "args it does not name are kept");
+        assert_eq!(on_mac.env["ANTHROPIC_BASE_URL"], "http://10.0.0.2:8080");
+        assert_eq!(on_mac.env["KEEP"], "mine", "env is merged, not replaced");
+
+        // A host or a runtime the block does not name runs as configured.
+        let elsewhere = hosts.on_host("linux-box", "claude", &settings);
+        assert_eq!(elsewhere.command, settings.command);
+        let other = hosts.on_host("macbook", "codex", &settings);
+        assert_eq!(other.command, settings.command);
     }
 }
