@@ -22,6 +22,11 @@ const TOKEN: &str = "test-token-for-remote-site";
 /// A host `mac` working in `dir/root`, connected to a hub over loopback by a
 /// real client. Abort the handle to stop it.
 pub(crate) async fn connected(dir: &Path) -> (Arc<Hub>, tokio::task::JoinHandle<Result<()>>) {
+    connected_at(&dir.join("root")).await
+}
+
+/// Like [`connected`], with the host working in `root`.
+pub(crate) async fn connected_at(root: &Path) -> (Arc<Hub>, tokio::task::JoinHandle<Result<()>>) {
     let fake = Fake::new("").await;
     let hub = Hub::new();
     let mut svc = Arc::unwrap_or_clone(Arc::clone(&fake.svc));
@@ -30,7 +35,7 @@ pub(crate) async fn connected(dir: &Path) -> (Arc<Hub>, tokio::task::JoinHandle<
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut config = Config::new(&url, "mac", &dir.join("root"), TOKEN).unwrap();
+    let mut config = Config::new(&url, "mac", root, TOKEN).unwrap();
     config.tuning = Tuning {
         poll_timeout: Duration::from_millis(500),
         call_timeout: Duration::from_secs(30),

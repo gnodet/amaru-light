@@ -17,8 +17,8 @@ pub async fn space(place: &Path) -> Option<(u64, u64)> {
     read(&out)
 }
 
-/// Read what `df -Pk` says of one place.
-fn read(out: &str) -> Option<(u64, u64)> {
+/// Read what `df -Pk` says of one place, here or on a remote host.
+pub fn read(out: &str) -> Option<(u64, u64)> {
     // Filesystem 1024-blocks Used Available Capacity Mounted-on
     let fields: Vec<&str> = out.lines().nth(1)?.split_whitespace().collect();
     let size: u64 = fields.get(1)?.parse().ok()?;
