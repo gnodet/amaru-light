@@ -147,7 +147,7 @@ case "$prompt" in
   *'"contract": 2'*) d=$(which_diff)
     if [ -n "$d" ]; then files=$(diff_change "$d")
       echo "{\"contract\":2,\"outcome\":\"completed\",\"summary\":\"Made the change\",\"files\":$files}" > .amaru/result.json
-    else if [ ! -f "$dir/no-commit" ]; then echo step >> feature.txt; c add feature.txt; c commit -qm step; fi
+    else if [ ! -f "$dir/no-commit" ] && [ ! -f "$dir/no-step-commit" ]; then echo step >> feature.txt; c add feature.txt; c commit -qm step; fi
       next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
       if weak weak-insists-step; then cp "$dir/weak-insists-step" .amaru/result.json
       elif [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
@@ -497,6 +497,11 @@ pub struct ForgeState {
     pub issues_disabled: Vec<String>,
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
     pub synced_forks: Vec<(String, String)>,
+    /// Calls that fail once, as a daemon that stops at that point sees it:
+    /// `open_pr`, `close_pr` and `comment` fail before they act,
+    /// `open_pr:after`, `close_pr:after` and `comment:after` after (the
+    /// answer was lost). The comment `close_pr` posts fails with `close_pr`.
+    pub fail_once: Vec<&'static str>,
 }
 
 /// A pull request the forge knows about, opened outside Amaru, with the title
@@ -657,12 +662,41 @@ impl FakeForge {
         })
     }
     /// Mark a pull request the forge knows closed without merging it.
-    fn close_known_pr(&self, repo: &str, number: u64) -> Result<()> {
+    /// Fail `call` if a test asked it to fail once.
+    fn fault(&self, call: &str) -> Result<()> {
         let mut state = self.state();
-        let own = number
+        if let Some(at) = state.fail_once.iter().position(|c| *c == call) {
+            state.fail_once.remove(at);
+            bail!("{call} failed (HTTP 502)");
+        }
+        Ok(())
+    }
+    /// Whether the pull request at `index` is in `repo`, as GitHub numbers
+    /// each repository's own: one Amaru opened is in its target's upstream,
+    /// one added by a test in any repository.
+    fn in_repo(&self, index: usize, repo: &str) -> bool {
+        let state = self.state();
+        let target = state.pr_states.get(index).and_then(|s| s.target.as_ref());
+        target.is_none_or(|t| t.upstream.eq_ignore_ascii_case(repo))
+    }
+    /// The index of pull request `number` among those Amaru opened, if it is
+    /// one; Not Found when it is one, but not in `repo`.
+    fn own_index(&self, repo: &str, number: u64) -> Result<Option<usize>> {
+        let index = number
             .checked_sub(100)
-            .and_then(|i| usize::try_from(i).ok())
-            .filter(|i| *i < state.pr_states.len());
+            .and_then(|i| usize::try_from(i).ok());
+        if let Some(index) = index.filter(|i| *i < self.state().prs.len()) {
+            anyhow::ensure!(
+                self.in_repo(index, repo),
+                "{repo}#{number}: Not Found (HTTP 404)"
+            );
+        }
+        Ok(index)
+    }
+    fn close_known_pr(&self, repo: &str, number: u64) -> Result<()> {
+        let index = self.own_index(repo, number)?;
+        let mut state = self.state();
+        let own = index.filter(|i| *i < state.pr_states.len());
         if let Some(index) = own {
             let ending = &mut state.pr_states[index].ending;
             if *ending == Ending::Merged {
@@ -862,10 +896,13 @@ impl TicketSource for FakeForge {
         Ok(issue)
     }
     async fn comment(&self, _: &str, number: u64, body: &str) -> Result<()> {
-        let mut state = self.state();
-        state.connected()?;
-        state.comments.push((number, body.into()));
-        Ok(())
+        self.fault("comment")?;
+        {
+            let mut state = self.state();
+            state.connected()?;
+            state.comments.push((number, body.into()));
+        }
+        self.fault("comment:after")
     }
     async fn add_label(&self, _: &str, number: u64, label: &str) -> Result<()> {
         let gate = {
@@ -906,13 +943,24 @@ impl TicketSource for FakeForge {
             url: format!("https://github.com/{repo}/issues/{number}"),
         })
     }
+    /// Like GitHub, also the comments Amaru posted, by the bot, after the
+    /// ones a test added.
     async fn all_comments(&self, _: &str, number: u64) -> Result<Vec<IssueComment>> {
         let state = self.state();
         if state.missing.contains(&number) {
             return Err(not_found());
         }
         let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
-        Ok(on.map(|(_, c)| c.clone()).collect())
+        let mut all: Vec<IssueComment> = on.map(|(_, c)| c.clone()).collect();
+        let posted = state.comments.iter().filter(|(n, _)| *n == number);
+        all.extend(posted.enumerate().map(|(i, (_, body))| IssueComment {
+            id: format!("posted-{i}"),
+            author: "amaru-bot".into(),
+            body: body.clone(),
+            created_at: String::new(),
+            author_is_bot: true,
+        }));
+        Ok(all)
     }
     async fn signed_in_as(&self, _: &str) -> Result<Option<String>> {
         Ok(self.state().tracker_login.clone())
@@ -1044,9 +1092,13 @@ impl Forge for FakeForge {
             email: format!("7+{login}@users.noreply.github.com"),
         }))
     }
-    async fn find_pr(&self, _: &Target, branch: &str) -> Result<Option<PullRequest>> {
-        // The newest, as GitHub lists them.
-        let index = self.state().prs.iter().rposition(|p| p.branch == branch);
+    /// Like GitHub, the newest pull request of the branch in the target's
+    /// upstream.
+    async fn find_pr(&self, target: &Target, branch: &str) -> Result<Option<PullRequest>> {
+        let count = self.state().prs.len();
+        let index = (0..count)
+            .rev()
+            .find(|i| self.state().prs[*i].branch == branch && self.in_repo(*i, &target.upstream));
         Ok(index.map(|i| self.pr_for(i)))
     }
     /// Like GitHub, make the fork as a copy of the upstream repository when
@@ -1082,6 +1134,7 @@ impl Forge for FakeForge {
         Ok(())
     }
     async fn open_pr(&self, target: &Target, pr: &NewPullRequest) -> Result<PullRequest> {
+        self.fault("open_pr")?;
         let (index, gate) = {
             let mut state = self.state();
             let index = state.prs.len();
@@ -1096,6 +1149,7 @@ impl Forge for FakeForge {
         if let Some(gate) = gate {
             gate.acquire().await?.forget();
         }
+        self.fault("open_pr:after")?;
         Ok(self.pr_for(index))
     }
     async fn open_pulls(&self, _: &str) -> Result<Vec<Pull>> {
@@ -1139,13 +1193,14 @@ impl Forge for FakeForge {
         let last = asked.find(|(n, who, _)| *n == pr && who.eq_ignore_ascii_case(login));
         Ok(last.map(|(_, _, at)| at.clone()))
     }
-    async fn pr(&self, _: &str, number: u64) -> Result<PullRequest> {
+    async fn pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         if self.state().fail_pr() {
             bail!("HTTP 502: Bad gateway");
         }
         if let Some(pr) = self.their_pr(number) {
             return Ok(pr);
         }
+        self.own_index(repo, number)?;
         if let Some(e) = self
             .state()
             .external_prs
@@ -1385,7 +1440,9 @@ impl Forge for FakeForge {
     }
     /// Like GitHub: the comment is posted, then the pull request closed.
     async fn close_pr(&self, repo: &str, number: u64) -> Result<()> {
-        self.close_known_pr(repo, number)
+        self.fault("close_pr")?;
+        self.close_known_pr(repo, number)?;
+        self.fault("close_pr:after")
     }
     /// Bring the fork's bare repository branch up to the one of the
     /// repository it was cloned from, as the GitHub adapter does: a branch
@@ -1778,6 +1835,7 @@ impl Fake {
             issue: &issue,
             goal: crate::ticket::Goal::Implement,
             origin: Origin::Manual,
+            fork_first: project.fork.clone().filter(|_| project.promote.is_some()),
         };
         self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }
@@ -2183,7 +2241,7 @@ mod tests {
     async fn refuses_pull_request_numbers_as_issues_like_github() {
         let fake = Fake::new("").await;
         let ticket = published(&fake).await;
-        let pr = ticket.pr().unwrap().number;
+        let pr = ticket.pr_number().unwrap();
         let err = fake.forge.issue("me/app", pr).await.unwrap_err();
         assert_eq!(err.to_string(), format!("me/app#{pr} is not an issue"));
         let external = PullRequest {
@@ -2259,7 +2317,7 @@ mod tests {
     #[tokio::test]
     async fn closing_a_merged_pull_request_keeps_it_merged() {
         let fake = Fake::new("").await;
-        let pr = published(&fake).await.pr().unwrap().number;
+        let pr = published(&fake).await.pr_number().unwrap();
         fake.forge.merge().await;
         let error = fake.forge.close_pr("me/app", pr).await.unwrap_err();
         let refused = error.downcast_ref::<crate::forge::Refused>();

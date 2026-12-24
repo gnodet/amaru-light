@@ -23,6 +23,7 @@ export type SystemAction =
   | 'retry_build'
   | 'report_build'
   | 'await_guidance'
+  | 'promote'
 export type JoinPolicy = 'all' | 'any'
 export type TerminalResult = 'success' | 'failure' | 'cancelled'
 export type Op = 'eq' | 'ne' | 'gt' | 'lt' | 'in' | 'exists'
@@ -86,6 +87,8 @@ export interface HumanNode extends NodeBase {
   request?: 'approval' | 'input'
   prompt?: string
   fields?: Field[]
+  /** Earlier outputs shown to the person, read-only, as `node.output` paths. */
+  show?: string[]
 }
 
 export interface SystemNode extends NodeBase {

@@ -158,6 +158,7 @@ export const SYSTEM_LABEL: Record<SystemAction, string> = {
   retry_build: 'Retry build',
   report_build: 'Report build',
   await_guidance: 'Await message',
+  promote: 'Promote upstream',
 }
 
 /** What a workflow that reviews pull requests may do. */
@@ -561,6 +562,7 @@ export function conditionPaths(graph: Pick<Graph, 'nodes'>): string[] {
       paths.push(`${n.id}.verdict`, `${n.id}.round`, `${n.id}.more`)
     if (n.kind === 'system' && n.action === 'retry_build') paths.push(`${n.id}.passed`)
     if (n.kind === 'system' && n.action === 'report_build') paths.push(`${n.id}.issue`)
+    if (n.kind === 'system' && n.action === 'promote') paths.push(`${n.id}.pull_request`)
   }
   return paths
 }

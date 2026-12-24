@@ -367,13 +367,14 @@ impl Scheduler {
 
     /// A closed issue ends its ticket. Merging a pull request that says
     /// "Closes #N" closes the issue too, often before the ticket sees the
-    /// merge: the ticket is then done, not cancelled.
+    /// merge: the ticket is then done, not cancelled. A merge inside the fork
+    /// takes nothing upstream, so it does not make a fork-first ticket done.
     async fn closed(&self, mut ticket: Ticket) -> Result<()> {
         let pr = match ticket.pr() {
             Some(own) => Some(self.svc().forge.pr(&own.repo, own.number).await?),
             None => None,
         };
-        if let Some(pr) = pr.as_ref().filter(|pr| pr.merged) {
+        if let Some(pr) = merged_upstream(&ticket, pr.as_ref()) {
             keep_last_notes(&self.svc(), &ticket, pr).await;
             finish(&self.svc(), &mut ticket, &pr.head_sha).await?;
             log(&format!(
@@ -595,4 +596,13 @@ pub(super) fn advance(
         at: last.created_at.clone(),
         ids,
     })
+}
+
+/// The ticket's pull request when it merged upstream. A merge inside the fork
+/// takes nothing upstream, so it does not count for a fork-first ticket.
+fn merged_upstream<'a>(
+    ticket: &Ticket,
+    pr: Option<&'a crate::forge::PullRequest>,
+) -> Option<&'a crate::forge::PullRequest> {
+    pr.filter(|pr| pr.merged && !ticket.fork_first_unpromoted())
 }

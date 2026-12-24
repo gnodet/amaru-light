@@ -189,10 +189,10 @@ const fn seed(
 }
 
 /// The built-in workflows of this build.
-fn seeds() -> [Seed; 9] {
+fn seeds() -> [Seed; 10] {
     use builtin::{
-        ADOPT, ANALYSIS, BACKPORT, DEFAULT, DISCUSS, FIX_BUILD, REPORT_AND_FIX_BUILD, REPORT_BUILD,
-        REVIEW,
+        ADOPT, ANALYSIS, BACKPORT, CONTRIBUTOR, DEFAULT, DISCUSS, FIX_BUILD, REPORT_AND_FIX_BUILD,
+        REPORT_BUILD, REVIEW,
     };
     [
         seed(DEFAULT, builtin::default_graph()),
@@ -204,6 +204,7 @@ fn seeds() -> [Seed; 9] {
         seed(REPORT_BUILD, builtin::report_build_graph()),
         seed(REPORT_AND_FIX_BUILD, builtin::report_and_fix_build_graph()),
         seed(DISCUSS, builtin::discuss_graph()),
+        seed(CONTRIBUTOR, builtin::contributor_graph()),
     ]
 }
 

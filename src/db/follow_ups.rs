@@ -224,7 +224,7 @@ mod tests {
         let ticket = store.claim("me/app", 1, "t", crate::ticket::Origin::Manual);
         let ticket = ticket.unwrap().unwrap().id;
         store.add_follow_ups(ticket, 9, &[note("a")]).unwrap();
-        let back = "DROP INDEX events_moves; DROP TABLE marketplaces; DROP TABLE plugin_versions; DROP TABLE plugins; ALTER TABLE follow_ups DROP COLUMN pr_number; PRAGMA user_version = 20;";
+        let back = "ALTER TABLE projects DROP COLUMN promote; DROP INDEX events_moves; DROP TABLE marketplaces; DROP TABLE plugin_versions; DROP TABLE plugins; ALTER TABLE follow_ups DROP COLUMN pr_number; PRAGMA user_version = 20;";
         store.with(|c| Ok(c.execute_batch(back)?)).unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();

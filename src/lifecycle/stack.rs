@@ -875,8 +875,11 @@ impl Job<'_> {
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
         let t = &self.ticket;
         let own = t.has_pr() && t.pr() != t.superseded_pr();
+        // A fork project's pull requests target the base branch already,
+        // except one inside the fork, which targets its parent's branch there.
         let on_parent =
-            (self.project.fork.is_none() || t.origin == Origin::Adopted) && !t.pr_on_base();
+            (self.project.fork.is_none() || t.origin == Origin::Adopted || self.pr_in_fork())
+                && !t.pr_on_base();
         old.filter(|_| own && on_parent).map(BranchName::boxed)
     }
 

@@ -1801,6 +1801,7 @@ async fn claiming_a_ticket_wakes_the_scheduler() {
         effort: None,
         plan: None,
         workflow: None,
+        promote: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -2541,6 +2542,7 @@ async fn taken_over(fake: &Fake, scheduler: &Arc<Scheduler>) -> crate::ticket::T
         effort: None,
         plan: None,
         workflow: None,
+        promote: None,
     };
     let crate::actions::Claimed::Queued(ticket) =
         crate::actions::claim(&fake.svc, "me/app#100", opts)

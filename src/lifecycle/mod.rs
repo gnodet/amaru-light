@@ -22,6 +22,7 @@ mod plan;
 mod pr_base;
 mod pr_review;
 mod profile;
+mod promote;
 mod read_only;
 mod rerun;
 mod resolve;
@@ -65,7 +66,8 @@ pub(crate) use build::{describe as describe_build, poll as poll_build};
 pub use graph::disagreement;
 pub use graph::{
     ReviewEnd, Taken, answer, deliver_guidance, end_retry, end_review, give_runs, go_on,
-    resume_run, run_graph, start as start_run, stopped_in, take_stopped, waits_on_page,
+    request_promotion, resume_run, run_graph, start as start_run, stopped_in, take_stopped,
+    waits_on_page,
 };
 pub use item::comment_on;
 use item::{add_label_on, remove_label_on};
@@ -74,6 +76,7 @@ pub use mcp::McpChoice;
 pub use notice::is_bot_notice;
 pub use plan::PLAN_FILE;
 pub use pr_review::asked_again;
+pub use promote::parent_not_done;
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
 pub use review::{end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with};
@@ -680,6 +683,25 @@ impl<'a> Job<'a> {
     /// no GitHub call for one.
     fn pushes(&self) -> bool {
         self.ticket.goal() != Goal::Review && !self.ticket.is_discussion()
+    }
+
+    /// Where the ticket's pull request is opened: inside the fork, from a
+    /// branch of the fork, for a fork-first ticket not promoted yet;
+    /// otherwise [`Job::target`]. `target` itself stays the real upstream:
+    /// the remotes and `freshen` rebase on upstream's base either way.
+    fn pr_target(&self) -> Target {
+        match self.ticket.fork() {
+            Some(fork) if self.ticket.fork_first_unpromoted() => Target {
+                upstream: fork.to_owned(),
+                fork: None,
+            },
+            _ => self.target(),
+        }
+    }
+
+    /// Whether the ticket's pull request is the one inside the fork.
+    fn pr_in_fork(&self) -> bool {
+        self.pr_target() != self.target()
     }
 
     /// Make sure the project's fork exists, creating it when it is missing.
