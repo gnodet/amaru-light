@@ -3,6 +3,7 @@
 use super::{
     Brief, Job, Phase, StepEnd, WORKING_LABEL, blocked, try_label, turn::Session, turn::as_refs,
 };
+use crate::ticket::{Kind, KindIn};
 use crate::workflow::{builtin, model::Graph, plan::RunStatus, records::Run};
 use crate::{
     checks::{self, Progress},
@@ -37,7 +38,7 @@ impl Job<'_> {
         self.ticket.body = issue.body;
         self.ticket.key = issue.key;
         self.ticket.branch = Some(self.branch_name().await?);
-        self.ticket.reason = waiting_for(self.svc, self.project, &issue.blocked_by).await?;
+        self.ticket.reason = self.dependencies_without_pr(&issue.blocked_by).await?;
         if let Some(state) = self.waits() {
             return Ok(state);
         }
@@ -55,6 +56,13 @@ impl Job<'_> {
         try_label(self.svc, &mut self.ticket, WORKING_LABEL).await;
         self.announce_issue().await?;
         Ok(State::Preparing)
+    }
+
+    /// Why the ticket waits for its dependencies, issues of its own kind's
+    /// siblings (`Kind::siblings`): none when each has a pull request.
+    async fn dependencies_without_pr(&self, blocked_by: &[u64]) -> Result<Option<String>> {
+        let siblings = self.ticket.kind.siblings(self.project);
+        waiting_for(self.svc, self.project, &siblings, blocked_by).await
     }
 
     /// WAITING, noted, when the ticket has a reason to wait.
@@ -82,16 +90,13 @@ impl Job<'_> {
         // What the ticket works on, as its kind names it. A Jira ticket that
         // somehow has no key yet falls back to the project, which derives the
         // key from the number. (An adopted pull-request ticket never reaches
-        // `prepare_issue`.)
+        // `prepare_issue`.) A fork issue's pull requests are in the fork.
         let issue = self
             .ticket
             .issue()
             .unwrap_or_else(|| self.project.issue_ref(number));
-        let prs = self
-            .svc
-            .forge
-            .prs_for_issue(&self.ticket.repo, &issue)
-            .await?;
+        let in_repo = issue.pr_repo(&self.ticket.repo);
+        let prs = self.svc.forge.prs_for_issue(in_repo, &issue).await?;
         // Not the one a retried ticket opened itself.
         let own = self.ticket.pr().map(|p| p.number);
         Ok(prs.into_iter().find(|pr| pr.open && Some(pr.number) != own))
@@ -106,6 +111,14 @@ impl Job<'_> {
             return Ok(None);
         };
         let reference = self.ticket.reference();
+        if let Kind::Fork(fork) = &self.ticket.kind {
+            // A fork issue's ticket always works on the fork first: adopting
+            // would turn it into upstream work it cannot promote.
+            return Err(blocked(format!(
+                "{fork}#{n} already addresses this fork issue, and a fork issue's ticket cannot adopt a pull request: close it and unblock the ticket, or claim the issue's upstream pull request instead",
+                n = pr.number,
+            )));
+        }
         let Some(mode) = self.ticket.impl_data().and_then(|d| d.adopt_mode) else {
             return Err(self.ask_for_mode(
                 &pr,
@@ -384,7 +397,9 @@ impl Job<'_> {
     async fn choose_base(&mut self, blocked_by: &[u64]) -> Result<Option<String>> {
         self.ticket.base = Some(self.project.base_branch.clone());
         self.ticket.unstack();
-        let parents = super::stack::stackable_parents(self.svc, self.project, blocked_by)?;
+        let siblings = self.ticket.kind.siblings(self.project);
+        let parents =
+            super::stack::stackable_parents(self.svc, self.project, &siblings, blocked_by)?;
         if parents.is_empty() {
             return Ok(None);
         }
@@ -857,7 +872,7 @@ impl Job<'_> {
         match self
             .svc
             .store
-            .dependents(&self.ticket.repo, self.ticket.number)
+            .dependents(&self.ticket.repo, &self.ticket.kind, self.ticket.number)
         {
             Ok(deps) if !deps.is_empty() => {
                 self.log(&format!(
@@ -960,8 +975,16 @@ impl Job<'_> {
     /// the one it stacks on: `#42`, `owner/name#42` in the repository the
     /// tickets come from, or a link to Jira.
     /// Inside the fork, `#42` would name the fork's own issue: the link
-    /// names the upstream repository.
+    /// names the upstream repository. A fork issue's parent is another fork
+    /// issue: `#42` inside the fork, `owner/fork#42` upstream.
     fn issue_link(&self, number: u64) -> String {
+        if let Kind::Fork(fork) = &self.ticket.kind {
+            return if self.pr_in_fork() {
+                format!("#{number}")
+            } else {
+                format!("{fork}#{number}")
+            };
+        }
         let provider = self.project.provider();
         let subject = Subject::Issue(provider.issue(number));
         match subject {
@@ -1119,27 +1142,30 @@ pub(super) fn decisions(assumptions: &[String]) -> String {
 /// store has no ticket for a dependency, the forge is queried for open
 /// pull requests that address it the way its kind is referenced (see
 /// `pr_addresses`).
+///
+/// `kind` is the kind of the dependencies (`Kind::siblings`): a fork issue
+/// depends on other fork issues, whose pull requests are inside the fork.
 pub async fn waiting_for(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     blocked_by: &[u64],
 ) -> Result<Option<String>> {
     for &dependency in blocked_by {
-        let parent =
-            svc.store
-                .open_ticket(&project.repo, &project.provider().kind(), dependency)?;
+        let parent = svc.store.open_ticket(&project.repo, kind, dependency)?;
         if parent
             .as_ref()
             .is_some_and(|p| p.branch.is_some() && p.has_pr())
         {
             continue;
         }
-        let dep_issue = project.issue_ref(dependency);
-        let external = svc.forge.prs_for_issue(&project.repo, &dep_issue).await?;
+        let dep_issue = kind.issue_ref(project, dependency);
+        let in_repo = dep_issue.pr_repo(&project.repo);
+        let external = svc.forge.prs_for_issue(in_repo, &dep_issue).await?;
         if external.iter().any(|pr| pr.open) {
             continue;
         }
-        let dep_name = project.issue_name(dependency);
+        let dep_name = kind.issue_name(project, dependency);
         let dep_ref = match &parent {
             Some(p) => format!("[{}](#/tickets/{})", dep_name, p.id),
             None => format!("{} (not claimed yet)", dep_name),

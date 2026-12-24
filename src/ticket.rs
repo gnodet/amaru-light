@@ -150,6 +150,50 @@ pub enum Origin {
     Adopted,
 }
 
+/// What a ticket's kind says in a project: the kind its dependencies have,
+/// and how its issues are named and reached. A fork issue's are on the fork;
+/// every other ticket's go through the project's tracker.
+pub trait KindIn {
+    /// The kind of the issues a ticket of this kind depends on and stacks
+    /// on: a fork issue's `Depends on #N` names another fork issue, every
+    /// other ticket's names an issue of the project's tracker.
+    fn siblings(&self, project: &ProjectSettings) -> Kind;
+
+    /// The issue `number` of this kind, as its tracker knows it: see
+    /// [`ProjectSettings::issue_ref`] for the project's own.
+    fn issue_ref(&self, project: &ProjectSettings, number: u64) -> IssueRef;
+
+    /// How people name the issue `number` of this kind: see
+    /// [`ProjectSettings::issue_name`] for the project's own.
+    fn issue_name(&self, project: &ProjectSettings, number: u64) -> String;
+}
+
+impl KindIn for Kind {
+    fn siblings(&self, project: &ProjectSettings) -> Kind {
+        match self {
+            Self::Fork(_) => self.clone(),
+            _ => project.provider().kind(),
+        }
+    }
+
+    fn issue_ref(&self, project: &ProjectSettings, number: u64) -> IssueRef {
+        match self {
+            Self::Fork(repo) => IssueRef::Fork {
+                repo: repo.clone(),
+                number,
+            },
+            _ => project.issue_ref(number),
+        }
+    }
+
+    fn issue_name(&self, project: &ProjectSettings, number: u64) -> String {
+        match self {
+            Self::Fork(repo) => format!("{repo}#{number}"),
+            _ => project.issue_name(number),
+        }
+    }
+}
+
 /// What a ticket works on, with the identifier its tracker knows it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subject {
@@ -165,7 +209,9 @@ impl Subject {
         match self {
             Self::Issue(IssueRef::GitHub(n)) | Self::PullRequest(n) => format!("{repo}#{n}"),
             Self::Issue(IssueRef::Jira(key)) => key.clone(),
-            Self::Issue(IssueRef::External { repo, number }) => format!("{repo}#{number}"),
+            Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
+                format!("{repo}#{number}")
+            }
         }
     }
 
@@ -175,7 +221,9 @@ impl Subject {
         match self {
             Self::Issue(IssueRef::GitHub(n)) | Self::PullRequest(n) => format!("#{n}"),
             Self::Issue(IssueRef::Jira(key)) => key.clone(),
-            Self::Issue(IssueRef::External { repo, number }) => format!("{repo}#{number}"),
+            Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
+                format!("{repo}#{number}")
+            }
         }
     }
 
@@ -192,7 +240,7 @@ impl Subject {
             Self::Issue(IssueRef::GitHub(n)) => format!("{web}/{repo}/issues/{n}"),
             Self::PullRequest(n) => format!("{web}/{repo}/pull/{n}"),
             Self::Issue(IssueRef::Jira(key)) => provider?.page(key)?,
-            Self::Issue(IssueRef::External { repo, number }) => {
+            Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
                 format!("{web}/{repo}/issues/{number}")
             }
         })
@@ -253,7 +301,9 @@ impl Subject {
     /// The word a pull request body puts before the link; `tests` when the
     /// pull request holds the tests for another repository's item. `Closes`
     /// closes a GitHub issue on merge, of the same repository or, as
-    /// `owner/name#N`, of another one; the others close nothing.
+    /// `owner/name#N`, of another one; the others close nothing. A fork
+    /// issue's pull requests never use it: the fork pull request says
+    /// `Refs`, the upstream one fixes the upstream issue.
     pub const fn closing_word(&self, complete: bool, tests: bool) -> &'static str {
         match (self, complete) {
             (Self::Issue(IssueRef::External { .. }), _) if tests => "Tests for",
@@ -413,6 +463,11 @@ pub struct Promotion {
     /// The upstream issue created for a ticket from a fork issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_issue: Option<u64>,
+    /// The marker of the upstream issue once it was asked of the forge: a
+    /// later attempt looks for an issue whose body holds it before asking
+    /// again, as the daemon may have stopped before it saved the number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_marker: Option<String>,
     /// The upstream pull request, once open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_pr: Option<u64>,
@@ -872,8 +927,11 @@ impl Ticket {
     }
 
     /// Whether the ticket works on the fork first and is promoted upstream.
+    /// Always, for an implementation of a fork issue: nothing clears it, as
+    /// its work has no upstream issue to go to otherwise.
     pub fn fork_first(&self) -> bool {
-        self.impl_data().is_some_and(|d| d.fork_first)
+        self.impl_data()
+            .is_some_and(|d| d.fork_first || matches!(self.kind, Kind::Fork(_)))
     }
 
     /// Whether the ticket's pull request is still the one inside the fork.
@@ -933,11 +991,17 @@ impl Ticket {
     /// The issue or pull request the ticket is about, where comments and
     /// labels on the ticket go and its issue is read from; `None` for a
     /// ticket with no item on the forge. Every kind has one today: a GitHub
-    /// issue or an adopted pull request of the ticket's repository, and a
-    /// Jira or `tickets_from` issue reached through the project's repository.
+    /// issue or an adopted pull request of the ticket's repository, a Jira or
+    /// `tickets_from` issue reached through the project's repository, and an
+    /// issue of the fork, in the fork (no ticket source claims the fork, so
+    /// the default GitHub one answers).
     pub fn forge_item(&self) -> Option<ForgeItem> {
+        let repo = match &self.kind {
+            Kind::Fork(fork) => fork.clone(),
+            _ => self.repo.clone(),
+        };
         Some(ForgeItem {
-            repo: self.repo.clone(),
+            repo,
             number: self.number,
         })
     }
@@ -1012,6 +1076,10 @@ impl Ticket {
                 repo: repo.clone(),
                 number: self.number,
             }),
+            Kind::Fork(repo) => Some(IssueRef::Fork {
+                repo: repo.clone(),
+                number: self.number,
+            }),
             Kind::PullRequest => None,
         }
     }
@@ -1021,9 +1089,13 @@ impl Ticket {
         self.subject().display(&self.repo)
     }
 
-    /// What branch names and pull request titles start with: the issue
-    /// number, or the Jira key.
+    /// What branch names start with: the issue number, the Jira key, or
+    /// `fork-` and the number for a fork issue, so that its branch is not the
+    /// one of the upstream issue with the same number.
     pub fn label(&self) -> String {
+        if let Kind::Fork(_) = self.kind {
+            return format!("fork-{}", self.number);
+        }
         self.key.clone().unwrap_or_else(|| self.number.to_string())
     }
 
@@ -1227,7 +1299,55 @@ mod tests {
         assert_eq!(tests.external_repo(), Some("org/lib"));
         assert_eq!(github.external_repo(), None);
         assert!(Kind::Jira.stays_open() && Kind::External("org/lib".into()).stays_open());
+        assert!(Kind::Fork("bot/app".into()).stays_open());
         assert!(!Kind::GitHub.stays_open() && !Kind::PullRequest.stays_open());
+    }
+
+    #[test]
+    fn a_fork_issue_is_named_linked_and_reached_in_the_fork() {
+        let mut t = ticket(Kind::Fork("bot/app".into()), None);
+        let link = "https://github.com/bot/app/issues/12";
+        assert_eq!(
+            names(&t),
+            ["bot/app#12", "bot/app#12", link, "bot/app#12"].map(String::from)
+        );
+        assert_eq!(t.subject().external_repo(), None);
+        let item = t.forge_item().unwrap();
+        assert_eq!((item.repo.as_str(), item.number), ("bot/app", 12));
+        assert_eq!(t.label(), "fork-12");
+        // Its pull request is in the fork until promoted, and nothing clears
+        // fork-first: adopting sets the flag off on other tickets.
+        t.push_to = Some("bot/app".into());
+        t.set_pr(3);
+        assert!(t.fork_first() && t.fork() == Some("bot/app"));
+        assert_eq!(t.pr().unwrap().repo, "bot/app");
+        t.impl_data_mut_or_err().unwrap().fork_first = false;
+        assert!(t.fork_first());
+        // No upstream issue until promotion creates one.
+        assert_eq!(t.upstream_issue(), None);
+        let d = t.impl_data_mut_or_err().unwrap();
+        d.promotion = Some(Box::new(Promotion {
+            fork_pr: 3,
+            upstream_issue: Some(40),
+            ..Promotion::default()
+        }));
+        assert_eq!(t.upstream_issue(), Some(40));
+    }
+
+    #[test]
+    fn a_fork_issue_depends_on_fork_issues() {
+        let project: ProjectSettings = serde_yaml::from_str(
+            "repo: me/app\nagent: claude\nfork: bot/app\nintake: {fork_issues: true}\n",
+        )
+        .unwrap();
+        let fork = Kind::Fork("bot/app".into());
+        assert_eq!(fork.siblings(&project), fork);
+        assert_eq!(Kind::PullRequest.siblings(&project), Kind::GitHub);
+        let dep = fork.issue_ref(&project, 4);
+        assert_eq!(dep.pr_repo("me/app"), "bot/app");
+        assert_eq!(fork.issue_name(&project, 4), "bot/app#4");
+        assert_eq!(Kind::GitHub.issue_ref(&project, 4), IssueRef::GitHub(4));
+        assert_eq!(IssueRef::GitHub(4).pr_repo("me/app"), "me/app");
     }
 
     fn item(repo: &str, number: u64) -> Option<ForgeItem> {
@@ -1370,6 +1490,7 @@ mod tests {
             Kind::GitHub,
             Kind::Jira,
             Kind::External("org/lib".into()),
+            Kind::Fork("bot/app".into()),
             Kind::PullRequest,
         ] {
             let json = serde_json::to_value(&kind).unwrap();
@@ -1379,6 +1500,9 @@ mod tests {
         let tests = Kind::External("Org/Lib".into());
         assert_eq!(serde_json::to_value(tests).unwrap(), "external:org/lib");
         assert!(serde_json::from_value::<Kind>("external:".into()).is_err());
+        let fork = Kind::Fork("Bot/App".into());
+        assert_eq!(serde_json::to_value(fork).unwrap(), "fork:bot/app");
+        assert!(serde_json::from_value::<Kind>("fork:".into()).is_err());
         assert!(serde_json::from_value::<Kind>("gitlab".into()).is_err());
         assert_eq!(
             serde_json::to_value(Kind::PullRequest).unwrap(),

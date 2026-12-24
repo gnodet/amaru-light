@@ -211,6 +211,17 @@ pub struct NewIssue<'a> {
     pub fork_first: Option<String>,
 }
 
+impl NewIssue<'_> {
+    /// The fork the ticket works on first: a fork issue's own repository
+    /// always, else `fork_first`.
+    fn fork(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Fork(repo) => Some(repo),
+            _ => self.fork_first.as_deref(),
+        }
+    }
+}
+
 /// The fields needed to adopt a pull request as a ticket.
 pub struct AdoptPr {
     pub repo: String,
@@ -571,12 +582,13 @@ impl Store {
         ticket.key.clone_from(&new.issue.key);
         if new.goal == Goal::Analyze {
             ticket.set_analyze();
-        } else if let Some(fork) = &new.fork_first {
+        } else if let Some(fork) = new.fork() {
             ticket.impl_data_mut_or_err()?.fork_first = true;
-            ticket.push_to = Some(fork.clone());
+            ticket.push_to = Some(fork.to_owned());
         }
+        let fork_first = new.goal != Goal::Analyze && new.fork().is_some();
         let claimed = serde_json::json!({
-            "origin": new.origin, "goal": new.goal.as_str(), "fork_first": new.fork_first.is_some(),
+            "origin": new.origin, "goal": new.goal.as_str(), "fork_first": fork_first,
         });
         Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
@@ -760,19 +772,25 @@ impl Store {
             .transpose()
     }
 
-    /// Unfinished tickets stacked on a given issue number, as any of their
-    /// parents. `json_each` reads a row saved with one number as that number,
-    /// and one saved with null as no parent.
-    pub fn dependents(&self, repo: &str, number: u64) -> Result<Vec<Ticket>> {
+    /// Unfinished tickets stacked on the issue `number` of this kind, as any
+    /// of their parents: a child stacks on issues of its own kind
+    /// (`Kind::siblings`), so a fork issue's children are not an upstream
+    /// issue's with the same number. A ticket whose kind is not settled yet
+    /// matches any kind, as in [`Store::open_ticket`]. `json_each` reads a row
+    /// saved with one number as that number, and one saved with null as no
+    /// parent.
+    pub fn dependents(&self, repo: &str, kind: &Kind, number: u64) -> Result<Vec<Ticket>> {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
-             AND EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?2)
+             AND (kind = ?2 OR kind IS NULL)
+             AND EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?3)
              AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
         let rows: Vec<(String, i64)> = self.with(|c| {
             let mut stmt = c.prepare(&sql)?;
-            let rows = stmt.query_map(params![repo, number], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let args = params![repo, kind.name(), number];
+            let rows = stmt.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         rows.iter().map(|(d, v)| decode(d, *v)).collect()
@@ -1319,7 +1337,7 @@ mod tests {
         two.stacked_on = vec![1, 2];
         store.save(&mut two).unwrap();
         let found = |n| -> Vec<u64> {
-            let deps = store.dependents("me/app", n).unwrap();
+            let deps = store.dependents("me/app", &Kind::GitHub, n).unwrap();
             deps.iter().map(|t| t.number).collect()
         };
         assert_eq!(found(1), [3]);
@@ -1349,7 +1367,7 @@ mod tests {
             .unwrap()
             .unwrap();
         store.save(&mut old).unwrap();
-        let found = |n| store.dependents("me/app", n).unwrap().len();
+        let found = |n| store.dependents("me/app", &Kind::GitHub, n).unwrap().len();
         store_stacked_on(&store, "2");
         assert_eq!(found(2), 1, "an old row with one number");
         assert_eq!(store.get(old.id).unwrap().unwrap().stacked_on, [2]);

@@ -1726,6 +1726,49 @@ async fn resolves_a_tickets_from_source_reference() {
     assert_eq!(body["name"], "org/lib#100", "{body}");
 }
 
+#[tokio::test]
+async fn resolves_a_fork_issue_reference() {
+    let project = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+    let fake = Fake::with_project("", project).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = resolve(&app, "bot/app#5").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "issue");
+    assert_eq!(body["repo"], "me/app");
+    assert_eq!(body["name"], "bot/app#5");
+    assert!(body["existing_ticket"].is_null(), "{body}");
+    let claimed = fake.claim_fork(5).await;
+    let (_, body) = resolve(&app, "bot/app#5").await;
+    assert_eq!(body["existing_ticket"]["id"], claimed.id, "{body}");
+    // Upstream #5 is another item, with no ticket yet.
+    let (_, body) = resolve(&app, "me/app#5").await;
+    assert!(body["existing_ticket"].is_null(), "{body}");
+    let (status, _) = resolve(&app, "https://github.com/bot/app/pull/5").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+/// The shorthand to a pull request inside the fork is refused as the claim
+/// refuses it, instead of previewing an issue the claim cannot take.
+#[tokio::test]
+async fn refuses_a_fork_shorthand_to_a_pull_request() {
+    let project = "fork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+    let fake = Fake::with_project("", project).await;
+    fake.forge
+        .add_repo_issue("bot/app", 5, "Fix the fork's docs");
+    fake.forge.add_repo_pr("bot/app", 6);
+    let app = router(Arc::clone(&fake.svc), None);
+    let (status, body) = resolve(&app, "bot/app#6").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let said = body["error"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("claim the issue, or the upstream pull request"),
+        "{body}"
+    );
+    let (status, body) = resolve(&app, "bot/app#5").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "issue");
+}
+
 mod mcp;
 
 #[tokio::test]
