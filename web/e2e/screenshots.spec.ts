@@ -40,6 +40,8 @@ const SCREENS: Screen[] = [
   { name: 'discussions', path: '/#/discussions' },
   { name: 'discussion', path: '/#/tickets/12' },
   { name: 'new-discussion', path: '/', setup: openDiscussionDialog },
+  // Finished on a host the daemon has not seen since it started.
+  { name: 'ticket-host-unknown', path: '/#/tickets/5' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
