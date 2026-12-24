@@ -34,16 +34,53 @@ pub(super) enum Place {
 impl Scheduler {
     /// No hub means local. A ticket with a host means that host. A ticket
     /// with a worktree but no host started before hosts existed, and
-    /// finishes locally. Otherwise it takes any free host.
+    /// finishes locally. A ticket that has not started yet takes any free
+    /// host; it runs on the daemon's machine only when that machine has
+    /// capacity of its own (`max_parallel`), so a daemon set to 0 stays an
+    /// orchestrator and the ticket waits for a host.
     pub(super) fn place(&self, ticket: &Ticket) -> Place {
         if self.svc().hub.is_none() {
             return Place::Local;
         }
-        match (&ticket.host, &ticket.worktree) {
-            (Some(host), _) => Place::Host(host.clone()),
-            (None, Some(_)) => Place::Local,
-            (None, None) => Place::Any,
+        if let Some(host) = &ticket.host {
+            return Place::Host(host.clone());
         }
+        // A ticket with a worktree but no host started before hosts
+        // existed, and finishes where its worktree is.
+        if ticket.worktree.is_some() {
+            return Place::Local;
+        }
+        if self.hosted_somewhere(ticket) || !self.runs_here() {
+            return Place::Any;
+        }
+        Place::Local
+    }
+
+    /// Whether the daemon's own machine works on tickets at all. A
+    /// `max_parallel` of 0 makes it an orchestrator: it still polls, talks
+    /// to the forge and serves the web page, but every ticket runs on a
+    /// host.
+    pub(super) fn runs_here(&self) -> bool {
+        self.svc().settings.daemon.max_parallel > 0
+    }
+
+    /// Whether an online host could run `ticket`: it is connected and the
+    /// ticket's agents are signed in there. A busy one counts, so a ticket
+    /// waits for a host that is working rather than starting here.
+    fn hosted_somewhere(&self, ticket: &Ticket) -> bool {
+        self.online_hosts()
+            .iter()
+            .any(|host| self.usable_by(ticket, host))
+    }
+
+    /// Whether the agents of `ticket` are signed in on `host`.
+    pub(super) fn usable_by(&self, ticket: &Ticket, host: &str) -> bool {
+        let svc = self.svc();
+        let Some(project) = svc.settings.project(&ticket.repo) else {
+            return false;
+        };
+        let agents = self.agents_of(project, Some(ticket));
+        self.ready_on(host, &agents)
     }
 
     /// Whether every agent in `agents` is signed in on `host`.
@@ -51,6 +88,25 @@ impl Scheduler {
         let sign_ins = Arc::clone(&self.svc().sign_ins);
         let signed = |a: &String| sign_ins.ready(&sign_in_key(Some(host), a));
         agents.iter().all(signed)
+    }
+
+    /// Whether every agent in `agents` is signed in on the daemon's own
+    /// machine.
+    pub(super) fn ready_here(&self, agents: &[String]) -> bool {
+        let sign_ins = Arc::clone(&self.svc().sign_ins);
+        agents.iter().all(|a| sign_ins.ready(a))
+    }
+
+    /// Whether any place could run work that needs `agents`: the daemon's
+    /// machine when it has capacity of its own (`max_parallel`), or an
+    /// online host. A daemon set to 0 is an orchestrator, so only the
+    /// hosts answer for it.
+    pub(super) fn ready_somewhere(&self, agents: &[String]) -> bool {
+        (self.runs_here() && self.ready_here(agents))
+            || self
+                .online_hosts()
+                .iter()
+                .any(|host| self.ready_on(host, agents))
     }
 
     /// The names of the hosts that are online now.
