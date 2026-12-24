@@ -581,9 +581,15 @@ async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
     let (hub, scheduler) = hosted(&fake);
     hello(&hub, "a");
 
+    let free_before = scheduler.slots.free();
     let seat = scheduler.seat(&ticket);
     let slot = scheduler.seated(&ticket, seat).await.unwrap();
     assert!(slot.host().is_none(), "no host should be assigned");
+    assert_eq!(
+        scheduler.slots.free(),
+        free_before,
+        "no worker slot should be taken"
+    );
     assert!(
         hub.hosts().iter().all(|h| h.ticket.is_none()),
         "the host should not be taken"
