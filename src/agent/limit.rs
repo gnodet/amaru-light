@@ -9,6 +9,14 @@
 
 use chrono::{DateTime, Duration, FixedOffset, Local, NaiveTime, TimeZone, Utc};
 
+/// How long ago a time of day may have passed and still be the reset the CLI
+/// means: the provider can refuse for a little while after the minute it
+/// gave (the reset is cut to the minute, and clocks differ).
+const RECENTLY: Duration = Duration::hours(1);
+
+/// How soon to try again after a reset that passed only `RECENTLY`.
+const SOON: Duration = Duration::minutes(5);
+
 /// The agent's account reached its usage limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageLimit {
@@ -43,8 +51,11 @@ fn is_limit(line: &str) -> bool {
 /// When the limit `text` reports resets, read at `now`: a time of day
 /// (`resets 8:40pm (UTC)`, `try again at 8:40 PM`), which means tomorrow once
 /// it has passed today, a wait (`try again in 2 hours 3 minutes`), or an epoch
-/// (`limit reached|1766700000`). A time zone other than UTC, GMT or a fixed
-/// offset cannot be read: `None`, and the caller waits a fixed time instead.
+/// (`limit reached|1766700000`). A time of day that passed less than an hour
+/// ago is the reset that has not quite happened yet: try again in a few
+/// minutes, not tomorrow. A zone named otherwise than UTC, GMT or a fixed
+/// offset (`Europe/Paris`) is the local time of this machine, where the CLI
+/// runs.
 pub fn reset_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let lower = text.to_lowercase();
     if let Some(rest) = after(&lower, "resets ").or_else(|| after(&lower, "try again at ")) {
@@ -71,7 +82,11 @@ fn next_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         return next_at(&Local, time, now);
     };
     let zone = zone.split(')').next()?;
-    next_at(&offset(zone.trim())?, time, now)
+    match offset(zone.trim()) {
+        Some(offset) => next_at(&offset, time, now),
+        // A zone name: the CLI prints the zone of this machine by name.
+        None => next_at(&Local, time, now),
+    }
 }
 
 /// A time of day at the start of `text` (`8:40pm`, `8pm`, `20:40`, `8:40 pm`),
@@ -128,7 +143,7 @@ fn offset(zone: &str) -> Option<FixedOffset> {
 }
 
 /// The first `time` in `zone` after `now`: today, or tomorrow when it has
-/// passed today.
+/// passed today. When it passed less than `RECENTLY` ago, `SOON` from now.
 fn next_at<Z: TimeZone>(zone: &Z, time: NaiveTime, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let today = now.with_timezone(zone).date_naive();
     let at = today
@@ -136,6 +151,14 @@ fn next_at<Z: TimeZone>(zone: &Z, time: NaiveTime, now: DateTime<Utc>) -> Option
         .and_local_timezone(zone.clone())
         .earliest()?
         .with_timezone(&Utc);
+    let last = if at <= now {
+        at
+    } else {
+        at - Duration::days(1)
+    };
+    if now - last < RECENTLY {
+        return Some(now + SOON);
+    }
     Some(if at <= now {
         at + Duration::days(1)
     } else {
@@ -181,9 +204,26 @@ mod tests {
     fn a_time_of_day_already_past_is_tomorrow() {
         let found = usage_limit(CLAUDE, at("2026-12-15T23:46:55Z")).unwrap();
         assert_eq!(found.resets_at, Some(at("2026-12-16T20:40:00Z")));
-        // The very minute of the reset has passed too.
-        let reset = reset_time(CLAUDE, at("2026-12-15T20:40:00Z"));
-        assert_eq!(reset, Some(at("2026-12-16T20:40:00Z")));
+    }
+
+    /// Tried again at the reset, the provider can still refuse for a few
+    /// seconds and say the same time: that is no 24-hour wait.
+    #[test]
+    fn a_reset_that_just_passed_is_tried_again_soon() {
+        for now in [
+            "2026-12-15T20:40:00Z",
+            "2026-12-15T20:40:37Z",
+            "2026-12-15T21:39:00Z",
+        ] {
+            let now = at(now);
+            assert_eq!(reset_time(CLAUDE, now), Some(now + SOON), "{now}");
+        }
+        // Just after midnight, yesterday's late reset is recent too.
+        let now = at("2026-12-16T00:02:00Z");
+        assert_eq!(reset_time("resets 11:59pm (UTC)", now), Some(now + SOON));
+        // An hour on, it is tomorrow's.
+        let later = reset_time(CLAUDE, at("2026-12-15T21:41:00Z"));
+        assert_eq!(later, Some(at("2026-12-16T20:40:00Z")));
     }
 
     #[test]
@@ -207,7 +247,6 @@ mod tests {
     fn an_unknown_zone_or_form_gives_no_reset() {
         let now = at("2026-12-15T10:00:00Z");
         for text in [
-            "You've hit your limit · resets 8:40pm (Europe/Paris)",
             "You've hit your weekly limit · resets Dec 26",
             "You've hit your 5-hour limit",
         ] {
@@ -230,12 +269,19 @@ mod tests {
     }
 
     #[test]
-    fn a_time_without_a_zone_is_local() {
-        let now = Utc::now();
-        let reset = reset_time("try again at 8:40 PM.", now).unwrap();
-        assert!(reset > now && reset <= now + Duration::days(1), "{reset}");
-        let local = reset.with_timezone(&Local).time();
-        assert_eq!(local, NaiveTime::from_hms_opt(20, 40, 0).unwrap());
+    fn a_time_without_a_zone_or_with_a_zone_name_is_local() {
+        let local = |text: &str, now: DateTime<Local>| {
+            let reset = reset_time(text, now.to_utc()).unwrap();
+            reset.with_timezone(&Local).time()
+        };
+        // Noon of a fixed day, in this machine's zone: 8:40pm is still ahead.
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let noon = day.and_hms_opt(12, 0, 0).unwrap();
+        let now = noon.and_local_timezone(Local).earliest().unwrap();
+        let want = NaiveTime::from_hms_opt(20, 40, 0).unwrap();
+        assert_eq!(local("try again at 8:40 PM.", now), want);
+        let named = "You've hit your limit · resets 8:40pm (Europe/Paris)";
+        assert_eq!(local(named, now), want);
     }
 
     #[test]

@@ -392,7 +392,7 @@ pub struct AgentLimited {
     pub agent: String,
     pub resets_at: chrono::DateTime<chrono::Utc>,
     /// Whether the CLI gave the reset; otherwise `resets_at` ends a fixed
-    /// wait, after which one turn tries again.
+    /// wait, after which the turns try again.
     pub reset_known: bool,
 }
 

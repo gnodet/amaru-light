@@ -1,5 +1,5 @@
 //! An agent's usage limit (#313): the ticket keeps its session, and neither
-//! a review round nor a new session is spent on a turn that did no work.
+//! a review round nor a new session is spent on a turn the limit stopped.
 
 use super::{drive, feedback, has_event};
 use crate::lifecycle::{AgentLimited, Job, poll_review};
@@ -26,6 +26,17 @@ async fn fails(fake: &Fake, ticket: Ticket) -> (Ticket, anyhow::Error) {
     (fake.svc.store.get(id).unwrap().unwrap(), error)
 }
 
+/// The reset the scripted agent gives: a minute after 20:40 UTC, or a few
+/// minutes on when that just passed.
+fn resets_within_a_day(limited: &AgentLimited) {
+    let now = chrono::Utc::now();
+    assert!(
+        limited.reset_known && limited.resets_at > now,
+        "{limited:?}"
+    );
+    assert!(limited.resets_at <= now + chrono::Duration::days(1));
+}
+
 fn mark(fake: &Fake, name: &str) {
     std::fs::write(fake.dir.path().join("agent").join(name), "").unwrap();
 }
@@ -44,7 +55,7 @@ async fn a_usage_limit_keeps_the_session_and_spends_no_round() {
     mark(&fake, "limited");
     let (ticket, error) = fails(&fake, ticket).await;
     let limited = error.downcast_ref::<AgentLimited>().expect("a usage limit");
-    assert_eq!(limited.resets_at.format("%H:%M").to_string(), "20:40");
+    resets_within_a_day(limited);
     // One launch: the resume that hit the limit, and no new session after it.
     assert_eq!(fake.turns().len(), turns + 1);
     assert!(fake.turns()[turns].contains("--resume sess-1"));
@@ -70,18 +81,46 @@ async fn a_usage_limit_keeps_the_session_and_spends_no_round() {
     assert_eq!(ticket.review_rounds, 1);
 }
 
+/// Refused at once, a resumed session reports its total so far: the turn's
+/// own share is nothing, and the cost is not counted twice.
 #[tokio::test]
-async fn a_limited_turn_records_no_cost() {
+async fn a_refused_resume_counts_no_cost_twice() {
     let fake = Fake::new("").await;
+    let totals = "3.2 1000\n".repeat(10);
+    std::fs::write(fake.dir.path().join("agent/totals"), totals).unwrap();
     let ticket = Box::pin(reviewed(&fake)).await;
-    let costs = fake.svc.store.ticket_costs(ticket.id).unwrap().len();
     mark(&fake, "limited");
     let (ticket, _) = fails(&fake, ticket).await;
-    assert_eq!(fake.svc.store.ticket_costs(ticket.id).unwrap().len(), costs);
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
     let turn = events.iter().rfind(|e| e.kind == "AGENT_TURN").unwrap();
     assert_eq!(turn.payload["limited"], true);
-    assert_eq!(turn.payload["cost_usd"], serde_json::Value::Null);
+    assert_eq!(turn.payload["cost_usd"].as_f64(), Some(0.0), "{turn:?}");
+}
+
+/// A limit can come in the middle of a long first turn, after it changed the
+/// worktree: the ticket keeps that session and its cost, and goes on in it
+/// after the reset instead of starting over.
+#[tokio::test]
+async fn a_limit_on_a_first_turn_keeps_its_session_and_cost() {
+    let fake = Fake::new("").await;
+    mark(&fake, "limited");
+    let (ticket, error) = fails(&fake, fake.claim(1).await).await;
+    assert!(error.is::<AgentLimited>(), "{error:#}");
+    assert_eq!(ticket.session_id.as_deref(), Some("sess-new"));
+    assert!(ticket.session_pin.is_some());
+    let costs = fake.svc.store.ticket_costs(ticket.id).unwrap();
+    let spent: f64 = costs.iter().filter_map(|c| c.cost_usd).sum();
+    assert!((spent - 3.2).abs() < 1e-9, "{costs:?}");
+    let turns = fake.turns().len();
+    unmark(&fake, "limited");
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(
+        fake.turns()[turns].contains("--resume sess-new"),
+        "{:?}",
+        fake.turns()
+    );
+    assert!(!fake.prompts()[turns].contains("can no longer be resumed"));
 }
 
 #[tokio::test]

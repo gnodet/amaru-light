@@ -287,6 +287,14 @@ async fn info_lists_the_usage_limits_until_they_reset() {
         .unwrap();
     let (_, info) = call(&app, get("/api/info")).await;
     assert_eq!(info["agent_limits"]["claude:default"]["agent"], "claude");
+    // A person clears it before the reset.
+    let clear = r#"{"login":"claude:default"}"#;
+    let (status, _) = call(&app, post("/api/agent-limits/clear", clear)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["agent_limits"], json!({}));
+    let (status, _) = call(&app, post("/api/agent-limits/clear", clear)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

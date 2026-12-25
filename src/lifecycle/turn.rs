@@ -22,8 +22,11 @@ const MAX_TIMEOUT_RESUMES: u32 = 2;
 const MAX_RESULT_REMINDERS: u32 = 2;
 
 /// How long turns on a sign-in wait after a usage limit whose reset the CLI
-/// did not give; then one turn tries again.
+/// did not give; then the turns try again.
 const LIMIT_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+
+/// How long after the reset a CLI gave turns on the sign-in start again.
+const RESET_MARGIN: chrono::Duration = chrono::Duration::minutes(1);
 
 /// Told to an agent that works on after a step left part of the issue out.
 pub(super) const LEFT_OUT: &str = "An earlier step reported that part of the issue is left out.";
@@ -167,14 +170,11 @@ impl Job<'_> {
 
     /// What this call cost on its own. A CLI that reports the session's
     /// running totals (Claude Code on `--resume`) gets the totals last
-    /// recorded for the resumed `session` taken off.
-    ///
-    /// A turn stopped by a usage limit did no work and costs nothing: the
-    /// total Claude Code reports for it is the resumed session's so far.
+    /// recorded for the resumed `session` taken off. A turn a usage limit
+    /// stopped is no different: refused at once, a resumed session's total
+    /// is what it was, so its share is nothing; stopped in the middle, it
+    /// cost what it did.
     fn turn_cost(&self, result: &TurnResult, session: Option<&str>) -> TurnCost {
-        if result.limit.is_some() {
-            return TurnCost::default();
-        }
         if !result.session_totals {
             return TurnCost {
                 cost_usd: result.cost_usd,
@@ -259,9 +259,7 @@ impl Job<'_> {
                      "input_tokens": result.input_tokens,
                      "output_tokens": result.output_tokens }),
         )?;
-        if result.limit.is_none() {
-            self.record_cost(agent, result, own);
-        }
+        self.record_cost(agent, result, own);
         Ok(())
     }
 
@@ -332,11 +330,11 @@ impl Job<'_> {
         self.signed_in(agent, result).await
     }
 
-    /// Stop a turn that hit its account's usage limit. It did no work, so it
-    /// stops before anything takes it for a lost session or keeps the session
-    /// it reports: the ticket resumes its own session after the reset. The
-    /// limit is kept for the whole sign-in, which every runtime and profile on
-    /// it shares, so that the scheduler starts no turn on it before the reset.
+    /// Stop a turn that hit its account's usage limit, before anything takes
+    /// it for a lost session (`attempt` decides which session the ticket
+    /// keeps). The limit is kept for the whole sign-in, which every runtime
+    /// and profile on it shares, so that the scheduler starts no turn on it
+    /// before the reset, and a minute after it: the reset is cut to the minute.
     fn limited(&self, agent: &str, result: &TurnResult, session: Option<&str>) -> Result<()> {
         let Some(limit) = &result.limit else {
             return Ok(());
@@ -348,7 +346,7 @@ impl Job<'_> {
         let now = chrono::Utc::now();
         let reset = limit.resets_at.filter(|at| *at > now);
         let record = UsageLimitRecord {
-            resets_at: reset.unwrap_or(now + LIMIT_WAIT),
+            resets_at: reset.map_or(now + LIMIT_WAIT, |at| at + RESET_MARGIN),
             reset_known: reset.is_some(),
             detail: limit.detail.clone(),
             agent: agent.to_owned(),
@@ -460,34 +458,65 @@ impl Job<'_> {
     async fn attempt(&mut self, agent: &str, prompt: &str, mode: Session) -> Result<TurnResult> {
         let (mut result, session) = self.first_try(agent, prompt, mode).await?;
         // A usage limit stops here, before it could pass for a lost session
-        // (the CLI exits 1 on both) or its session could replace the ticket's.
-        self.usable(agent, &result, session.as_deref()).await?;
+        // (the CLI exits 1 on both).
+        self.checked(agent, &result, session.as_deref(), mode)
+            .await?;
         let lost_session =
             session.is_some() && !result.succeeded() && result.exit == Some(Exit::Code(1));
         if lost_session {
             self.event("SESSION_LOST", &json!({ "stderr": result.stderr }))?;
             let fresh = self.context_pack(prompt).await?;
             result = self.run_agent(agent, &fresh, None).await?;
-            self.usable(agent, &result, None).await?;
+            self.checked(agent, &result, None, mode).await?;
         }
         if mode == Session::Ticket {
             result = Box::pin(self.outlast(agent, result)).await?;
         }
         // Keep the session even when the turn failed: whatever runs next,
         // a retry or a human unblock, resumes the session the agent was in.
-        if mode == Session::Ticket && result.session_id.is_some() {
-            let fresh = self.ticket.session_id != result.session_id
-                || self.ticket.session_agent.as_deref() != Some(agent)
-                || self.ticket.session_pin.is_none();
-            if fresh {
-                self.ticket.session_pin = Some(Box::new(self.new_pin(agent)?));
-            }
-            self.ticket.session_id.clone_from(&result.session_id);
-            self.ticket.session_agent = Some(agent.to_owned());
-            self.save()?;
+        if mode == Session::Ticket {
+            self.keep_session(agent, &result)?;
         }
         self.judge(&result)?;
         Ok(result)
+    }
+
+    /// `usable` for a turn of `attempt`. A usage limit that stopped a new
+    /// session of the ticket keeps that session: the limit may have come in
+    /// the middle of the turn, after it changed the worktree, and the ticket
+    /// goes on in it after the reset. A resumed session stays the ticket's,
+    /// whatever session the refused turn reported.
+    async fn checked(
+        &mut self,
+        agent: &str,
+        result: &TurnResult,
+        session: Option<&str>,
+        mode: Session,
+    ) -> Result<()> {
+        let Err(error) = self.usable(agent, result, session).await else {
+            return Ok(());
+        };
+        if mode == Session::Ticket && session.is_none() && error.is::<AgentLimited>() {
+            self.keep_session(agent, result)?;
+        }
+        Err(error)
+    }
+
+    /// Make the session `result` ran in the ticket's, with a new pin when it
+    /// is another session or agent.
+    fn keep_session(&mut self, agent: &str, result: &TurnResult) -> Result<()> {
+        if result.session_id.is_none() {
+            return Ok(());
+        }
+        let fresh = self.ticket.session_id != result.session_id
+            || self.ticket.session_agent.as_deref() != Some(agent)
+            || self.ticket.session_pin.is_none();
+        if fresh {
+            self.ticket.session_pin = Some(Box::new(self.new_pin(agent)?));
+        }
+        self.ticket.session_id.clone_from(&result.session_id);
+        self.ticket.session_agent = Some(agent.to_owned());
+        self.save()
     }
 
     /// A turn of the ticket's session that ran out of time is resumed, up to
@@ -761,7 +790,7 @@ impl Job<'_> {
 
 /// What one call cost, and the session's running totals after it when the
 /// CLI reports them.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct TurnCost {
     cost_usd: Option<f64>,
     api_ms: Option<u64>,

@@ -87,8 +87,9 @@ pub struct TurnResult {
     pub stderr: String,
     /// The latest retry notice, such as `Reconnecting... waiting for network`.
     pub retry: Option<String>,
-    /// The turn failed because the account reached its usage limit: it did
-    /// no work, and nothing on that account can run until the reset.
+    /// The turn failed because the account reached its usage limit, at once
+    /// or in the middle of its work; nothing on that account can run until
+    /// the reset.
     pub limit: Option<UsageLimit>,
 }
 

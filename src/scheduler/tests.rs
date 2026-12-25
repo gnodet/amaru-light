@@ -2113,13 +2113,13 @@ async fn a_usage_limit_holds_back_the_sign_in_without_counting_errors() {
 }
 
 #[tokio::test]
-async fn a_limited_ticket_rests_until_the_reset() {
+async fn a_limited_ticket_rests_a_while_on_its_own() {
     let fake = Fake::new("").await;
     let scheduler = scheduler(&fake, Intake::Manual);
     let (first, _) = Box::pin(limited_pair(&fake, &scheduler)).await;
     assert!(scheduler.resting(first));
-    // Even with the limit gone from the store, the ticket rests until the
-    // reset it was told; the other ticket goes on.
+    // Even with the limit gone from the store, the ticket rests a few
+    // minutes on its own; the other ticket goes on at once.
     std::fs::remove_file(fake.dir.path().join("agent/limited")).unwrap();
     move_reset(&fake, chrono::Utc::now() - chrono::Duration::minutes(1));
     settle(&scheduler).await;

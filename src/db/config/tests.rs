@@ -118,3 +118,19 @@ fn keeps_a_usage_limit_until_it_resets_and_across_a_reopen() {
         .unwrap();
     assert!(again.usage_limits().unwrap().is_empty());
 }
+
+#[test]
+fn a_usage_limit_can_be_cleared_before_it_resets() {
+    let (_dir, store) = store();
+    let hour = chrono::Duration::hours(1);
+    store
+        .record_usage_limit("claude:default", usage_limit(hour))
+        .unwrap();
+    store
+        .record_usage_limit("codex:default", usage_limit(hour))
+        .unwrap();
+    assert!(store.clear_usage_limit("claude:default").unwrap());
+    assert!(!store.clear_usage_limit("claude:default").unwrap());
+    let left = store.usage_limits().unwrap();
+    assert_eq!(left.keys().collect::<Vec<_>>(), ["codex:default"]);
+}

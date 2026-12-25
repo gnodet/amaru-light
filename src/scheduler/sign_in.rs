@@ -136,9 +136,13 @@ impl Scheduler {
     /// not: a turn that hits the limit records it again.
     fn limited(&self, name: &str, pin: Option<&SessionPin>) -> bool {
         let svc = self.svc();
-        // Loading the settings already checked that every agent is defined.
-        let Ok(resolved) = svc.resolve_pinned(name, pin) else {
-            return false;
+        // The turn resolves the agent again and reports what fails there.
+        let resolved = match svc.resolve_pinned(name, pin) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                log(&format!("cannot tell the sign-in of agent {name}: {e:#}"));
+                return false;
+            }
         };
         let login = crate::agent::login_key(&resolved.settings);
         match svc.store.usage_limit(&login) {

@@ -44,6 +44,7 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/agent", post(choose_agent))
         .route("/api/tickets/{id}/effort", post(set_effort))
         .route("/api/projects/agent", post(default_agent))
+        .route("/api/agent-limits/clear", post(clear_agent_limit))
         .route("/api/resolve", get(resolve))
         .route("/api/prs/{owner}/{name}/{number}/adopt", delete(drop_pr))
 }
@@ -713,6 +714,34 @@ async fn default_agent(
         .project(&body.repo)
         .map(|p| project(&web, p));
     Ok(Json(json!({ "agent": now, "project": project })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ClearLimitBody {
+    /// The sign-in, as `agent_limits` in `/api/info` names it.
+    login: String,
+}
+
+/// Drop a usage limit before its reset: one read wrongly, or lifted early
+/// (a plan upgrade, another account signed in to the same directory). The
+/// tickets on the sign-in start at the next poll, or once their own short
+/// rest after the limit ends.
+async fn clear_agent_limit(
+    State(web): State<Web>,
+    Json(body): Json<ClearLimitBody>,
+) -> ApiResult<Value> {
+    if !web.svc.store.clear_usage_limit(&body.login)? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("no usage limit holds {} back", body.login),
+        ));
+    }
+    crate::scheduler::log(&format!(
+        "the usage limit of {} was cleared; taking work for it again",
+        body.login
+    ));
+    web.svc.wake.notify_one();
+    Ok(Json(json!({ "cleared": body.login })))
 }
 
 #[cfg(test)]

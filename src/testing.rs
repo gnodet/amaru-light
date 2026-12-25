@@ -40,11 +40,13 @@ if [ -f "$dir/sign-out-now" ]; then
   rm "$dir/sign-out-now"; touch "$dir/signed-out"
   echo "Not logged in" >&2; exit 1
 fi
-# Like Claude Code once the account reached its usage limit: it reports a new
-# session and the resumed session's cost so far, and exits 1.
+# Like Claude Code once the account reached its usage limit: it reports a
+# session (`sess-new`, or the one the file names) and a total of $3.20, and
+# exits 1.
 if [ -f "$dir/limited" ]; then
-  echo '{"type":"system","subtype":"init","session_id":"sess-new"}'
-  echo "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your 5-hour limit · resets 8:40pm (UTC)\",\"session_id\":\"sess-new\",\"total_cost_usd\":3.2}"
+  sid=$(cat "$dir/limited"); [ -n "$sid" ] || sid=sess-new
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$sid\"}"
+  echo "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your 5-hour limit · resets 8:40pm (UTC)\",\"session_id\":\"$sid\",\"total_cost_usd\":3.2}"
   exit 1
 fi
 # A resumed session the CLI cannot find any more, once.

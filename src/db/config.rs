@@ -21,7 +21,7 @@ const USAGE_LIMITS: &str = "usage_limits";
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UsageLimitRecord {
     /// When turns on the sign-in may start again: the reset the CLI gave,
-    /// or a fixed wait after which one turn tries again.
+    /// or the end of a fixed wait, after which the turns try again.
     pub resets_at: chrono::DateTime<chrono::Utc>,
     /// Whether the CLI gave the reset.
     pub reset_known: bool,
@@ -191,6 +191,16 @@ impl Store {
             let mut all = self.usage_limits()?;
             all.insert(login.to_owned(), limit);
             self.set_setting(USAGE_LIMITS, &all)
+        })
+    }
+
+    /// Drop the usage limit of `login`; false when there was none.
+    pub fn clear_usage_limit(&self, login: &str) -> Result<bool> {
+        self.together(|| {
+            let mut all = self.usage_limits()?;
+            let had = all.remove(login).is_some();
+            self.set_setting(USAGE_LIMITS, &all)?;
+            Ok(had)
         })
     }
 

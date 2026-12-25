@@ -69,18 +69,37 @@ impl DriverKind {
     }
 }
 
-/// Which sign-in `settings` run with: the CLI, and the directory its account
-/// variable points at, or `default` for the CLI's own. Two runtimes of one CLI
-/// with the same sign-in share it, and so share its usage limit.
+/// Which sign-in `settings` run with: the CLI, the directory its account
+/// variable points at (`default` for the CLI's own), and what in the
+/// runtime's `env` takes it to another back end: a cloud switch, an API key
+/// or token (by name only), an endpoint. Two runtimes of one CLI with the
+/// same sign-in share it, and so share its usage limit; a runtime on an API
+/// key or a cloud does not share the subscription's.
 pub fn login_key(settings: &crate::settings::AgentSettings) -> String {
     let cli = settings.driver.cli();
-    let dir = settings
-        .env
-        .get(cli.account_variable)
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-        .unwrap_or("default");
-    format!("{}:{dir}", cli.name)
+    let set = |name: &str| {
+        settings
+            .env
+            .get(name)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+    };
+    let dir = set(cli.account_variable).unwrap_or("default");
+    let mut key = format!("{}:{dir}", cli.name);
+    for (name, value) in &settings.env {
+        if set(name).is_none() {
+            continue;
+        }
+        if cli.cloud.contains(&name.as_str())
+            || name.ends_with("_API_KEY")
+            || name.ends_with("_AUTH_TOKEN")
+        {
+            key.push_str(&format!("+{name}"));
+        } else if name.ends_with("_BASE_URL") {
+            key.push_str(&format!("+{name}={}", value.trim()));
+        }
+    }
+    key
 }
 
 #[cfg(test)]
@@ -136,5 +155,28 @@ mod tests {
         assert_eq!(login_key(&claude), login_key(&opus));
         assert_eq!(login_key(&other), "claude:/accounts/work");
         assert_eq!(login_key(&codex), "codex:default");
+    }
+
+    #[test]
+    fn a_runtime_on_another_back_end_has_a_login_of_its_own() {
+        let key = |env: &str| -> String {
+            let yaml = format!("driver: claude\ncommand: claude\nenv: {{{env}}}\n");
+            login_key(&serde_yaml::from_str(&yaml).unwrap())
+        };
+        assert_eq!(key("FAKE_AGENT: other"), "claude:default");
+        assert_eq!(
+            key("CLAUDE_CODE_USE_VERTEX: \"1\""),
+            "claude:default+CLAUDE_CODE_USE_VERTEX"
+        );
+        // The key's value never goes into the store.
+        assert_eq!(
+            key("ANTHROPIC_API_KEY: sk-secret"),
+            "claude:default+ANTHROPIC_API_KEY"
+        );
+        assert_eq!(
+            key("ANTHROPIC_BASE_URL: http://lab:8080"),
+            "claude:default+ANTHROPIC_BASE_URL=http://lab:8080"
+        );
+        assert_eq!(key("ANTHROPIC_API_KEY: \"\""), "claude:default");
     }
 }

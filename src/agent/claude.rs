@@ -366,9 +366,10 @@ mod tests {
             limit.detail,
             "You've hit your 5-hour limit · resets 8:40pm (UTC)"
         );
+        // 20:40 UTC next, or in a few minutes when it passed just now.
         let reset = limit.resets_at.unwrap();
-        assert_eq!(reset.format("%H:%M").to_string(), "20:40");
-        assert!(reset > chrono::Utc::now());
+        let now = chrono::Utc::now();
+        assert!(reset > now && reset <= now + chrono::Duration::days(1));
         // An ordinary error is no limit.
         let (_, boom) = parse_lines(&[r#"{"type":"result","is_error":true,"result":"boom"}"#]);
         assert_eq!(boom.limit, None);

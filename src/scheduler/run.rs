@@ -19,6 +19,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// The longest a ticket stopped by a usage limit rests on its own; the
+/// store's limit holds it back for the rest of the wait.
+const LIMIT_REST: Duration = Duration::from_secs(5 * 60);
+
 /// What a dispatched job needs about its worker slot.
 struct Seat {
     /// Whether the ticket takes a slot.
@@ -348,9 +352,10 @@ impl Scheduler {
     }
 
     /// Whether the ticket stopped on its agent's usage limit. That is not the
-    /// ticket's fault either: the error is not counted, and the ticket rests
-    /// until the reset (dispatch also holds back every ticket on that
-    /// sign-in, after a restart too).
+    /// ticket's fault either: the error is not counted. Dispatch holds back
+    /// every ticket on that sign-in until the reset, after a restart too; the
+    /// ticket also rests until then, or at most `LIMIT_REST`, so that a limit
+    /// cleared early lets it go on soon.
     fn waits_for_reset(&self, id: i64, error: &anyhow::Error) -> bool {
         let Some(limited) = error.downcast_ref::<AgentLimited>() else {
             return false;
@@ -358,7 +363,8 @@ impl Scheduler {
         // A reset already past leaves no rest: `to_std` refuses it.
         let wait = (limited.resets_at - chrono::Utc::now())
             .to_std()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .min(LIMIT_REST);
         lock(&self.errors).entry(id).or_default().retry_at = Some(Instant::now() + wait);
         true
     }

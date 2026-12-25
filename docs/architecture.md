@@ -143,8 +143,7 @@ totals for the whole session (`TurnResult::session_totals`), so the row
 also keeps the session and those totals, and the next turn that resumes
 the session records the difference (`Job::turn_cost`). A new session, or
 a total smaller than the last one, records the total as it is. A turn
-stopped by a usage limit did no work: its event says `limited`, and it
-records no cost.
+stopped by a usage limit says `limited` in its event.
 
 A runtime reaches a self-hosted, OpenAI-compatible endpoint the way its
 CLI supports it. Claude Code and Codex read the endpoint from variables
@@ -282,18 +281,29 @@ row blocks the ticket.
 A usage limit is not such an error. The Claude and Codex drivers recognise
 it (`TurnResult::limit`, `src/agent/limit.rs`) and read when it resets: a
 time of day such as `resets 8:40pm (UTC)`, which means tomorrow once it has
-passed today, or a wait such as `try again in 2 hours`. The turn stops at
-once (`Job::limited`, the error `AgentLimited`): it is not a lost session,
-the ticket keeps its session and pin, and it records `AGENT_LIMITED`. The
-limit belongs to the sign-in (`agent::login_key`: the CLI and its account
-directory), so runtimes and profiles that share one wait together. It is
-kept in the store (`Store::record_usage_limit`, the `usage_limits` setting),
-and until the reset the scheduler starts no ticket, claim or pull request
+passed today, or a wait such as `try again in 2 hours`. A time of day that
+passed less than an hour ago is a reset the provider has not quite applied:
+the next try is in 5 minutes, not tomorrow. A zone given by name
+(`Europe/Paris`), or none, is this machine's local time, since the CLI runs
+here. The turn stops at once (`Job::limited`, the error `AgentLimited`): it
+is not a lost session, and it records `AGENT_LIMITED`. A resumed session
+stays the ticket's, whatever session the refused turn reported; a new
+session (the ticket's first turn, or the one after a lost session) is kept,
+since the limit may have come after it did work. The turn's cost is
+recorded as for any turn, so a resume refused at once costs nothing. The
+limit belongs to the sign-in (`agent::login_key`: the CLI, its account
+directory, and the cloud switch, API key or endpoint its `env` sets), so
+runtimes and profiles that share one wait together. It is kept in the store
+(`Store::record_usage_limit`, the `usage_limits` setting), and until a
+minute after the reset the scheduler starts no ticket, claim or pull request
 review that needs that sign-in, after a restart too; tickets on other
 sign-ins keep the slots. The error is not counted against the pauses above.
-A limit whose reset cannot be read (a named time zone, a date) waits 30
-minutes, and then one turn tries again. `/api/info` lists the limits under
-`agent_limits`.
+A limit whose reset cannot be read (a date) waits 30 minutes. When a limit
+ends, every ticket waiting on it can start again, up to `max_parallel`.
+`/api/info` lists the limits under `agent_limits`, and
+`POST /api/agent-limits/clear` with `{"login": ...}` drops one early (read
+wrongly, or lifted by a plan change); the tickets it held start within a
+few minutes.
 
 ## Ticket lifecycle
 
