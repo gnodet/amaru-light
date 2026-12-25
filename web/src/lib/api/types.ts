@@ -536,6 +536,11 @@ export interface Account {
   login: LoginView | null
   /** Who it was last found signed in as; null until a status tells. */
   identity?: AccountIdentity | null
+  /**
+   * Whether the daemon asked the account's status since it started; until
+   * then `identity` says nothing, and the page asks once.
+   */
+  identity_checked?: boolean
   used_by: string[]
   /** Projects it may run on; empty: any project. */
   projects: string[]

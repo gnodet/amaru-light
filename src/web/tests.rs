@@ -1934,3 +1934,39 @@ async fn listing_accounts_runs_no_status() {
     call(&app, get("/api/accounts/work/status")).await;
     assert!(ran.exists());
 }
+
+/// After a restart nothing is checked, so the page knows to ask once for the
+/// status of an account the list has no identity for.
+#[tokio::test]
+async fn the_list_says_which_identities_are_checked_since_the_start() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    sign_in_as(&fake, "work", WHOAMI);
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(one["identity_checked"], false);
+
+    call(&app, get("/api/accounts/work/status")).await;
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(one["identity_checked"], true);
+    assert_eq!(one["identity"]["email"], "person@example.com");
+
+    // A signed-out account is checked too: it has no identity to wait for.
+    std::fs::write(fake.dir.path().join("agent/signed-out"), "").unwrap();
+    call(&app, get("/api/accounts/work/status")).await;
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(
+        (&one["identity_checked"], &one["identity"]),
+        (&Value::Bool(true), &Value::Null)
+    );
+
+    // The daemon starts again: what it knew is gone, and the list says so.
+    let restarted = router(Arc::clone(&fake.svc), None);
+    let (_, one) = call(&restarted, get("/api/accounts/work")).await;
+    assert_eq!(one["identity_checked"], false);
+}

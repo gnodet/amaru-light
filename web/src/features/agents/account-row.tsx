@@ -154,7 +154,8 @@ export function AccountRow({ account: a, installed }: { account: Account; instal
             </h3>
           )}
           {identityLine(a.identity) ? (
-            <p className="text-body-sm break-all" aria-label="Signed in as">
+            <p className="text-body-sm break-all">
+              <span className="sr-only">Signed in as </span>
               {identityLine(a.identity)}
             </p>
           ) : null}

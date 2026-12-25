@@ -8,6 +8,7 @@ import {
   identityAfter,
   identityLine,
   sharedIdentities,
+  uncheckedIdentities,
   diagnosisTitle,
   emptyRole,
   extraResources,
@@ -248,10 +249,10 @@ describe('account identities', () => {
   const who = { email: 'person@example.com', organization: 'Example Org', plan: 'team' }
 
   it('shows who an account is signed in as on one line', () => {
-    expect(identityLine(who)).toBe('person@example.com · Example Org · team')
+    expect(identityLine(who)).toBe('person@example.com · Example Org · Team')
     expect(identityLine({ email: 'person@example.com' })).toBe('person@example.com')
     expect(identityLine({ email: 'person@example.com', plan: 'plus' })).toBe(
-      'person@example.com · plus',
+      'person@example.com · Plus',
     )
     expect(identityLine({ key_hint: 'abcd' })).toBe('API key ····abcd')
     expect(identityLine({})).toBe('')
@@ -283,6 +284,46 @@ describe('account identities', () => {
     expect(shared[0]?.accounts.map((a) => a.id)).toEqual(['a', 'b'])
     expect(shared[0]?.email).toBe('person@example.com')
     expect(shared[0]?.organization).toBe('Example Org')
+  })
+
+  it('counts the default sign-ins of one driver as one', () => {
+    const builtin = (id: string) => account(id, { builtin: true, identity: who })
+    expect(sharedIdentities([builtin('default:claude'), builtin('default:claude-opus')])).toEqual(
+      [],
+    )
+    const shared = sharedIdentities([
+      builtin('default:claude'),
+      builtin('default:claude-opus'),
+      account('work', { identity: who }),
+    ])
+    expect(shared[0]?.accounts.map((a) => a.id)).toEqual([
+      'default:claude',
+      'default:claude-opus',
+      'work',
+    ])
+  })
+
+  it('does not warn when the organization is unknown', () => {
+    // Codex tells no workspace: one email in two workspaces has two limits.
+    const plus = { email: 'person@example.com', plan: 'plus' }
+    const team = { email: 'person@example.com', plan: 'team' }
+    expect(
+      sharedIdentities([
+        account('a', { driver: 'codex', identity: plus }),
+        account('b', { driver: 'codex', identity: team }),
+      ]),
+    ).toEqual([])
+  })
+
+  it('asks only for the accounts the daemon has not checked', () => {
+    expect(
+      uncheckedIdentities([
+        account('a', { identity_checked: false }),
+        account('b', { identity_checked: true }),
+        account('c', {}),
+        account('d', { identity_checked: false, error: 'no runtime' }),
+      ]),
+    ).toEqual(['a'])
   })
 
   it('does not warn about one account per person', () => {

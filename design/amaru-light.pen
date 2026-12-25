@@ -62686,6 +62686,65 @@
                               "padding": 24,
                               "children": [
                                 {
+                                  "type": "frame",
+                                  "id": "idnW1a",
+                                  "name": "AccountSharedIdentityWarning",
+                                  "width": "fill_container",
+                                  "fill": "$card",
+                                  "cornerRadius": "$radius-md",
+                                  "stroke": "$warning",
+                                  "strokeWidth": {
+                                    "left": 4
+                                  },
+                                  "gap": 12,
+                                  "padding": 12,
+                                  "children": [
+                                    {
+                                      "type": "icon",
+                                      "id": "idnW2a",
+                                      "name": "CalloutIcon",
+                                      "width": 16,
+                                      "height": 16,
+                                      "icon": "hand",
+                                      "library": "lucide",
+                                      "fill": "$warning"
+                                    },
+                                    {
+                                      "type": "frame",
+                                      "id": "idnW3a",
+                                      "name": "CalloutBody",
+                                      "width": "fill_container",
+                                      "layout": "vertical",
+                                      "gap": 2,
+                                      "children": [
+                                        {
+                                          "type": "text",
+                                          "id": "idnW4a",
+                                          "name": "CalloutTitle",
+                                          "fill": "$warning",
+                                          "content": "Accounts signed in as the same person",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 13,
+                                          "fontWeight": "500"
+                                        },
+                                        {
+                                          "type": "text",
+                                          "id": "idnW5a",
+                                          "name": "CalloutText",
+                                          "fill": "$foreground",
+                                          "textGrowth": "fixed-width",
+                                          "width": "fill_container",
+                                          "content": "Claude Work, Claude X are signed in as person@example.com in Example Org. They share one usage limit, so switching between them does not help.",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 14,
+                                          "fontWeight": "normal"
+                                        }
+                                      ]
+                                    }
+                                  ]
+                                },
+
+                                {
                                   "type": "variants",
                                   "id": "k3VQPS",
                                   "name": "AccountRowComponent",
@@ -62798,6 +62857,19 @@
                                             }
                                           ]
                                         },
+                                        {
+                                          "type": "text",
+                                          "id": "idnT5a",
+                                          "name": "AccountRowIdentity",
+                                          "fill": "$foreground",
+                                          "textGrowth": "fixed-width",
+                                          "width": "fill_container",
+                                          "content": "person@example.com · Example Org · Team",
+                                          "fontFamily": "$font-sans",
+                                          "fontSize": 14,
+                                          "fontWeight": "normal"
+                                        },
+
                                         {
                                           "type": "text",
                                           "id": "piJcT",

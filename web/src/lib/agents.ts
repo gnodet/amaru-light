@@ -260,7 +260,8 @@ export function firstAllowed(options: AgentOption[], scope: ProjectScope): Agent
  */
 export function identityLine(identity: AccountIdentity | null | undefined): string {
   if (!identity) return ''
-  const parts = [identity.email, identity.organization, identity.plan].filter(Boolean)
+  const plan = identity.plan ? identity.plan.charAt(0).toUpperCase() + identity.plan.slice(1) : ''
+  const parts = [identity.email, identity.organization, plan].filter(Boolean)
   if (parts.length) return parts.join(' · ')
   return identity.key_hint ? `API key ····${identity.key_hint}` : ''
 }
@@ -277,28 +278,40 @@ export function identityAfter(
   return status.signed_in ? (status.identity ?? null) : null
 }
 
+/** The accounts whose status the daemon has not asked since it started. */
+export function uncheckedIdentities(accounts: Account[]): string[] {
+  return accounts.filter((a) => a.identity_checked === false && !a.error).map((a) => a.id)
+}
+
 /** Accounts signed in as one person in one organization. */
 export interface SharedIdentity {
   email: string
-  organization?: string
+  organization: string
   accounts: Account[]
 }
 
 /**
- * The accounts signed in as the same person and organization as another of
- * the same driver, in groups. They share one usage limit, so switching
- * between them does not help.
+ * The accounts of one driver signed in as the same person in the same
+ * organization through different sign-ins. They share one usage limit, so
+ * switching between them does not help. Built-in accounts of one driver
+ * count as one sign-in, since runtimes share the CLI's own sign-in unless
+ * one moves its directory; and an identity without an organization (Codex)
+ * cannot tell two workspaces apart, so it never warns.
  */
 export function sharedIdentities(accounts: Account[]): SharedIdentity[] {
-  const groups = new Map<string, SharedIdentity>()
+  const groups = new Map<string, { shared: SharedIdentity; signIns: Set<string> }>()
   for (const a of accounts) {
     const email = a.identity?.email
-    if (!email || a.error) continue
     const organization = a.identity?.organization
-    const key = JSON.stringify([a.driver, email.toLowerCase(), organization ?? ''])
-    const group = groups.get(key) ?? { email, organization, accounts: [] }
-    group.accounts.push(a)
+    if (!email || !organization || a.error) continue
+    const key = JSON.stringify([a.driver, email.toLowerCase(), organization])
+    const group = groups.get(key) ?? {
+      shared: { email, organization, accounts: [] },
+      signIns: new Set<string>(),
+    }
+    group.shared.accounts.push(a)
+    group.signIns.add(a.builtin ? `builtin:${a.driver}` : a.id)
     groups.set(key, group)
   }
-  return [...groups.values()].filter((g) => g.accounts.length > 1)
+  return [...groups.values()].filter((g) => g.signIns.size > 1).map((g) => g.shared)
 }

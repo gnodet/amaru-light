@@ -248,38 +248,52 @@ pub async fn status_with_identity(agent: &AgentSettings) -> LoginStatus {
 
 /// The identity each account was last found signed in as, by account id,
 /// so that a list of accounts never runs a status command. In memory only:
-/// after a restart it fills again as the page asks for each status.
+/// after a restart nothing is checked, and the page asks once for the status
+/// of each account the list says is not ([`Identities::checked`]).
 #[derive(Debug, Default)]
 pub struct Identities {
-    by_account: Mutex<HashMap<String, Identity>>,
+    /// An entry for each account asked since the start: its identity, or
+    /// `None` when it has none (signed out, or the CLI does not tell).
+    by_account: Mutex<HashMap<String, Option<Identity>>>,
 }
 
 impl Identities {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Identity>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<Identity>>> {
         self.by_account
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Keep what a status of account `id` found: its identity when signed
-    /// in, nothing when signed out. A status that could not run keeps the
-    /// last answer.
+    /// in, none when signed out. A status that could not run keeps the last
+    /// answer, and counts as asked.
     pub fn record(&self, id: &str, found: &LoginStatus) {
-        match (found.signed_in, &found.identity) {
-            (Some(true), Some(identity)) => {
-                self.map().insert(id.to_owned(), identity.clone());
+        let mut map = self.map();
+        match found.signed_in {
+            Some(true) => {
+                map.insert(id.to_owned(), found.identity.clone());
             }
-            (Some(_), _) => self.forget(id),
-            (None, _) => {}
+            Some(false) => {
+                map.insert(id.to_owned(), None);
+            }
+            None => {
+                map.entry(id.to_owned()).or_insert(None);
+            }
         }
     }
 
+    /// Forget account `id` altogether, as if never asked.
     pub fn forget(&self, id: &str) {
         self.map().remove(id);
     }
 
     pub fn get(&self, id: &str) -> Option<Identity> {
-        self.map().get(id).cloned()
+        self.map().get(id).cloned().flatten()
+    }
+
+    /// Whether a status of account `id` was asked since the daemon started.
+    pub fn checked(&self, id: &str) -> bool {
+        self.map().contains_key(id)
     }
 }
 

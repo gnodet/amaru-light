@@ -111,6 +111,9 @@ fn view(web: &Web, id: &str) -> Result<Value, ApiError> {
         "logout_command": command_line(&a, &a.logout_args()),
         "login": web.logins.get(id),
         "identity": web.identities.get(id),
+        // Whether the page may trust `identity`: false until a status of the
+        // account was asked since the daemon started, for a CLI that tells.
+        "identity_checked": a.driver.cli().identity.is_none() || web.identities.checked(id),
         "used_by": profiles,
         "projects": web.svc.store.account_projects(id)?,
         "created_at": account.as_ref().map(|acc| acc.created_at.clone()),
@@ -348,14 +351,16 @@ fn forget_dir(web: &Web, id: &str) -> Result<(), ApiError> {
 async fn status(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<LoginStatus> {
     let (_, a, _) = resolve(&web, &id)?;
     if !crate::install::installed(&a) {
-        return Ok(Json(LoginStatus {
+        let found = LoginStatus {
             signed_in: None,
             detail: format!(
                 "{} is not installed: install it on the Runtimes tab",
                 a.command
             ),
             identity: None,
-        }));
+        };
+        web.identities.record(&id, &found);
+        return Ok(Json(found));
     }
     Ok(Json(checked(&web, &id, &a).await))
 }
