@@ -28,7 +28,10 @@ use std::{
 const AGENT: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 if [ "$1 $2" = "auth status" ]; then
+  touch "$dir/status-ran"
   if [ -f "$dir/signed-out" ] || [ -f "$dir/signed-out-${FAKE_AGENT:-claude}" ]; then echo "Not logged in"; exit 1; fi
+  # Who it is signed in as, from the account's directory when a test put it there.
+  if [ "$3" = "--json" ]; then cat "${CLAUDE_CONFIG_DIR:-$dir}/whoami.json" 2>/dev/null || echo '{}'; exit 0; fi
   echo "Logged in"; exit 0
 fi
 prompt=$(cat)

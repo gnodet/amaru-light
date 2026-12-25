@@ -1332,6 +1332,10 @@ const signingIn = {
   started_at: NOW.toISOString(),
 }
 
+// Made-up: who two accounts are signed in as, the same person, so that the
+// page warns that they share one usage limit.
+const SIGNED_IN_AS = { email: 'person@example.com', organization: 'Example Org', plan: 'team' }
+
 const accounts: Account[] = [
   {
     id: 'claude-work',
@@ -1363,6 +1367,7 @@ const accounts: Account[] = [
     key_login_command: null,
     logout_command: null,
     login: null,
+    identity: SIGNED_IN_AS,
     used_by: [],
     projects: [],
     created_at: null,
@@ -1380,6 +1385,7 @@ const accounts: Account[] = [
     key_login_command: null,
     logout_command: null,
     login: null,
+    identity: SIGNED_IN_AS,
     used_by: [],
     projects: ['acme/x'],
     created_at: NOW.toISOString(),
@@ -1442,8 +1448,12 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/resources': [],
   '/api/accounts/claude-work/login': signingIn,
   '/api/accounts/claude-work/status': { signed_in: false, detail: 'not signed in' },
-  '/api/accounts/default%3Aclaude/status': { signed_in: true, detail: 'signed in' },
-  '/api/accounts/claude-x/status': { signed_in: true, detail: 'signed in' },
+  '/api/accounts/default%3Aclaude/status': {
+    signed_in: true,
+    detail: 'signed in',
+    identity: SIGNED_IN_AS,
+  },
+  '/api/accounts/claude-x/status': { signed_in: true, detail: 'signed in', identity: SIGNED_IN_AS },
   ...Object.fromEntries(cronJobs.map((j) => [`/api/cron/${j.id}`, j])),
   '/api/cron/1/logs': cronLogs,
   '/api/projects/workflows': mappings,

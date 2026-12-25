@@ -110,6 +110,7 @@ fn view(web: &Web, id: &str) -> Result<Value, ApiError> {
         "key_login_command": command_line(&a, &a.key_login_args()),
         "logout_command": command_line(&a, &a.logout_args()),
         "login": web.logins.get(id),
+        "identity": web.identities.get(id),
         "used_by": profiles,
         "projects": web.svc.store.account_projects(id)?,
         "created_at": account.as_ref().map(|acc| acc.created_at.clone()),
@@ -330,7 +331,10 @@ async fn remove(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<Val
     Ok(Json(json!({ "deleted": id })))
 }
 
+/// Remove the account's directory, with its credentials, and forget who it
+/// was signed in as.
 fn forget_dir(web: &Web, id: &str) -> Result<(), ApiError> {
+    web.identities.forget(id);
     let dir = account_dir(&web.svc.settings.state_dir(), id).map_err(|e| ApiError::rejected(&e))?;
     match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(ApiError::new(
@@ -350,9 +354,17 @@ async fn status(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<Log
                 "{} is not installed: install it on the Runtimes tab",
                 a.command
             ),
+            identity: None,
         }));
     }
-    Ok(Json(login::status(&a).await))
+    Ok(Json(checked(&web, &id, &a).await))
+}
+
+/// The account's status with who it is signed in as, kept for the lists.
+async fn checked(web: &Web, id: &str, a: &AgentSettings) -> LoginStatus {
+    let found = login::status_with_identity(a).await;
+    web.identities.record(id, &found);
+    found
 }
 
 async fn progress(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<LoginView> {
@@ -433,7 +445,9 @@ async fn logout(State(web): State<Web>, Path(id): Path<String>) -> ApiResult<Log
     } else {
         run_logout(&a, &args).await?;
     }
-    Ok(Json(login::status(&a).await))
+    // Whatever the status says now, the sign-out ended the old identity.
+    web.identities.forget(&id);
+    Ok(Json(checked(&web, &id, &a).await))
 }
 
 async fn run_logout(a: &AgentSettings, args: &[String]) -> Result<(), ApiError> {

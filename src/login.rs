@@ -5,6 +5,10 @@
 //! on another device) and passes a line of input back when the CLI asks
 //! for one. The CLI stores its credentials where it always does.
 
+mod identity;
+
+pub use identity::Identity;
+
 use crate::{
     lifecycle::secrets::GITHUB_TOKENS,
     settings::{AgentSettings, DriverKind},
@@ -47,6 +51,10 @@ pub struct LoginStatus {
     /// `None` when the status command could not run.
     pub signed_in: Option<bool>,
     pub detail: String,
+    /// Who it is signed in as, when the CLI tells and it is signed in. Only
+    /// the page asks for it ([`status_with_identity`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
 }
 
 #[derive(Debug)]
@@ -205,6 +213,7 @@ pub async fn status(agent: &AgentSettings) -> LoginStatus {
         return LoginStatus {
             signed_in: None,
             detail: "no status command is set".to_owned(),
+            identity: None,
         };
     }
     let run = command(agent, &args).stdin(Stdio::null()).output();
@@ -223,6 +232,54 @@ pub async fn status(agent: &AgentSettings) -> LoginStatus {
     LoginStatus {
         signed_in,
         detail: tail(detail.trim(), 2_000),
+        identity: None,
+    }
+}
+
+/// [`status`], and who the CLI is signed in as when it is. For the page:
+/// the scheduler's readiness checks do not pay for the identity.
+pub async fn status_with_identity(agent: &AgentSettings) -> LoginStatus {
+    let mut found = status(agent).await;
+    if found.signed_in == Some(true) {
+        found.identity = identity::identity(agent).await;
+    }
+    found
+}
+
+/// The identity each account was last found signed in as, by account id,
+/// so that a list of accounts never runs a status command. In memory only:
+/// after a restart it fills again as the page asks for each status.
+#[derive(Debug, Default)]
+pub struct Identities {
+    by_account: Mutex<HashMap<String, Identity>>,
+}
+
+impl Identities {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Identity>> {
+        self.by_account
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep what a status of account `id` found: its identity when signed
+    /// in, nothing when signed out. A status that could not run keeps the
+    /// last answer.
+    pub fn record(&self, id: &str, found: &LoginStatus) {
+        match (found.signed_in, &found.identity) {
+            (Some(true), Some(identity)) => {
+                self.map().insert(id.to_owned(), identity.clone());
+            }
+            (Some(_), _) => self.forget(id),
+            (None, _) => {}
+        }
+    }
+
+    pub fn forget(&self, id: &str) {
+        self.map().remove(id);
+    }
+
+    pub fn get(&self, id: &str) -> Option<Identity> {
+        self.map().get(id).cloned()
     }
 }
 

@@ -9,6 +9,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query'
 import { api, ApiError } from './client'
+import { identityAfter } from '@/lib/agents'
 import { limiter } from '@/lib/limit'
 import type {
   Account,
@@ -218,7 +219,11 @@ export const accountsQuery = queryOptions({
 export const accountStatusQuery = (id: string, enabled: boolean) =>
   queryOptions({
     queryKey: keys.accountStatus(id),
-    queryFn: () => api.get<LoginStatus>(`${accountPath(id)}/status`),
+    queryFn: async ({ client }) => {
+      const status = await api.get<LoginStatus>(`${accountPath(id)}/status`)
+      keepIdentity(client, id, status)
+      return status
+    },
     enabled,
     staleTime: Infinity,
   })
@@ -435,9 +440,21 @@ export function useLogout(id: string) {
     mutationFn: () => api.post<LoginStatus>(`${accountPath(id)}/logout`),
     onSuccess: (status) => {
       client.setQueryData(keys.accountStatus(id), status)
+      keepIdentity(client, id, status)
       void client.invalidateQueries({ queryKey: keys.info })
     },
   })
+}
+
+/**
+ * Put what a status found of account `id` into the list of accounts, as the
+ * daemon keeps it, so that every account picker shows it without asking the
+ * daemon again.
+ */
+function keepIdentity(client: QueryClient, id: string, status: LoginStatus) {
+  client.setQueryData<Account[]>(keys.accounts, (list) =>
+    list?.map((a) => (a.id === id ? { ...a, identity: identityAfter(a.identity, status) } : a)),
+  )
 }
 
 /** Refresh what lists accounts, roles, resources or profiles. */

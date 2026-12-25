@@ -31,7 +31,7 @@ import {
   useRenameAccount,
 } from '@/lib/api/queries'
 import type { Account, SignInMethod } from '@/lib/api/types'
-import { scopeLabel } from '@/lib/agents'
+import { identityLine, scopeLabel } from '@/lib/agents'
 import { AccountProjectsDialog } from './account-projects-dialog'
 import { SignInDialog, useRefreshWhenDone } from './account-wizard'
 
@@ -153,6 +153,11 @@ export function AccountRow({ account: a, installed }: { account: Account; instal
               </Badge>
             </h3>
           )}
+          {identityLine(a.identity) ? (
+            <p className="text-body-sm break-all" aria-label="Signed in as">
+              {identityLine(a.identity)}
+            </p>
+          ) : null}
           <p className="text-label font-normal break-words text-muted-foreground">{detail(a)}</p>
         </div>
         <div className="flex flex-wrap gap-2">

@@ -22,7 +22,8 @@ import {
   useInstall,
   useLogin,
 } from '@/lib/api/queries'
-import type { Account, Runtime } from '@/lib/api/types'
+import type { Account, AccountIdentity, Runtime } from '@/lib/api/types'
+import { identityLine } from '@/lib/agents'
 import {
   defaultOption,
   isRuntimeName,
@@ -174,7 +175,7 @@ function SignInBox({ account: a, option: o }: { account: Account; option: Runtim
   return (
     <>
       <div className="flex items-center gap-3">
-        <AccountTexts label={o.label} />
+        <AccountTexts label={o.label} identity={signedIn ? a.identity : null} />
         {signedIn === true ? (
           <Badge tone="success">Signed in</Badge>
         ) : signedIn === false ? (
@@ -210,10 +211,16 @@ function SignInBox({ account: a, option: o }: { account: Account; option: Runtim
   )
 }
 
-function AccountTexts({ label }: { label: string }) {
+function AccountTexts({ label, identity }: { label: string; identity?: AccountIdentity | null }) {
+  const who = identityLine(identity)
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
       <span className="text-body-sm font-semibold">Account: default</span>
+      {who ? (
+        <span className="text-body-sm break-all" aria-label="Signed in as">
+          {who}
+        </span>
+      ) : null}
       <span className="text-label font-normal text-muted-foreground">
         {label}'s own sign-in on this machine. Add named accounts on the Agents page to keep work
         and personal usage apart.

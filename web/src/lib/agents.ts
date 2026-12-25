@@ -2,8 +2,11 @@
 // and accounts.
 
 import type {
+  Account,
+  AccountIdentity,
   AgentOption,
   Diagnosis,
+  LoginStatus,
   ProfileResource,
   Resource,
   ResourceKind,
@@ -249,4 +252,53 @@ export function goneRepos(projects: string[] | undefined, repos: string[]): stri
 /** The first of `options` whose account may run on the project, else the first. */
 export function firstAllowed(options: AgentOption[], scope: ProjectScope): AgentOption | undefined {
   return options.find((o) => !accountRefusal(o.projects, scope)) ?? options[0]
+}
+
+/**
+ * Who an account is signed in as, on one line: `email · organization · plan`,
+ * or the last characters of its API key. Empty when nothing is known.
+ */
+export function identityLine(identity: AccountIdentity | null | undefined): string {
+  if (!identity) return ''
+  const parts = [identity.email, identity.organization, identity.plan].filter(Boolean)
+  if (parts.length) return parts.join(' · ')
+  return identity.key_hint ? `API key ····${identity.key_hint}` : ''
+}
+
+/**
+ * The identity an account has after a status answer, as the daemon keeps
+ * it: a status that could not run keeps the last one.
+ */
+export function identityAfter(
+  last: AccountIdentity | null | undefined,
+  status: LoginStatus,
+): AccountIdentity | null {
+  if (status.signed_in === null) return last ?? null
+  return status.signed_in ? (status.identity ?? null) : null
+}
+
+/** Accounts signed in as one person in one organization. */
+export interface SharedIdentity {
+  email: string
+  organization?: string
+  accounts: Account[]
+}
+
+/**
+ * The accounts signed in as the same person and organization as another of
+ * the same driver, in groups. They share one usage limit, so switching
+ * between them does not help.
+ */
+export function sharedIdentities(accounts: Account[]): SharedIdentity[] {
+  const groups = new Map<string, SharedIdentity>()
+  for (const a of accounts) {
+    const email = a.identity?.email
+    if (!email || a.error) continue
+    const organization = a.identity?.organization
+    const key = JSON.stringify([a.driver, email.toLowerCase(), organization ?? ''])
+    const group = groups.get(key) ?? { email, organization, accounts: [] }
+    group.accounts.push(a)
+    groups.set(key, group)
+  }
+  return [...groups.values()].filter((g) => g.accounts.length > 1)
 }
