@@ -1,6 +1,8 @@
 //! Claude Code: `claude -p --output-format stream-json`.
 
-use super::{AgentEvent, Cli, Driver, Instructions, Limit, Turn, TurnResult, limit};
+use super::{
+    AgentEvent, Cli, Driver, IdentitySource, Instructions, Limit, Turn, TurnResult, limit,
+};
 use crate::mcp::{McpArgs, McpSet};
 use crate::settings::AgentSettings;
 use serde_json::Value;
@@ -30,6 +32,12 @@ pub(super) const CLI: Cli = Cli {
     reasoning_effort: true,
     endpoint: false,
     cloud: &["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK"],
+    identity: Some(IdentitySource::StatusJson {
+        args: &["auth", "status", "--json"],
+        email: "/email",
+        organization: "/orgName",
+        plan: "/subscriptionType",
+    }),
     driver: || Box::new(Claude),
 };
 

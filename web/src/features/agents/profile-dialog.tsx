@@ -367,9 +367,16 @@ export function ProfileDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={DEFAULT}>Default sign-in</SelectItem>
+                  <SelectItem
+                    value={DEFAULT}
+                    description={
+                      accounts.find((a) => a.id === `default:${spec.runtime}`)?.identity?.email
+                    }
+                  >
+                    Default sign-in
+                  </SelectItem>
                   {fitting.map((a) => (
-                    <SelectItem key={a.id} value={a.id}>
+                    <SelectItem key={a.id} value={a.id} description={a.identity?.email}>
                       {a.name}
                     </SelectItem>
                   ))}

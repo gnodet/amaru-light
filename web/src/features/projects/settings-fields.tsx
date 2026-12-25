@@ -1041,7 +1041,9 @@ export function AccountsFields({ value: p, onChange, disabled }: FieldsProps) {
                 )}
                 <div className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-control">{a.name}</span>
-                  <span className="truncate text-label text-muted-foreground">{a.runtime}</span>
+                  <span className="truncate text-label text-muted-foreground">
+                    {[a.runtime, a.identity?.email].filter(Boolean).join(' · ')}
+                  </span>
                 </div>
                 <Badge tone={limited && !why ? 'success' : 'neutral'}>
                   {limited ? <Lock aria-hidden /> : <Globe aria-hidden />}

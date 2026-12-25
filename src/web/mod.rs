@@ -24,7 +24,7 @@ mod workflows;
 use crate::{
     lifecycle::Services,
     live::Live,
-    login::{Logins, Of},
+    login::{Identities, Logins, Of},
     scheduler::log,
 };
 use anyhow::{Context, Result};
@@ -55,6 +55,8 @@ struct Web {
     token: Option<String>,
     /// Account sign-ins started from the page, by account id.
     logins: Arc<Logins>,
+    /// Who each account was last found signed in as, by account id.
+    identities: Arc<Identities>,
     /// Runtime installs and uninstalls started from the page, by runtime.
     installs: Arc<Logins>,
 }
@@ -68,6 +70,7 @@ impl Clone for Web {
             live: Arc::clone(&self.live),
             token: self.token.clone(),
             logins: Arc::clone(&self.logins),
+            identities: Arc::clone(&self.identities),
             installs: Arc::clone(&self.installs),
         }
     }
@@ -96,6 +99,7 @@ pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
         live,
         token,
         logins: logins(Of::SignIns),
+        identities: Arc::default(),
         installs: logins(Of::Installs),
         svc,
     };

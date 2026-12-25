@@ -10,7 +10,8 @@ vi.mock('@/lib/api/client', () => ({
 }))
 
 // Import after the mock is in place.
-const { eventsQuery, installQuery, loginQuery, loadOlderEvents, keys } = await import('./queries')
+const { accountStatusQuery, eventsQuery, installQuery, loginQuery, loadOlderEvents, keys } =
+  await import('./queries')
 const { liveStatus } = await import('./live')
 const { followStatus } = await import('./notices')
 
@@ -238,4 +239,28 @@ it('concurrent loadOlderEvents and poll merge correctly', async () => {
 
   // The poll re-reads latest from cache (which loadOlderEvents updated) and appends.
   expect(result.events.map((e) => e.id)).toEqual([1, 2, 3, 4, 5, 6])
+})
+
+/**
+ * The profile dialog and the project settings pick accounts from the list,
+ * which the daemon only fills from a status: a status the page fetches puts
+ * the identity it found into the list, so they show it without a reload.
+ */
+it('a status puts who the account is signed in as into the list of accounts', async () => {
+  const who = { email: 'person@example.com', organization: 'Example Org' }
+  client.setQueryData(keys.accounts, [
+    { id: 'work', identity: null },
+    { id: 'home', identity: { email: 'other@example.com' } },
+  ])
+  mockGet.mockResolvedValueOnce({ signed_in: true, detail: '', identity: who })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await accountStatusQuery('work', true).queryFn!({ client } as any)
+  expect(client.getQueryData(keys.accounts)).toEqual([
+    { id: 'work', identity: who },
+    { id: 'home', identity: { email: 'other@example.com' } },
+  ])
+  mockGet.mockResolvedValueOnce({ signed_in: false, detail: 'Not logged in' })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await accountStatusQuery('work', true).queryFn!({ client } as any)
+  expect(client.getQueryData<{ identity: unknown }[]>(keys.accounts)?.[0]?.identity).toBeNull()
 })
