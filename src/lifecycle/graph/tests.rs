@@ -4038,3 +4038,43 @@ async fn guidance_is_read_only_for_a_step_with_checks_to_run_first() {
     assert_eq!(state(&ticket, &wait).unwrap(), State::AwaitingReview);
     assert!(state(&ticket, &publish).is_err());
 }
+
+// --- Escalation on the workflow path (#31). ---
+
+/// A project whose Default workflow lets a ticket climb from `lite` to
+/// `balanced`, where the stronger agent is the second runtime.
+const ESCALATE: &str = "review:\n  self: on\n  reviewers: [me]\nmax_fix_rounds: 1\neffort:\n  escalate: true\n  default: lite\n  max: balanced\n  agents:\n    implement: {balanced: other}\n    review: {balanced: other}\n";
+
+#[tokio::test]
+async fn the_default_workflow_escalates_out_of_fix_rounds() {
+    let fake = Fake::with_project("test -f fixed.txt", ESCALATE).await;
+    map(&fake, "", DEFAULT_ID);
+    // The lite agent keeps failing the check; the balanced one writes the file.
+    std::fs::write(fake.dir.path().join("agent/weak-cannot-fix"), "").unwrap();
+    let ticket = fake.drive(fake.claim(1).await).await;
+
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let escalated = fake
+        .svc
+        .store
+        .events(ticket.id, 0)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "EFFORT_ESCALATED")
+        .count();
+    assert_eq!(escalated, 1, "escalated exactly once");
+    let effort = ticket.effort.as_ref().unwrap();
+    assert_eq!(effort.level, crate::settings::Level::Balanced);
+    assert_eq!(effort.source, crate::ticket::EffortSource::Escalated);
+
+    // The balanced fix ran the second runtime in a fresh session on the branch,
+    // and the second opinion was not reached before the ceiling.
+    let turns = fake.turns();
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.starts_with("other") && !t.contains("--resume")),
+        "a fresh balanced session: {turns:?}"
+    );
+    assert!(ticket.worktree.as_ref().unwrap().join("fixed.txt").exists());
+}

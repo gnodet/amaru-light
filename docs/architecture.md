@@ -676,7 +676,7 @@ and a planner turn (with the plan agent) that writes a plan to
 implement turns carry the plan in their prompt. Triage clamps to the ceiling
 and records an `EFFORT_ASSESSED { phase: "plan" }` event; a triage that
 fails falls back to `effort.default` so the work never stops. `plan: adaptive`
-and `review.self: adaptive` require a triage agent; escalation arrives in #31.
+and `review.self: adaptive` require a triage agent.
 
 ### The adaptive self review
 
@@ -735,6 +735,31 @@ how it runs.
 Ticket effort and a profile's model `reasoning_effort` (above) stay two
 independent dimensions: the engine validates each against the profile,
 runtime and driver on its own, and never infers one from the other.
+
+### Escalation
+
+With `effort.escalate: true`, a ticket whose implementation struggles at its
+level redoes it at the next one instead of blocking (`Job::escalate`,
+`src/lifecycle/escalate.rs`). The signals are the ones the engine already
+tracks: the fix rounds run out (`steps.rs::fix_checks`, before the second
+opinion), or the implement agent is challenged to exhaustion — on the built-in
+implement system step (`settle.rs::verdict`) or on a workflow's own agent step
+(`graph/agent.rs`). Escalation raises the level through `raise_effort` (recording an
+`EFFORT_ESCALATED { from, to, signal, reason }` event), pushes the old level
+onto `effort.escalations` so each level is left at most once, and starts a fresh
+session — a session cannot change its model or runtime — clearing the session
+id, agent and pin and resetting the fix rounds and the second opinion. The
+branch and its commits are kept; a handover note of what was tried, the failure
+and the plan is written to `.amaru/handover.md` (out of the branch like the
+plan) and carried in the next implement, fix or step prompt. The level only
+ever rises and never passes `effort.max`, so at the ceiling the second opinion
+stays the last resort before the ticket blocks. A ticket whose agent a person
+chose, a workflow step with an explicit `agent`, a person's level, and a
+terminal ticket are never escalated: the choice wins. Every workflow fixes
+checks through the same `fix_checks`, so the fix-round signal is shared; the
+implement system step yields to a fresh run when `implement` reports it
+escalated (`graph/system.rs`), and a workflow's challenge signal retries the
+agent step with the stronger agent.
 
 ## Project workflows
 
