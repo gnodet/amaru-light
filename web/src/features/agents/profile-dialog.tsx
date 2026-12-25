@@ -23,7 +23,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/toast'
 import {
-  accountsQuery,
+  useAccounts,
   infoQuery,
   mcpServersQuery,
   resourcesQuery,
@@ -277,7 +277,7 @@ export function ProfileDialog({
   onOpenChange: (open: boolean) => void
 }) {
   const runtimes = useQuery(runtimesQuery).data?.configured ?? []
-  const accounts = useQuery(accountsQuery).data ?? []
+  const accounts = useAccounts().data ?? []
   const resources = useQuery(resourcesQuery()).data ?? []
   const projects = useQuery(infoQuery).data?.projects.map((p) => p.repo) ?? []
   const save = useSaveProfile(profile?.id)

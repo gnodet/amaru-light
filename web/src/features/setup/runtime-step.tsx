@@ -13,7 +13,7 @@ import { Session } from '@/features/agents/session'
 import { FileBadge } from '@/features/settings/config-cards'
 import { useSaveRuntime } from '@/lib/api/config-queries'
 import {
-  accountsQuery,
+  useAccounts,
   accountStatusQuery,
   installQuery,
   keys,
@@ -51,7 +51,7 @@ function useWhenEnded(running: boolean | undefined, refresh: () => void) {
 
 /** The default sign-in of a runtime, once the runtime exists. */
 function useDefaultAccount(o: RuntimeOption): Account | undefined {
-  const accounts = useQuery(accountsQuery).data ?? []
+  const accounts = useAccounts().data ?? []
   return accounts.find((a) => a.builtin && a.runtime === o.name && !a.error)
 }
 
@@ -217,7 +217,8 @@ function AccountTexts({ label, identity }: { label: string; identity?: AccountId
     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
       <span className="text-body-sm font-semibold">Account: default</span>
       {who ? (
-        <span className="text-body-sm break-all" aria-label="Signed in as">
+        <span className="text-body-sm break-all">
+          <span className="sr-only">Signed in as </span>
           {who}
         </span>
       ) : null}
