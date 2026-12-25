@@ -8,10 +8,12 @@ mod bob;
 mod claude;
 mod cli;
 mod codex;
+mod limit;
 pub mod mcp;
 mod opencode;
 
-pub use cli::{Cli, Instructions};
+pub use cli::{Cli, Instructions, login_key};
+pub use limit::UsageLimit;
 
 use crate::{
     mcp::{McpArgs, McpSet},
@@ -85,6 +87,9 @@ pub struct TurnResult {
     pub stderr: String,
     /// The latest retry notice, such as `Reconnecting... waiting for network`.
     pub retry: Option<String>,
+    /// The turn failed because the account reached its usage limit: it did
+    /// no work, and nothing on that account can run until the reset.
+    pub limit: Option<UsageLimit>,
 }
 
 impl TurnResult {

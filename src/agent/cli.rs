@@ -69,6 +69,20 @@ impl DriverKind {
     }
 }
 
+/// Which sign-in `settings` run with: the CLI, and the directory its account
+/// variable points at, or `default` for the CLI's own. Two runtimes of one CLI
+/// with the same sign-in share it, and so share its usage limit.
+pub fn login_key(settings: &crate::settings::AgentSettings) -> String {
+    let cli = settings.driver.cli();
+    let dir = settings
+        .env
+        .get(cli.account_variable)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("default");
+    format!("{}:{dir}", cli.name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +121,20 @@ mod tests {
         assert_eq!(with(|c| c.reasoning_effort), ["claude", "codex"]);
         assert_eq!(with(|c| c.endpoint), ["opencode"]);
         assert_eq!(with(|c| !c.cloud.is_empty()), ["claude"]);
+    }
+
+    #[test]
+    fn runtimes_with_one_sign_in_share_a_login() {
+        let runtime =
+            |yaml: &str| -> crate::settings::AgentSettings { serde_yaml::from_str(yaml).unwrap() };
+        let claude = runtime("driver: claude\ncommand: claude\n");
+        let opus = runtime("driver: claude\ncommand: claude\nmodel: opus\n");
+        let other =
+            runtime("driver: claude\ncommand: claude\nenv: {CLAUDE_CONFIG_DIR: /accounts/work}\n");
+        let codex = runtime("driver: codex\ncommand: codex\n");
+        assert_eq!(login_key(&claude), "claude:default");
+        assert_eq!(login_key(&claude), login_key(&opus));
+        assert_eq!(login_key(&other), "claude:/accounts/work");
+        assert_eq!(login_key(&codex), "codex:default");
     }
 }

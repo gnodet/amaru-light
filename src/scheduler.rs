@@ -12,8 +12,10 @@ use std::{
 use tokio::sync::watch;
 
 /// How long a ticket rests after each error in a row before it is tried
-/// again: an API outage, a rate limit or a dropped connection usually passes
-/// within the hour. One more error after the last pause blocks the ticket.
+/// again: an API outage or a dropped connection usually passes within the
+/// hour. One more error after the last pause blocks the ticket. An agent's
+/// usage limit, which can last hours, is not counted here: the ticket waits
+/// for its reset instead (`AgentLimited`).
 const RETRY_PAUSES: [Duration; 4] = [
     Duration::from_secs(60),
     Duration::from_secs(5 * 60),

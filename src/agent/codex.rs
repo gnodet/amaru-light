@@ -56,6 +56,20 @@ fn item_event(item: &Value, result: &mut TurnResult) -> Option<AgentEvent> {
     }
 }
 
+/// Note a usage limit that a failed turn reports, with its message as the
+/// turn's text. `turn.failed` carries it in `error.message`, `error` in
+/// `message`.
+fn failed(message: &Value, result: &mut TurnResult) {
+    let text = message["error"]["message"]
+        .as_str()
+        .or_else(|| message["message"].as_str())
+        .unwrap_or_default();
+    if let Some(limit) = super::limit::usage_limit(text, chrono::Utc::now()) {
+        text.clone_into(&mut result.text);
+        result.limit = Some(limit);
+    }
+}
+
 impl Driver for Codex {
     fn args(&self, turn: &Turn<'_>, settings: &AgentSettings) -> Vec<String> {
         let mut args = vec!["exec".to_owned(), "--json".to_owned()];
@@ -109,6 +123,7 @@ impl Driver for Codex {
             }
             "turn.failed" | "error" => {
                 result.is_error = true;
+                failed(&message, result);
                 vec![AgentEvent::Finished]
             }
             _ => Vec::new(),
@@ -119,6 +134,30 @@ impl Driver for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_a_usage_limit_and_its_reset() {
+        let parse = |line: &str| {
+            let mut result = TurnResult::default();
+            Codex.parse(line, &mut result);
+            result
+        };
+        let before = chrono::Utc::now();
+        let failed = parse(
+            r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again in 2 hours 3 minutes."}}"#,
+        );
+        assert!(failed.is_error);
+        assert!(failed.text.starts_with("You've hit your usage limit."));
+        let reset = failed.limit.unwrap().resets_at.unwrap();
+        let wait = chrono::Duration::minutes(123);
+        assert!(reset >= before + wait && reset <= chrono::Utc::now() + wait);
+        let error = parse(r#"{"type":"error","message":"You've hit your usage limit."}"#);
+        assert_eq!(error.limit.unwrap().resets_at, None);
+        // Another failure is no limit.
+        let other = parse(r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#);
+        assert!(other.is_error);
+        assert_eq!(other.limit, None);
+    }
 
     #[test]
     fn resumes_and_parses() {

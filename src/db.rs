@@ -20,7 +20,7 @@ mod migrate;
 mod page;
 mod workflows;
 
-pub use config::{SecretInfo, SetupState};
+pub use config::{SecretInfo, SetupState, UsageLimitRecord};
 pub use costs::{
     CostBreakdown, CostSummary, ProfileBreakdown, RecordCost, SessionCost, SessionTotals,
 };

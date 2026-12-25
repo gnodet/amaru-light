@@ -2058,3 +2058,92 @@ async fn third_on_two_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> (i64, 
     assert!(integration.ends_with("-base") && fake.upstream_has(&integration).await);
     (third.id, integration)
 }
+
+/// The usage limit (#313) the store holds, moved to `resets_at`.
+fn move_reset(fake: &Fake, resets_at: chrono::DateTime<chrono::Utc>) {
+    let limits = fake.svc.store.usage_limits().unwrap();
+    let (login, limit) = limits.into_iter().next().expect("a usage limit");
+    let moved = crate::db::UsageLimitRecord { resets_at, ..limit };
+    fake.svc.store.record_usage_limit(&login, moved).unwrap();
+}
+
+/// Ticket 1 hits the usage limit; ticket 2, on another runtime of the same
+/// sign-in, is claimed after it. Returns both tickets' ids.
+async fn limited_pair(fake: &Fake, scheduler: &Arc<Scheduler>) -> (i64, i64) {
+    std::fs::write(fake.dir.path().join("agent/limited"), "").unwrap();
+    let first = fake.claim(1).await;
+    settle(scheduler).await;
+    let second = fake.claim(2).await;
+    crate::actions::choose_agent(&fake.svc, second.id, "other", "web").unwrap();
+    (first.id, second.id)
+}
+
+#[tokio::test]
+async fn a_usage_limit_holds_back_the_sign_in_without_counting_errors() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let (first, second) = Box::pin(limited_pair(&fake, &scheduler)).await;
+    assert_eq!(fake.turns().len(), 1);
+    for _ in 0..3 {
+        settle(&scheduler).await;
+    }
+    // Neither ticket started a turn, and none of it counted as an error.
+    assert_eq!(fake.turns().len(), 1);
+    for id in [first, second] {
+        let kinds = kinds(&fake, id);
+        assert!(!kinds.contains(&"ERROR".to_owned()), "{kinds:?}");
+        assert_ne!(
+            fake.svc.store.get(id).unwrap().unwrap().state,
+            State::Blocked
+        );
+    }
+    assert!(kinds(&fake, first).contains(&"AGENT_LIMITED".to_owned()));
+    // A restart during the wait still starts nothing.
+    let restarted = self::scheduler(&fake, Intake::Manual);
+    settle(&restarted).await;
+    assert_eq!(fake.turns().len(), 1);
+    // Once the limit resets, both tickets go on.
+    std::fs::remove_file(fake.dir.path().join("agent/limited")).unwrap();
+    move_reset(&fake, chrono::Utc::now() - chrono::Duration::minutes(1));
+    settle(&restarted).await;
+    assert_eq!(
+        states(&fake),
+        [(1, State::AwaitingReview), (2, State::AwaitingReview)]
+    );
+}
+
+#[tokio::test]
+async fn a_limited_ticket_rests_until_the_reset() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    let (first, _) = Box::pin(limited_pair(&fake, &scheduler)).await;
+    assert!(scheduler.resting(first));
+    // Even with the limit gone from the store, the ticket rests until the
+    // reset it was told; the other ticket goes on.
+    std::fs::remove_file(fake.dir.path().join("agent/limited")).unwrap();
+    move_reset(&fake, chrono::Utc::now() - chrono::Duration::minutes(1));
+    settle(&scheduler).await;
+    assert_eq!(states(&fake)[1], (2, State::AwaitingReview));
+    assert_ne!(states(&fake)[0].1, State::AwaitingReview);
+}
+
+#[tokio::test]
+async fn a_limit_on_another_sign_in_holds_nothing_back() {
+    let fake = Fake::new("").await;
+    let limit = crate::db::UsageLimitRecord {
+        resets_at: chrono::Utc::now() + chrono::Duration::hours(3),
+        reset_known: true,
+        detail: "You've hit your 5-hour limit".into(),
+        agent: "elsewhere".into(),
+        account: "default:elsewhere".into(),
+        since: crate::db::now(),
+    };
+    fake.svc
+        .store
+        .record_usage_limit("claude:/accounts/work", limit)
+        .unwrap();
+    fake.claim(1).await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
+}

@@ -81,3 +81,40 @@ fn the_database_is_private() {
         .mode();
     assert_eq!(mode & 0o077, 0);
 }
+
+fn usage_limit(resets_in: chrono::Duration) -> UsageLimitRecord {
+    UsageLimitRecord {
+        resets_at: chrono::Utc::now() + resets_in,
+        reset_known: true,
+        detail: "You've hit your 5-hour limit".into(),
+        agent: "claude".into(),
+        account: "default:claude".into(),
+        since: now(),
+    }
+}
+
+#[test]
+fn keeps_a_usage_limit_until_it_resets_and_across_a_reopen() {
+    let (dir, store) = store();
+    let hour = chrono::Duration::hours(1);
+    store
+        .record_usage_limit("claude:default", usage_limit(hour))
+        .unwrap();
+    store
+        .record_usage_limit("codex:default", usage_limit(-hour))
+        .unwrap();
+    assert!(store.usage_limit("claude:default").unwrap().is_some());
+    // A limit that has reset no longer holds anything back.
+    assert_eq!(store.usage_limit("codex:default").unwrap(), None);
+    assert_eq!(store.usage_limit("claude:/accounts/work").unwrap(), None);
+    drop(store);
+    // A restart keeps the wait.
+    let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+    let limits = again.usage_limits().unwrap();
+    assert_eq!(limits.keys().collect::<Vec<_>>(), ["claude:default"]);
+    // A later limit replaces the earlier one.
+    again
+        .record_usage_limit("claude:default", usage_limit(-hour))
+        .unwrap();
+    assert!(again.usage_limits().unwrap().is_empty());
+}

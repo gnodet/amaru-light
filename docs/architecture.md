@@ -142,7 +142,9 @@ Claude Code reports a resumed session's cost and API time as running
 totals for the whole session (`TurnResult::session_totals`), so the row
 also keeps the session and those totals, and the next turn that resumes
 the session records the difference (`Job::turn_cost`). A new session, or
-a total smaller than the last one, records the total as it is.
+a total smaller than the last one, records the total as it is. A turn
+stopped by a usage limit did no work: its event says `limited`, and it
+records no cost.
 
 A runtime reaches a self-hosted, OpenAI-compatible endpoint the way its
 CLI supports it. Claude Code and Codex read the endpoint from variables
@@ -277,6 +279,22 @@ twice (`prompts/timeout.md`), then the ticket blocks. An idle or failed turn
 is resumed after a pause (1, 5, 15, then 60 minutes); the fifth error in a
 row blocks the ticket.
 
+A usage limit is not such an error. The Claude and Codex drivers recognise
+it (`TurnResult::limit`, `src/agent/limit.rs`) and read when it resets: a
+time of day such as `resets 8:40pm (UTC)`, which means tomorrow once it has
+passed today, or a wait such as `try again in 2 hours`. The turn stops at
+once (`Job::limited`, the error `AgentLimited`): it is not a lost session,
+the ticket keeps its session and pin, and it records `AGENT_LIMITED`. The
+limit belongs to the sign-in (`agent::login_key`: the CLI and its account
+directory), so runtimes and profiles that share one wait together. It is
+kept in the store (`Store::record_usage_limit`, the `usage_limits` setting),
+and until the reset the scheduler starts no ticket, claim or pull request
+review that needs that sign-in, after a restart too; tickets on other
+sign-ins keep the slots. The error is not counted against the pauses above.
+A limit whose reset cannot be read (a named time zone, a date) waits 30
+minutes, and then one turn tries again. `/api/info` lists the limits under
+`agent_limits`.
+
 ## Ticket lifecycle
 
 The states are `TicketState` in `src/ticket.rs`; the steps are in
@@ -351,7 +369,9 @@ answers it or a person resolves its thread on GitHub. If it is skipped that
 second time it is handled and a `FEEDBACK_LEFT_OPEN` event records it, so a
 stubborn nit can neither loop nor use up `max_rounds` — a round made only of
 comments offered again does not count against `max_rounds`, so one skipped nit
-per reviewer round never blocks the ticket. A thread whose resolving was refused
+per reviewer round never blocks the ticket. A round counts once its turn
+has run: a turn that failed (a usage limit, a stall, a crash) is tried again
+as the same round. A thread whose resolving was refused
 is not offered again — the comment was answered, so re-offering it would only
 loop. A reviewer's follow-up left in a thread that was already resolved is
 recorded and handled the first time it is skipped, not offered again: a comment

@@ -1417,6 +1417,76 @@ async fn a_rejected_cloud_credential_waits_for_a_sign_in() {
     check_invariants(&world);
 }
 
+/// The agent's account hits its usage limit in a review round (#313), with
+/// the reset hours away. The ticket keeps its session and waits: no retry, no
+/// new session, no block, and a restart during the wait starts nothing.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_usage_limit_during_review_keeps_the_session() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&json!({ "turns": [limited_in_three_hours()] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    review(&world, pr);
+    world
+        .until("the ticket waits for the reset", |w| {
+            w.log().contains("waits for the usage limit to reset")
+        })
+        .await;
+    let comments = bot_comment_count(&world, number, pr);
+    let id = still_waiting(&world, number).await;
+    world.kill().await;
+    world.start();
+    assert_eq!(still_waiting(&world, number).await, id);
+    assert_eq!(bot_comment_count(&world, number, pr), comments);
+    let kinds = event_kinds(&world, &id).await;
+    assert!(kinds.iter().any(|k| k == "AGENT_LIMITED"), "{kinds:?}");
+    for kind in ["SESSION_LOST", "ERROR", "BLOCKED"] {
+        assert!(!kinds.iter().any(|k| k == kind), "{kind}: {kinds:?}");
+    }
+    check_invariants(&world);
+}
+
+/// An address-review turn that fails like Claude Code at its usage limit,
+/// with the reset three hours away.
+fn limited_in_three_hours() -> Value {
+    let reset = chrono::Utc::now() + chrono::Duration::hours(3);
+    let said = format!(
+        "You've hit your 5-hour limit · resets {}",
+        reset.format("%-I:%M%P (UTC)")
+    );
+    json!({ "when": "address_review", "fail": said, "exit": 1 })
+}
+
+/// The kinds of the events ticket `id` recorded.
+async fn event_kinds(world: &World, id: &Value) -> Vec<String> {
+    let path = format!("/api/tickets/{id}/events");
+    let (_, page) = call(world, "GET", &path, &Value::Null).await;
+    let events = page["events"].as_array().cloned().unwrap_or_default();
+    let kinds = events.iter().filter_map(|e| e["kind"].as_str());
+    kinds.map(str::to_owned).collect()
+}
+
+/// Over a few polls, the agent took no turn after the limited one, which
+/// resumed the ticket's session, and the ticket still waits to address the
+/// review; its id.
+async fn still_waiting(world: &World, number: u64) -> Value {
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(kinds(world), ["implement", "address_review"]);
+    assert!(resumes_sess_1(&world.turns()[1]), "{:#?}", world.turns());
+    assert!(!world.log().contains("in a row"), "{}", world.log());
+    let ticket = world.wait_for(number, "ADDRESSING_REVIEW").await;
+    ticket["id"].clone()
+}
+
+/// How many comments the bot left on the issue and its pull request.
+fn bot_comment_count(world: &World, number: u64, pr: u64) -> usize {
+    [number, pr]
+        .iter()
+        .map(|n| bot_comments(&world.hub.item("me/app", *n).unwrap()).count())
+        .sum()
+}
+
 /// What must hold after any scenario: simhub knew every call, no head has
 /// two open pull requests, and the bot never posted the same comment twice
 /// on one issue or pull request.

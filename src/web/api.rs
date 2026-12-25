@@ -261,6 +261,19 @@ fn states() -> Vec<Value> {
         .collect()
 }
 
+/// The usage limits that hold sign-ins back until they reset, by sign-in.
+/// One that cannot be read leaves the list empty: the rest of the page
+/// still loads, and the scheduler reports the error itself.
+fn agent_limits(svc: &Services) -> Value {
+    match svc.store.usage_limits() {
+        Ok(limits) => json!(limits),
+        Err(e) => {
+            crate::scheduler::log(&format!("cannot read the usage limits: {e:#}"));
+            json!({})
+        }
+    }
+}
+
 async fn info(State(web): State<Web>) -> Json<Value> {
     let settings = &web.svc.settings;
     let projects: Vec<Value> = settings.projects.iter().map(|p| project(&web, p)).collect();
@@ -272,6 +285,7 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "bot_login": settings.daemon.bot_login,
         "projects": projects,
         "agents": web.svc.sign_ins.all(),
+        "agent_limits": agent_limits(&web.svc),
         "agent_names": settings.daemon.agents.keys().collect::<Vec<_>>(),
         "agent_options": super::profiles::options(&web.svc),
         "states": states(),
