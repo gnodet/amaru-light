@@ -134,15 +134,24 @@ pub(super) struct TicketView {
     waits_for_slot: Option<Place>,
 }
 
+/// The page of what the ticket works on; for a Jira issue without the
+/// project's tracker, the forge page of its forge item.
+fn issue_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> String {
+    let provider = svc.settings.project(&t.repo).map(ProjectSettings::provider);
+    t.subject()
+        .link(&t.repo, provider.as_deref(), web)
+        .or_else(|| {
+            let item = t.forge_item()?;
+            Some(format!("{web}/{}/issues/{}", item.repo, item.number))
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
     let t = &listed.ticket;
-    let provider = svc.settings.project(&t.repo).map(ProjectSettings::provider);
     let web = svc.settings.daemon.github_url();
-    let issue_url = t
-        .subject()
-        .link(&t.repo, provider.as_deref(), &web)
-        .unwrap_or_else(|| format!("{web}/{}/issues/{}", t.repo, t.number));
-    let pr_url = t.pr_number.map(|n| format!("{web}/{}/pull/{n}", t.repo));
+    let issue_url = issue_url(svc, t, &web);
+    let pr_url = pr_url(t, &web);
     let branch_url = branch_url(svc, t, &web);
     let agent = svc
         .settings
@@ -169,6 +178,12 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
 fn waits_for_slot(svc: &Services, t: &crate::ticket::Ticket) -> Option<Place> {
     let queued = t.state.needs_slot();
     queued.then(|| svc.slots.place(t.id)).flatten()
+}
+
+/// The page of the ticket's pull request, once it has one.
+fn pr_url(t: &crate::ticket::Ticket, web: &str) -> Option<String> {
+    t.pr()
+        .map(|pr| format!("{web}/{}/pull/{}", pr.repo, pr.number))
 }
 
 /// Where the daemon pushes the ticket's branch: for a babysit, the adopted

@@ -410,7 +410,10 @@ fn default_agent(svc: &Services, repo: &str, agent: Option<&str>) -> Result<()> 
 fn status(svc: &Services, ticket: Option<i64>) -> Result<()> {
     let Some(id) = ticket else {
         for t in svc.store.recent(30)? {
-            let pr = t.pr_number.map(|n| format!(" PR #{n}")).unwrap_or_default();
+            let pr = t
+                .pr()
+                .map(|p| format!(" PR #{}", p.number))
+                .unwrap_or_default();
             let reason = t
                 .reason
                 .as_deref()
