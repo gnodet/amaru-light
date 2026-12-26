@@ -46,6 +46,7 @@ const SCREENS: Screen[] = [
   { name: 'disk', path: '/#/disk' },
   { name: 'cron', path: '/#/cron' },
   { name: 'cron-job', path: '/#/cron/1' },
+  { name: 'accounts', path: '/#/agents/accounts' },
   {
     name: 'account-wizard',
     path: '/#/agents/accounts',
@@ -71,6 +72,14 @@ const SCREENS: Screen[] = [
   // Opened on its last tab: the tab list shows it in view, and that more
   // tabs are hidden at its start on narrow screens.
   { name: 'role-profiles', path: '/#/agents/roles/software-architect?tab=profiles' },
+  {
+    name: 'profile-account',
+    path: '/#/agents/roles/software-architect?tab=profiles',
+    setup: async (page) => {
+      await page.getByRole('button', { name: 'Edit' }).first().click()
+      await page.getByRole('combobox', { name: 'Account' }).click()
+    },
+  },
   { name: 'mcp-servers', path: '/#/agents/mcp' },
   { name: 'mcp-server', path: '/#/agents/mcp/context7' },
   { name: 'mcp-server-missing-secret', path: '/#/agents/mcp/widgets-search' },

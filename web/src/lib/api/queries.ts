@@ -5,10 +5,13 @@ import {
   keepPreviousData,
   queryOptions,
   useMutation,
+  useQuery,
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query'
+import { useEffect } from 'react'
 import { api, ApiError } from './client'
+import { identityAfter, uncheckedIdentities } from '@/lib/agents'
 import { limiter } from '@/lib/limit'
 import type {
   Account,
@@ -218,7 +221,11 @@ export const accountsQuery = queryOptions({
 export const accountStatusQuery = (id: string, enabled: boolean) =>
   queryOptions({
     queryKey: keys.accountStatus(id),
-    queryFn: () => api.get<LoginStatus>(`${accountPath(id)}/status`),
+    queryFn: async ({ client }) => {
+      const status = await api.get<LoginStatus>(`${accountPath(id)}/status`)
+      keepIdentity(client, id, status)
+      return status
+    },
     enabled,
     staleTime: Infinity,
   })
@@ -435,9 +442,54 @@ export function useLogout(id: string) {
     mutationFn: () => api.post<LoginStatus>(`${accountPath(id)}/logout`),
     onSuccess: (status) => {
       client.setQueryData(keys.accountStatus(id), status)
+      keepIdentity(client, id, status)
       void client.invalidateQueries({ queryKey: keys.info })
     },
   })
+}
+
+/**
+ * Put what a status found of account `id` into the list of accounts, as the
+ * daemon keeps it, so that every account picker shows it without asking the
+ * daemon again.
+ */
+function keepIdentity(client: QueryClient, id: string, status: LoginStatus) {
+  client.setQueryData<Account[]>(keys.accounts, (list) =>
+    list?.map((a) =>
+      a.id === id
+        ? { ...a, identity: identityAfter(a.identity, status), identity_checked: true }
+        : a,
+    ),
+  )
+}
+
+/**
+ * The accounts, with who each is signed in as. The daemon forgets that when
+ * it restarts, so this asks once for the status of each account it has not
+ * checked since: then the pickers show the email without the Accounts page
+ * being opened first, and an open page gets its lines back after a refetch.
+ */
+export function useAccounts() {
+  const client = useQueryClient()
+  const accounts = useQuery(accountsQuery)
+  useEffect(() => {
+    void askUnchecked(client, accounts.data ?? [])
+  }, [accounts.data, client])
+  return accounts
+}
+
+/**
+ * Ask the status of each account the daemon has not checked since it
+ * started, even when an older answer is cached. A fetch already running is
+ * shared, and each answer marks its account checked in the list
+ * (`keepIdentity`), so each is asked once. A failed one is left for the
+ * next refetch of the list.
+ */
+export async function askUnchecked(client: QueryClient, accounts: Account[]) {
+  const ask = uncheckedIdentities(accounts).map((id) =>
+    client.fetchQuery({ ...accountStatusQuery(id, true), staleTime: 0 }).catch(() => undefined),
+  )
+  await Promise.all(ask)
 }
 
 /** Refresh what lists accounts, roles, resources or profiles. */

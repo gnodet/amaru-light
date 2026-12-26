@@ -1818,3 +1818,155 @@ async fn shows_a_usage_limit_and_what_waits_for_it_until_it_is_cleared() {
     let (_, ticket) = call(&app, get(&format!("/api/tickets/{id}"))).await;
     assert_eq!(ticket["waits_for_limit"], json!(null));
 }
+
+/// The answer of `claude auth status --json` for account `id`, with tokens
+/// beside the identity, as the real one may have.
+const WHOAMI: &str = r#"{"loggedIn":true,"email":"person@example.com","orgName":"Example Org","subscriptionType":"team","accessToken":"sk-ant-oat-secret-token","refreshToken":"refresh-secret-token"}"#;
+
+fn sign_in_as(fake: &Fake, id: &str, whoami: &str) {
+    let dir = fake.svc.settings.state_dir().join("accounts").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("whoami.json"), whoami).unwrap();
+}
+
+#[tokio::test]
+async fn account_answers_carry_the_identity_and_no_token() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    sign_in_as(&fake, "work", WHOAMI);
+
+    let (status, body) = call(&app, get("/api/accounts/work/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = call(&app, get("/api/accounts")).await;
+    let listed = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "work")
+        .unwrap()
+        .clone();
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+
+    for answer in [&body["identity"], &listed["identity"], &one["identity"]] {
+        assert_eq!(answer["email"], "person@example.com");
+        assert_eq!(answer["organization"], "Example Org");
+        assert_eq!(answer["plan"], "team");
+    }
+    for answer in [body, list, one] {
+        let text = answer.to_string();
+        assert!(!text.contains("secret"), "a token leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn identity_follows_signing_in_as_someone_else_and_out() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    sign_in_as(&fake, "work", WHOAMI);
+    call(&app, get("/api/accounts/work/status")).await;
+    sign_in_as(&fake, "work", r#"{"email":"other@example.com"}"#);
+    let (_, body) = call(&app, get("/api/accounts/work/status")).await;
+    assert_eq!(
+        body["identity"],
+        serde_json::json!({"email": "other@example.com"})
+    );
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(one["identity"]["email"], "other@example.com");
+
+    std::fs::write(fake.dir.path().join("agent/signed-out"), "").unwrap();
+    let (status, body) = call(&app, post("/api/accounts/work/logout", "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["signed_in"], false);
+    assert!(body.get("identity").is_none());
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert!(one["identity"].is_null());
+}
+
+#[tokio::test]
+async fn an_account_whose_identity_cannot_be_read_has_none() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    sign_in_as(&fake, "work", "not json");
+    let (status, body) = call(&app, get("/api/accounts/work/status")).await;
+    assert_eq!(
+        (status, &body["signed_in"]),
+        (StatusCode::OK, &Value::Bool(true))
+    );
+    assert!(body.get("identity").is_none());
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert!(one["identity"].is_null());
+}
+
+#[tokio::test]
+async fn listing_accounts_runs_no_status() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    let ran = fake.dir.path().join("agent/status-ran");
+    let _ = std::fs::remove_file(&ran);
+    let (status, _) = call(&app, get("/api/accounts")).await;
+    assert_eq!(status, StatusCode::OK);
+    call(&app, get("/api/accounts/work")).await;
+    assert!(!ran.exists(), "listing accounts ran a status command");
+    call(&app, get("/api/accounts/work/status")).await;
+    assert!(ran.exists());
+}
+
+/// After a restart nothing is checked, so the page knows to ask once for the
+/// status of an account the list has no identity for.
+#[tokio::test]
+async fn the_list_says_which_identities_are_checked_since_the_start() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    send(
+        &app,
+        "/api/accounts",
+        r#"{"name":"Work","driver":"claude"}"#,
+    )
+    .await;
+    sign_in_as(&fake, "work", WHOAMI);
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(one["identity_checked"], false);
+
+    call(&app, get("/api/accounts/work/status")).await;
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(one["identity_checked"], true);
+    assert_eq!(one["identity"]["email"], "person@example.com");
+
+    // A signed-out account is checked too: it has no identity to wait for.
+    std::fs::write(fake.dir.path().join("agent/signed-out"), "").unwrap();
+    call(&app, get("/api/accounts/work/status")).await;
+    let (_, one) = call(&app, get("/api/accounts/work")).await;
+    assert_eq!(
+        (&one["identity_checked"], &one["identity"]),
+        (&Value::Bool(true), &Value::Null)
+    );
+
+    // The daemon starts again: what it knew is gone, and the list says so.
+    let restarted = router(Arc::clone(&fake.svc), None);
+    let (_, one) = call(&restarted, get("/api/accounts/work")).await;
+    assert_eq!(one["identity_checked"], false);
+}

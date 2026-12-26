@@ -12,7 +12,7 @@ mod limit;
 pub mod mcp;
 mod opencode;
 
-pub use cli::{Cli, Instructions};
+pub use cli::{Cli, IdentitySource, Instructions};
 pub use limit::Limit;
 
 use crate::{

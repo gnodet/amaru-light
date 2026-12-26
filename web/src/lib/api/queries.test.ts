@@ -7,8 +7,16 @@ const mockGet = vi.fn()
 vi.mock('@/lib/api/client', () => ({ api: { get: (...args: unknown[]) => mockGet(...args) } }))
 
 // Import after the mock is in place.
-const { eventsQuery, loadOlderEvents, keys, worktreesQuery, worktreeSizeQuery, POLL } =
-  await import('./queries')
+const {
+  accountStatusQuery,
+  askUnchecked,
+  eventsQuery,
+  loadOlderEvents,
+  keys,
+  worktreesQuery,
+  worktreeSizeQuery,
+  POLL,
+} = await import('./queries')
 
 const ev = (id: number) => ({ id, at: '2026-01-01T00:00:00Z', kind: 'STATE', payload: {} })
 
@@ -208,4 +216,58 @@ it('concurrent loadOlderEvents and poll merge correctly', async () => {
 
   // The poll re-reads latest from cache (which loadOlderEvents updated) and appends.
   expect(result.events.map((e) => e.id)).toEqual([1, 2, 3, 4, 5, 6])
+})
+
+/**
+ * The profile dialog and the project settings pick accounts from the list,
+ * which the daemon only fills from a status: a status the page fetches puts
+ * the identity it found into the list, so they show it without a reload.
+ */
+it('a status puts who the account is signed in as into the list of accounts', async () => {
+  const who = { email: 'person@example.com', organization: 'Example Org' }
+  client.setQueryData(keys.accounts, [
+    { id: 'work', identity: null },
+    { id: 'home', identity: { email: 'other@example.com' } },
+  ])
+  mockGet.mockResolvedValueOnce({ signed_in: true, detail: '', identity: who })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await accountStatusQuery('work', true).queryFn!({ client } as any)
+  expect(client.getQueryData(keys.accounts)).toEqual([
+    { id: 'work', identity: who, identity_checked: true },
+    { id: 'home', identity: { email: 'other@example.com' } },
+  ])
+  mockGet.mockResolvedValueOnce({ signed_in: false, detail: 'Not logged in' })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await accountStatusQuery('work', true).queryFn!({ client } as any)
+  expect(client.getQueryData<{ identity: unknown }[]>(keys.accounts)?.[0]?.identity).toBeNull()
+})
+
+/**
+ * The daemon forgets identities when it restarts. A list refetched then (on
+ * window focus) comes back without them, while the status the page asked
+ * before is still cached and never stale: the page asks it again, once, and
+ * the line comes back.
+ */
+it('a list that comes back unchecked asks the status again, once', async () => {
+  const who = { email: 'person@example.com' }
+  client.setQueryData(keys.accountStatus('work'), { signed_in: true, detail: '', identity: who })
+  const refetched = [
+    { id: 'work', identity: null, identity_checked: false },
+    { id: 'home', identity: null, identity_checked: true },
+    { id: 'gone', error: 'no runtime', identity_checked: false },
+  ]
+  client.setQueryData(keys.accounts, refetched)
+  mockGet.mockResolvedValue({ signed_in: true, detail: '', identity: who })
+  await Promise.all([
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    askUnchecked(client, refetched as any),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    askUnchecked(client, refetched as any),
+  ])
+  expect(mockGet.mock.calls).toEqual([['/api/accounts/work/status']])
+  const list = client.getQueryData<typeof refetched>(keys.accounts)
+  expect(list?.[0]).toEqual({ id: 'work', identity: who, identity_checked: true })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await askUnchecked(client, list as any)
+  expect(mockGet).toHaveBeenCalledTimes(1)
 })

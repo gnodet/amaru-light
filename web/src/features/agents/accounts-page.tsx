@@ -5,13 +5,14 @@ import { Callout, EmptyState, ErrorState } from '@/components/app/page'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { accountsQuery, runtimesQuery } from '@/lib/api/queries'
+import { runtimesQuery, useAccounts } from '@/lib/api/queries'
 import type { Account } from '@/lib/api/types'
+import { sharedIdentities } from '@/lib/agents'
 import { AccountWizard } from './account-wizard'
 import { AccountRow } from './account-row'
 
 export function AccountsPage() {
-  const accounts = useQuery(accountsQuery)
+  const accounts = useAccounts()
   const runtimes = useQuery(runtimesQuery)
   const [open, setOpen] = useState(false)
   if (accounts.isPending || runtimes.isPending) {
@@ -44,6 +45,7 @@ export function AccountsPage() {
     groups.set(label, [...(groups.get(label) ?? []), a])
   }
   const stored = usable.filter((a) => !a.builtin).length
+  const shared = sharedIdentities(usable)
   return (
     <div className="flex flex-col gap-4">
       <div className="flex justify-end">
@@ -59,6 +61,16 @@ export function AccountsPage() {
           </EmptyState>
         </Card>
       ) : null}
+      {shared.map((same) => (
+        <Callout
+          key={same.accounts.map((a) => a.id).join(' ')}
+          tone="warning"
+          title="Accounts signed in as the same person"
+        >
+          {same.accounts.map((a) => a.name).join(', ')} are signed in as {same.email} in{' '}
+          {same.organization}. They share one usage limit, so switching between them does not help.
+        </Callout>
+      ))}
       {[...groups].map(([label, list]) => (
         <section key={label} className="flex flex-col gap-2" aria-label={label}>
           <h2 className="text-label text-muted-foreground">{label}</h2>

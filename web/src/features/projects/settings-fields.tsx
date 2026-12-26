@@ -21,7 +21,7 @@ import { Switch } from '@/components/ui/switch'
 import { AgentSelect } from '@/features/agent-select'
 import { Field } from '@/features/agents/field'
 import { secretsQuery } from '@/lib/api/config-queries'
-import { accountsQuery } from '@/lib/api/queries'
+import { useAccounts } from '@/lib/api/queries'
 import type {
   AgentOption,
   PrReviewSettings,
@@ -1005,7 +1005,7 @@ export function WorkspaceFields({ value: p, onChange, disabled }: FieldsProps) {
  * time an agent turn starts.
  */
 export function AccountsFields({ value: p, onChange, disabled }: FieldsProps) {
-  const accounts = useQuery(accountsQuery)
+  const accounts = useAccounts()
   const scope = { repo: p.repo, ownAccountsOnly: p.own_accounts_only }
   const list = (accounts.data ?? []).filter((a) => !a.error)
   return (
@@ -1042,6 +1042,12 @@ export function AccountsFields({ value: p, onChange, disabled }: FieldsProps) {
                 <div className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-control">{a.name}</span>
                   <span className="truncate text-label text-muted-foreground">{a.runtime}</span>
+                  {a.identity?.email ? (
+                    <span className="text-label break-all text-muted-foreground">
+                      <span className="sr-only">Signed in as </span>
+                      {a.identity.email}
+                    </span>
+                  ) : null}
                 </div>
                 <Badge tone={limited && !why ? 'success' : 'neutral'}>
                   {limited ? <Lock aria-hidden /> : <Globe aria-hidden />}

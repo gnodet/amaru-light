@@ -43,8 +43,35 @@ pub struct Cli {
     /// check them itself). Empty when the CLI has none. Not a `bool`, so adding
     /// it keeps `Cli` within `max-struct-bools`.
     pub cloud: &'static [&'static str],
+    /// How to read who it is signed in as, for the page. `None` when the CLI
+    /// does not tell: the page then shows only whether it is signed in.
+    pub identity: Option<IdentitySource>,
     /// A driver for one turn at a time.
     pub driver: fn() -> Box<dyn Driver>,
+}
+
+/// Where a CLI tells who it is signed in as. The fields are JSON pointers.
+/// What is read is shown on the page only, and decides nothing.
+#[derive(Debug)]
+pub enum IdentitySource {
+    /// A command that prints JSON, run like the status command.
+    StatusJson {
+        args: &'static [&'static str],
+        email: &'static str,
+        organization: &'static str,
+        plan: &'static str,
+    },
+    /// A JSON file in the CLI's directory (the account's, or the default one
+    /// under the home directory, as in [`Instructions`]): a JSON Web Token at
+    /// `token`, whose claims hold `email` and `plan`, or else an API key at
+    /// `key`, of which only the last characters are kept.
+    AuthFile {
+        file: &'static str,
+        token: &'static str,
+        email: &'static str,
+        plan: &'static str,
+        key: &'static str,
+    },
 }
 
 /// Where a CLI reads its user-wide instructions.
@@ -107,5 +134,9 @@ mod tests {
         assert_eq!(with(|c| c.reasoning_effort), ["claude", "codex"]);
         assert_eq!(with(|c| c.endpoint), ["opencode"]);
         assert_eq!(with(|c| !c.cloud.is_empty()), ["claude"]);
+        let from_status = |c: &Cli| matches!(c.identity, Some(IdentitySource::StatusJson { .. }));
+        assert_eq!(with(from_status), ["claude"]);
+        let from_file = |c: &Cli| matches!(c.identity, Some(IdentitySource::AuthFile { .. }));
+        assert_eq!(with(from_file), ["codex"]);
     }
 }

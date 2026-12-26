@@ -1,6 +1,6 @@
 //! Codex: `codex exec --json`, resumed with `codex exec resume <id>`.
 
-use super::{AgentEvent, Cli, Driver, Instructions, Turn, TurnResult, limit};
+use super::{AgentEvent, Cli, Driver, IdentitySource, Instructions, Turn, TurnResult, limit};
 use crate::mcp::{McpArgs, McpSet};
 use crate::settings::AgentSettings;
 use serde_json::Value;
@@ -26,6 +26,13 @@ pub(super) const CLI: Cli = Cli {
     reasoning_effort: true,
     endpoint: false,
     cloud: &[],
+    identity: Some(IdentitySource::AuthFile {
+        file: "auth.json",
+        token: "/tokens/id_token",
+        email: "/email",
+        plan: "/https:~1~1api.openai.com~1auth/chatgpt_plan_type",
+        key: "/OPENAI_API_KEY",
+    }),
     driver: || Box::new(Codex),
 };
 

@@ -2,8 +2,11 @@
 // and accounts.
 
 import type {
+  Account,
+  AccountIdentity,
   AgentOption,
   Diagnosis,
+  LoginStatus,
   ProfileResource,
   Resource,
   ResourceKind,
@@ -249,4 +252,66 @@ export function goneRepos(projects: string[] | undefined, repos: string[]): stri
 /** The first of `options` whose account may run on the project, else the first. */
 export function firstAllowed(options: AgentOption[], scope: ProjectScope): AgentOption | undefined {
   return options.find((o) => !accountRefusal(o.projects, scope)) ?? options[0]
+}
+
+/**
+ * Who an account is signed in as, on one line: `email · organization · plan`,
+ * or the last characters of its API key. Empty when nothing is known.
+ */
+export function identityLine(identity: AccountIdentity | null | undefined): string {
+  if (!identity) return ''
+  const plan = identity.plan ? identity.plan.charAt(0).toUpperCase() + identity.plan.slice(1) : ''
+  const parts = [identity.email, identity.organization, plan].filter(Boolean)
+  if (parts.length) return parts.join(' · ')
+  return identity.key_hint ? `API key ····${identity.key_hint}` : ''
+}
+
+/**
+ * The identity an account has after a status answer, as the daemon keeps
+ * it: a status that could not run keeps the last one.
+ */
+export function identityAfter(
+  last: AccountIdentity | null | undefined,
+  status: LoginStatus,
+): AccountIdentity | null {
+  if (status.signed_in === null) return last ?? null
+  return status.signed_in ? (status.identity ?? null) : null
+}
+
+/** The accounts whose status the daemon has not asked since it started. */
+export function uncheckedIdentities(accounts: Account[]): string[] {
+  return accounts.filter((a) => a.identity_checked === false && !a.error).map((a) => a.id)
+}
+
+/** Accounts signed in as one person in one organization. */
+export interface SharedIdentity {
+  email: string
+  organization: string
+  accounts: Account[]
+}
+
+/**
+ * The accounts of one driver signed in as the same person in the same
+ * organization through different sign-ins. They share one usage limit, so
+ * switching between them does not help. Built-in accounts of one driver
+ * count as one sign-in, since runtimes share the CLI's own sign-in unless
+ * one moves its directory; and an identity without an organization (Codex)
+ * cannot tell two workspaces apart, so it never warns.
+ */
+export function sharedIdentities(accounts: Account[]): SharedIdentity[] {
+  const groups = new Map<string, { shared: SharedIdentity; signIns: Set<string> }>()
+  for (const a of accounts) {
+    const email = a.identity?.email
+    const organization = a.identity?.organization
+    if (!email || !organization || a.error) continue
+    const key = JSON.stringify([a.driver, email.toLowerCase(), organization])
+    const group = groups.get(key) ?? {
+      shared: { email, organization, accounts: [] },
+      signIns: new Set<string>(),
+    }
+    group.shared.accounts.push(a)
+    group.signIns.add(a.builtin ? `builtin:${a.driver}` : a.id)
+    groups.set(key, group)
+  }
+  return [...groups.values()].filter((g) => g.signIns.size > 1).map((g) => g.shared)
 }

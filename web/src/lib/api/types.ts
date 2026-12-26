@@ -449,9 +449,22 @@ export interface LoginView {
   started_at: string
 }
 
+/**
+ * Who an account is signed in as, when its CLI tells (`Identity` in
+ * src/login/identity.rs). For display only.
+ */
+export interface AccountIdentity {
+  email?: string
+  organization?: string
+  plan?: string
+  /** The last characters of the API key it signed in with. */
+  key_hint?: string
+}
+
 export interface LoginStatus {
   signed_in: boolean | null
   detail: string
+  identity?: AccountIdentity
 }
 
 export type Driver = 'claude' | 'codex' | 'bob' | 'opencode'
@@ -521,6 +534,13 @@ export interface Account {
   key_login_command: string | null
   logout_command: string | null
   login: LoginView | null
+  /** Who it was last found signed in as; null until a status tells. */
+  identity?: AccountIdentity | null
+  /**
+   * Whether the daemon asked the account's status since it started; until
+   * then `identity` says nothing, and the page asks once.
+   */
+  identity_checked?: boolean
   used_by: string[]
   /** Projects it may run on; empty: any project. */
   projects: string[]
