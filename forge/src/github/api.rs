@@ -129,6 +129,12 @@ pub fn is_not_found(error: &anyhow::Error) -> bool {
     refusal(error).is_some_and(|r| matches!(r.status, 404 | 410))
 }
 
+/// Whether GitHub answered 409: the request conflicts with the repository's
+/// state, as `merge-upstream` does when merging upstream conflicts.
+pub(super) fn is_conflict(error: &anyhow::Error) -> bool {
+    refusal(error).is_some_and(|r| r.status == 409)
+}
+
 /// Whether GitHub says the branch to delete is not there: it answers 422
 /// "Reference does not exist". A 404 is not taken for that: GitHub also
 /// answers it to a token that may not see the repository.

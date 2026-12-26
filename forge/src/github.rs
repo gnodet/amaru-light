@@ -749,6 +749,39 @@ impl TicketSource for GitHub {
         let found = self.every(request, |page| page).await?;
         Ok(found.iter().map(to_comment).collect())
     }
+
+    async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue> {
+        let request = Request::post(format!("repos/{repo}/issues"))
+            .field("title", title)
+            .field("body", body);
+        let raw = self
+            .send(request)
+            .await
+            .with_context(|| format!("cannot open an issue on {repo}"))?;
+        to_issue(&raw, true).with_context(|| format!("GitHub answered no issue number on {repo}"))
+    }
+
+    async fn close_issue(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        self.comment(repo, number, comment).await?;
+        let request = Request::patch(format!("repos/{repo}/issues/{number}"))
+            .field("state", "closed")
+            .field("state_reason", "completed");
+        self.send(request).await?;
+        Ok(())
+    }
+
+    async fn find_issue(&self, repo: &str, marker: &str) -> Result<Option<Issue>> {
+        let query = format!("repo:{repo} is:issue is:open in:body \"{marker}\"");
+        let result = self
+            .send(Request::get("search/issues").field("q", query))
+            .await?;
+        // The search matches words, not the exact text: keep only an issue
+        // whose body really holds the marker.
+        Ok(items(&result["items"])
+            .iter()
+            .filter_map(|raw| to_issue(raw, false))
+            .find(|i| i.open && i.body.contains(marker)))
+    }
 }
 
 #[async_trait]
@@ -1031,6 +1064,39 @@ impl Forge for GitHub {
             e["event"] == "review_requested" && who.eq_ignore_ascii_case(login)
         });
         Ok(asked.next().map(|e| text(&e["created_at"])))
+    }
+
+    async fn close_pr(&self, repo: &str, number: u64, comment: &str) -> Result<()> {
+        self.comment(repo, number, comment).await?;
+        let path = format!("repos/{repo}/pulls/{number}");
+        self.send(Request::patch(path).field("state", "closed"))
+            .await?;
+        Ok(())
+    }
+
+    async fn sync_fork(&self, fork: &str, branch: &str) -> Result<()> {
+        let path = format!("repos/{fork}/merge-upstream");
+        match self.send(Request::post(path).field("branch", branch)).await {
+            // A fork branch with its own commits that merges cleanly gets a
+            // merge commit: it is no longer upstream's branch.
+            Ok(answer) if answer["merge_type"] == "merge" => {
+                Err(super::ForkDiverged::error(fork, branch, true))
+            }
+            Ok(_) => Ok(()),
+            // GitHub answers 409 when merging upstream into it conflicts.
+            Err(e) if api::is_conflict(&e) => Err(super::ForkDiverged::error(fork, branch, false)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn issues_enabled(&self, repo: &str) -> Result<bool> {
+        let found = self
+            .raw_repository(repo)
+            .await?
+            .with_context(|| format!("{repo} does not exist or the token cannot see it"))?;
+        found["has_issues"]
+            .as_bool()
+            .with_context(|| format!("GitHub did not say whether {repo} has issues"))
     }
 }
 
