@@ -4332,11 +4332,11 @@ fn event_count(fake: &Fake, ticket: &Ticket, kind: &str) -> usize {
 
 /// A ticket stacked on #1, whose parent merges with a merge commit (so its tip
 /// is in `main`) while `main` moves in a way that conflicts with the ticket's
-/// own commit: the daemon retargets, its `--onto` rebase conflicts and the
-/// agent resolves it. `main` also writes `other.txt` twice after the fork
-/// point, so replaying `main`'s own commits from a stale fork point conflicts
+/// own commit: the daemon retargets, its rebase conflicts and the agent
+/// resolves it. `main` also writes `other.txt` twice after the parent's tip,
+/// so replaying `main`'s own commits from a stale fork point there conflicts
 /// with `main` itself, as on a real base whose commits do not replay cleanly.
-/// Returns the ticket, published again, and the retarget's fork point.
+/// Returns the ticket, published again, and the parent's tip.
 async fn retargeted_after_a_merge_commit(fake: &Fake) -> (Ticket, String) {
     let first = drive(fake, fake.claim(1).await).await;
     assert_eq!(first.state, State::AwaitingReview);
@@ -4369,6 +4369,10 @@ async fn republish_over_a_moved_base(fake: &Fake, ticket: Ticket) -> Ticket {
     drive(fake, ticket).await
 }
 
+/// Coverage of the whole merge-commit path rather than a regression test: the
+/// retarget does not keep a fork point that main has (`fork_off`), so this
+/// passes without `fork_point_for` too. It checks that no fork point is left
+/// after the agent's rebase, and that a later base move rebases cleanly.
 #[tokio::test]
 async fn a_merged_parent_fork_point_is_dropped_after_the_agent_rebases() {
     let fake = Fake::new("").await;
@@ -6284,6 +6288,54 @@ async fn a_jira_ticket_keeps_the_base_of_the_pull_request_it_adopts() {
     fake.svc.store.save(&mut ticket).unwrap();
     let ticket = stop_at(&fake, ticket, "publish").await;
     assert_eq!(ticket.base.as_deref(), Some("release"));
+}
+
+/// Alice's pull request from `branch`, which starts at `from` and writes
+/// `feature.txt`, into `from`. Gives back its number.
+async fn pull_request_on_feature(fake: &Fake, branch: &str, from: &str) -> u64 {
+    fake.upstream_git(&["branch", branch, from]).await.unwrap();
+    contributor_commit(fake, branch, "feature.txt", "theirs\n").await;
+    let number = opened(fake, branch, from, None);
+    let head = format!("refs/pull/{number}/head");
+    let tip = format!("refs/heads/{branch}");
+    fake.upstream_git(&["update-ref", &head, &tip])
+        .await
+        .unwrap();
+    number
+}
+
+/// A person moves an adopted pull request from its parent's branch to main
+/// while the parent is still open, so the parent's tip becomes the fork point,
+/// and main changes what the pull request changes, so the rebase conflicts.
+/// Before it runs, the parent merges with a merge commit: main now holds the
+/// fork point, which a plain rebase leaves out by itself. Rebasing `--onto` it
+/// after the agent put the branch on main would replay main's own commits,
+/// which also write `other.txt` twice, and conflict again.
+#[tokio::test]
+async fn a_fork_point_that_main_gains_later_is_dropped() {
+    let fake = Fake::new("").await;
+    pull_request_into(&fake, "below", "main", "main").await;
+    let above = pull_request_on_feature(&fake, "above", "below").await;
+    let ticket = adopted(&fake, above, Babysit).await;
+    fake.upstream_commit("feature.txt", "main\n").await;
+    fake.upstream_commit("other.txt", "one\n").await;
+    fake.upstream_commit("other.txt", "two\n").await;
+    fake.forge.state().prs[1].base = "main".into();
+    let ticket = Box::pin(poll_review(&fake.svc, ticket)).await.unwrap();
+    assert_eq!(ticket.state, State::Publishing);
+    assert!(
+        ticket.fork_point.is_some(),
+        "the parent's tip is the fork point"
+    );
+    fake.forge.merge_at(0).await;
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(event_count(&fake, &ticket, "REBASE_CONFLICT"), 1);
+    assert!(!has_event(&fake, &ticket, "REBASE_GIVEN_UP"));
+    assert!(ticket.fork_point.is_none(), "fork point left set");
+    let worktree = ticket.worktree.clone().unwrap();
+    let ahead = fake.svc.workspace.ahead(&worktree, "upstream/main").await;
+    assert_eq!(ahead.unwrap(), 1, "only the pull request's own commit");
 }
 
 /// The daemon stops after it recorded the new base, before the rebase.

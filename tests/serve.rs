@@ -912,10 +912,11 @@ async fn has_main_and_its_own_file(world: &World, child: &Value) {
 
 /// A stacked ticket whose parent merges with a merge commit while main moves
 /// under it: the retarget's rebase conflicts and the agent resolves it. The
-/// parent's tip, kept as the fork point, is now in main, so it must not be
-/// used again: main writes `other.txt` twice after it, and replaying main's
-/// own commits from it would conflict with main itself. When main moves again
-/// and a review brings the ticket back, the daemon rebases cleanly by itself.
+/// parent's tip is now in main, so it must not be used as a fork point: main
+/// writes `other.txt` twice after it, and replaying main's own commits from it
+/// would conflict with main itself. When main moves again and a review brings
+/// the ticket back, the daemon rebases cleanly by itself. The retarget already
+/// leaves out a fork point main has, so this guards the whole path end to end.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn rebases_a_retargeted_ticket_cleanly_after_the_base_moves_again() {

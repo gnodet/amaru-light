@@ -127,31 +127,27 @@ impl Job<'_> {
     }
 
     /// The fork point to rebase onto `base` from, if one is still needed: the
-    /// live one ([`Job::live_fork_point`]), unless `base` already contains it.
-    /// Then the parent merged with a merge commit (or the new base was built on
-    /// the old one), so a plain rebase replays only the branch's own commits,
-    /// while `--onto` would replay the base's commits since the fork point and
-    /// conflict with itself. Such a fork point is spent and dropped, with any
-    /// give-up recorded against it: that one says nothing about a real
-    /// conflict.
+    /// live one ([`Job::live_fork_point`]), unless `base` already contains it
+    /// ([`Job::fork_off`]). The base can gain it after it was set, as when the
+    /// parent merges with a merge commit after the fork point was kept: a plain
+    /// rebase then replays only the branch's own commits, while `--onto` would
+    /// replay the base's commits since the fork point and conflict with itself.
+    /// Such a fork point is spent and dropped, with any give-up recorded
+    /// against it: that one says nothing about a real conflict. This also
+    /// heals a ticket stored with one by an older daemon.
     async fn fork_point_for(&mut self, worktree: &Path, base: &str) -> Result<Option<String>> {
         let Some(fork) = self.live_fork_point(worktree).await? else {
             return Ok(None);
         };
-        if self
-            .svc
-            .workspace
-            .is_ancestor(worktree, &fork, base)
-            .await?
-        {
+        let kept = self.fork_off(base, fork.clone()).await?;
+        if kept.is_none() {
             self.log(&format!(
                 "fork point {fork} is already in {base}; rebasing without it"
             ));
             self.clear_fork_point()?;
             self.clear_given_up()?;
-            return Ok(None);
         }
-        Ok(Some(fork))
+        Ok(kept)
     }
 
     /// Fetch the ref the branch should sit on and return it: a stacked ticket's
@@ -753,9 +749,6 @@ impl Job<'_> {
     /// The agent rebases the branch onto a base it conflicts with; the
     /// change then goes through the checks again. With a fork point, the
     /// agent rebases `--onto` it, as the daemon's clean rebase would have.
-    /// A turn that leaves the branch on the base spends the fork point; one
-    /// that does not (the rebase was left unfinished and aborted) keeps it
-    /// for the next try.
     async fn rebase_turn(&mut self, base: &str, fork: Option<&str>) -> Result<()> {
         self.log(&format!(
             "the branch conflicts with {base}: the agent rebases it"
@@ -782,12 +775,7 @@ impl Job<'_> {
         self.ticket.rebase_turns += 1;
         self.accept(report).await?;
         Box::pin(self.repair_history()).await?;
-        self.commit_leftovers("Complete the rebase").await?;
-        let worktree = self.worktree()?;
-        if self.svc.workspace.contains(&worktree, base).await? {
-            self.clear_fork_point()?;
-        }
-        Ok(())
+        self.commit_leftovers("Complete the rebase").await
     }
 
     /// Keep the commit the branch has on `origin` before it is rewritten:
