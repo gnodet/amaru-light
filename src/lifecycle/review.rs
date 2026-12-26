@@ -483,9 +483,11 @@ pub async fn poll_review(svc: &Services, mut ticket: Ticket) -> Result<Ticket> {
     let pr = svc.forge.pr(&ticket.repo, number).await?;
     if pr.merged {
         super::pr_base::take_landing(&mut ticket, &pr);
-        finish(svc, &mut ticket, &pr.head_sha).await?;
+        // Boxed, as `cancel_closed` below: both drop the integration branch
+        // and its merge worktree, which would grow `poll_review`'s future.
+        Box::pin(finish(svc, &mut ticket, &pr.head_sha)).await?;
     } else if !pr.open {
-        cancel_closed(svc, &mut ticket).await?;
+        Box::pin(cancel_closed(svc, &mut ticket)).await?;
     } else if ticket.goal() == Goal::Review {
         if super::pr_review::wants_another_round(svc, &ticket, &pr.head_sha)?
             || super::asked_again(svc, &ticket, &pr.requested_reviewers).await?
