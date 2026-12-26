@@ -125,9 +125,10 @@ fn reviewed_with_build_output(dir: &tempfile::TempDir) -> std::path::PathBuf {
         1,
     );
     std::fs::write(&project, text).unwrap();
-    // As the daemon records it: under the state directory, relative here.
-    let recorded = "data/repos/my-user/my-project/worktrees/amaru-1-review";
-    let worktree = dir.path().join(recorded);
+    // As the daemon records it: under the state directory, which is absolute.
+    let worktree = dir
+        .path()
+        .join("data/repos/my-user/my-project/worktrees/amaru-1-review");
     std::fs::create_dir_all(worktree.join("target")).unwrap();
     std::fs::write(worktree.join("target/big"), vec![0u8; 4096]).unwrap();
     std::fs::write(worktree.join("notes.txt"), "uncommitted").unwrap();
@@ -139,7 +140,7 @@ fn reviewed_with_build_output(dir: &tempfile::TempDir) -> std::path::PathBuf {
         .unwrap()
         .unwrap();
     ticket.state = amaru_light::ticket::State::AwaitingReview;
-    ticket.worktree = Some(recorded.into());
+    ticket.worktree = Some(worktree.clone());
     store.save(&mut ticket).unwrap();
     worktree
 }
