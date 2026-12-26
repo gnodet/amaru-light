@@ -408,6 +408,78 @@ async fn takes_a_labelled_issue_to_a_merged_pull_request() {
     check_invariants(&world);
 }
 
+/// `(title, severity, read, resolved)` of the ticket's notifications, oldest
+/// first, from the API.
+async fn notifications_of(world: &World, ticket: i64) -> Vec<(String, String, bool, bool)> {
+    let (status, body) = api_json(world, "GET", "/api/notifications?limit=200").await;
+    assert_eq!(status, 200, "{body}");
+    let mut list: Vec<_> = body["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["ticket_id"] == ticket)
+        .map(|n| {
+            (
+                n["title"].as_str().unwrap().to_owned(),
+                n["severity"].as_str().unwrap().to_owned(),
+                !n["read_at"].is_null(),
+                !n["resolved_at"].is_null(),
+            )
+        })
+        .collect();
+    list.reverse();
+    list
+}
+
+/// The notifications follow a ticket from its claim to its merge: the review
+/// it waits for is an alert, which reading leaves open and the merge
+/// resolves, and the merge is a success. The agent's turns, its tool calls
+/// and the steps tell nothing.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn notifications_follow_a_ticket_from_claim_to_merge() {
+    let mut world = World::new(&DEFAULT).await;
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    let id = ticket["id"].as_i64().unwrap();
+    let review = format!("me/app#{number} waits for a review");
+    let waiting = notifications_of(&world, id).await;
+    let alert = |read, resolved| (review.clone(), "action_required".to_owned(), read, resolved);
+    assert_eq!(waiting.last(), Some(&alert(false, false)), "{waiting:#?}");
+    let failed = waiting.iter().any(|n| n.1 == "error");
+    assert!(!failed, "nothing failed: {waiting:#?}");
+
+    // Reading the alert does not resolve it: the review still waits.
+    read_newest_unresolved(&world).await;
+    let read = notifications_of(&world, id).await;
+    assert_eq!(read.last(), Some(&alert(true, false)));
+
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    let (reviews, rest): (Vec<_>, Vec<_>) = notifications_of(&world, id)
+        .await
+        .into_iter()
+        .partition(|n| n.0 == review);
+    assert_eq!(reviews, [alert(true, true)]);
+    let done = (
+        format!("me/app#{number} is done"),
+        "success".to_owned(),
+        false,
+        false,
+    );
+    // One success, also when a workflow run finished first.
+    assert_eq!(rest, [done]);
+    check_invariants(&world);
+}
+
+/// Mark read the newest unresolved notification, through the API.
+async fn read_newest_unresolved(world: &World) {
+    let (_, body) = api_json(world, "GET", "/api/notifications?filter=unresolved").await;
+    let newest = body["notifications"][0]["id"].as_i64().unwrap();
+    let path = format!("/api/notifications/{newest}/read");
+    assert_eq!(api_json(world, "POST", &path).await.0, 200);
+}
+
 /// The pull request does part of the issue, so merging it leaves the issue open
 /// with its label on. The bot does not start over, until a person takes the
 /// label off and puts it on again.

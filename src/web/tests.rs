@@ -1818,3 +1818,70 @@ async fn shows_a_usage_limit_and_what_waits_for_it_until_it_is_cleared() {
     let (_, ticket) = call(&app, get(&format!("/api/tickets/{id}"))).await;
     assert_eq!(ticket["waits_for_limit"], json!(null));
 }
+
+/// Three tickets that wait for a review, and the routes over their store.
+fn three_waiting(fake: &Fake) -> Router {
+    let store = &fake.svc.store;
+    for number in [1, 2, 3] {
+        let mut t = store
+            .claim("me/app", number, "Fix", crate::ticket::Origin::Manual)
+            .unwrap()
+            .unwrap();
+        t.state = crate::ticket::State::AwaitingReview;
+        let to = json!({ "to": "AWAITING_REVIEW" });
+        store.save_with_event(&mut t, None, "STATE", &to).unwrap();
+    }
+    router(Arc::clone(&fake.svc), None)
+}
+
+/// Notifications are listed newest first, a page at a time, with the unread
+/// count.
+#[tokio::test]
+async fn lists_notifications_a_page_at_a_time() {
+    let fake = Fake::new("").await;
+    let app = three_waiting(&fake);
+    let (status, body) = call(&app, get("/api/notifications?limit=2")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["unread"], 3);
+    let list = body["notifications"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["title"], "me/app#3 waits for a review");
+    assert_eq!(list[0]["severity"], "action_required");
+    let older = body["next_before"].as_i64().unwrap();
+    let (_, rest) = call(&app, get(&format!("/api/notifications?before={older}"))).await;
+    assert_eq!(rest["notifications"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["next_before"], Value::Null);
+    let (status, _) = call(&app, get("/api/notifications?filter=nope")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// One notification, or all of them up to an id, is marked read; writes
+/// need the action header.
+#[tokio::test]
+async fn reads_one_notification_or_all_up_to_an_id() {
+    let fake = Fake::new("").await;
+    let app = three_waiting(&fake);
+    let (_, body) = call(&app, get("/api/notifications")).await;
+    let ids: Vec<i64> = body["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_i64().unwrap())
+        .collect();
+    let path = format!("/api/notifications/{}/read", ids[0]);
+    let refused = Request::post(&path).body(Body::empty()).unwrap();
+    assert_eq!(call(&app, refused).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = call(&app, post(&path, "")).await;
+    assert_eq!((status, body["unread"].as_i64()), (StatusCode::OK, Some(2)));
+    let (_, unread) = call(&app, get("/api/notifications?filter=unread")).await;
+    assert_eq!(unread["notifications"].as_array().unwrap().len(), 2);
+    let (status, _) = call(&app, post("/api/notifications/999/read", "")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body = format!(r#"{{"up_to":{}}}"#, ids[2]);
+    let (status, body) = call(&app, post("/api/notifications/read", &body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (body["marked"].as_i64(), body["unread"].as_i64()),
+        (Some(1), Some(1))
+    );
+}

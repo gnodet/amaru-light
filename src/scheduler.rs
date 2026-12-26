@@ -207,8 +207,9 @@ impl Scheduler {
 
     /// One round: check that the agents are signed in, claim new work,
     /// update tickets, start what can run, delete the worktrees of tickets
-    /// that are finished, the merged branches no ticket uses any more, and
-    /// the integration branches ended tickets could not delete.
+    /// that are finished, the merged branches no ticket uses any more, the
+    /// integration branches ended tickets could not delete, and the old
+    /// notifications.
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
         self.resize();
         self.stop_cancelled();
@@ -225,6 +226,9 @@ impl Scheduler {
         let owed = crate::lifecycle::delete_owed_integrations(&self.svc(), &running).await;
         if let Err(e) = owed {
             log(&format!("integration branch cleanup failed: {e:#}"));
+        }
+        if let Err(e) = crate::notify::prune(&self.svc().store) {
+            log(&format!("notification cleanup failed: {e:#}"));
         }
         result
     }
