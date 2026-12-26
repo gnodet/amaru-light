@@ -143,6 +143,9 @@ fn non_blank(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Whether the web page takes `name` for a new runtime. The daemon file of the
+/// earlier release took any name, so a stored runtime may have another one:
+/// it is checked only when a runtime is created or renamed.
 fn valid_runtime_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 40
@@ -156,15 +159,17 @@ fn valid_runtime_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Create or change a runtime. `create` refuses a name that is taken;
-/// otherwise the runtime must exist.
+/// Create or change a runtime. `create` refuses a name that is taken or that
+/// the page does not take; otherwise the runtime must exist, whatever its name.
 pub fn save_runtime(
     svc: &Services,
     name: &str,
     runtime: &AgentSettings,
     create: bool,
 ) -> Result<()> {
-    valid_runtime_name(name)?;
+    if create {
+        valid_runtime_name(name)?;
+    }
     let exists = svc.store.runtimes()?.contains_key(name);
     if create && exists {
         bail!(InUse(format!("a runtime named {name} exists")));

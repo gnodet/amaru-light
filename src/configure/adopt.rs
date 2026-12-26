@@ -55,8 +55,25 @@ pub fn adopt(store: &Store, file: &mut Settings) -> Result<()> {
         };
         file.sources.problems.push(format!("{what}: {problem}"));
     }
+    renames(store, file)?;
     let failed = |name: &String| said.iter().any(|(what, o)| what == name && o.is_err());
     file.sources.declared.retain(|name| !failed(name));
+    Ok(())
+}
+
+/// Report each declared runtime that is stored under a name the web page
+/// does not take for a new one: an export of it is refused on another host.
+fn renames(store: &Store, file: &mut Settings) -> Result<()> {
+    let stored = store.runtimes()?;
+    for name in file.declared.runtimes.keys() {
+        if stored.contains_key(name) && super::valid_runtime_name(name).is_err() {
+            file.sources.problems.push(format!(
+                "agents.{name}: the web page does not take this name for a new runtime \
+                 (lowercase letters, digits, - and _, starting with a letter), and another \
+                 host refuses an export of it: rename the runtime on the web page"
+            ));
+        }
+    }
     Ok(())
 }
 

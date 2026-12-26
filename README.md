@@ -86,7 +86,12 @@ To keep the settings as code or move them to another host, use
 file (`amaru -c amaru.yaml serve`, see `examples/amaru.yaml`) holds only what
 the daemon needs to start. One of an earlier version may still declare
 runtimes, projects and policy keys: they move into the database at the first
-start, and the next release refuses them. An earlier version does not start on
+start, and the next release refuses them. A project that named a runtime now
+uses a profile of it. Its agents get the role's text, and the MCP servers set
+up in Amaru instead of those in the CLI's own configuration: add the ones you
+need on the web page. A runtime whose name the page does not take (such as
+`Claude` or `claude.max`) is reported: rename it on the page, or another host
+refuses an export of it. An earlier version does not start on
 a database that this one has opened: copy `amaru.db` before you upgrade.
 `AMARU_CONFIG`, `AMARU_STATE_DIR`
 and `AMARU_LISTEN` set the file, the state directory and the address.

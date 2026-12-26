@@ -328,3 +328,69 @@ async fn a_rename_waits_for_the_agent_of_a_step_at_work() {
     let error = rename_runtime(svc, "other", "second").unwrap_err();
     assert!(error.is::<InUse>(), "{error:#}");
 }
+
+const ODD_NAME: &str = "agents:\n  claude.max: {driver: claude, command: claude}\n";
+
+/// Adopt a daemon file with the runtime `claude.max`, and what it reports.
+fn adopt_odd_name(svc: &Services, dir: &std::path::Path) -> Vec<String> {
+    let path = dir.join("amaru.yaml");
+    std::fs::write(&path, ODD_NAME).unwrap();
+    let mut file = Settings::load(&path).unwrap();
+    adopt(&svc.store, &mut file).unwrap();
+    file.sources.problems
+}
+
+fn args_of(svc: &Services, name: &str) -> Vec<String> {
+    svc.store.runtimes().unwrap().remove(name).unwrap().args
+}
+
+/// The daemon file of the earlier release took any runtime name: the
+/// adoption stores it as it is and says to rename it, and the page may still
+/// change the runtime.
+#[tokio::test]
+async fn a_runtime_adopted_under_a_name_the_page_refuses_can_be_changed() {
+    let fake = Fake::new("").await;
+    let svc = &fake.svc;
+    let dir = tempfile::tempdir().unwrap();
+    let problems = adopt_odd_name(svc, dir.path());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with("agents.claude.max: ") && problems[0].contains("rename"),
+        "{problems:?}"
+    );
+    let mut changed = svc.store.runtimes().unwrap().remove("claude.max").unwrap();
+    changed.args = vec!["--verbose".into()];
+    save_runtime(svc, "claude.max", &changed, false).unwrap();
+    assert_eq!(args_of(svc, "claude.max"), ["--verbose"]);
+    // Still refused for a new runtime.
+    assert!(save_runtime(svc, "Claude.Max", &changed, true).is_err());
+    // It is reported until it is renamed.
+    let problems = adopt_odd_name(svc, dir.path());
+    assert!(
+        problems.iter().any(|p| p.contains("rename")),
+        "{problems:?}"
+    );
+    rename_runtime(svc, "claude.max", "claude-max").unwrap();
+    assert_eq!(adopt_odd_name(svc, dir.path()), Vec::<String>::new());
+}
+
+/// An export of such a runtime applies again on the same host, also changed.
+#[tokio::test]
+async fn an_export_of_a_runtime_under_a_name_the_page_refuses_applies_again() {
+    let fake = Fake::new("").await;
+    let svc = &fake.svc;
+    let dir = tempfile::tempdir().unwrap();
+    adopt_odd_name(svc, dir.path());
+    let text = export(&svc.store).unwrap();
+    assert!(text.contains("claude.max"), "{text}");
+    let path = dir.path().join("export.yaml");
+    let text = text.replacen(
+        "command: claude\n",
+        "command: claude\n    args: [--debug]\n",
+        1,
+    );
+    std::fs::write(&path, &text).unwrap();
+    let document = Document::read(&path).unwrap();
+    apply(svc, &[document], false).unwrap();
+    assert_eq!(args_of(svc, "claude.max"), ["--debug"]);
+}

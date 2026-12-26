@@ -495,7 +495,10 @@ fn apply_runtime(store: &Store, name: &str, entry: &RuntimeEntry, out: &mut Appl
     {
         return Ok(());
     }
-    valid_runtime_name(name)?;
+    // A runtime stored under a name the page does not take may still change.
+    if stored.is_none() {
+        valid_runtime_name(name)?;
+    }
     let what = format!("runtime {name}");
     let missing = entry
         .save(store, name, stored.as_ref())

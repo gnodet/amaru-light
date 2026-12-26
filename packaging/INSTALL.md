@@ -51,6 +51,12 @@ in place of a copy set on the web page, which the earlier version ignored. The
 daemon names them in a warning, and the next release refuses them: remove
 them from the file.
 
+A project that named a runtime now uses a profile of it. Its agents get the
+role's text, and the MCP servers set up in Amaru instead of those in the
+CLI's own configuration: add the ones you need on the web page. A runtime
+whose name the page does not take (such as `Claude` or `claude.max`) is
+reported: rename it on the page, or another host refuses an export of it.
+
 An earlier version does not start on a database that this one has opened. To
 have a way back, stop the daemon and copy `amaru.db`, with `amaru.db-wal` if
 it is there, before the first start of this version.
