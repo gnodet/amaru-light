@@ -68,6 +68,17 @@ agents:
   #     ANTHROPIC_VERTEX_PROJECT_ID: my-gcp-project
   #     CLOUD_ML_REGION: global
   #     # GOOGLE_APPLICATION_CREDENTIALS: /path/to/service-account.json
+  # oh-my-pi (omp). It installs with bun (`bun install --global
+  # @oh-my-pi/pi-coding-agent`), not npm, so the daemon's user needs bun with
+  # ~/.bun/bin on PATH. Its default approval mode is `yolo`, so it needs no
+  # unattended flags; sign in with an API key in `env` (keep the value in
+  # Secrets). The daemon itself passes `--mode json`, `--model` and `--resume`,
+  # and `--only-mcp` with a profile's MCP servers.
+  # omp:
+  #   driver: omp
+  #   command: omp
+  #   env:
+  #     ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
 
 projects:
   - project.yaml

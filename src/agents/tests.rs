@@ -33,6 +33,10 @@ fn account_dirs_stay_under_the_state_dir() {
         "CLAUDE_CONFIG_DIR"
     );
     assert_eq!(DriverKind::Codex.cli().account_variable, "CODEX_HOME");
+    assert_eq!(
+        DriverKind::Omp.cli().account_variable,
+        "PI_CODING_AGENT_DIR"
+    );
 }
 
 #[test]

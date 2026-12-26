@@ -149,14 +149,17 @@ describe('runtime options', () => {
       available('bob', 'bob', true),
       available('claude', 'claude', false),
       available('codex', 'codex', true),
+      available('omp', 'omp', true),
     ],
   }
 
   it('lists the CLIs in the design order and picks an installed one', () => {
     const options = runtimeOptions(runtimes)
-    expect(options.map((o) => o.label)).toEqual(['Claude Code', 'Codex', 'IBM Bob'])
+    expect(options.map((o) => o.label)).toEqual(['Claude Code', 'Codex', 'oh-my-pi', 'IBM Bob'])
     expect(defaultOption(options)).toBe('codex')
     expect(options[1]?.args).toEqual(['--dangerously-bypass-approvals-and-sandbox'])
+    // omp runs unattended with no extra flags (its default approval is yolo).
+    expect(options[2]).toMatchObject({ name: 'omp', args: [] })
   })
 
   it('prefers a runtime that exists', () => {

@@ -10,6 +10,7 @@ mod cli;
 mod codex;
 mod limit;
 pub mod mcp;
+mod omp;
 mod opencode;
 
 pub use cli::{Cli, Instructions};

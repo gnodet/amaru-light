@@ -283,30 +283,35 @@ impl AgentSettings {
         }
     }
 
-    /// The npm package of the driver's official CLI.
+    /// The package of the driver's official CLI, as the package manager that
+    /// installs it names it.
     pub const fn package(&self) -> &'static str {
         self.driver.cli().package
     }
 
     /// The command line that installs or updates the CLI, program first.
+    /// oh-my-pi installs with bun: its npm bin is a `src/cli.ts` with a bun
+    /// shebang, which npm running Node could not execute.
     pub fn install_command(&self) -> Vec<String> {
-        self.install.clone().unwrap_or_else(|| {
-            strings(&[
+        self.install.clone().unwrap_or_else(|| match self.driver {
+            DriverKind::Omp => strings(&["bun", "install", "--global", self.package()]),
+            _ => strings(&[
                 "npm",
                 "install",
                 "--global",
                 "--no-audit",
                 "--no-fund",
                 self.package(),
-            ])
+            ]),
         })
     }
 
     /// The command line that uninstalls the CLI, program first.
     pub fn uninstall_command(&self) -> Vec<String> {
-        self.uninstall
-            .clone()
-            .unwrap_or_else(|| strings(&["npm", "uninstall", "--global", self.package()]))
+        self.uninstall.clone().unwrap_or_else(|| match self.driver {
+            DriverKind::Omp => strings(&["bun", "remove", "--global", self.package()]),
+            _ => strings(&["npm", "uninstall", "--global", self.package()]),
+        })
     }
 
     /// The arguments that sign the CLI out.
@@ -367,10 +372,19 @@ pub enum DriverKind {
     Bob,
     #[serde(rename = "opencode")]
     OpenCode,
+    /// oh-my-pi, the `omp` CLI.
+    #[serde(rename = "omp")]
+    Omp,
 }
 
 impl DriverKind {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Bob, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Bob,
+        Self::OpenCode,
+        Self::Omp,
+    ];
 }
 
 /// Machine-wide settings.

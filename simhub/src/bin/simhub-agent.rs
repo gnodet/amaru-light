@@ -3,7 +3,8 @@
 //!
 //! The daemon runs it as the `command` of an agent. It answers like the CLI
 //! of its driver, which it tells from its arguments (Claude Code, Codex,
-//! IBM Bob or OpenCode): sign-in checks, the event stream and session ids.
+//! IBM Bob, OpenCode or oh-my-pi): sign-in checks, the event stream and
+//! session ids.
 //! What it does on each turn comes from `scenario.json` in the folder named
 //! by `SIMHUB_AGENT`; turns the scenario leaves out get a default.
 //!
@@ -38,6 +39,7 @@ enum Driver {
     Codex,
     Bob,
     OpenCode,
+    Omp,
 }
 
 impl Driver {
@@ -46,6 +48,8 @@ impl Driver {
             Some("exec" | "login") => Self::Codex,
             Some("run") if args.iter().any(|a| a == "--standalone") => Self::OpenCode,
             Some("run") => Self::Bob,
+            // omp always leads with `--mode json`.
+            Some("--mode") => Self::Omp,
             _ => Self::Claude,
         }
     }
@@ -56,13 +60,14 @@ impl Driver {
             Self::Codex => "codex",
             Self::Bob => "bob",
             Self::OpenCode => "opencode",
+            Self::Omp => "omp",
         }
     }
 
     /// The session the daemon asks to resume, if any.
     fn resumed(self, args: &[String]) -> Option<String> {
         let flag = match self {
-            Self::Claude | Self::Bob => "--resume",
+            Self::Claude | Self::Bob | Self::Omp => "--resume",
             Self::Codex => "resume",
             Self::OpenCode => "--session",
         };
@@ -251,6 +256,7 @@ fn read_prompt() -> Result<String> {
 fn mcp_servers(driver: Driver) -> Value {
     let config = match driver {
         Driver::Claude => std::fs::read_to_string(".amaru/mcp.json").ok(),
+        Driver::Omp => std::fs::read_to_string(".omp/mcp.json").ok(),
         Driver::OpenCode => std::env::var("OPENCODE_CONFIG_CONTENT").ok(),
         Driver::Bob => std::env::var("HOME")
             .ok()
@@ -486,6 +492,7 @@ fn emit_start(driver: Driver, session: &str) {
             json!({ "type": "step_start", "sessionID": session, "part": { "type": "step-start" } })
         }
         Driver::Bob => json!({ "type": "message", "role": "assistant", "content": "Working." }),
+        Driver::Omp => json!({ "type": "session", "id": session }),
     };
     println!("{line}");
 }
@@ -524,8 +531,25 @@ fn emit(out: &Out<'_>, error: Option<&str>) {
                 json!({ "type": "step_finish", "sessionID": session, "part": { "type": "step-finish", "reason": "stop", "cost": 0.01 } })
             },
         ],
+        Driver::Omp => omp_end(text, error.is_some()),
     };
     for line in lines {
         println!("{line}");
     }
+}
+
+/// omp's `message_end` (with usage and cost) and `agent_end`.
+fn omp_end(text: &str, failed: bool) -> Vec<Value> {
+    let message = json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": text }],
+        // omp nests the cost inside `usage`.
+        "usage": { "input": 1, "output": 1, "cost": { "total": 0.01 } },
+        "stopReason": if failed { "error" } else { "end_turn" },
+        "errorMessage": if failed { text } else { "" },
+    });
+    vec![
+        json!({ "type": "message_end", "message": message }),
+        json!({ "type": "agent_end" }),
+    ]
 }
