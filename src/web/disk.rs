@@ -1,11 +1,11 @@
 //! The worktrees on disk under `/api/worktrees`: what takes the space, and
-//! the cleanup `amaru clean` does.
+//! the cleanup `amaru clean` does, deletions or build output.
 
 use super::{
     Web,
     api::{ApiError, ApiResult},
 };
-use crate::cleanup::{self, Sweep};
+use crate::cleanup::{self, Free, Idle, Sweep};
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -55,12 +55,31 @@ async fn size(State(web): State<Web>, Query(q): Query<SizeQuery>) -> ApiResult<V
 struct CleanBody {
     /// Also delete the worktrees of blocked tickets.
     blocked: bool,
+    #[serde(flatten)]
+    build: BuildBody,
 }
 
-/// Delete the worktrees no unfinished ticket uses, as `amaru clean` does.
+/// The part of a clean request that picks the pass and whether it only
+/// reports.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct BuildBody {
+    /// Instead of deleting worktrees, free the build output of those kept.
+    build: bool,
+    /// Report what would be deleted or freed, and change nothing.
+    dry_run: bool,
+}
+
+/// Delete the worktrees no unfinished ticket uses, as `amaru clean` does,
+/// or with `build`, free the build output of those kept.
 async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResult<Value> {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    if body.build.build {
+        return free_build(&web, body.build.dry_run).await;
+    }
     let options = Sweep {
-        blocked: body.unwrap_or_default().blocked,
+        blocked: body.blocked,
+        dry_run: body.build.dry_run,
         ..Sweep::default()
     };
     let all = cleanup::sweep(&web.svc, &options)
@@ -68,16 +87,61 @@ async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResu
         .map_err(|e| ApiError::rejected(&e))?;
     let (failed, deleted): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let freed: u64 = deleted.iter().map(|r| r.bytes).sum();
-    for r in &deleted {
-        let size = cleanup::human(r.bytes);
-        crate::scheduler::log(&format!(
-            "web: removed the worktree {} ({size})",
-            r.path.display()
-        ));
+    if !options.dry_run {
+        log_removed(&deleted);
     }
     Ok(Json(json!({
         "deleted": deleted,
         "failed": failed,
         "freed_bytes": freed,
+        "dry_run": options.dry_run,
     })))
+}
+
+/// Free the build output of the worktrees kept for a review or blocked, as
+/// `amaru clean --build` does. The daemon's jobs are kept out through
+/// `Services::cleaning`, which the scheduler shares.
+async fn free_build(web: &Web, dry_run: bool) -> ApiResult<Value> {
+    let options = Free {
+        dry_run,
+        idle: Idle::Ignore,
+        ..Free::default()
+    };
+    let all = cleanup::free_build(&web.svc, &options)
+        .await
+        .map_err(|e| ApiError::rejected(&e))?;
+    let (failed, freed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
+    let bytes: u64 = freed.iter().map(|r| r.bytes).sum();
+    log_freed(&freed, &failed, dry_run);
+    Ok(Json(json!({
+        "freed": freed,
+        "failed": failed,
+        "freed_bytes": bytes,
+        "dry_run": dry_run,
+    })))
+}
+
+fn log_freed(freed: &[cleanup::Freed], failed: &[cleanup::Freed], dry_run: bool) {
+    if !dry_run {
+        for r in freed {
+            let size = cleanup::human(r.bytes);
+            let path = r.path.display();
+            crate::scheduler::log(&format!("web: freed the build output of {path} ({size})"));
+        }
+    }
+    for r in failed {
+        let error = r.error.as_deref().unwrap_or_default();
+        let path = r.path.display();
+        crate::scheduler::log(&format!(
+            "web: cannot free the build output of {path}: {error}"
+        ));
+    }
+}
+
+fn log_removed(deleted: &[cleanup::Removed]) {
+    for r in deleted {
+        let size = cleanup::human(r.bytes);
+        let path = r.path.display();
+        crate::scheduler::log(&format!("web: removed the worktree {path} ({size})"));
+    }
 }

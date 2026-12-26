@@ -310,9 +310,16 @@ export interface ProjectSettings {
     reaction: Reaction
     rerequest: boolean
   }
-  workspace: { keep_blocked: string }
+  workspace: { keep_blocked: string; clean?: CleanSettings | null }
   /** Absent while nothing in it is set. */
   pr_review?: PrReviewSettings
+}
+
+/** How a project frees the build output of the worktrees it keeps (`workspace.clean`). */
+export interface CleanSettings {
+  run: string
+  timeout: string
+  after: string
 }
 
 /** An agent of the daemon file; only the names of its environment variables. */
@@ -739,6 +746,15 @@ export interface Worktree {
   reference: string | null
   state: TicketState | null
   usage: WorktreeUsage
+  /** Its build output, when its project sets `workspace.clean` and the worktree stays. */
+  build: WorktreeBuild | null
+}
+
+export interface WorktreeBuild {
+  /** Waiting for review or blocked, and not freed since its ticket last changed. */
+  cleanable: boolean
+  /** When its build output was last freed. */
+  cleaned_at: string | null
 }
 
 export interface Worktrees {
@@ -756,6 +772,24 @@ export interface Removed {
   path: string
   bytes: number
   error: string | null
+}
+
+/** A worktree whose build output was freed, or would be in a dry run, or failed. */
+export interface Freed {
+  repo: string
+  path: string
+  ticket: number
+  reference: string
+  /** Freed; in a dry run, the whole worktree (an upper bound). */
+  bytes: number
+  error: string | null
+}
+
+export interface BuildFreed {
+  freed: Freed[]
+  failed: Freed[]
+  freed_bytes: number
+  dry_run: boolean
 }
 
 export interface Cleaned {

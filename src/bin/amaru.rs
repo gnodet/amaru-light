@@ -132,7 +132,15 @@ enum Command {
         /// and unblocking recreates the worktree.
         #[arg(long)]
         blocked: bool,
-        /// List what would be deleted, and delete nothing.
+        /// Instead of deleting worktrees, free the build output of those kept
+        /// for a review, and of blocked ones still kept, with each project's
+        /// `workspace.clean` command; the checkout, the branch and
+        /// uncommitted work stay. It cannot see the jobs of a running daemon:
+        /// it relies on the tickets' states alone, so prefer the Disk page
+        /// while one runs.
+        #[arg(long, conflicts_with = "blocked")]
+        build: bool,
+        /// List what would be deleted or freed, and change nothing.
         #[arg(long)]
         dry_run: bool,
     },
@@ -191,7 +199,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Drain { repo, milestone } => {
             run(live, Intake::Milestone { repo, milestone }, false).await
         }
-        Command::Clean { blocked, dry_run } => clean(&svc, blocked, dry_run).await,
+        Command::Clean {
+            build: true,
+            dry_run,
+            ..
+        } => free_build(&svc, dry_run).await,
+        Command::Clean {
+            blocked, dry_run, ..
+        } => clean(&svc, blocked, dry_run).await,
         Command::Doctor => Ok(()),
         other => operate(&svc, other).await,
     }
@@ -510,6 +525,35 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     println!("{verb} {} worktree(s), {total}", removed.len());
     if !failed.is_empty() {
         bail!("{} worktree(s) could not be deleted", failed.len());
+    }
+    Ok(())
+}
+
+/// Free the build output of the worktrees kept for review or blocked.
+async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
+    let options = cleanup::Free {
+        dry_run,
+        idle: cleanup::Idle::Ignore,
+        ..Default::default()
+    };
+    let all = cleanup::free_build(svc, &options).await?;
+    let (failed, freed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
+    let verb = if dry_run { "would free ≤" } else { "freed" };
+    for done in &freed {
+        let size = cleanup::human(done.bytes);
+        println!("{verb} {size:>9}  {}", done.path.display());
+    }
+    for kept in &failed {
+        let error = kept.error.as_deref().unwrap_or_default();
+        eprintln!(
+            "cannot free the build output of {}: {error}",
+            kept.path.display()
+        );
+    }
+    let total = cleanup::human(freed.iter().map(|r| r.bytes).sum());
+    println!("{verb} {total} in {} worktree(s)", freed.len());
+    if !failed.is_empty() {
+        bail!("{} worktree(s) could not be freed", failed.len());
     }
     Ok(())
 }

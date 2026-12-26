@@ -1242,6 +1242,7 @@ impl Fake {
             rights: Arc::default(),
             retries: Arc::default(),
             limit_stops: Arc::default(),
+            cleaning: Arc::default(),
             wake: Arc::default(),
             wake_ids: Arc::default(),
             slots: Arc::default(),

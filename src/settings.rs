@@ -845,19 +845,50 @@ const fn default_review_rounds() -> u32 {
     5
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSettings {
     #[serde(default = "default_keep_blocked")]
     pub keep_blocked: Retention,
+    /// How the project frees the build output of the worktrees the cleanup
+    /// keeps; `None` never frees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean: Option<CleanSettings>,
 }
 
 impl Default for WorkspaceSettings {
     fn default() -> Self {
         Self {
             keep_blocked: default_keep_blocked(),
+            clean: None,
         }
     }
+}
+
+/// A command that frees a worktree's build output and leaves the rest of
+/// it alone, such as `cargo clean`, `mvn -q clean` or
+/// `rm -rf node_modules dist`. It runs in the worktrees of tickets waiting
+/// for a review, and of blocked ones still kept.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CleanSettings {
+    /// The shell command, run in the worktree.
+    pub run: String,
+    #[serde(default = "default_clean_timeout")]
+    pub timeout: Span,
+    /// How long a worktree stays untouched before the daemon frees its build
+    /// output on its own. A request from the page or `amaru clean --build`
+    /// does not wait.
+    #[serde(default = "default_clean_after")]
+    pub after: Span,
+}
+
+const fn default_clean_timeout() -> Span {
+    Span::secs(10 * 60)
+}
+
+const fn default_clean_after() -> Span {
+    Span::secs(3_600)
 }
 
 const fn default_keep_blocked() -> Retention {
@@ -1290,6 +1321,17 @@ fn validate_github_host(host: &str) -> Result<()> {
     Ok(())
 }
 
+/// A clean command, when set, must say something to run.
+fn validate_workspace(project: &ProjectSettings) -> Result<()> {
+    if let Some(clean) = &project.workspace.clean
+        && clean.run.trim().is_empty()
+    {
+        bail!("{}: workspace.clean.run must not be empty", project.repo);
+    }
+    Ok(())
+}
+
+/// A Jira project needs a project key and an http(s) server address.
 fn validate_jira(repo: &str, jira: &JiraSettings) -> Result<()> {
     let key = &jira.project;
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -1550,6 +1592,7 @@ impl Settings {
             }
         }
         self.validate_effort(project)?;
+        validate_workspace(project)?;
         if let Some(jira) = &project.jira {
             validate_jira(repo, jira)?;
             // A Jira project may be claimed by hand only.
@@ -1635,6 +1678,7 @@ mod tests {
             project.workspace.keep_blocked,
             Retention::For(Duration::from_secs(604_800))
         );
+        assert_eq!(project.workspace.clean, None);
         assert_eq!(settings.daemon.github_host, "github.com");
         assert_eq!(settings.daemon.github_url(), "https://github.com");
     }
@@ -2054,6 +2098,39 @@ mod tests {
         assert!(parse_span("5 weeks").is_err());
         let forever: Retention = serde_yaml::from_str("forever").unwrap();
         assert_eq!(forever, Retention::Forever);
+    }
+
+    #[test]
+    fn workspace_clean_has_defaults_and_needs_a_command() {
+        let project = format!("{PROJECT}workspace:\n  clean:\n    run: cargo clean\n");
+        let settings = load(DAEMON, &project).unwrap();
+        let clean = settings.project("me/demo").unwrap().workspace.clean.clone();
+        let clean = clean.unwrap();
+        assert_eq!(clean.run, "cargo clean");
+        assert_eq!(clean.timeout, Span::secs(600));
+        assert_eq!(clean.after, Span::secs(3_600));
+        let tuned = format!(
+            "{PROJECT}workspace:\n  keep_blocked: 2d\n  clean:\n    run: mvn -q clean\n    timeout: 2m\n    after: 0s\n"
+        );
+        let settings = load(DAEMON, &tuned).unwrap();
+        let workspace = &settings.project("me/demo").unwrap().workspace;
+        let clean = workspace.clean.clone().unwrap();
+        assert_eq!(
+            (clean.timeout, clean.after),
+            (Span::secs(120), Span::secs(0))
+        );
+        assert_eq!(
+            workspace.keep_blocked,
+            Retention::For(Duration::from_secs(172_800))
+        );
+        let empty = format!("{PROJECT}workspace:\n  clean:\n    run: '  '\n");
+        let error = load(DAEMON, &empty).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("workspace.clean.run"),
+            "{error:#}"
+        );
+        let typo = format!("{PROJECT}workspace:\n  clean:\n    run: x\n    afer: 1h\n");
+        assert!(load(DAEMON, &typo).is_err());
     }
 
     #[test]
