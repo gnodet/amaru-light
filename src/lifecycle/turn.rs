@@ -843,13 +843,27 @@ impl Job<'_> {
     }
 
     /// Placeholders that describe the ticket's issue and branch.
+    /// The rules of the project and the branch the agent's commits follow,
+    /// as more items of the prompt's list: the project's rule for commit
+    /// messages, and on an integration branch, that committing nothing is
+    /// fine.
+    fn conventions(&self, subject: &crate::ticket::Subject) -> String {
+        let mut text = subject
+            .commit_rule()
+            .map_or_else(String::new, |rule| format!("\n- {rule}"));
+        if self.ticket.on_integration() {
+            text.push_str(
+                "\n- The branch already merges the open pull requests this issue depends on. If the issue needs nothing more than that, commit nothing and finish: Amaru then opens a pull request that only merges them.",
+            );
+        }
+        text
+    }
+
     pub(super) fn issue_vars(&self) -> Vec<(String, String)> {
         let t = &self.ticket;
         let subject = t.subject();
         let latest = self.latest();
-        let conventions = subject
-            .commit_rule()
-            .map_or_else(String::new, |rule| format!("\n- {rule}"));
+        let conventions = self.conventions(&subject);
         let context_manifest = super::context::manifest(&self.context_files);
         vec![
             ("repo".into(), t.repo.clone()),

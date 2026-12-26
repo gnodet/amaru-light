@@ -114,7 +114,7 @@ case "$prompt" in
   *'"contract": 2'*) d=$(which_diff)
     if [ -n "$d" ]; then files=$(diff_change "$d")
       echo "{\"contract\":2,\"outcome\":\"completed\",\"summary\":\"Made the change\",\"files\":$files}" > .amaru/result.json
-    else echo step >> feature.txt; c add feature.txt; c commit -qm step
+    else if [ ! -f "$dir/no-commit" ]; then echo step >> feature.txt; c add feature.txt; c commit -qm step; fi
       next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
       if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
       else echo '{"contract":2,"outcome":"completed","summary":"Did the step"}' > .amaru/result.json; fi

@@ -394,7 +394,7 @@ impl Job<'_> {
         if parents.is_empty() {
             return Ok(None);
         }
-        Box::pin(self.stack_on(parents)).await
+        Box::pin(self.stack_on(parents, blocked_by)).await
     }
 
     pub(super) async fn create_worktree(&mut self) -> Result<State> {
@@ -519,18 +519,64 @@ impl Job<'_> {
     }
 
     /// Stop the ticket when its branch has nothing on top of the base, with
-    /// what the agent said about it.
+    /// what the agent said about it. A ticket on an integration branch goes
+    /// on: merging its parents may be all the issue asks for, and its pull
+    /// request then opens on the project's base (`PrTarget::Base`).
     pub(super) async fn require_commits(&self) -> Result<()> {
         if self.has_commits().await? {
+            return Ok(());
+        }
+        if self.ticket.on_integration() {
+            self.log("nothing of its own on top of its parents: it only integrates them");
             return Ok(());
         }
         Err(self.nothing_to_propose("the agent finished without committing any change"))
     }
 
     async fn has_commits(&self) -> Result<bool> {
+        Ok(self.own_commits().await? > 0)
+    }
+
+    /// The commits on the branch that its base does not have.
+    async fn own_commits(&self) -> Result<u64> {
         let worktree = self.worktree()?;
-        let base = self.base_ref()?;
-        Ok(self.svc.workspace.ahead(&worktree, &base).await? > 0)
+        self.svc.workspace.ahead(&worktree, &self.base_ref()?).await
+    }
+
+    /// Refuse to push the branch of a ticket that only integrated its
+    /// parents once none is left (they merged, or left its dependencies):
+    /// it is then the project's base, and GitHub closes a pull request whose
+    /// head has no commit ahead of its base. The ticket blocks instead, with
+    /// its pull request and branch as they were, for a person to close the
+    /// issue or give it work of its own; it never ends by itself.
+    async fn nothing_left_to_integrate(&self) -> Result<()> {
+        let t = &self.ticket;
+        let Some(pr) = t.pr_number.filter(|_| t.pr_on_base()) else {
+            return Ok(());
+        };
+        if t.is_stacked() || self.own_commits().await? > 0 {
+            return Ok(());
+        }
+        Err(blocked(format!(
+            "nothing is left to integrate: every pull request this issue depended on merged \
+             or left its dependencies, and the branch has no commit of its own. Pushing it \
+             would leave PR #{pr} with no commits, which GitHub closes. Close the issue to end \
+             the ticket, or guide it to a change of its own"
+        )))
+    }
+
+    /// Before the pull request is first opened: a ticket on an integration
+    /// branch with no commit of its own opens it on the project's base, for
+    /// good, since GitHub refuses one with no commits against the
+    /// integration branch.
+    async fn choose_pr_target(&mut self) -> Result<()> {
+        if self.ticket.pr_number.is_none()
+            && self.ticket.on_integration()
+            && self.own_commits().await? == 0
+        {
+            self.ticket.open_pr_on_base();
+        }
+        Ok(())
     }
 
     fn nothing_to_propose(&self, why: &str) -> anyhow::Error {
@@ -1059,6 +1105,7 @@ impl Job<'_> {
         if Box::pin(self.ready_to_push()).await? {
             return Ok(StepEnd::Changed);
         }
+        self.nothing_left_to_integrate().await?;
         self.require_adopt_mode()?;
         let target = self.target();
         let branch = self.ticket.branch.clone().context("ticket has no branch")?;
@@ -1081,6 +1128,7 @@ impl Job<'_> {
             let pr = self.svc.forge.pr(&self.ticket.repo, pr_number).await?;
             (pr, true)
         } else {
+            self.choose_pr_target().await?;
             let pr = self.ensure_pr(&target, &branch).await?;
             let known = self.ticket.pr_number == Some(pr.number);
             self.ticket.pr_number = Some(pr.number);
@@ -1185,8 +1233,14 @@ impl Job<'_> {
             return Ok(true);
         }
         // The rebase drops commits the base already has. Without any left,
-        // GitHub would refuse the pull request, at every retry.
-        if self.ticket.pr_number.is_none() && !self.has_commits().await? {
+        // GitHub would refuse the pull request, at every retry. A ticket on
+        // an integration branch may have none of its own: its pull request
+        // opens on the project's base, which lacks its parents' commits
+        // (`choose_pr_target`).
+        if self.ticket.pr_number.is_none()
+            && !self.ticket.on_integration()
+            && !self.has_commits().await?
+        {
             return Err(self.nothing_to_propose(
                 "nothing is left to propose: the base branch already has every change of the agent",
             ));
@@ -1210,12 +1264,13 @@ impl Job<'_> {
     async fn new_pr(&self, branch: &str) -> Result<NewPullRequest> {
         let t = &self.ticket;
         // A pull request from a fork cannot target another fork branch, so a
-        // stacked fork ticket targets the base branch and says so. Otherwise
-        // it targets its parent's branch, or its integration branch, so that
-        // its diff shows only its own commits. One that takes over a pull
-        // request targets the same branch as that one, which is upstream.
-        let keeps_base =
-            t.origin == Origin::Adopted || (t.is_stacked() && self.project.fork.is_none());
+        // stacked fork ticket targets the base branch and says so, as does a
+        // ticket that only integrates its parents. Otherwise it targets its
+        // parent's branch, or its integration branch, so that its diff shows
+        // only its own commits. One that takes over a pull request targets the
+        // same branch as that one, which is upstream.
+        let stacked_base = t.is_stacked() && self.project.fork.is_none() && !t.pr_on_base();
+        let keeps_base = t.origin == Origin::Adopted || stacked_base;
         let base = if keeps_base { t.base.clone() } else { None };
         let worktree = self.worktree()?;
         let (log, _) = self
@@ -1288,6 +1343,11 @@ impl Job<'_> {
         match links.as_slice() {
             [] => String::new(),
             [one] => format!("\n\nThis builds on the work for {one}, which is not merged yet."),
+            [rest @ .., last] if self.ticket.pr_on_base() => format!(
+                "\n\nThis pull request merges the pull requests for {} and {last}, which are \
+                 not merged yet, so that they can be tried together. It is not meant to be merged.",
+                rest.join(", ")
+            ),
             [rest @ .., last] => {
                 let fork = if self.project.fork.is_some() {
                     format!(

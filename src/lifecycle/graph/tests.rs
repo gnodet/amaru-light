@@ -4067,3 +4067,58 @@ async fn a_workflow_driven_ticket_has_its_conflicting_parents_merged_by_the_agen
     let events = fake.svc.store.events(third.id, 0).unwrap();
     assert!(events.iter().any(|e| e.kind == "PARENTS_MERGED"));
 }
+
+/// Issues 1 and 2 in review, and issue 3, which depends on both, driven
+/// through the built-in workflow; with `nothing`, its agent commits nothing.
+async fn a_workflow_ticket_on_two_parents(fake: &Fake, nothing: bool) -> Ticket {
+    fake.drive(fake.claim(1).await).await;
+    fake.drive(fake.claim(2).await).await;
+    let graph = serde_json::to_value(crate::workflow::builtin::default_graph()).unwrap();
+    map(fake, "", &publish(fake, &graph));
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let flag = fake.dir.path().join("agent/no-commit");
+    if nothing {
+        std::fs::write(&flag, "").unwrap();
+    }
+    let third = fake.drive(fake.claim(3).await).await;
+    assert_eq!(runs(fake, &third).len(), 1, "it ran through the workflow");
+    assert_eq!(third.stacked_on, [1, 2]);
+    third
+}
+
+#[tokio::test]
+async fn a_workflow_driven_ticket_that_commits_nothing_opens_its_pull_request_on_the_base() {
+    let fake = Fake::new("").await;
+    let third = Box::pin(a_workflow_ticket_on_two_parents(&fake, true)).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert!(third.pr_on_base());
+    let forge = fake.forge.state();
+    let pr = forge.prs.last().unwrap();
+    assert_eq!(pr.base, "main");
+    assert!(
+        pr.body.contains("It is not meant to be merged."),
+        "{}",
+        pr.body
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_driven_ticket_drops_a_cancelled_parent_when_it_publishes() {
+    let fake = Fake::new("").await;
+    let third = Box::pin(a_workflow_ticket_on_two_parents(&fake, false)).await;
+    let first = fake
+        .svc
+        .store
+        .open_ticket("me/app", &crate::ticket::Kind::GitHub, 1);
+    actions::cancel(&fake.svc, first.unwrap().unwrap().id)
+        .await
+        .unwrap();
+    // The publish preparation of its run follows the dependencies, as the
+    // built-in pipeline does: the cancelled parent leaves.
+    let mut job = Box::new(Job::new(&fake.svc, third, None).unwrap());
+    Box::pin(job.freshen()).await.unwrap();
+    let third = job.into_ticket();
+    assert_eq!(third.stacked_on, [2]);
+    let events = fake.svc.store.events(third.id, 0).unwrap();
+    assert!(events.iter().any(|e| e.kind == "PARENTS_CHANGED"));
+}

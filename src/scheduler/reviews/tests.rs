@@ -549,7 +549,7 @@ fn posted_verdict(fake: &Fake) -> serde_json::Value {
 /// is not posted again.
 #[tokio::test]
 async fn a_review_that_went_out_is_not_posted_again() {
-    let (fake, scheduler, marker, commit) = tried_to_post(", verdict: true").await;
+    let (fake, scheduler, marker, commit) = Box::pin(tried_to_post(", verdict: true")).await;
     fake.verdicts(&[APPROVE]);
     // It went out as a comment: GitHub had refused the approval.
     fake.forge.state().submitted.push(Submitted {
@@ -568,7 +568,7 @@ async fn a_review_that_went_out_is_not_posted_again() {
 /// another commit is the review.
 #[tokio::test]
 async fn only_its_own_review_counts_as_posted() {
-    let (fake, scheduler, marker, commit) = tried_to_post("").await;
+    let (fake, scheduler, marker, commit) = Box::pin(tried_to_post("")).await;
     let review = |author: &str, commit: &str| Submitted {
         author: author.into(),
         body: marker.clone(),
