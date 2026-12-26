@@ -8,8 +8,87 @@
 //! old ones.
 //!
 //! An event kind that [`classify`] does not name gives nothing, so a new kind
-//! stays silent until someone decides otherwise. The table of what gives what
-//! is in `docs/architecture.md`, "Notifications".
+//! stays silent until someone decides otherwise.
+//!
+//! Three kinds of information:
+//!
+//! | Kind | Meaning | Where it lives |
+//! | --- | --- | --- |
+//! | Technical event | Something happened | `events` |
+//! | Notification | Worth telling the user | `notifications` |
+//! | Actionable alert | A notification that stays open until someone acts or the cause goes away | `notifications`, severity `action_required` |
+//!
+//! Severities are `action_required`, `error`, `success` and `info`.
+//!
+//! **Classification.** [`classify`] matches on the event kind and its payload,
+//! because one kind covers several cases:
+//!
+//! | Source | Notification | Subject |
+//! | --- | --- | --- |
+//! | `STATE` to `AWAITING_REVIEW` | Action required | `ticket:<id>:attention` |
+//! | `INTERVENTION_OPENED` (approval, input, question, unblock) | Action required; its text wins over the block that follows while the intervention is open | `ticket:<id>:attention` |
+//! | `STATE` to `BLOCKED` | Action required, with `Ticket::reason` as the description | `ticket:<id>:attention` |
+//! | `ERROR` with `retry_in_secs: null` (retries used up) | Error, merged into the `BLOCKED` alert that follows | `ticket:<id>:attention` |
+//! | `WAITING_FOR_SIGN_IN`, `AGENT_SIGNED_OUT` | Action required | `ticket:<id>:sign_in` |
+//! | `RUN_FINISHED` with status `succeeded`; `STATE` to `DONE` | Success: one notification when a workflow ticket records both | `ticket:<id>:finished` |
+//! | `RUN_FINISHED` with status `failed` | Error, merged into the `BLOCKED` alert that follows | `ticket:<id>:attention` |
+//! | Cron log finished with a non-zero exit code | Error | `cron:<job>:failed` |
+//! | `ERROR` that will be retried, `RUN_FINISHED` cancelled, `CANCELLED`, agent output, tool calls, steps, guard results, configuration changes | None | |
+//!
+//! **Lifecycle.** A notification is created unread, read by the user, and
+//! resolved by the daemon. Reading does not resolve: an approval that was read
+//! still waits. At most one unresolved notification exists per subject (a
+//! partial unique index): a repeat updates it, counts it and takes the more
+//! important severity, and the more specific source supplies the text. A repeat
+//! that changes nothing the user sees leaves a read notification read. When a
+//! ticket is saved with no open intervention, its open alert is worded from the
+//! ticket as it is: a rejected approval leaves the ticket blocked with the
+//! rejection as its reason, saved without an event. An alert resolves by itself
+//! when its cause is gone, read or not:
+//!
+//! - `attention`, when the ticket waits for no review, is not blocked and has no
+//!   open intervention (checked on every ticket save, on an
+//!   `INTERVENTION_ANSWERED` event, when a run ends, and when `settle_kinds`
+//!   cancels a duplicate ticket);
+//! - `sign_in`, when the agent works again (`AGENT_PROMPT`, `RUN_STARTED`) or the
+//!   ticket is finished;
+//! - `cron:<job>:failed`, when the job runs well again or is deleted.
+//!
+//! Success notifications (`finished`) are not alerts: nothing resolves them, a
+//! later success merges into them, and retention removes them.
+//!
+//! **Persistence.** The `notifications` table points at its source (`event:<id>`
+//! or `cron_log:<id>`) and at the ticket, run, step or cron job, and does not
+//! copy the payload. A notification is written in the transaction of the event
+//! (`record_event` in `src/db.rs`, which `Store::event`, `Store::run_event` and
+//! `Store::save_with` all use) or of the cron log's end, so it does not depend on
+//! any page being open. `notification_sources` keeps each source applied, so the
+//! same source is never applied twice, after a restart too. Migrations add their
+//! events without notifications; the migration that adds the table gives each
+//! ticket that waits for a review, is blocked or has an open intervention its
+//! alert, and makes nothing of older history.
+//!
+//! **Scope.** Read state belongs to the daemon, not to a person: Amaru has one
+//! API token and no user accounts (`src/web/token.rs`), so everyone who uses the
+//! page shares it.
+//!
+//! **Retention.** Each scheduler round deletes the notifications last changed
+//! more than 30 days ago (`notify::RETENTION_DAYS`) that are resolved, or need no
+//! action (success and error ones, read or not). An unresolved alert is never
+//! deleted, read or not, and deleting a notification never touches `events`.
+//!
+//! **API.** `GET /api/notifications?filter=all|unread|unresolved&before=&limit=`
+//! lists them newest first (by id) with `next_before` for the next page, the
+//! unread count and `as_of`, the time of the list. `POST
+//! /api/notifications/{id}/read` marks one read, and `POST
+//! /api/notifications/read` with `{"up_to": <id>, "as_of": <time>}` marks read
+//! those up to the newest the page showed, so one that arrived since stays
+//! unread; with `as_of`, an older one that a repeat changed since stays unread
+//! too. Writes use the token and the action header like every other change.
+//!
+//! **Live delivery** is not there yet: once the page's change channel (#287)
+//! exists, the daemon publishes `{"kind":"notifications"}` on it after the
+//! transaction commits. Classification and storage do not depend on it.
 
 use crate::{
     db::Store,
@@ -352,7 +431,7 @@ mod tests {
 
     const ATTENTION: Option<(&str, Severity)> = Some(("attention", Severity::ActionRequired));
 
-    /// Every row of the table in `docs/architecture.md`, and a kind it does
+    /// Every row of the table in the module documentation, and a kind it does
     /// not name.
     const ROWS: &[Row] = &[
         (
