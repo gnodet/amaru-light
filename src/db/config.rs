@@ -14,6 +14,24 @@ use std::collections::BTreeMap;
 
 const POLICY: &str = "policy";
 const SETUP: &str = "setup";
+const USAGE_LIMITS: &str = "usage_limits";
+
+/// The usage limit one sign-in reached. It is kept in the store, so that a
+/// restart during the wait does not try every ticket again at once.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UsageLimitRecord {
+    /// When turns on the sign-in may start again: the reset the CLI gave,
+    /// or the end of a fixed wait, after which the turns try again.
+    pub resets_at: chrono::DateTime<chrono::Utc>,
+    /// Whether the CLI gave the reset.
+    pub reset_known: bool,
+    /// What the CLI said.
+    pub detail: String,
+    /// The agent and account whose turn hit the limit, for the page.
+    pub agent: String,
+    pub account: String,
+    pub since: String,
+}
 
 /// Where the time since when a repository reviews pull requests is kept.
 fn reviews_since_key(repo: &str) -> String {
@@ -151,6 +169,39 @@ impl Store {
 
     pub fn set_reviews_since(&self, repo: &str, since: Option<&str>) -> Result<()> {
         self.set_setting(&reviews_since_key(repo), &since)
+    }
+
+    /// The usage limits that have not reset yet, by sign-in
+    /// (`agent::login_key`).
+    pub fn usage_limits(&self) -> Result<BTreeMap<String, UsageLimitRecord>> {
+        let all: BTreeMap<String, UsageLimitRecord> = self.setting(USAGE_LIMITS)?;
+        let now = chrono::Utc::now();
+        Ok(all.into_iter().filter(|(_, l)| l.resets_at > now).collect())
+    }
+
+    /// The usage limit of the sign-in `login`, while it has not reset.
+    pub fn usage_limit(&self, login: &str) -> Result<Option<UsageLimitRecord>> {
+        Ok(self.usage_limits()?.remove(login))
+    }
+
+    /// Keep the usage limit `login` reached, in place of an earlier one;
+    /// the limits that have reset are dropped.
+    pub fn record_usage_limit(&self, login: &str, limit: UsageLimitRecord) -> Result<()> {
+        self.together(|| {
+            let mut all = self.usage_limits()?;
+            all.insert(login.to_owned(), limit);
+            self.set_setting(USAGE_LIMITS, &all)
+        })
+    }
+
+    /// Drop the usage limit of `login`; false when there was none.
+    pub fn clear_usage_limit(&self, login: &str) -> Result<bool> {
+        self.together(|| {
+            let mut all = self.usage_limits()?;
+            let had = all.remove(login).is_some();
+            self.set_setting(USAGE_LIMITS, &all)?;
+            Ok(had)
+        })
     }
 
     pub fn setup_state(&self) -> Result<SetupState> {

@@ -145,6 +145,14 @@ export function describe(e: TicketEvent): EventView {
       return v('bad', 'Waiting for the agent to be signed in', { detail: str(p.error) })
     case 'AGENT_SIGNED_OUT':
       return v('bad', `Agent ${str(p.agent)} is not signed in`, { detail: str(p.detail) })
+    case 'AGENT_LIMITED': {
+      // `resets_at` is RFC 3339 in UTC, such as 2026-12-15T20:40:00Z.
+      const at = `${str(p.resets_at).slice(0, 16).replace('T', ' ')} UTC`
+      const when = p.reset_known === false ? `tries again at ${at}` : `resumes at ${at}`
+      return v('bad', `Agent ${str(p.agent)} hit its usage limit; work ${when}`, {
+        detail: str(p.detail),
+      })
+    }
     case 'CHECKS_SKIPPED':
       return v('quiet', 'Skipped the checks, as the operator asked')
     case 'REVIEW_STALLED': {

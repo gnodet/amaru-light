@@ -384,6 +384,39 @@ impl fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// The agent's account reached its usage limit during a turn. It is not the
+/// ticket's fault: the scheduler does not count it as an error, and starts
+/// no turn on that sign-in before `resets_at`. The ticket keeps its session.
+#[derive(Debug)]
+pub struct AgentLimited {
+    pub agent: String,
+    pub resets_at: chrono::DateTime<chrono::Utc>,
+    /// Whether the CLI gave the reset; otherwise `resets_at` ends a fixed
+    /// wait, after which the turns try again.
+    pub reset_known: bool,
+}
+
+impl fmt::Display for AgentLimited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let at = self.resets_at.format("%Y-%m-%d %H:%M UTC");
+        if self.reset_known {
+            write!(
+                f,
+                "agent {} hit its usage limit; work resumes at {at}",
+                self.agent
+            )
+        } else {
+            write!(
+                f,
+                "agent {} hit its usage limit and did not say when it resets; work tries again at {at}",
+                self.agent
+            )
+        }
+    }
+}
+
+impl std::error::Error for AgentLimited {}
+
 /// Someone pushed to the branch between the catch-up and the push. The push
 /// is held off so the next round takes their commits in, rather than force
 /// over them.

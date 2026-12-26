@@ -5,9 +5,16 @@
 //! projects and tickets use whether it is signed in; while one is not, no
 //! issue is claimed for the projects whose default it is, and no ticket that
 //! uses it is started.
+//!
+//! An agent whose sign-in hit its usage limit is held back the same way
+//! until the limit resets. The limit is kept in the store, by sign-in, so
+//! every runtime and profile on that sign-in waits, and a restart too.
 
 use super::{Scheduler, log};
-use crate::{settings::ProjectSettings, ticket::Ticket};
+use crate::{
+    settings::ProjectSettings,
+    ticket::{SessionPin, Ticket},
+};
 use std::collections::BTreeSet;
 
 impl Scheduler {
@@ -97,7 +104,7 @@ impl Scheduler {
     pub(super) fn can_review(&self, project: &ProjectSettings) -> bool {
         self.reviewers_of(project)
             .iter()
-            .all(|name| self.svc().sign_ins.ready(name))
+            .all(|name| self.can_take(name, None))
     }
 
     /// Whether every agent new work for `project` needs could take work at
@@ -105,14 +112,46 @@ impl Scheduler {
     pub(super) fn can_work(&self, project: &ProjectSettings) -> bool {
         self.agents_of(project, None)
             .iter()
-            .all(|name| self.svc().sign_ins.ready(name))
+            .all(|name| self.can_take(name, None))
     }
 
     /// Whether every agent `ticket` needs could take work at the last check.
+    /// The agent of the ticket's session runs where the session lives.
     pub(super) fn can_run(&self, project: &ProjectSettings, ticket: &Ticket) -> bool {
-        self.agents_of(project, Some(ticket))
-            .iter()
-            .all(|name| self.svc().sign_ins.ready(name))
+        self.agents_of(project, Some(ticket)).iter().all(|name| {
+            let own = ticket.session_agent.as_deref() == Some(name.as_str());
+            let pin = ticket.session_pin.as_deref().filter(|_| own);
+            self.can_take(name, pin)
+        })
+    }
+
+    /// Whether `name` can take work: it was signed in at the last check, and
+    /// its sign-in is not waiting for a usage limit to reset.
+    fn can_take(&self, name: &str, pin: Option<&SessionPin>) -> bool {
+        self.svc().sign_ins.ready(name) && !self.limited(name, pin)
+    }
+
+    /// Whether the sign-in `name` runs on (where `pin` says, for a session)
+    /// waits for its usage limit to reset. When the store cannot say, it does
+    /// not: a turn that hits the limit records it again.
+    fn limited(&self, name: &str, pin: Option<&SessionPin>) -> bool {
+        let svc = self.svc();
+        // The turn resolves the agent again and reports what fails there.
+        let resolved = match svc.resolve_pinned(name, pin) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                log(&format!("cannot tell the sign-in of agent {name}: {e:#}"));
+                return false;
+            }
+        };
+        let login = crate::agent::login_key(&resolved.settings);
+        match svc.store.usage_limit(&login) {
+            Ok(limit) => limit.is_some(),
+            Err(e) => {
+                log(&format!("cannot read the usage limit of {login}: {e:#}"));
+                false
+            }
+        }
     }
 
     /// Check the agents of a ticket again, after a failed run.

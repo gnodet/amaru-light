@@ -117,7 +117,44 @@ fn finish(message: &Value, result: &mut TurnResult) -> AgentEvent {
     // On `--resume`, `total_cost_usd` and `duration_api_ms` cover the whole
     // session so far, while `num_turns` and `usage` cover this call.
     result.session_totals = true;
+    result.limit = limit(result);
     AgentEvent::Finished
+}
+
+/// The usage limit a failed result reports, either in its text or in a
+/// `rate_limit_event` that came before it. A result without an error ran,
+/// whatever the event said.
+fn limit(result: &TurnResult) -> Option<super::UsageLimit> {
+    if !result.is_error {
+        return None;
+    }
+    let now = chrono::Utc::now();
+    match (super::limit::usage_limit(&result.text, now), &result.limit) {
+        (Some(found), Some(event)) => Some(super::UsageLimit {
+            resets_at: event.resets_at.or(found.resets_at),
+            ..found
+        }),
+        (Some(found), None) => Some(found),
+        (None, event) => event.clone().map(|e| super::UsageLimit {
+            detail: crate::process::tail(&result.text, 300),
+            ..e
+        }),
+    }
+}
+
+/// A `rate_limit_event` that turns the request down: the account reached its
+/// limit, which resets at `resetsAt` (epoch seconds) when it says.
+fn rate_limit(message: &Value, result: &mut TurnResult) {
+    let info = &message["rate_limit_info"];
+    if info["status"] != "rejected" {
+        return;
+    }
+    result.limit = Some(super::UsageLimit {
+        resets_at: info["resetsAt"]
+            .as_i64()
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
+        detail: "the account reached its usage limit".to_owned(),
+    });
 }
 
 /// The MCP servers that did not connect, from the `init` message.
@@ -179,6 +216,10 @@ impl Driver for Claude {
             Some("assistant") => assistant_events(&message),
             Some("user") => user_events(&message),
             Some("result") => vec![finish(&message, result)],
+            Some("rate_limit_event") => {
+                rate_limit(&message, result);
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -312,6 +353,47 @@ mod tests {
         assert_eq!(second.turns, Some(1));
         assert_eq!(second.input_tokens, Some(12));
         assert!(first.session_totals && second.session_totals);
+    }
+
+    /// The line Claude Code printed on `rluders/cohors` (#313).
+    const LIMITED: &str = r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit · resets 8:40pm (UTC)","session_id":"s2","total_cost_usd":3.2,"num_turns":1}"#;
+
+    #[test]
+    fn reports_a_usage_limit_and_its_reset() {
+        let (_, result) = parse_lines(&[LIMITED]);
+        let limit = result.limit.unwrap();
+        assert_eq!(
+            limit.detail,
+            "You've hit your 5-hour limit · resets 8:40pm (UTC)"
+        );
+        // 20:40 UTC next, or in a few minutes when it passed just now.
+        let reset = limit.resets_at.unwrap();
+        let now = chrono::Utc::now();
+        assert!(reset > now && reset <= now + chrono::Duration::days(1));
+        // An ordinary error is no limit.
+        let (_, boom) = parse_lines(&[r#"{"type":"result","is_error":true,"result":"boom"}"#]);
+        assert_eq!(boom.limit, None);
+    }
+
+    #[test]
+    fn takes_the_reset_of_a_rejected_rate_limit_event() {
+        let event = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1766700000,"rateLimitType":"five_hour"}}"#;
+        let (events, result) = parse_lines(&[event, LIMITED]);
+        assert_eq!(events, [AgentEvent::Finished]);
+        let limit = result.limit.unwrap();
+        assert_eq!(
+            limit.resets_at,
+            chrono::DateTime::from_timestamp(1_766_700_000, 0)
+        );
+        // An allowed request, or a result that ran, is no limit.
+        let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1766700000}}"#;
+        let (_, fine) = parse_lines(&[allowed, LIMITED]);
+        assert_ne!(
+            fine.limit.unwrap().resets_at,
+            chrono::DateTime::from_timestamp(1_766_700_000, 0)
+        );
+        let ran = r#"{"type":"result","is_error":false,"result":"done"}"#;
+        assert_eq!(parse_lines(&[event, ran]).1.limit, None);
     }
 
     #[test]

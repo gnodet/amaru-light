@@ -268,6 +268,36 @@ async fn reports_settings_and_serves_the_page() {
 }
 
 #[tokio::test]
+async fn info_lists_the_usage_limits_until_they_reset() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["agent_limits"], json!({}));
+    let limit = crate::db::UsageLimitRecord {
+        resets_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        reset_known: true,
+        detail: "You've hit your 5-hour limit".into(),
+        agent: "claude".into(),
+        account: "default:claude".into(),
+        since: String::new(),
+    };
+    fake.svc
+        .store
+        .record_usage_limit("claude:default", limit)
+        .unwrap();
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["agent_limits"]["claude:default"]["agent"], "claude");
+    // A person clears it before the reset.
+    let clear = r#"{"login":"claude:default"}"#;
+    let (status, _) = call(&app, post("/api/agent-limits/clear", clear)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["agent_limits"], json!({}));
+    let (status, _) = call(&app, post("/api/agent-limits/clear", clear)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn refuses_changes_without_the_action_header() {
     let fake = Fake::new("").await;
     let app = router(Arc::clone(&fake.svc), None);

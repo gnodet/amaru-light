@@ -5,7 +5,7 @@ use super::{
     slots::{SlotGuard, Take, Waiting, step_rank},
 };
 use crate::{
-    lifecycle::{Job, Outranked, Services},
+    lifecycle::{AgentLimited, Job, Outranked, Services},
     ticket::Ticket,
 };
 use anyhow::Result;
@@ -18,6 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+
+/// The longest a ticket stopped by a usage limit rests on its own; the
+/// store's limit holds it back for the rest of the wait.
+const LIMIT_REST: Duration = Duration::from_secs(5 * 60);
 
 /// What a dispatched job needs about its worker slot.
 struct Seat {
@@ -282,14 +286,10 @@ impl Scheduler {
         let Err(error) = Box::pin(job.drive()).await else {
             return Ok(job.into_ticket().state);
         };
-        // An agent signed out mid-run is not the ticket's fault: do not count
-        // the error, and start the ticket again once the agent is signed in.
-        if !Box::pin(self.still_signed_in(job.ticket())).await {
-            self.svc().store.event(
-                id,
-                "WAITING_FOR_SIGN_IN",
-                &json!({ "error": format!("{error:#}") }),
-            )?;
+        if self.waits_for_reset(id, &error) {
+            return Err(error.context("the ticket waits for the usage limit to reset"));
+        }
+        if Box::pin(self.waits_for_sign_in(job.ticket(), &error)).await? {
             return Err(error.context("the agent is not signed in; the ticket waits for it"));
         }
         let pause = self.count_error(id, &error)?;
@@ -334,6 +334,39 @@ impl Scheduler {
             ));
         }
         Ok(pause)
+    }
+
+    /// Whether the ticket's agent signed out mid-run. That is not the
+    /// ticket's fault: the error is not counted, and the ticket starts again
+    /// once the agent is signed in.
+    async fn waits_for_sign_in(&self, ticket: &Ticket, error: &anyhow::Error) -> Result<bool> {
+        if Box::pin(self.still_signed_in(ticket)).await {
+            return Ok(false);
+        }
+        self.svc().store.event(
+            ticket.id,
+            "WAITING_FOR_SIGN_IN",
+            &json!({ "error": format!("{error:#}") }),
+        )?;
+        Ok(true)
+    }
+
+    /// Whether the ticket stopped on its agent's usage limit. That is not the
+    /// ticket's fault either: the error is not counted. Dispatch holds back
+    /// every ticket on that sign-in until the reset, after a restart too; the
+    /// ticket also rests until then, or at most `LIMIT_REST`, so that a limit
+    /// cleared early lets it go on soon.
+    fn waits_for_reset(&self, id: i64, error: &anyhow::Error) -> bool {
+        let Some(limited) = error.downcast_ref::<AgentLimited>() else {
+            return false;
+        };
+        // A reset already past leaves no rest: `to_std` refuses it.
+        let wait = (limited.resets_at - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .min(LIMIT_REST);
+        lock(&self.errors).entry(id).or_default().retry_at = Some(Instant::now() + wait);
+        true
     }
 
     /// Whether the ticket rests after an error, and must not start yet.

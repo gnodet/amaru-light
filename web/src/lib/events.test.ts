@@ -69,6 +69,15 @@ it('describes the guard and sign-in events', () => {
     { tone: 'bad', text: 'Stopped by the guard: issue body', detail: 'injection' },
   )
   expect(describe(event('AGENT_SIGNED_OUT', { agent: 'claude', detail: 'x' })).tone).toBe('bad')
+  const limit = { agent: 'claude', resets_at: '2026-12-15T20:41:00Z', detail: 'hit your limit' }
+  expect(describe(event('AGENT_LIMITED', { ...limit, reset_known: true }))).toMatchObject({
+    tone: 'bad',
+    text: 'Agent claude hit its usage limit; work resumes at 2026-12-15 20:41 UTC',
+    detail: 'hit your limit',
+  })
+  expect(describe(event('AGENT_LIMITED', { ...limit, reset_known: false })).text).toContain(
+    'tries again at 2026-12-15 20:41 UTC',
+  )
   expect(describe(event('AGENT_RETRY', { notice: 'rate limited' })).text).toContain('rate limited')
 })
 
