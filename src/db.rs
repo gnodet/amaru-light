@@ -17,6 +17,7 @@ pub mod costs;
 mod cron;
 mod mcp;
 mod migrate;
+mod notifications;
 mod page;
 mod workflows;
 
@@ -25,6 +26,7 @@ pub use costs::{
     CostBreakdown, CostSummary, ProfileBreakdown, RecordCost, SessionCost, SessionTotals,
 };
 pub use cron::{CronJob, CronJobSpec, CronLog, CronLogSummary};
+pub use notifications::{Notification, NotificationFilter};
 pub use page::{ProjectEvent, SortBy, TicketQuery};
 pub use workflows::{Finish, RunQuery};
 
@@ -366,7 +368,8 @@ fn update_ticket_row(c: &Connection, ticket: &Ticket, data: &str) -> Result<usiz
 /// Unsettled tickets of `repo` share an item once they take `kind`, with each
 /// other or with a ticket that already has it, and the `tickets_open_item`
 /// index would refuse the change. Keep the newest unfinished one of each item
-/// and cancel the others, as the migration that built the index did.
+/// and cancel the others, as the migration that built the index did; the
+/// alerts of the cancelled ones resolve.
 fn cancel_unsettled_duplicates(c: &Connection, repo: &str, kind: &str) -> Result<usize> {
     let terminal = terminal_states();
     let same_item = "(t.kind IS NULL OR t.kind = ?2)";
@@ -377,24 +380,51 @@ fn cancel_unsettled_duplicates(c: &Connection, repo: &str, kind: &str) -> Result
          WHERE t.repo = ?1 COLLATE NOCASE AND {same_item}
          AND t.state NOT IN ({terminal}) GROUP BY t.id"
     );
-    migrate::cancel_shadowed(c, &find, params![repo, kind])
+    let cancelled = migrate::cancel_shadowed(c, &find, params![repo, kind])?;
+    for &id in &cancelled {
+        notifications::settle(c, id, None)?;
+    }
+    Ok(cancelled.len())
 }
 
+/// Add an event, and nothing else: for migrations, which make nothing of
+/// older history. The daemon records events with [`record_event`].
 fn insert_event(
     c: &Connection,
     ticket: i64,
     run: Option<(i64, Option<i64>)>,
     kind: &str,
     payload: &Value,
-) -> Result<()> {
-    let payload = serde_json::to_string(payload)?;
+) -> Result<i64> {
+    let json = serde_json::to_string(payload)?;
     let (run, step) = run.unzip();
     c.execute(
         "INSERT INTO events (ticket_id, at, kind, payload, run_id, step_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![ticket, now(), kind, payload, run, step.flatten()],
+        params![ticket, now(), kind, json, run, step.flatten()],
     )?;
-    Ok(())
+    Ok(c.last_insert_rowid())
+}
+
+/// Add an event of `ticket`, and the notification it may cause, in the
+/// transaction open on `c`: every event the daemon records goes through
+/// here. `known` is the ticket as it is saved with the event, if at hand.
+fn record_event(
+    c: &Connection,
+    (ticket, known): (i64, Option<&Ticket>),
+    run: Option<(i64, Option<i64>)>,
+    kind: &str,
+    payload: &Value,
+) -> Result<()> {
+    let id = insert_event(c, ticket, run, kind, payload)?;
+    let recorded = notifications::Recorded {
+        id,
+        ticket,
+        run,
+        kind,
+        payload,
+    };
+    notifications::on_event(c, known, &recorded)
 }
 
 fn find_tool_event(
@@ -533,7 +563,7 @@ impl Store {
             }
             ticket.id = tx.last_insert_rowid();
             write_ticket(tx, ticket)?;
-            insert_event(tx, ticket.id, None, "CLAIMED", claimed)?;
+            record_event(tx, (ticket.id, Some(ticket)), None, "CLAIMED", claimed)?;
             ticket.version += 1;
             Ok(true)
         })
@@ -704,9 +734,11 @@ impl Store {
         let out = self.write(|c| {
             write_ticket(c, ticket)?;
             if let Some(n) = note {
-                insert_event(c, ticket.id, n.run, n.kind, n.payload)?;
+                record_event(c, (ticket.id, Some(ticket)), n.run, n.kind, n.payload)?;
             }
-            also(ticket)
+            let out = also(ticket)?;
+            notifications::settle(c, ticket.id, Some(ticket))?;
+            Ok(out)
         })?;
         ticket.version += 1;
         Ok(out)
@@ -1039,8 +1071,9 @@ impl Store {
         )
     }
 
+    /// Record an event of the ticket, with the notification it may cause.
     pub fn event(&self, ticket: i64, kind: &str, payload: &Value) -> Result<()> {
-        self.with(|c| insert_event(c, ticket, None, kind, payload))
+        self.write(|c| record_event(c, (ticket, None), None, kind, payload))
     }
 
     /// Merge `extra` into the `AGENT_TOOL` event that matches `tool_use_id`,

@@ -837,7 +837,15 @@ fn end(c: &Connection, run: i64, status: RunStatus, why: Option<&str>) -> Result
         "UPDATE interventions SET status = 'cancelled' WHERE run_id = ?1 AND status = 'open'",
         [run],
     )?;
-    set_status(c, run, status, why)
+    set_status(c, run, status, why)?;
+    let ticket: Option<i64> = c
+        .query_row(
+            "SELECT ticket_id FROM workflow_runs WHERE id = ?1",
+            [run],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ticket.map_or(Ok(()), |t| super::notifications::settle(c, t, None))
 }
 
 fn write_step(c: &Connection, id: i64, status: StepStatus, outcome: &Outcome) -> Result<()> {
@@ -1020,7 +1028,7 @@ impl Store {
         kind: &str,
         payload: &Value,
     ) -> Result<()> {
-        self.with(|c| super::insert_event(c, ticket, Some((run, step)), kind, payload))
+        self.write(|c| super::record_event(c, (ticket, None), Some((run, step)), kind, payload))
     }
 }
 

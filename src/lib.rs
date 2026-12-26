@@ -47,6 +47,7 @@ pub mod lifecycle;
 pub mod live;
 pub mod login;
 pub mod mcp;
+pub mod notify;
 pub mod prompts;
 pub mod scheduler;
 pub mod settings;
