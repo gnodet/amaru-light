@@ -2516,6 +2516,52 @@ async fn a_second_opinion_skips_an_agent_the_project_refuses() {
     assert!(fake.turns().iter().all(|t| !t.starts_with("other ")));
 }
 
+/// What the scheduler keeps after checking whether `key` is signed in.
+fn checked(fake: &Fake, key: &str, ready: bool) {
+    let found = crate::login::Readiness {
+        ready,
+        detail: if ready { "Logged in" } else { "Not logged in" }.into(),
+        checked_at: crate::db::now(),
+        cloud_fingerprint: None,
+    };
+    fake.svc.sign_ins.record(key, found);
+}
+
+/// The scheduler checks the profiles projects name, not the runtimes: a
+/// profile of the other runtime found signed out keeps that runtime from
+/// giving a second opinion, until it is found signed in again.
+#[tokio::test]
+async fn a_second_opinion_skips_a_runtime_signed_out_through_a_profile() {
+    let fake = Fake::new("test -f second.txt").await;
+    let spec = crate::agents::ProfileSpec {
+        name: "Other".into(),
+        role: "senior-software-engineer".into(),
+        runtime: "other".into(),
+        ..crate::agents::ProfileSpec::default()
+    };
+    let profile = fake.svc.store.create_profile(&spec).unwrap();
+    assert_eq!(profile.key, "profile:other");
+    checked(&fake, "profile:other", false);
+    // Nobody checked the runtime by its name.
+    assert!(fake.svc.sign_ins.ready("other"));
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let reason = ticket.reason.unwrap();
+    assert!(
+        reason.contains("still fails after 3 fix rounds"),
+        "{reason}"
+    );
+    assert!(ticket.second_opinion.is_none());
+    assert!(fake.turns().iter().all(|t| !t.starts_with("other ")));
+
+    // Signed in again, without a restart.
+    checked(&fake, "profile:other", true);
+    let ticket = drive(&fake, fake.claim(2).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.second_opinion.as_deref(), Some("other"));
+    assert!(fake.turns().iter().any(|t| t.starts_with("other ")));
+}
+
 /// A project with a `build` and a `tests` check that log each run to `log`.
 async fn logged_checks(log: &Path, tests: &str) -> Fake {
     let checks = format!(

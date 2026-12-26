@@ -75,6 +75,34 @@ impl Services {
         }
     }
 
+    /// Whether `key` can take work at the last check: neither it nor another
+    /// checked agent on the same login ([`Resolved::login`]) was found signed
+    /// out. The scheduler checks the agents projects and tickets name, which
+    /// are mostly profiles, so a runtime that none of them names is known
+    /// signed out only through a profile on its login. One whose login nobody
+    /// checked can, as [`SignIns::ready`](crate::login::SignIns::ready) says.
+    pub fn signed_in(&self, key: &str) -> Result<bool> {
+        if !self.sign_ins.ready(key) {
+            return Ok(false);
+        }
+        let login = self.resolve(key)?.login();
+        for (name, found) in self.sign_ins.all() {
+            if found.ready {
+                continue;
+            }
+            match self.resolve(&name) {
+                Ok(other) if other.login() == login => return Ok(false),
+                Ok(_) => {}
+                // A checked profile deleted since is no agent any more: what
+                // it found says nothing about the logins that are left.
+                Err(e) => crate::scheduler::log(&format!(
+                    "cannot tell the login of {name}, checked before: {e:#}"
+                )),
+            }
+        }
+        Ok(true)
+    }
+
     fn resolve_profile(&self, id: &str) -> Result<Resolved> {
         let profile = self
             .store

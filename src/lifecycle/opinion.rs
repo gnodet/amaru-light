@@ -12,7 +12,7 @@ use serde_json::json;
 impl Job<'_> {
     /// The agent that gives the second opinion: the project's reviewer
     /// agent when it is another one, else the first other agent that is
-    /// signed in: another runtime than the ticket's, as the same one without
+    /// signed in, asked by its login (`Services::signed_in`): another runtime than the ticket's, as the same one without
     /// its profile is no second opinion. One with usage left goes before one
     /// that waits for its limit. An agent whose account may not run on the
     /// project is skipped. None when the ticket had one already, or there is
@@ -27,7 +27,7 @@ impl Job<'_> {
         let reviewer = self.project.review.reviewer_agent.iter();
         let mut limited = None;
         for a in reviewer.chain(agents.keys().filter(|name| **name != runtime)) {
-            if *a == own || !self.svc.knows_agent(a)? || !self.svc.sign_ins.ready(a) {
+            if *a == own || !self.svc.knows_agent(a)? || !self.svc.signed_in(a)? {
                 continue;
             }
             let resolved = self.svc.resolve(a)?;
