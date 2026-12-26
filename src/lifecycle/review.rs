@@ -1346,11 +1346,13 @@ mod tests {
             author: String::new(),
             head_sha: "abc".into(),
             head_ref: String::new(),
+            base_ref: String::new(),
             head_repo: String::new(),
             maintainer_can_modify: false,
             mergeable: Some(false),
             updated_at: String::new(),
             review_comments: 0,
+            requested_reviewers: Vec::new(),
         };
         let mut ticket = Ticket {
             branch: Some("b".into()),
