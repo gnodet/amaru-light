@@ -45,11 +45,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
     let web = file.daemon.github_url();
     crate::process::share_github_host(&file.daemon.github_host);
     let github = Arc::new(GitHub::new(file.daemon.gh.clone()).with_web(web.clone()));
-    let clients = Clients {
-        github: Arc::clone(&github),
-        http: Arc::new(Curl),
-    };
-    let make_source: MakeSource = Box::new(move |settings| Arc::new(trackers(settings, &clients)));
+    let make_source = make_source(&github);
     let svc = Services {
         store: Arc::new(Store::open(&state.join("amaru.db"))?),
         workspace: Workspace::new(&state).with_url_base(&format!("{web}/")),
@@ -71,6 +67,15 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
     let live = Live::with_sources(svc, file, make_source);
     skip_first_setup(live.reload()?.as_ref())?;
     Ok(live)
+}
+
+/// Builds the ticket trackers again each time the settings change.
+fn make_source(github: &Arc<GitHub>) -> MakeSource {
+    let clients = Clients {
+        github: Arc::clone(github),
+        http: Arc::new(Curl),
+    };
+    Box::new(move |settings| Arc::new(trackers(settings, &clients)))
 }
 
 /// A daemon that already has projects needs no first setup.
