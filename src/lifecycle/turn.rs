@@ -682,7 +682,8 @@ impl Job<'_> {
         self.ensure_remotes().await?;
         contract::clear(&worktree)?;
         let prompt = self.with_profile(agent, prompt, mode, &worktree)?;
-        let first = self.attempt(agent, &prompt, mode).await?;
+        // Boxed: the attempt's future is large, and every turn holds it.
+        let first = Box::pin(self.attempt(agent, &prompt, mode)).await?;
         let mut error = match read(&worktree) {
             Ok(report) => return Ok(report),
             Err(error) => error,
