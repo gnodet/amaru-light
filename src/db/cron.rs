@@ -201,7 +201,8 @@ impl Store {
 
     /// Delete a cron job and all its logs.
     pub fn delete_cron_job(&self, id: i64) -> Result<()> {
-        self.with(|c| {
+        self.write(|c| {
+            super::notifications::forget_cron(c, id)?;
             c.execute("DELETE FROM cron_logs WHERE job_id = ?1", [id])?;
             c.execute("DELETE FROM cron_jobs WHERE id = ?1", [id])?;
             Ok(())
@@ -219,7 +220,7 @@ impl Store {
         })
     }
 
-    /// Record how a job run ended.
+    /// Record how a job run ended, with the notification a failure causes.
     pub fn cron_log_finish(
         &self,
         id: i64,
@@ -227,13 +228,13 @@ impl Store {
         stdout: &str,
         stderr: &str,
     ) -> Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "UPDATE cron_logs SET finished_at = ?1, exit_code = ?2, stdout = ?3, stderr = ?4
                  WHERE id = ?5",
                 params![now(), exit_code, stdout, stderr, id],
             )?;
-            Ok(())
+            super::notifications::cron_finished(c, id, exit_code, stderr)
         })
     }
 

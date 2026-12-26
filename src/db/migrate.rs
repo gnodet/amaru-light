@@ -11,12 +11,14 @@ use rusqlite::{Connection, params};
 
 /// One schema change: either a batch of SQL, or a step that needs Rust (the
 /// open-item index first cancels the duplicates it would refuse, with an
-/// event for each, and the references of projects need profiles made for them,
-/// which plain SQL cannot).
+/// event for each, the references of projects need profiles made for them,
+/// and the notifications table gives each waiting ticket its alert, which
+/// plain SQL cannot).
 enum Step {
     Sql(&'static str),
     OpenItemIndex,
     References,
+    Notifications,
 }
 
 /// Migration `n` (from 1) is `MIGRATIONS[n - 1]`. Never edit a migration
@@ -38,6 +40,7 @@ const MIGRATIONS: &[Step] = &[
     Step::OpenItemIndex,
     Step::Sql(ASSIGNMENT),
     Step::References,
+    Step::Notifications,
 ];
 
 /// Project workflows: definitions, versions, runs, steps and the people
@@ -367,6 +370,7 @@ pub(super) fn migrate_to(conn: &Connection, last: usize) -> Result<()> {
             Step::Sql(sql) => tx.execute_batch(sql).map_err(anyhow::Error::from),
             Step::OpenItemIndex => create_open_item_index(&tx),
             Step::References => references::apply(&tx),
+            Step::Notifications => create_notifications(&tx),
         };
         result.with_context(|| format!("database migration {version}"))?;
         tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
@@ -401,6 +405,13 @@ fn create_open_item_index(tx: &Connection) -> Result<()> {
          WHERE state NOT IN ({terminal});"
     ))?;
     Ok(())
+}
+
+/// The notifications table, and an alert for each ticket that waits for a
+/// person already. Older events make no notifications.
+fn create_notifications(tx: &Connection) -> Result<()> {
+    tx.execute_batch(super::notifications::SCHEMA)?;
+    super::notifications::seed(tx)
 }
 
 /// Cancel each unfinished ticket that `find` returns as `(id, kept)`, where

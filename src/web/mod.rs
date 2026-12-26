@@ -14,6 +14,7 @@ mod costs;
 mod cron;
 mod disk;
 mod mcp;
+mod notifications;
 mod profiles;
 mod roles;
 mod runtimes;
@@ -113,6 +114,7 @@ pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
         .merge(setup::routes())
         .merge(costs::routes())
         .merge(changes::routes())
+        .merge(notifications::routes())
         .layer(middleware::from_fn_with_state(web.clone(), guard));
     assets::routes().merge(api).with_state(web)
 }
