@@ -1877,7 +1877,9 @@ async fn reads_one_notification_or_all_up_to_an_id() {
     assert_eq!(unread["notifications"].as_array().unwrap().len(), 2);
     let (status, _) = call(&app, post("/api/notifications/999/read", "")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let body = format!(r#"{{"up_to":{}}}"#, ids[2]);
+    let (_, listed) = call(&app, get("/api/notifications")).await;
+    let as_of = listed["as_of"].as_str().unwrap();
+    let body = format!(r#"{{"up_to":{},"as_of":"{as_of}"}}"#, ids[2]);
     let (status, body) = call(&app, post("/api/notifications/read", &body)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(

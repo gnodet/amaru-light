@@ -138,7 +138,7 @@ pub(super) struct Recorded<'a> {
 /// is read, but only for an event kind that may matter.
 pub(super) fn on_event(c: &Connection, known: Option<&Ticket>, e: &Recorded<'_>) -> Result<()> {
     if e.kind == "INTERVENTION_ANSWERED" {
-        return settle(c, e.ticket);
+        return settle(c, e.ticket, None);
     }
     if !notify::concerns(e.kind) {
         return Ok(());
@@ -248,7 +248,7 @@ fn upsert(c: &Connection, new: &Applied<'_>) -> Result<i64> {
     };
     let old = Shown {
         kind,
-        severity: Severity::parse(&severity).unwrap_or(Severity::Info),
+        severity: stored_severity(&severity),
         title,
         description,
     };
@@ -315,14 +315,17 @@ fn merge(c: &Connection, id: i64, old: &Shown, new: &Applied<'_>) -> Result<()> 
 }
 
 /// Resolve the ticket's alerts whose cause is gone: it waits for no review,
-/// is not blocked and has no open intervention, or it is finished.
-pub(super) fn settle(c: &Connection, ticket: i64) -> Result<()> {
+/// is not blocked and has no open intervention, or it is finished. `known` is
+/// the ticket as just saved, if this is a save: the alert that stays is worded
+/// as it is now.
+pub(super) fn settle(c: &Connection, ticket: i64, known: Option<&Ticket>) -> Result<()> {
     let at = now();
     c.execute(
-        "UPDATE notifications SET resolved_at = ?3 WHERE subject = ?2 AND resolved_at IS NULL
-         AND NOT EXISTS (SELECT 1 FROM tickets WHERE id = ?1 AND state IN (?4, ?5))
-         AND NOT EXISTS (SELECT 1 FROM interventions i JOIN workflow_runs r ON r.id = i.run_id
-                         WHERE r.ticket_id = ?1 AND i.status = 'open')",
+        &format!(
+            "UPDATE notifications SET resolved_at = ?3 WHERE subject = ?2 AND resolved_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM tickets WHERE id = ?1 AND state IN (?4, ?5))
+             AND NOT {ASKS}"
+        ),
         params![
             ticket,
             notify::attention(ticket),
@@ -339,14 +342,56 @@ pub(super) fn settle(c: &Connection, ticket: i64) -> Result<()> {
         ),
         params![ticket, notify::sign_in(ticket), at],
     )?;
+    known.map_or(Ok(()), |t| retext(c, t, &at))
+}
+
+/// Whether the ticket has an open intervention, in SQL with the ticket as `?1`.
+const ASKS: &str = "EXISTS (SELECT 1 FROM interventions i JOIN workflow_runs r ON r.id = i.run_id
+                    WHERE r.ticket_id = ?1 AND i.status = 'open')";
+
+/// An alert open while no intervention is says what the ticket, just saved,
+/// waits for now: a rejection saves a new reason with no event, so the text of
+/// the event that opened the alert may be out of date.
+fn retext(c: &Connection, ticket: &Ticket, at: &str) -> Result<()> {
+    let open: Option<(i64, String, String, String)> = c
+        .query_row(
+            &format!(
+                "SELECT id, kind, title, description FROM notifications WHERE subject = ?2
+                 AND resolved_at IS NULL AND NOT {ASKS}"
+            ),
+            params![ticket.id, notify::attention(ticket.id)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, kind, title, description)) = open else {
+        return Ok(());
+    };
+    let Some(d) = notify::standing(ticket) else {
+        return Ok(());
+    };
+    if (d.kind.as_str(), d.title.as_str(), d.description.as_str()) == (&kind, &title, &description)
+    {
+        return Ok(());
+    }
+    c.execute(
+        "UPDATE notifications SET kind = ?2, severity = ?3, title = ?4, description = ?5,
+         updated_at = ?6, read_at = CASE WHEN title = ?4 AND description = ?5 THEN read_at END
+         WHERE id = ?1",
+        params![id, d.kind, d.severity.as_str(), d.title, d.description, at],
+    )?;
     Ok(())
 }
 
 /// The first start with notifications: each ticket that waits for a person
-/// gets its alert, and nothing is made of older history.
+/// (for a review, unblocking or an open intervention) gets its alert, and
+/// nothing is made of older history.
 pub(super) fn seed(c: &Connection) -> Result<()> {
     let rows: Vec<(String, i64)> = c
-        .prepare("SELECT data, version FROM tickets WHERE state IN (?1, ?2)")?
+        .prepare(&format!(
+            "SELECT data, version FROM tickets t WHERE state IN (?1, ?2)
+             OR {}",
+            ASKS.replace("?1", "t.id")
+        ))?
         .query_map(
             params![State::AwaitingReview.as_str(), State::Blocked.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -363,13 +408,44 @@ pub(super) fn seed(c: &Connection) -> Result<()> {
             }
         };
         let effect = Effect {
-            draft: notify::standing(&ticket),
+            draft: first_alert(c, &ticket)?,
             resolves: Vec::new(),
         };
         let source = format!("ticket:{}:first_start", ticket.id);
         apply(c, &source, &effect, &About::ticket(&ticket, None))?;
     }
     Ok(())
+}
+
+/// The alert of a ticket at the first start: its open intervention says the
+/// most, else what its state waits for.
+fn first_alert(c: &Connection, ticket: &Ticket) -> Result<Option<Draft>> {
+    let asked: Option<(String, String)> = c
+        .query_row(
+            "SELECT i.kind, s.node_id FROM interventions i
+             JOIN workflow_runs r ON r.id = i.run_id JOIN step_runs s ON s.id = i.step_id
+             WHERE r.ticket_id = ?1 AND i.status = 'open' ORDER BY i.id LIMIT 1",
+            [ticket.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match asked {
+        Some((kind, node)) => {
+            let payload = serde_json::json!({ "kind": kind, "node": node });
+            notify::classify("INTERVENTION_OPENED", &payload, ticket).draft
+        }
+        None => notify::standing(ticket),
+    })
+}
+
+/// A severity read back from the table. Only this build writes the table, so
+/// an unknown one is a bug: logged, and shown as `info` rather than failing
+/// the whole list.
+fn stored_severity(text: &str) -> Severity {
+    Severity::parse(text).unwrap_or_else(|| {
+        crate::scheduler::log(&format!("notifications: unknown severity {text}"));
+        Severity::Info
+    })
 }
 
 const COLUMNS: &str = "id, subject, source, kind, severity, title, description, ticket_id,
@@ -382,7 +458,7 @@ fn notification(r: &rusqlite::Row<'_>) -> rusqlite::Result<Notification> {
         subject: r.get(1)?,
         source: r.get(2)?,
         kind: r.get(3)?,
-        severity: Severity::parse(&severity).unwrap_or(Severity::Info),
+        severity: stored_severity(&severity),
         title: r.get(5)?,
         description: r.get(6)?,
         ticket_id: r.get(7)?,
@@ -457,31 +533,36 @@ impl Store {
     }
 
     /// Mark read every notification up to the id `up_to`, so that one that
-    /// arrived after the page listed them stays unread. Returns how many.
-    pub fn read_notifications(&self, up_to: i64) -> Result<usize> {
+    /// arrived after the page listed them stays unread. With `as_of`, the time
+    /// the page listed them (the list's `as_of`), an older notification that a
+    /// repeat changed since stays unread too. Returns how many.
+    pub fn read_notifications(&self, up_to: i64, as_of: Option<&str>) -> Result<usize> {
         self.write(|c| {
             Ok(c.execute(
-                "UPDATE notifications SET read_at = ?2 WHERE id <= ?1 AND read_at IS NULL",
-                params![up_to, now()],
+                "UPDATE notifications SET read_at = ?2 WHERE id <= ?1 AND read_at IS NULL
+                 AND (?3 IS NULL OR updated_at <= ?3)",
+                params![up_to, now(), as_of],
             )?)
         })
     }
 
-    /// Delete the notifications read or resolved, and the ones that need no
-    /// action, last changed before `before` (RFC 3339). An unresolved alert
-    /// is never deleted, and neither is an event. Returns how many went.
+    /// Delete the notifications last changed before `before` (RFC 3339) that
+    /// are resolved or need no action. An unresolved alert is never deleted,
+    /// read or not, and neither is an event. Returns how many went.
     pub fn prune_notifications(&self, before: &str) -> Result<usize> {
         self.write(|c| {
             let gone = c.execute(
                 "DELETE FROM notifications WHERE updated_at < ?1
-                 AND (resolved_at IS NOT NULL OR read_at IS NOT NULL OR severity != ?2)",
+                 AND (resolved_at IS NOT NULL OR severity != ?2)",
                 params![before, Severity::ActionRequired.as_str()],
             )?;
-            c.execute(
-                "DELETE FROM notification_sources
-                 WHERE notification_id NOT IN (SELECT id FROM notifications)",
-                [],
-            )?;
+            if gone > 0 {
+                c.execute(
+                    "DELETE FROM notification_sources
+                     WHERE notification_id NOT IN (SELECT id FROM notifications)",
+                    [],
+                )?;
+            }
             Ok(gone)
         })
     }

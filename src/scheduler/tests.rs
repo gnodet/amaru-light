@@ -2300,3 +2300,29 @@ async fn third_on_two_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> (i64, 
     assert!(integration.ends_with("-base") && fake.upstream_has(&integration).await);
     (third.id, integration)
 }
+
+/// An agent that keeps failing: the retried errors tell nothing, the last
+/// one and the block that follows are one alert, worded by the block.
+#[tokio::test]
+async fn retries_used_up_and_the_block_are_one_alert() {
+    let fake = Fake::new("").await;
+    fake.forge.update_issue(1, |_| {});
+    std::fs::write(fake.dir.path().join("agent/fail"), "").unwrap();
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    let all = || {
+        let filter = crate::db::NotificationFilter::All;
+        fake.svc.store.notifications(filter, None, 50).unwrap()
+    };
+    for _ in 0..4 {
+        settle(&scheduler).await;
+        assert!(all().is_empty(), "a retried error: {:?}", all());
+    }
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::Blocked)]);
+    let list = all();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].severity, crate::notify::Severity::ActionRequired);
+    assert_eq!(list[0].title, "me/app#1 is blocked");
+    assert!(list[0].description.contains("API overloaded"), "{list:?}");
+    assert!(list[0].resolved_at.is_none());
+}

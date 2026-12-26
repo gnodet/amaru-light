@@ -109,11 +109,6 @@ pub fn finished(ticket: i64) -> String {
     format!("ticket:{ticket}:finished")
 }
 
-/// The subject of a ticket's failed run.
-pub fn failed(ticket: i64) -> String {
-    format!("ticket:{ticket}:failed")
-}
-
 /// The subject of a cron job whose last run failed.
 pub fn cron_failed(job: i64) -> String {
     format!("cron:{job}:failed")
@@ -129,7 +124,7 @@ pub fn outranks(kind: &str, other: &str) -> bool {
 
 fn rank(kind: &str) -> u8 {
     match kind {
-        "ERROR" => 0,
+        "ERROR" | "RUN_FINISHED" => 0,
         "INTERVENTION_OPENED" | "AGENT_SIGNED_OUT" => 2,
         "STATE_DONE" => 3,
         _ => 1,
@@ -219,7 +214,7 @@ fn state(payload: &Value, ticket: &Ticket) -> Effect {
 }
 
 /// The ticket is done: its pull request merged, or its work ended without
-/// one. A failed run before is history.
+/// one.
 fn done(ticket: &Ticket) -> Effect {
     let title = format!("{} is done", ticket.reference());
     let subject = finished(ticket.id);
@@ -230,7 +225,7 @@ fn done(ticket: &Ticket) -> Effect {
         title,
         &ticket.title,
     );
-    Effect::tell(draft, vec![failed(ticket.id)])
+    Effect::tell(draft, Vec::new())
 }
 
 fn intervention(payload: &Value, ticket: &Ticket) -> Effect {
@@ -280,26 +275,25 @@ fn signed_out(kind: &str, payload: &Value, ticket: &Ticket) -> Effect {
 fn run_finished(payload: &Value, ticket: &Ticket) -> Effect {
     let (id, name) = (ticket.id, ticket.reference());
     let why = payload["why"].as_str().filter(|w| !w.is_empty());
-    match payload["status"].as_str() {
-        Some("succeeded") => {
-            let title = format!("{name}: the workflow run finished");
-            let draft = Draft::new(
-                finished(id),
-                "RUN_FINISHED",
-                Severity::Success,
-                title,
-                &ticket.title,
-            );
-            Effect::tell(draft, vec![failed(id)])
-        }
-        Some("failed") => {
-            let title = format!("{name}: the workflow run failed");
-            let text = why.unwrap_or(&ticket.title);
-            let draft = Draft::new(failed(id), "RUN_FINISHED", Severity::Error, title, text);
-            Effect::tell(draft, vec![finished(id)])
-        }
-        _ => Effect::none(),
-    }
+    let (subject, severity, title, text) = match payload["status"].as_str() {
+        Some("succeeded") => (
+            finished(id),
+            Severity::Success,
+            format!("{name}: the workflow run finished"),
+            ticket.title.as_str(),
+        ),
+        // The ticket blocks next: one alert for one cause, which the block's
+        // reason words and its unblocking resolves.
+        Some("failed") => (
+            attention(id),
+            Severity::Error,
+            format!("{name}: the workflow run failed"),
+            why.unwrap_or(&ticket.title),
+        ),
+        _ => return Effect::none(),
+    };
+    let draft = Draft::new(subject, "RUN_FINISHED", severity, title, text);
+    Effect::tell(draft, Vec::new())
 }
 
 /// What a finished run of the cron job `job`, named `name`, means.
@@ -425,7 +419,7 @@ mod tests {
             "RUN_FINISHED",
             r#"{"status": "failed", "why": "boom"}"#,
             State::Blocked,
-            Some(("failed", Severity::Error)),
+            Some(("attention", Severity::Error)),
         ),
         (
             "ERROR",
@@ -525,6 +519,7 @@ mod tests {
         assert!(!outranks("STATE", "INTERVENTION_OPENED"));
         assert!(outranks("STATE", "ERROR"));
         assert!(outranks("STATE_DONE", "RUN_FINISHED"));
+        assert!(outranks("STATE", "RUN_FINISHED"));
     }
 
     #[test]

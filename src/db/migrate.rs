@@ -411,12 +411,12 @@ fn create_notifications(tx: &Connection) -> Result<()> {
 /// Cancel each unfinished ticket that `find` returns as `(id, kept)`, where
 /// `kept` is the newer unfinished ticket of the same item that stays. Each one
 /// gets a reason, a `CANCELLED` event and its active workflow run ended, as
-/// `actions::cancel` would do. Returns how many were cancelled.
+/// `actions::cancel` would do. Returns the tickets cancelled.
 pub(super) fn cancel_shadowed(
     c: &Connection,
     find: &str,
     args: impl rusqlite::Params,
-) -> Result<usize> {
+) -> Result<Vec<i64>> {
     let pairs: Vec<(i64, i64)> = c
         .prepare(find)?
         .query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -428,7 +428,7 @@ pub(super) fn cancel_shadowed(
         crate::db::insert_event(c, id, None, "CANCELLED", &payload)?;
         crate::scheduler::log(&format!("cancelled ticket {id}: {reason}"));
     }
-    Ok(pairs.len())
+    Ok(pairs.into_iter().map(|(id, _)| id).collect())
 }
 
 /// Mark the ticket's row cancelled and end its active run, in SQL: the row may

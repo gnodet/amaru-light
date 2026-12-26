@@ -845,7 +845,7 @@ fn end(c: &Connection, run: i64, status: RunStatus, why: Option<&str>) -> Result
             |r| r.get(0),
         )
         .optional()?;
-    ticket.map_or(Ok(()), |t| super::notifications::settle(c, t))
+    ticket.map_or(Ok(()), |t| super::notifications::settle(c, t, None))
 }
 
 fn write_step(c: &Connection, id: i64, status: StepStatus, outcome: &Outcome) -> Result<()> {
