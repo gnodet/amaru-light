@@ -348,7 +348,7 @@ fn read_state_survives_a_restart_and_all_stops_at_up_to() {
     move_to(&store, &mut b, State::AwaitingReview);
     let shown = all(&store)[0].id;
     move_to(&store, &mut c, State::AwaitingReview);
-    assert_eq!(store.read_notifications(shown).unwrap(), 2);
+    assert_eq!(store.read_notifications(shown, None).unwrap(), 2);
     assert_eq!(store.unread_notifications().unwrap(), 1);
     let before = all(&store);
     drop(store);
@@ -401,21 +401,12 @@ fn retention_never_deletes_an_unresolved_alert() {
     let events = store.events(done.id, 0).unwrap().len();
     let old = "UPDATE notifications SET updated_at = '2000-01-01T00:00:00+00:00'";
     store.with(|c| Ok(c.execute(old, [])?)).unwrap();
-    // The review of `done` (resolved), its success, and the read block.
-    assert_eq!(
-        store
-            .prune_notifications("2001-01-01T00:00:00+00:00")
-            .unwrap(),
-        3
-    );
-    assert_eq!(
-        summary(&store),
-        [(
-            notify::attention(waiting.id),
-            Severity::ActionRequired,
-            false
-        )]
-    );
+    // The review of `done` (resolved) and its success; the block stays, read
+    // or not, as long as its ticket is blocked.
+    let gone = store.prune_notifications("2001-01-01T00:00:00+00:00");
+    assert_eq!(gone.unwrap(), 2);
+    let alert = |id| (notify::attention(id), Severity::ActionRequired, false);
+    assert_eq!(summary(&store), [alert(waiting.id), alert(read.id)]);
     assert_eq!(store.events(done.id, 0).unwrap().len(), events);
     assert_eq!(store.prune_notifications(&now()).unwrap(), 0);
 }
@@ -484,4 +475,109 @@ fn filters_and_pages_newest_first() {
         .unwrap();
     assert_eq!(unread.len(), 4);
     assert_eq!(NotificationFilter::parse("nope"), None);
+}
+
+/// "Mark all as read" with the time of the list leaves unread an older
+/// notification that a repeat changed since.
+#[test]
+fn reading_all_as_of_a_list_keeps_a_changed_repeat_unread() {
+    let (_dir, store) = store();
+    let mut a = claim(&store, 30);
+    let mut b = claim(&store, 31);
+    block(&store, &mut a, "first");
+    move_to(&store, &mut b, State::AwaitingReview);
+    let listed = all(&store);
+    let as_of = now();
+    std::thread::yield_now();
+    block(&store, &mut a, "second");
+    let marked = store.read_notifications(listed[0].id, Some(&as_of));
+    assert_eq!(marked.unwrap(), 1);
+    let changed = store.notification(listed[1].id).unwrap().unwrap();
+    assert!(changed.read_at.is_none(), "{changed:?}");
+}
+
+/// A rejection leaves the ticket blocked with a new reason, saved without an
+/// event: the alert says the reason, not the approval nobody waits for.
+#[test]
+fn an_alert_whose_intervention_closed_says_what_the_ticket_waits_for() {
+    let (_dir, store) = store();
+    let mut t = claim(&store, 32);
+    let (run, _, asked) = ask(&store, &t, InterventionKind::Approval);
+    block(&store, &mut t, "the workflow waits for an approval");
+    assert_eq!(all(&store)[0].title, "me/app#32 waits for an approval");
+    store
+        .answer_intervention(asked, &json!({"approved": false}), "me")
+        .unwrap();
+    store.cancel_run(run, "rejected").unwrap();
+    t.reason = Some("me rejected it".into());
+    store.save(&mut t).unwrap();
+    let alert = &all(&store)[0];
+    assert_eq!(
+        (alert.title.as_str(), alert.description.as_str()),
+        ("me/app#32 is blocked", "me rejected it")
+    );
+    assert!(alert.resolved_at.is_none());
+}
+
+/// A failed run and the block that follows are one alert, which unblocking
+/// resolves.
+#[test]
+fn a_failed_run_merges_into_the_block_that_follows() {
+    let (_dir, store) = store();
+    let mut t = claim(&store, 33);
+    let graph = builtin::default_graph();
+    let first = plan::start_at(&graph, &graph.start);
+    let run = store
+        .start_run(t.id, builtin::DEFAULT_ID, 1, &first)
+        .unwrap();
+    let failed = json!({"status": "failed", "why": "the checks failed"});
+    store
+        .run_event(t.id, (run.id, None), "RUN_FINISHED", &failed)
+        .unwrap();
+    block(&store, &mut t, "the run failed: the checks failed");
+    let list = summary(&store);
+    assert_eq!(
+        list,
+        [(notify::attention(t.id), Severity::ActionRequired, false)]
+    );
+    move_to(&store, &mut t, State::Implementing);
+    assert!(summary(&store)[0].2);
+}
+
+/// Settling kinds cancels a duplicate that waited for a review: its alert
+/// resolves.
+#[test]
+fn a_duplicate_cancelled_by_settling_kinds_resolves_its_alert() {
+    let (_dir, store) = store();
+    let mut old = claim(&store, 34);
+    move_to(&store, &mut old, State::AwaitingReview);
+    // An older build left a second unfinished ticket of the item, before
+    // tickets had kinds.
+    let mut new = claim(&store, 35);
+    store.unsettle_kinds().unwrap();
+    let same =
+        "UPDATE tickets SET number = 34, data = json_set(data, '$.number', 34) WHERE id = ?1";
+    store.with(|c| Ok(c.execute(same, [new.id])?)).unwrap();
+    new.number = 34;
+    store.settle_kinds("me/app", &Kind::GitHub).unwrap();
+    assert_eq!(store.get(old.id).unwrap().unwrap().state, State::Cancelled);
+    assert!(summary(&store)[0].2, "{:?}", all(&store));
+}
+
+/// At the first start, a ticket that is not blocked but has an approval
+/// waiting gets its alert too.
+#[test]
+fn the_first_start_alerts_an_open_intervention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state/amaru.db");
+    let store = Store::open(&path).unwrap();
+    let mut t = claim(&store, 36);
+    ask(&store, &t, InterventionKind::Approval);
+    move_to(&store, &mut t, State::Implementing);
+    before_notifications(&store);
+    drop(store);
+    let again = Store::open(&path).unwrap();
+    let list = all(&again);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].title, "me/app#36 waits for an approval");
 }

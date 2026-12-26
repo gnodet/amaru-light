@@ -45,12 +45,14 @@ async fn list(State(web): State<Web>, Query(q): Query<ListQuery>) -> ApiResult<V
     })?;
     let limit = q.limit.unwrap_or(50).clamp(1, MAX_NOTIFICATIONS);
     let store = &web.svc.store;
+    let as_of = crate::db::now();
     let items = store.notifications(filter, q.before, limit)?;
     let full = i64::try_from(items.len()).is_ok_and(|n| n == limit);
     let next_before = items.last().filter(|_| full).map(|n| n.id);
     let unread = store.unread_notifications()?;
     Ok(Json(
-        json!({ "notifications": items, "next_before": next_before, "unread": unread }),
+        json!({ "notifications": items, "next_before": next_before, "unread": unread,
+                "as_of": as_of }),
     ))
 }
 
@@ -71,10 +73,17 @@ struct ReadAll {
     /// The newest notification the page showed: one that arrived since
     /// stays unread.
     up_to: i64,
+    /// The `as_of` of that list: a notification a repeat changed since stays
+    /// unread although its id is older.
+    #[serde(default)]
+    as_of: Option<String>,
 }
 
 async fn read_all(State(web): State<Web>, Json(body): Json<ReadAll>) -> ApiResult<Value> {
-    let marked = web.svc.store.read_notifications(body.up_to)?;
+    let marked = web
+        .svc
+        .store
+        .read_notifications(body.up_to, body.as_of.as_deref())?;
     let unread = web.svc.store.unread_notifications()?;
     Ok(Json(json!({ "marked": marked, "unread": unread })))
 }
