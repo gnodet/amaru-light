@@ -152,3 +152,37 @@ async fn tells_when_another_process_wrote() {
     store.tell_others_changes().unwrap();
     assert_eq!(told(&mut reader).await, [Notice::Resync]);
 }
+
+/// A notification is told once its transaction ends, with no text, and so is
+/// marking it read; writes that tell nothing a person needs make none.
+#[tokio::test]
+async fn tells_of_notifications_once_they_are_saved() {
+    let (_dir, store) = store();
+    let mut ticket = store
+        .claim("me/app", 5, "Title", Origin::Manual)
+        .unwrap()
+        .unwrap();
+    let mut reader = store.changes().read(None);
+    store.event(ticket.id, "AGENT_TEXT", &json!({})).unwrap();
+    let quiet = told(&mut reader).await;
+    assert!(!quiet.contains(&Notice::Notifications), "{quiet:?}");
+    ticket.state = crate::ticket::State::Blocked;
+    let to = json!({ "to": "BLOCKED" });
+    store
+        .save_with_event(&mut ticket, None, "STATE", &to)
+        .unwrap();
+    let told_now = told(&mut reader).await;
+    assert_eq!(
+        told_now
+            .iter()
+            .filter(|n| **n == Notice::Notifications)
+            .count(),
+        1
+    );
+    let filter = crate::db::NotificationFilter::All;
+    let id = store.notifications(filter, None, 1).unwrap()[0].id;
+    store.read_notification(id).unwrap();
+    assert_eq!(told(&mut reader).await, [Notice::Notifications]);
+    let json = serde_json::to_value(Notice::Notifications).unwrap();
+    assert_eq!(json, json!({ "kind": "notifications" }));
+}

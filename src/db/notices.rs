@@ -98,6 +98,7 @@ fn notices(c: &Connection, table: &str, row: i64, changed: bool) -> Result<Vec<N
             vec![Notice::Cron { id }]
         }
         "settings" => setting(c, row)?.into_iter().collect(),
+        "notifications" => vec![Notice::Notifications],
         _ => Vec::new(),
     })
 }

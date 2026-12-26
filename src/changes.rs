@@ -81,6 +81,9 @@ pub enum Notice {
     },
     /// Worktrees were deleted.
     Worktrees,
+    /// A notification was added, changed, read, resolved or deleted
+    /// (`crate::notify`): ask for the list and the unread count again.
+    Notifications,
     /// Anything may have changed: read everything again.
     Resync,
 }

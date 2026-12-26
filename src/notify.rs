@@ -86,9 +86,11 @@
 //! unread; with `as_of`, an older one that a repeat changed since stays unread
 //! too. Writes use the token and the action header like every other change.
 //!
-//! **Live delivery** is not there yet: once the page's change channel (#287)
-//! exists, the daemon publishes `{"kind":"notifications"}` on it after the
-//! transaction commits. Classification and storage do not depend on it.
+//! **Live delivery.** Every write to the `notifications` table is told to the
+//! open pages as `{"kind":"notifications"}` on `GET /api/live` once its
+//! transaction has ended (`src/db/notices.rs`), with no text, like the other
+//! notices. Classification and storage do not depend on it: with no page
+//! open, notifications are still created.
 
 use crate::{
     db::Store,

@@ -679,7 +679,13 @@ async fn notifications_of(world: &World, ticket: i64) -> Vec<(String, String, bo
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn notifications_follow_a_ticket_from_claim_to_merge() {
     let mut world = World::new(&DEFAULT).await;
-    let (number, ticket) = world.issue_to_pull_request().await;
+    world.start();
+    let live = Live::open(&world, "live.txt", None).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]));
+    let number = number.unwrap();
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
     let pr = opened_from_the_fork(&world, number, &ticket).await;
     let id = ticket["id"].as_i64().unwrap();
     let review = format!("me/app#{number} waits for a review");
@@ -688,6 +694,11 @@ async fn notifications_follow_a_ticket_from_claim_to_merge() {
     assert_eq!(waiting.last(), Some(&alert(false, false)), "{waiting:#?}");
     let failed = waiting.iter().any(|n| n.1 == "error");
     assert!(!failed, "nothing failed: {waiting:#?}");
+    // The open page is told, with no text.
+    let told = json!({ "kind": "notifications" });
+    world
+        .until("the page hears of the alert", |_| live.has(&told))
+        .await;
 
     // Reading the alert does not resolve it: the review still waits.
     read_newest_unresolved(&world).await;
@@ -696,20 +707,25 @@ async fn notifications_follow_a_ticket_from_claim_to_merge() {
 
     world.hub.merge("me/app", pr).await.unwrap();
     world.wait_for(number, "DONE").await;
-    let (reviews, rest): (Vec<_>, Vec<_>) = notifications_of(&world, id)
+    merged_notifications(&world, id, number, &alert(true, true)).await;
+    check_invariants(&world);
+}
+
+/// After the merge: the review alert resolved, and one success, also when a
+/// workflow run finished first.
+async fn merged_notifications(
+    world: &World,
+    id: i64,
+    number: u64,
+    review: &(String, String, bool, bool),
+) {
+    let (reviews, rest): (Vec<_>, Vec<_>) = notifications_of(world, id)
         .await
         .into_iter()
-        .partition(|n| n.0 == review);
-    assert_eq!(reviews, [alert(true, true)]);
-    let done = (
-        format!("me/app#{number} is done"),
-        "success".to_owned(),
-        false,
-        false,
-    );
-    // One success, also when a workflow run finished first.
-    assert_eq!(rest, [done]);
-    check_invariants(&world);
+        .partition(|n| n.0 == review.0);
+    assert_eq!(reviews, std::slice::from_ref(review));
+    let done = format!("me/app#{number} is done");
+    assert_eq!(rest, [(done, "success".to_owned(), false, false)]);
 }
 
 /// Mark read the newest unresolved notification, through the API.
