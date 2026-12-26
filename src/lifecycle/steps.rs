@@ -1233,8 +1233,14 @@ impl Job<'_> {
             return Ok(true);
         }
         // The rebase drops commits the base already has. Without any left,
-        // GitHub would refuse the pull request, at every retry.
-        if self.ticket.pr_number.is_none() && !self.has_commits().await? {
+        // GitHub would refuse the pull request, at every retry. A ticket on
+        // an integration branch may have none of its own: its pull request
+        // opens on the project's base, which lacks its parents' commits
+        // (`choose_pr_target`).
+        if self.ticket.pr_number.is_none()
+            && !self.ticket.on_integration()
+            && !self.has_commits().await?
+        {
             return Err(self.nothing_to_propose(
                 "nothing is left to propose: the base branch already has every change of the agent",
             ));
