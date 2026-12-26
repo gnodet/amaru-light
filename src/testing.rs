@@ -177,6 +177,13 @@ case "$prompt" in
       fi
     fi
     echo '{"status":"done","summary":"Caught up with the author"}' > .amaru/result.json ;;
+  *"You are merging the work"*) if [ -f "$dir/redo-merge" ]; then
+      c merge --abort; echo both > clash.txt; c add clash.txt; c commit -qm "by hand"
+    elif [ ! -f "$dir/leave-merge" ]; then
+      for f in $(c diff --name-only --diff-filter=U); do echo both > "$f"; c add "$f"; done
+      c commit -q --no-edit
+    fi
+    if [ ! -f "$dir/merge-no-result" ]; then echo '{"status":"done","summary":"Merged the parents"}' > .amaru/result.json; fi ;;
   *"Rebase"*) cmd=$(printf '%s' "$prompt" | sed -n 's/.*run `git \([^`]*\)`.*/\1/p' | head -n1)
     [ -z "$cmd" ] && cmd="rebase upstream/main"
     if [ -f "$dir/merge-instead" ]; then c merge -q --no-edit upstream/main

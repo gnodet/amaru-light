@@ -477,6 +477,9 @@ pub struct Job<'a> {
     delivered: Vec<i64>,
     /// Files written to `.amaru/context/` by the last `prepare_agent_input()`.
     context_files: Vec<String>,
+    /// Where the agent's turn runs instead of the ticket's worktree: the
+    /// temporary worktree of a merge of the ticket's parents (`turn_in`).
+    turn_dir: Option<PathBuf>,
 }
 
 /// The role text and resource versions a profile's turn used.
@@ -503,6 +506,7 @@ impl<'a> Job<'a> {
             timeout: None,
             delivered: Vec::new(),
             context_files: Vec::new(),
+            turn_dir: None,
         })
     }
 
@@ -591,7 +595,9 @@ impl<'a> Job<'a> {
         }
         self.ensure_fork().await?;
         let target = self.target();
-        let worktree = self.ticket.worktree.as_deref();
+        // A turn run elsewhere (`turn_in`) checks where it runs: the ticket's
+        // worktree may be gone, as for a ticket back from a terminal state.
+        let worktree = self.turn_dir.as_deref().or(self.ticket.worktree.as_deref());
         self.svc
             .workspace
             .ensure_remotes(&target, worktree)

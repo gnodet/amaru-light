@@ -5309,36 +5309,234 @@ async fn the_last_merged_parent_retargets_to_main_and_deletes_the_integration_br
 }
 
 #[tokio::test]
-async fn parents_that_start_to_conflict_leave_the_pull_request_as_it_is() {
+async fn parents_the_agent_cannot_merge_leave_the_pull_request_as_it_is() {
     let fake = Fake::new("").await;
     let (_, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
     let second_branch = second.branch.clone().unwrap();
     let third_branch = third.branch.clone().unwrap();
     let before = tip(&fake, &third_branch).await;
-    // The second parent now adds the first's file with other content.
+    // The second parent now adds the first's file with other content, and
+    // the agent leaves the merge unfinished.
     fake.push_commit(&second_branch, "one.txt", "clash\n").await;
+    std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
     let third = poll_review(&fake.svc, third).await.unwrap();
     assert_eq!(third.state, State::Publishing);
     let third = drive(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
     assert!(has_event(&fake, &third, "STACK_CONFLICT"));
+    assert!(!has_event(&fake, &third, "PARENTS_MERGED"));
     assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [1, 2]);
     assert_eq!(tip(&fake, &third_branch).await, before, "the branch moved");
     assert!(!has_event(&fake, &third, "REBASE_CONFLICT"));
+    assert!(!merge_dir(&fake, &third).exists());
     // The next poll does not publish again for the same parent tips.
     let states = events_on(&fake, &third, "STATE").len();
     let third = poll_review(&fake.svc, third).await.unwrap();
     assert_eq!(third.state, State::AwaitingReview);
     assert_eq!(events_on(&fake, &third, "STATE").len(), states);
-    // Once the second parent moves, the branch is rebuilt.
-    fake.push_commit(&second_branch, "one.txt", "one\n").await;
+    assert_eq!(merge_turns(&fake), 1);
+    Box::pin(rebuilt_once_the_parent_moves(&fake, third, &second_branch)).await;
+}
+
+/// The parent on `branch` moves to the content the other parent has: the
+/// integration branch of `ticket` is rebuilt and its branch takes it in.
+async fn rebuilt_once_the_parent_moves(fake: &Fake, ticket: Ticket, branch: &str) {
+    fake.push_commit(branch, "one.txt", "one\n").await;
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::Publishing);
+    let ticket = drive(fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(ticket.stack_conflict.is_none());
+    let parent_tip = tip(fake, branch).await;
+    let own = ticket.branch.clone().unwrap();
+    assert!(upstream_contains(fake, &own, &parent_tip).await);
+}
+
+/// The agent's turns on a merge of two parents, so far.
+fn merge_turns(fake: &Fake) -> usize {
+    let prompts = fake.prompts();
+    prompts
+        .iter()
+        .filter(|p| p.contains("You are merging the work"))
+        .count()
+}
+
+/// Where the temporary worktree of `ticket`'s merges of its parents goes.
+fn merge_dir(fake: &Fake, ticket: &Ticket) -> PathBuf {
+    let integration = format!("{}-base", ticket.branch.as_deref().unwrap());
+    fake.svc.workspace.merge_dir("me/app", &integration)
+}
+
+/// The `by` of each `PARENTS_MERGED` event of `ticket`.
+fn merged_by(fake: &Fake, ticket: &Ticket) -> Vec<String> {
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    events
+        .iter()
+        .filter(|e| e.kind == "PARENTS_MERGED")
+        .map(|e| e.payload["by"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The merge turn ran in a session of its own: the ticket's first turn
+/// after it starts a new one.
+fn merged_in_a_session_of_its_own(fake: &Fake) {
+    let prompts = fake.prompts();
+    let at = prompts
+        .iter()
+        .position(|p| p.contains("You are merging the work"));
+    let at = at.unwrap() + 1;
+    assert!(prompts[at].contains("You are working on issue"));
+    let next = &fake.turns()[at];
+    assert!(!next.contains("--resume"), "{next}");
+}
+
+/// Issues 1 and 2 in review, whose branches then add `clash.txt` each with
+/// its own content, and issue 3, which depends on both, claimed.
+async fn clashing_parents_and_a_child(fake: &Fake) -> (Ticket, Ticket) {
+    let first = drive(fake, fake.claim(1).await).await;
+    let second = drive(fake, fake.claim(2).await).await;
+    assert_eq!(second.state, State::AwaitingReview);
+    fake.push_commit(first.branch.as_deref().unwrap(), "clash.txt", "one\n")
+        .await;
+    fake.push_commit(second.branch.as_deref().unwrap(), "clash.txt", "two\n")
+        .await;
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    (first, fake.claim(3).await)
+}
+
+#[tokio::test]
+async fn the_agent_merges_conflicting_parents_once_and_git_remembers() {
+    let fake = Fake::new("").await;
+    let (first, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
+    assert_eq!(merged_by(&fake, &third), ["agent"]);
+    let worktree = third.worktree.clone().unwrap();
+    assert_eq!(file(&worktree, "clash.txt"), "both\n");
+    assert_eq!(own_commits(&fake, &third).await, 1);
+    assert!(!merge_dir(&fake, &third).exists());
+    merged_in_a_session_of_its_own(&fake);
+    // The first parent gains an unrelated commit: the integration branch is
+    // rebuilt with the resolution Git remembers, and no new turn.
+    let first_branch = first.branch.clone().unwrap();
+    fake.push_commit(&first_branch, "more.txt", "more\n").await;
     let third = poll_review(&fake.svc, third).await.unwrap();
     assert_eq!(third.state, State::Publishing);
     let third = drive(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
-    assert!(third.stack_conflict.is_none());
-    let parent_tip = tip(&fake, &second_branch).await;
+    assert_eq!(merge_turns(&fake), 1, "the second build spent a turn");
+    assert_eq!(merged_by(&fake, &third), ["agent", "memory"]);
+    assert!(has_event(&fake, &third, "INTEGRATION_REBUILT"));
+    let parent_tip = tip(&fake, &first_branch).await;
+    let third_branch = third.branch.clone().unwrap();
     assert!(upstream_contains(&fake, &third_branch, &parent_tip).await);
+    let show = format!("{third_branch}:clash.txt");
+    assert_eq!(fake.upstream_git(&["show", &show]).await.unwrap(), "both\n");
+    assert_eq!(own_commits(&fake, &third).await, 1);
+}
+
+#[tokio::test]
+async fn an_unfinished_merge_of_the_parents_leaves_the_ticket_waiting() {
+    let fake = Fake::new("").await;
+    let (_, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
+    std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::Waiting, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
+    assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [1, 2]);
+    assert!(third.worktree.is_none());
+    assert!(!merge_dir(&fake, &third).exists());
+    let integration = format!("{}-base", third.branch.as_deref().unwrap());
+    assert!(!fake.upstream_has(&integration).await);
+}
+
+#[tokio::test]
+async fn a_merge_the_agent_redoes_by_hand_leaves_the_ticket_waiting() {
+    let fake = Fake::new("").await;
+    let (_, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
+    std::fs::write(fake.dir.path().join("agent/redo-merge"), "").unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::Waiting, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
+    assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [1, 2]);
+    assert!(merged_by(&fake, &third).is_empty());
+    assert!(!merge_dir(&fake, &third).exists());
+}
+
+#[tokio::test]
+async fn a_merge_turn_that_fails_leaves_a_published_ticket_in_review() {
+    let fake = Fake::new("").await;
+    let (_, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    let second_branch = second.branch.clone().unwrap();
+    fake.push_commit(&second_branch, "one.txt", "clash\n").await;
+    // The agent leaves the merge and writes no result: the turn would block.
+    for flag in ["leave-merge", "merge-no-result"] {
+        std::fs::write(fake.dir.path().join("agent").join(flag), "").unwrap();
+    }
+    let third = poll_review(&fake.svc, third).await.unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert!(has_event(&fake, &third, "MERGE_TURN_FAILED"));
+    assert!(has_event(&fake, &third, "STACK_CONFLICT"));
+    assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [1, 2]);
+    assert!(!merge_dir(&fake, &third).exists());
+}
+
+#[tokio::test]
+async fn a_ticket_back_from_cancelled_has_its_conflicting_parents_merged() {
+    let fake = Fake::new("").await;
+    let (_, second, third) = Box::pin(two_parents_and_a_child(&fake)).await;
+    crate::actions::cancel(&fake.svc, third.id).await.unwrap();
+    let worktree = third.worktree.clone().unwrap();
+    fake.svc
+        .workspace
+        .remove("me/app", &worktree)
+        .await
+        .unwrap();
+    // Meanwhile the parents start to conflict.
+    let second_branch = second.branch.clone().unwrap();
+    fake.push_commit(&second_branch, "one.txt", "clash\n").await;
+    let guided = crate::actions::guide(&fake.svc, third.id, "Add docs", "me").await;
+    assert_eq!(guided.unwrap().state, State::AddressingReview);
+    let third = fake.svc.store.get(third.id).unwrap().unwrap();
+    let third = drive(&fake, third).await;
+    assert_eq!(third.state, State::AwaitingReview, "{:?}", third.reason);
+    assert_eq!(merge_turns(&fake), 1);
+    assert_eq!(merged_by(&fake, &third), ["agent"]);
+    let worktree = third.worktree.clone().unwrap();
+    assert_eq!(file(&worktree, "one.txt"), "both\n");
+}
+
+#[tokio::test]
+async fn a_cancelled_ticket_loses_the_merge_worktree_it_left() {
+    let fake = Fake::new("").await;
+    let (_, third) = Box::pin(clashing_parents_and_a_child(&fake)).await;
+    std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
+    let third = drive(&fake, third).await;
+    // As a daemon stopped during the merge turn would leave it.
+    let dir = merge_dir(&fake, &third);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::actions::cancel(&fake.svc, third.id).await.unwrap();
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn a_parent_that_conflicts_with_the_base_alone_waits_without_a_turn() {
+    let fake = Fake::new("").await;
+    drive(&fake, fake.claim(1).await).await;
+    let second = drive(&fake, fake.claim(2).await).await;
+    fake.push_commit(second.branch.as_deref().unwrap(), "base.txt", "two\n")
+        .await;
+    fake.upstream_commit("base.txt", "main\n").await;
+    fake.forge.set_blocked_by(3, vec![1, 2]);
+    let third = drive(&fake, fake.claim(3).await).await;
+    assert_eq!(third.state, State::Waiting, "{:?}", third.reason);
+    assert_eq!(third.stack_conflict.as_ref().unwrap().parents, [2]);
+    assert_eq!(merge_turns(&fake), 0);
+    let reason = third.reason.clone().unwrap();
+    assert!(reason.contains("conflicts with main"), "{reason}");
 }
 
 #[tokio::test]

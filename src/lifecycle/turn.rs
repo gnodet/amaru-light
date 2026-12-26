@@ -176,7 +176,7 @@ impl Job<'_> {
     ) -> Result<TurnResult> {
         let without = self.withheld();
         let mcp = self.mcp_servers(agent_name, agent, session, &without)?;
-        let cwd = self.worktree()?;
+        let cwd = self.turn_cwd()?;
         let place = self.place(&cwd, without);
         let how = session.map_or_else(|| "new session".to_owned(), |s| format!("session {s}"));
         self.log(&format!("{agent_name} turn started ({how})"));
@@ -639,6 +639,32 @@ impl Job<'_> {
         Ok(active.is_some_and(|r| r.id == run))
     }
 
+    /// Run a turn of a session of its own in `dir`, a worktree that is not
+    /// the ticket's (the temporary worktree of a merge of its parents), and
+    /// return the result file. Nothing of the ticket's session is kept.
+    pub(super) async fn turn_in(
+        &mut self,
+        dir: std::path::PathBuf,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<Report> {
+        let saved = self.turn_dir.replace(dir);
+        let report = self
+            .turn_reading(agent, prompt, Session::Separate, contract::read)
+            .await;
+        self.turn_dir = saved;
+        report
+    }
+
+    /// Where a turn runs: the ticket's worktree, unless `turn_in` runs it
+    /// elsewhere.
+    fn turn_cwd(&self) -> Result<std::path::PathBuf> {
+        match &self.turn_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => self.worktree(),
+        }
+    }
+
     /// Run a workflow step's turn and return its validated step report.
     /// The role comes from the step's profile, not the engineer's prompt.
     pub(super) async fn step_turn(
@@ -732,7 +758,7 @@ impl Job<'_> {
         mode: Session,
         read: fn(&std::path::Path) -> Result<T>,
     ) -> Result<T> {
-        let worktree = self.worktree()?;
+        let worktree = self.turn_cwd()?;
         self.ensure_remotes().await?;
         contract::clear(&worktree)?;
         let prompt = self.with_profile(agent, prompt, mode, &worktree)?;
