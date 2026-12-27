@@ -1,6 +1,6 @@
 //! Putting the change of a merged pull request on another branch.
 
-use super::{Workspace, git, git_text, lines};
+use super::{WITHOUT_RERERE, Workspace, git, git_text, lines};
 use crate::forge::PullCommit;
 use anyhow::{Context, Result, bail};
 use std::{collections::HashSet, path::Path};
@@ -102,7 +102,11 @@ impl Workspace {
         }
         let mut args = change.args();
         loop {
-            let Err(error) = git(worktree, &args).await else {
+            // Without `rerere`: a conflict resolved once, by an earlier run's
+            // agent, would come back staged with nothing unmerged, and read
+            // here as a failure instead of the conflict it is.
+            let run = [&WITHOUT_RERERE[..], &args[..]].concat();
+            let Err(error) = git(worktree, &run).await else {
                 return Ok(Picked::Clean);
             };
             let unmerged = ["diff", "--name-only", "--diff-filter=U"];

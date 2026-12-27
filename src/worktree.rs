@@ -744,7 +744,7 @@ impl Workspace {
         // Without `rerere`: a remembered resolution staged by
         // `rerere.autoUpdate` can leave the index clean, which would read as
         // an empty commit and be skipped, where the pick must be given up.
-        const PICK: [&str; 3] = ["-c", "rerere.enabled=false", "cherry-pick"];
+        const PICK: [&str; 3] = [WITHOUT_RERERE[0], WITHOUT_RERERE[1], "cherry-pick"];
         let mut args: Vec<&str> = [&PICK[..], &[&range[..]]].concat();
         loop {
             if git(worktree, &args).await.is_ok() {
@@ -1173,6 +1173,11 @@ async fn ensure_comment_char(mirror: &Path) -> Result<()> {
     git(mirror, &["config", "core.commentChar", ";"]).await?;
     Ok(())
 }
+
+/// Put before a `git` command that must not replay a remembered resolution:
+/// a cherry-pick reads a stop with nothing unmerged as an empty commit, or as
+/// a failure, where `rerere.autoUpdate` staged a resolution of a conflict.
+const WITHOUT_RERERE: [&str; 2] = ["-c", "rerere.enabled=false"];
 
 /// How long, in days, the clone keeps a recorded conflict resolution.
 const RERERE_DAYS: &str = "365";
