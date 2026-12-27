@@ -1288,7 +1288,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_script, daemon, handle) = start(vec![], dir.path()).await;
         handle.abort();
+        // The aborted task holds the first host, and its lock on the root, until
+        // it ends: the second host must not start before that.
+        let _ = handle.await;
         let url = daemon.transport.url.clone();
+        assert_eq!(Arc::strong_count(&daemon), 1, "nothing else holds the host");
         drop(daemon);
         let mut config = Config::new(&url, "mac1", &dir.path().join("root"), "wrong").unwrap();
         config.tuning.retry_min = Duration::from_millis(5);
