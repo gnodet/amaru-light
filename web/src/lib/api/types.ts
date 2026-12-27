@@ -189,14 +189,17 @@ export type ReviewBy = 'me' | 'others'
  * waits for your review (in the fork, or `review.by: me`) or for others'. */
 export type WaitingOn = 'you' | 'others'
 
-/** `GET /api/hosts` (`HostView` in src/host/hub.rs): a host that said hello
+/** `GET /api/hosts` (`HostEntry` in src/web/host.rs): a host that said hello
  *  since the daemon started. Empty when hosts are disabled. */
 export interface HostView {
   name: string
   platform: string
   online: boolean
-  /** The ticket that holds the host. */
-  ticket: number | null
+  /** The tickets that hold a slot of the host, by id. */
+  tickets: number[]
+  /** How many tickets the host runs at once; `tickets` may hold more after a
+   *  reload lowered it. */
+  slots: number
 }
 
 export interface TicketEvent {

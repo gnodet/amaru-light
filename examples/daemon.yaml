@@ -97,10 +97,17 @@ projects:
 # its own --name; `env` is merged over the runtime's, `command` and `args`
 # replace it. Everything else — the driver, the login commands, the model —
 # stays the runtime's.
+#
+# `slots` is how many tickets a host runs at once, 1 when not set. Each
+# ticket has its own worktree on the host, build output and all, so disk
+# is usually the limit before cores or memory: a Rust worktree with its
+# target/ can take 10 to 20 GB. Lowered on a reload while tickets run, the
+# host keeps them and takes no new one until it is under the new number.
 # hosts:
 #   enabled: true
 #   hosts:
 #     macbook:
+#       slots: 2
 #       agents:
 #         claude:
 #           command: /opt/homebrew/bin/claude

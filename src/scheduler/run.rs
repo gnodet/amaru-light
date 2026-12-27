@@ -357,15 +357,24 @@ impl Scheduler {
         Ok(permit)
     }
 
-    /// Keep a free host for `ticket`: `sticky`, its own, or any one where
-    /// its agents are signed in.
+    /// Keep a slot of a host for `ticket`: on `sticky`, its own, or on any
+    /// one where its agents are signed in. Each host runs as many tickets
+    /// as its `slots` in the settings of the moment, so a reload applies to
+    /// the next reservation.
     fn reserve(
         &self,
         hub: &Arc<crate::host::Hub>,
         ticket: &Ticket,
         sticky: Option<&str>,
     ) -> Option<Permit> {
-        hub.reserve(ticket.id, sticky, &|host| self.usable_by(ticket, host))
+        let svc = self.svc();
+        let hosts = &svc.settings.daemon.hosts;
+        hub.reserve(
+            ticket.id,
+            sticky,
+            &|host| self.usable_by(ticket, host),
+            &|host| hosts.slots(host),
+        )
     }
 
     /// Log that the ticket waits for a host, and record it on its page with
@@ -397,14 +406,15 @@ impl Scheduler {
         );
     }
 
-    /// The tickets that hold a host, as `owner/name#N (state) on host`.
+    /// The tickets that hold a slot of a host, as `owner/name#N (state) on
+    /// host`.
     fn host_holders(&self, hub: &crate::host::Hub) -> Vec<String> {
         // Only the log and the event name the holders: one that cannot be
         // read is named by its id.
         let held = hub
             .hosts()
             .into_iter()
-            .filter_map(|h| Some((h.ticket?, h.name)));
+            .flat_map(|h| h.tickets.into_iter().map(move |id| (id, h.name.clone())));
         held.map(|(id, host)| match self.svc().store.get(id) {
             Ok(Some(t)) => format!("{} ({}) on {host}", t.reference(), t.state),
             Ok(None) => format!("ticket {id} on {host}"),

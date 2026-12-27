@@ -3,8 +3,8 @@ import type { HostView } from './api/types'
 import { hostProblem, hostProblemTone, ticketHost } from './hosts'
 
 const hosts: HostView[] = [
-  { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
-  { name: 'old-linux', platform: 'linux-x86_64', online: false, ticket: null },
+  { name: 'build-mac', platform: 'macos-aarch64', online: true, tickets: [1], slots: 1 },
+  { name: 'old-linux', platform: 'linux-x86_64', online: false, tickets: [], slots: 1 },
 ]
 
 describe('ticketHost', () => {

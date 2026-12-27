@@ -460,8 +460,8 @@ const waitingOn = (side: string | null): TicketPage | null => {
 }
 
 const hosts: HostView[] = [
-  { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
-  { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: 3 },
+  { name: 'build-mac', platform: 'macos-aarch64', online: true, tickets: [1], slots: 2 },
+  { name: 'spare-linux', platform: 'linux-x86_64', online: false, tickets: [3], slots: 1 },
 ]
 
 const counts: TicketCounts = {

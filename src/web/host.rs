@@ -7,7 +7,7 @@
 
 use super::{Web, authorized, error};
 use crate::host::{
-    hub::{HelloError, NameTaken, UnknownSession},
+    hub::{HelloError, HostView, NameTaken, UnknownSession},
     protocol::{Done, Hello, Lines, PROTOCOL, Poll},
 };
 use axum::{
@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::Serialize;
 use std::time::Duration;
 
 /// The environment variable that holds the token hosts present.
@@ -69,9 +70,28 @@ fn gone(_: UnknownSession) -> Response {
     error(StatusCode::GONE, "unknown session: say hello again")
 }
 
+/// A host on the page: what the hub knows, and how many tickets the
+/// settings let it run at once. `tickets` may hold more than `slots` after
+/// a reload lowered it: the host keeps them and takes no new one.
+#[derive(Serialize)]
+struct HostEntry {
+    #[serde(flatten)]
+    view: HostView,
+    slots: usize,
+}
+
 async fn list(State(web): State<Web>) -> Response {
-    let hosts = web.svc.hub.as_ref().map(|hub| hub.hosts());
-    Json(hosts.unwrap_or_default()).into_response()
+    let Some(hub) = &web.svc.hub else {
+        return Json(Vec::<HostEntry>::new()).into_response();
+    };
+    let settings = &web.svc.settings.daemon.hosts;
+    let hosts: Vec<HostEntry> = (hub.hosts().into_iter())
+        .map(|view| HostEntry {
+            slots: settings.slots(&view.name),
+            view,
+        })
+        .collect();
+    Json(hosts).into_response()
 }
 
 async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
@@ -262,6 +282,38 @@ mod tests {
         let (_, hosts) = send(&app, get).await;
         assert_eq!(hosts[0]["name"], "mac");
         assert_eq!(hosts[0]["online"], true);
+        assert_eq!(hosts[0]["tickets"], json!([]));
+        assert_eq!(
+            hosts[0]["slots"], 1,
+            "a host the settings do not name runs one"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_which_tickets_hold_a_host_and_how_many_it_runs() {
+        let fake = Fake::new("").await;
+        let hub = crate::host::Hub::new();
+        let mut svc = Arc::unwrap_or_clone(Arc::clone(&fake.svc));
+        let mut settings = (*svc.settings).clone();
+        let mac = crate::settings::HostSettings {
+            slots: 3,
+            ..Default::default()
+        };
+        settings.daemon.hosts.hosts.insert("mac".into(), mac);
+        svc.settings = Arc::new(settings);
+        svc.hub = Some(Arc::clone(&hub));
+        let app = live_router_with(Live::new(svc), Some(WEB.into()), Some(HOST.into()));
+        say_hello(&app, "mac").await;
+        let three = |_: &str| 3;
+        let _first = hub.reserve(7, None, &|_| true, &three).unwrap();
+        let _second = hub.reserve(4, None, &|_| true, &three).unwrap();
+        let get = Request::get("/api/hosts")
+            .header(header::AUTHORIZATION, format!("Bearer {WEB}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, hosts) = send(&app, get).await;
+        assert_eq!(hosts[0]["tickets"], json!([4, 7]));
+        assert_eq!(hosts[0]["slots"], 3);
     }
 
     #[tokio::test]

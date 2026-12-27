@@ -175,7 +175,10 @@ async fn two_tickets_go_to_two_hosts_and_a_third_waits() {
     assert_eq!(host_of(&fake, tickets[2].id).as_deref(), Some("a"));
     drop((slot, second));
     // The host is free again, and the ticket keeps it.
-    assert_eq!(hub.hosts().iter().filter(|h| h.ticket.is_some()).count(), 0);
+    assert_eq!(
+        hub.hosts().iter().filter(|h| !h.tickets.is_empty()).count(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -187,17 +190,17 @@ async fn a_ticket_waits_for_its_own_host_while_the_other_is_free() {
     let (hub, scheduler) = hosted(&fake);
     hello(&hub, "a");
     hello(&hub, "b");
-    let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
+    let busy = hub.reserve(99, Some("a"), &|_| true, &|_| 1).unwrap();
     tokio::time::pause();
 
     let mut slot = pin!(take_slot(&scheduler, &ticket));
     assert!(waits(&mut slot).await, "its host is busy");
     let b = hub.hosts().into_iter().find(|h| h.name == "b").unwrap();
-    assert_eq!(b.ticket, None, "the other host is not taken for it");
+    assert!(b.tickets.is_empty(), "the other host is not taken for it");
 
     drop(busy);
     let slot = slot.await.unwrap();
-    assert_eq!(hub.hosts()[0].ticket, Some(ticket.id));
+    assert_eq!(hub.hosts()[0].tickets, [ticket.id]);
     drop(slot);
 }
 
@@ -591,7 +594,72 @@ async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
         "no worker slot should be taken"
     );
     assert!(
-        hub.hosts().iter().all(|h| h.ticket.is_none()),
+        hub.hosts().iter().all(|h| h.tickets.is_empty()),
         "the host should not be taken"
     );
+}
+
+/// `settings` with host "a" running `slots` tickets at once.
+fn with_host_slots(
+    settings: &crate::settings::Settings,
+    slots: usize,
+) -> crate::settings::Settings {
+    let mut settings = settings.clone();
+    let host = crate::settings::HostSettings {
+        slots,
+        ..Default::default()
+    };
+    settings.daemon.hosts.hosts.insert("a".into(), host);
+    settings
+}
+
+/// A scheduler that reads its settings live, with a hub whose host "a" runs
+/// `slots` tickets at once.
+fn live_with_host_slots(
+    fake: &Fake,
+    slots: usize,
+) -> (Arc<Hub>, Arc<crate::live::Live>, Arc<Scheduler>) {
+    let hub = Hub::new();
+    let mut svc = (*fake.svc).clone();
+    svc.settings = Arc::new(with_host_slots(&svc.settings, slots));
+    svc.hub = Some(Arc::clone(&hub));
+    let live = crate::live::Live::new(svc);
+    let mut scheduler = Scheduler::live(Arc::clone(&live), Intake::Manual);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    (hub, live, Arc::new(scheduler))
+}
+
+/// A host with `slots: 2` runs two tickets at once through the scheduler,
+/// and a third waits. A reload that lowers it to 1 while both run keeps
+/// them, and the third gets the host only once neither holds it any more.
+#[tokio::test]
+async fn a_host_runs_as_many_tickets_as_its_slots_and_a_lowered_number_drops_none() {
+    let fake = Fake::new("").await;
+    let tickets = claimed(&fake, 3).await;
+    let (hub, live, scheduler) = live_with_host_slots(&fake, 2);
+    hello(&hub, "a");
+    tokio::time::pause();
+
+    let first = take_slot(&scheduler, &tickets[0]).await.unwrap();
+    let second = take_slot(&scheduler, &tickets[1]).await.unwrap();
+    for ticket in &tickets[..2] {
+        assert_eq!(host_of(&fake, ticket.id).as_deref(), Some("a"));
+    }
+    assert_eq!(hub.hosts()[0].tickets, [tickets[0].id, tickets[1].id]);
+    let mut third = pin!(take_slot(&scheduler, &tickets[2]));
+    assert!(waits(&mut third).await, "both slots of the host are taken");
+
+    // The settings are read again with one slot while both tickets run.
+    let settings = with_host_slots(&live.current().settings, 1);
+    live.reload_file(settings).unwrap();
+    assert_eq!(scheduler.svc().settings.daemon.hosts.slots("a"), 1);
+    assert_eq!(hub.hosts()[0].tickets.len(), 2, "none is dropped");
+
+    drop(first);
+    assert!(waits(&mut third).await, "the host still holds one");
+    drop(second);
+    let slot = third.await.unwrap();
+    assert_eq!(host_of(&fake, tickets[2].id).as_deref(), Some("a"));
+    assert_eq!(hub.hosts()[0].tickets, [tickets[2].id]);
+    drop(slot);
 }
