@@ -713,36 +713,33 @@ impl Workspace {
         head: &str,
         base_ref: &str,
     ) -> Result<PathBuf> {
+        let site = &*self.site;
         let mirror = self.mirror(&target.upstream);
         let path = self.worktree_path(&target.upstream, name);
-        if self.site.exists(&path.join(".git")).await? {
-            start_over(&*self.site, &path, head).await?;
+        if site.exists(&path.join(".git")).await? {
+            start_over(site, &path, head).await?;
         } else {
             let dest = path.to_string_lossy().into_owned();
-            git(&*self.site, &mirror, &["worktree", "prune"]).await?;
+            git(site, &mirror, &["worktree", "prune"]).await?;
             let add = ["worktree", "add", "--quiet", "--detach", &dest, head];
-            git(&*self.site, &mirror, &[&NO_HOOKS, &add[..]].concat()).await?;
+            git(site, &mirror, &[&NO_HOOKS, &add[..]].concat()).await?;
         }
-        exclude_amaru(&*self.site, &mirror).await?;
+        exclude_amaru(site, &mirror).await?;
         let fork = self.merge_base(&path, base_ref, head).await?;
         let mut theirs = self.changed(&path, base_ref).await?;
         theirs.retain(|f| steers_a_review(f));
         // New files go first: one of them can be a link where the base has a
         // directory, or the other way round.
         let (known, new): (Vec<_>, Vec<_>) = {
-            let listed = git(
-                &*self.site,
-                &path,
-                &["ls-tree", "-r", "-z", "--name-only", &fork],
-            )
-            .await?;
+            let list = ["ls-tree", "-r", "-z", "--name-only", &fork];
+            let listed = git(site, &path, &list).await?;
             let before: std::collections::HashSet<&str> = listed.split('\0').collect();
             theirs
                 .into_iter()
                 .partition(|f| before.contains(f.as_str()))
         };
         for file in new.iter().chain(&known) {
-            leave_out_file(&*self.site, &path, &fork, file).await?;
+            leave_out_file(site, &path, &fork, file).await?;
         }
         Ok(path)
     }

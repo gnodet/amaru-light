@@ -28,7 +28,11 @@ use crate::{
     site::{LocalSite, Site},
 };
 use anyhow::{Context, Result};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// One request to the agent.
 #[derive(Clone, Copy, Debug, Default)]
@@ -374,12 +378,7 @@ impl Agent {
             session_id: turn.session.map(str::to_owned),
             ..TurnResult::default()
         };
-        // Read where the daemon runs: on a host the file is out of reach, and
-        // the turn then waits for the CLI to exit, as it did before reports.
-        let report = place
-            .report
-            .filter(|_| place.site.host().is_none())
-            .map(|file| place.cwd.join(file));
+        let report = report_path(&place);
         // One left by an earlier turn says nothing about this one.
         let before = report.as_deref().and_then(written);
         let output = place
@@ -480,7 +479,7 @@ async fn write_files(site: &dyn Site, cwd: &Path, files: &[(String, String)]) ->
 /// would lose the user's settings, and the turn fails: run without them,
 /// the CLI would reach its servers around Wanaku's audit.
 async fn put_home_files(
-    home: Option<std::path::PathBuf>,
+    home: Option<PathBuf>,
     files: Vec<(String, serde_json::Value)>,
 ) -> Result<()> {
     for (path, servers) in &files {
@@ -575,6 +574,14 @@ async fn remove_files(site: &dyn Site, cwd: &Path, files: &[(String, String)]) {
             crate::scheduler::log(&format!("cannot remove {}: {e}", path.display()));
         }
     }
+}
+
+/// Where the turn's report is, read where the daemon runs: on a host the
+/// file is out of reach, and the turn then waits for the CLI to exit, as it
+/// did before reports.
+fn report_path(place: &Workplace<'_>) -> Option<PathBuf> {
+    let file = place.report.filter(|_| place.site.host().is_none())?;
+    Some(place.cwd.join(file))
 }
 
 #[cfg(test)]
