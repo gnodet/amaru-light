@@ -219,7 +219,7 @@ mod tests {
     }
 
     fn reserve_from(hub: &Arc<Hub>) -> impl Fn(&Ticket, Option<&str>) -> Option<Permit> + '_ {
-        move |ticket, sticky| hub.reserve(ticket.id, sticky, &|_| true)
+        move |ticket, sticky| hub.reserve(ticket.id, sticky, &|_| true, &|_| 1)
     }
 
     #[test]
@@ -258,7 +258,7 @@ mod tests {
         let hub = hub_with(&["a", "b"]);
 
         // t1 (rank 5) wants host "a" which is busy — reserve it first
-        let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
+        let busy = hub.reserve(99, Some("a"), &|_| true, &|_| 1).unwrap();
         let _a1 = queue.ask(ticket_on_host(1, "a"), 5, Some("a".into()));
         // t2 (rank 3) can take any host
         let mut a2 = queue.ask(ticket(2), 3, None);
