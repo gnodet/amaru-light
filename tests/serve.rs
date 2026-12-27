@@ -3760,9 +3760,12 @@ async fn gives_guidance_again_that_a_crash_cut_off() {
 
 /// A socket that is bound but does not listen: it refuses connections and keeps
 /// its port, so that no other scenario can take it. Port 0 picks a free one.
+/// With SO_REUSEPORT it can bind the port while the link still listens on it,
+/// so the port is never free for someone else to take in between.
 fn hold(port: u16) -> tokio::net::TcpSocket {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_reuseaddr(true).unwrap();
+    socket.set_reuseport(true).unwrap();
     socket.bind(([127, 0, 0, 1], port).into()).unwrap();
     socket
 }
@@ -3805,11 +3808,12 @@ impl Link {
     }
 
     async fn cut(&mut self) {
+        // Hold the port before the listener closes: once it is free, any other
+        // socket on the machine may be given it.
+        self.held = Some(hold(self.port));
         let open = self.open.take().unwrap();
         open.abort();
-        // Only once the task has ended is its port free to hold again.
         let _ = open.await;
-        self.held = Some(hold(self.port));
     }
 }
 
