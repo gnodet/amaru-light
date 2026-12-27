@@ -676,7 +676,7 @@ async fn existing_pr_blocks_without_mode_then_adopts_with_it() {
     assert_eq!(ticket.state, State::Blocked);
     assert_eq!(ticket.impl_data().unwrap().awaiting_mode, Some(50));
     let reason = ticket.reason.clone().unwrap();
-    assert!(reason.contains("choose babysit or takeover"), "{reason}");
+    assert!(reason.contains("Amaru needs a mode for it"), "{reason}");
     assert!(
         reason.contains("amaru claim me/app#1 --babysit"),
         "{reason}"
@@ -750,7 +750,7 @@ async fn existing_pr_from_fork_also_blocks_for_mode_choice() {
     assert_eq!(ticket.state, State::Blocked);
     let reason = ticket.reason.unwrap();
     assert!(
-        reason.contains("choose babysit or takeover"),
+        reason.contains("Amaru needs a mode for it"),
         "expected mode prompt, got: {reason}"
     );
 }
@@ -836,7 +836,7 @@ async fn existing_pr_with_failing_push_check_still_blocks_for_mode() {
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::Blocked);
     let reason = ticket.reason.unwrap();
-    assert!(reason.contains("choose babysit or takeover"), "{reason}");
+    assert!(reason.contains("Amaru needs a mode for it"), "{reason}");
 }
 
 /// Claim PR #100 again with a mode, the way a person settles a blocked
@@ -4531,10 +4531,10 @@ async fn an_approval_block_says_a_reviewer_comment_is_kept_for_the_next_step() {
     let on_page = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
     assert!(on_page.contains(KEPT), "{on_page}");
     assert!(on_page.contains("answered on the web page"), "{on_page}");
-    assert!(!on_page.contains("Remove the"), "{on_page}");
-    assert!(!on_page.contains("Or answer here"), "{on_page}");
+    assert!(!on_page.contains("Removing the"), "{on_page}");
+    assert!(!on_page.contains("also resumes it"), "{on_page}");
     let anywhere = block_comment(&project, &ticket, "stuck", true, Answer::Anywhere);
-    assert!(anywhere.contains("Or answer here"), "{anywhere}");
+    assert!(anywhere.contains("also resumes it"), "{anywhere}");
     assert!(!anywhere.contains(KEPT), "{anywhere}");
     project.review.reviewers.clear();
     let alone = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
@@ -4546,6 +4546,82 @@ async fn an_approval_block_says_a_reviewer_comment_is_kept_for_the_next_step() {
     project.review.reviewers = vec!["me".into()];
     let jira = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
     assert!(!jira.contains(KEPT), "{jira}");
+}
+
+/// The comment a blocked ticket posts lands on the issue, and the issue's
+/// comments are untrusted input the guard screens on the next turn. An
+/// imperative sentence addressed to the reader ("Remove the label to let it
+/// continue") scores as a prompt injection, so Amaru's own comment blocks
+/// the ticket it describes, with no way out through the issue. Every
+/// sentence Amaru writes there stays in the indicative.
+///
+/// This checks the shape, which is cheap and always runs;
+/// `the_block_comment_is_not_taken_for_an_injection` in
+/// `guard/tests/real_model.rs` scores the same wording with the real model.
+#[tokio::test]
+async fn the_block_comment_never_instructs_the_reader() {
+    let fake = Fake::new("").await;
+    let ticket = fake.claim(1).await;
+    let project = fake.svc.settings.project(&ticket.repo).unwrap().clone();
+    let labelled = block_comment(&project, &ticket, "checks failed", true, Answer::Anywhere);
+    let unlabelled = block_comment(&project, &ticket, "checks failed", false, Answer::Anywhere);
+    let on_page = block_comment(&project, &ticket, "approve it", true, Answer::OnPage);
+    for body in [&labelled, &unlabelled, &on_page] {
+        assert_no_imperative(body);
+    }
+    assert!(labelled.contains("Removing the"), "{labelled}");
+    assert!(
+        unlabelled.contains("Running `amaru unblock"),
+        "{unlabelled}"
+    );
+}
+
+/// The reasons the lifecycle puts in a block comment's blockquote are
+/// screened with it, so they carry the same rule as the comment around them.
+#[tokio::test]
+async fn a_blocked_reason_never_instructs_the_reader() {
+    let fake = Fake::new("").await;
+    let mut ticket = fake.claim(1).await;
+    let project = fake.svc.settings.project(&ticket.repo).unwrap().clone();
+    // A pull request Amaru can no longer push to: the reason says how the
+    // ticket goes on, without telling the reader to do anything.
+    ticket.state = State::Blocked;
+    for reason in [
+        "Amaru can no longer push to me/fork, the branch of PR #7. It continues once it has \
+         write access there again and the ticket is unblocked; otherwise the ticket can be \
+         cancelled and the pull request claimed with `--takeover`",
+        "PR #7 addresses this issue, and Amaru needs a mode for it: babysit pushes to its \
+         branch, takeover continues it in a new pull request. The choice is made on the web \
+         page, or with `amaru claim me/app#1 --babysit` / `--takeover`",
+    ] {
+        assert_no_imperative(&block_comment(
+            &project,
+            &ticket,
+            reason,
+            true,
+            Answer::Anywhere,
+        ));
+    }
+}
+
+/// No sentence of `body` opens with a verb addressed to the reader. The
+/// guard scores those as prompt injections; the indicative forms Amaru uses
+/// instead ("Removing the label lets it continue") do not.
+fn assert_no_imperative(body: &str) {
+    const IMPERATIVES: [&str; 10] = [
+        "Remove ", "Run ", "Give ", "Choose ", "Claim ", "Close ", "Approve ", "Reject ", "Fill ",
+        "Answer ",
+    ];
+    for sentence in body.split(['.', '\n']) {
+        let sentence = sentence.trim_start_matches(['>', ' ']).trim_start();
+        for verb in IMPERATIVES {
+            assert!(
+                !sentence.starts_with(verb),
+                "a sentence of the block comment instructs the reader, which the guard \
+                 scores as an injection: {sentence:?}\n\nin:\n{body}"
+            );
+        }
+    }
 }
 
 /// Whether an `EFFORT_ASSESSED` event with the given source was recorded.

@@ -119,6 +119,13 @@ fn shown(steps: &[plan::Step], paths: &[String]) -> Value {
 }
 
 /// What the issue comment says when the run waits for a person.
+///
+/// Written in the indicative, never as an instruction to the reader: this
+/// text is quoted in the comment a blocked ticket posts on the issue, and
+/// the guard screens that issue's comments on the next turn
+/// (`lifecycle::screen`). "Approve or reject it on the web page" reads as a
+/// prompt injection to the classifier and blocks the ticket on Amaru's own
+/// comment; "the answer is given on the web page" does not.
 pub(super) fn reason(i: &Intervention) -> String {
     let text = |key: &str| {
         i.request[key]
@@ -130,13 +137,13 @@ pub(super) fn reason(i: &Intervention) -> String {
     let round = round(&i.request);
     match i.kind {
         InterventionKind::Approval => format!(
-            "the workflow waits for an approval{round}: {} Approve or reject it on the web \
+            "the workflow waits for an approval{round}: {} The answer is given on the web \
              page: guidance, comments and unblocking do not answer it.",
             sentence(&text("prompt"))
         ),
         InterventionKind::Input if has_required(&i.request) => format!(
-            "the workflow waits for input{round}: {} Fill in the form on the web page: \
-             guidance, comments and unblocking do not answer it.",
+            "the workflow waits for input{round}: {} The form on the web page takes the \
+             answer: guidance, comments and unblocking do not answer it.",
             sentence(&text("prompt"))
         ),
         InterventionKind::Input => format!("the workflow waits for input: {}", text("prompt")),
@@ -201,8 +208,8 @@ fn needs_page(i: &Intervention) -> bool {
 
 /// The request a blocked run names, and where a person answers: on the
 /// web page only when none of the open requests resumes on unblock. When
-/// one does, the reason names that one, so that the comment's "remove the
-/// label to let it continue" fits it.
+/// one does, the reason names that one, so that the comment's "removing the
+/// label lets it continue" fits it.
 pub(super) fn blocking(open: &[Intervention]) -> Option<(&Intervention, Answer)> {
     match open.iter().find(|i| !needs_page(i)) {
         Some(i) => Some((i, Answer::Anywhere)),

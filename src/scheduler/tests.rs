@@ -871,7 +871,7 @@ async fn asks_how_to_adopt_the_pull_request_of_a_claimed_issue() {
         .collect();
     assert_eq!(stopped.len(), 1, "{comments:#?}");
     assert!(stopped[0].contains("--takeover"), "{}", stopped[0]);
-    assert!(!stopped[0].contains("Remove the"), "{}", stopped[0]);
+    assert!(!stopped[0].contains("Removing the"), "{}", stopped[0]);
 }
 
 #[tokio::test]
@@ -1229,7 +1229,7 @@ fn assert_stopped_on(fake: &Fake, number: u64, what: &str) {
         .collect();
     assert_eq!(stopped.len(), 1, "{:#?}", forge.comments);
     assert!(stopped[0].contains(what), "{}", stopped[0]);
-    assert!(stopped[0].contains("Remove the"), "{}", stopped[0]);
+    assert!(stopped[0].contains("Removing the"), "{}", stopped[0]);
 }
 
 /// A stalled review blocks like any other stop: label, comment and reason.
@@ -1373,7 +1373,7 @@ async fn removing_the_label_of_an_adopted_pull_request_does_not_approve() {
     crate::actions::resume(&fake.svc, id).await.unwrap();
     settle(&scheduler).await;
     let reason = fake.svc.store.get(id).unwrap().unwrap().reason;
-    assert!(reason.unwrap_or_default().contains("Approve or reject"));
+    assert!(reason.unwrap_or_default().contains("waits for an approval"));
     remove_blocked_label(&fake, 100);
     settle(&scheduler).await;
     settle(&scheduler).await;

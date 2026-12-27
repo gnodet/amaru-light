@@ -2124,7 +2124,7 @@ async fn a_jira_issue_asks_how_to_adopt_a_pull_request_naming_its_key() {
     world.start();
     let ticket = world.wait_for(1, "BLOCKED").await;
     let reason = ticket["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("choose babysit or takeover"), "{reason}");
+    assert!(reason.contains("Amaru needs a mode for it"), "{reason}");
     nothing_done_to(&world, other, &alice_head).await;
     check_invariants(&world);
 }
@@ -3279,7 +3279,7 @@ async fn waits_for_a_choice_then_takes_over(world: &World, number: u64, pr: u64)
         reason.contains(&format!("PR #{pr}")),
         "names the PR: {reason}"
     );
-    assert!(reason.contains("choose babysit or takeover"), "{reason}");
+    assert!(reason.contains("Amaru needs a mode for it"), "{reason}");
     tokio::time::sleep(Duration::from_secs(3)).await;
     world.wait_for(number, "BLOCKED").await;
     nothing_done_to(world, pr, &alice_head).await;
@@ -3534,7 +3534,7 @@ async fn open_approval(world: &World) -> Value {
 /// `a` ran, and the issue says how to answer the approval. The ticket is
 /// saved as blocked before the comment is posted: wait for the comment.
 async fn asked_for_approval(world: &World, number: u64) {
-    let how = "Approve or reject it on the web page";
+    let how = "The answer is given on the web page";
     let asked = |w: &World| {
         let item = w.hub.item("me/app", number).unwrap();
         bot_comments(&item)
@@ -3547,7 +3547,7 @@ async fn asked_for_approval(world: &World, number: u64) {
         })
         .await;
     let asked = asked(world).unwrap();
-    assert!(!asked.contains("Remove the"), "{asked}");
+    assert!(!asked.contains("Removing the"), "{asked}");
     assert_eq!(step_turns(world).len(), 1);
 }
 

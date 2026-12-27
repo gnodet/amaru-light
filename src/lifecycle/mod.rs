@@ -1009,6 +1009,14 @@ pub(crate) async fn say_blocked(svc: &Services, ticket: &Ticket, reason: &str) -
 
 /// The comment a blocked ticket posts: the reason, how to let it continue, and
 /// whether a reviewer can answer on the issue to resume it.
+///
+/// Every sentence here is written in the indicative, never as an instruction
+/// ("removing the label lets it continue", not "remove the label to let it
+/// continue"). The comment lands on the issue, and the issue's comments are
+/// untrusted input that the prompt guard screens on the next turn
+/// (`screen.rs`): an imperative sentence addressed to the reader scores as a
+/// prompt injection, and Amaru's own comment then blocks the work it
+/// describes. The wording is covered by `block_comment_reads_as_benign`.
 fn block_comment(
     project: &ProjectSettings,
     ticket: &Ticket,
@@ -1023,9 +1031,9 @@ fn block_comment(
     let next = if choosing {
         String::new()
     } else if labelled {
-        format!("Remove the `{BLOCKED_LABEL}` label to let it continue.")
+        format!("Removing the `{BLOCKED_LABEL}` label lets it continue.")
     } else {
-        format!("Run `amaru unblock {}` to let it continue.", ticket.id)
+        format!("Running `amaru unblock {}` lets it continue.", ticket.id)
     };
     let reviewers = project.jira.is_none() && !project.review.reviewers.is_empty();
     let answer = if answer == Answer::OnPage && reviewers {
@@ -1033,7 +1041,7 @@ fn block_comment(
     } else if choosing || !reviewers {
         ""
     } else {
-        " Or answer here: a comment from one of the project's reviewers resumes it, with the comment as directions for the agent."
+        " A comment here from one of the project's reviewers also resumes it, and that comment becomes the directions for the next agent step."
     };
     format!("Amaru stopped working on this issue:\n\n> {reason}\n\n{next}{answer}")
 }

@@ -374,7 +374,7 @@ const tickets: Ticket[] = [
   // and guidance waits for the answer.
   ticket(9, 'BLOCKED', 'Ship the new onboarding flow', 30, {
     reason:
-      'the workflow waits for an approval: Ship it? Approve or reject it on the web page: guidance, comments and unblocking do not answer it.',
+      'the workflow waits for an approval: Ship it? The answer is given on the web page: guidance, comments and unblocking do not answer it.',
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(30),
     answer_on_page: true,

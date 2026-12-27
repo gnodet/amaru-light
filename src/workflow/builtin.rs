@@ -365,9 +365,13 @@ fn prepare_upstream() -> NodeKind {
 fn approve_promotion() -> NodeKind {
     NodeKind::Human(HumanStep {
         ask: HumanKind::Approval,
-        prompt: "Approve the upstream pull request description below: approving opens the \
-                 pull request upstream, in public. Reject it with a comment to send the work \
-                 back to the fork with your reasons."
+        // Indicative, not imperative: this prompt is quoted in the comment the
+        // blocked ticket posts on the issue, and the guard screens that issue's
+        // comments on the next turn (`lifecycle::screen`). An instruction
+        // addressed to the reader scores as a prompt injection there.
+        prompt: "The upstream pull request description is below. Approving it opens the \
+                 pull request upstream, in public; rejecting it with a comment sends the \
+                 work back to the fork with those reasons."
             .into(),
         fields: Vec::new(),
         show: ["pr_body", "upstream_title", "upstream_body"]

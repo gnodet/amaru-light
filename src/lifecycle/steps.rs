@@ -111,7 +111,7 @@ impl Job<'_> {
             // A fork issue's ticket always works on the fork first: adopting
             // would turn it into upstream work it cannot promote.
             return Err(blocked(format!(
-                "{fork}#{n} already addresses this fork issue, and a fork issue's ticket cannot adopt a pull request: close it and unblock the ticket, or claim the issue's upstream pull request instead",
+                "{fork}#{n} already addresses this fork issue, and a fork issue's ticket cannot adopt a pull request: the ticket continues once that pull request is closed and the ticket unblocked, or the issue's upstream pull request can be claimed instead",
                 n = pr.number,
             )));
         }
@@ -119,9 +119,10 @@ impl Job<'_> {
             return Err(self.ask_for_mode(
                 &pr,
                 format!(
-                    "PR #{n} addresses this issue — choose babysit or takeover on the web \
-                     page, or with `amaru claim {reference} --babysit` / `--takeover`. \
-                     Babysit pushes to its branch; takeover continues it in a new pull request",
+                    "PR #{n} addresses this issue, and Amaru needs a mode for it: babysit \
+                     pushes to its branch, takeover continues it in a new pull request. The \
+                     choice is made on the web page, or with `amaru claim {reference} \
+                     --babysit` / `--takeover`",
                     n = pr.number,
                 ),
             ));
@@ -140,9 +141,9 @@ impl Job<'_> {
             return Ok(push_to);
         }
         let reason = format!(
-            "cannot babysit PR #{n}: the daemon cannot push to {repo}. Choose takeover with \
-             `amaru claim {reference} --takeover`, or give it write access there and choose \
-             babysit again",
+            "cannot babysit PR #{n}: babysit pushes to the branch of that pull request, and \
+             the daemon has no write access to {repo}. Takeover does not need it, and is \
+             chosen with `amaru claim {reference} --takeover`",
             n = pr.number,
             repo = pr.head_repo,
             reference = self.ticket.reference(),
@@ -250,7 +251,7 @@ impl Job<'_> {
         let reference = self.ticket.reference();
         Err(blocked(format!(
             "{reference} was adopted before Amaru asked how to adopt a pull request, so it has \
-             no mode. Claim it again to choose one: in the web Claim dialog, or with \
+             no mode. Claiming it again picks one: in the web Claim dialog, or with \
              `amaru claim {reference} --babysit` or `amaru claim {reference} --takeover`."
         )))
     }
@@ -1137,9 +1138,9 @@ impl Job<'_> {
             return Ok(None);
         }
         Ok(Some(blocked(format!(
-            "Amaru can no longer push to {repo}, the branch of PR #{pr_number}. Give it write \
-             access there again and unblock this ticket, or cancel it and claim the pull \
-             request with `--takeover`",
+            "Amaru can no longer push to {repo}, the branch of PR #{pr_number}. It continues \
+             once it has write access there again and the ticket is unblocked; otherwise the \
+             ticket can be cancelled and the pull request claimed with `--takeover`",
             repo = pr.head_repo,
         ))))
     }
