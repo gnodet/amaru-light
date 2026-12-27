@@ -90,7 +90,6 @@ const DEFAULT: Setup = Setup {
 struct World {
     dir: tempfile::TempDir,
     hub: Simhub,
-    port: u16,
     daemon: Option<Child>,
 }
 
@@ -106,12 +105,10 @@ impl World {
         hub.create_repo("me/app", &[("README", "hi\n")])
             .await
             .unwrap();
-        let port = free_port();
-        write_files(dir.path(), port, setup, &hub);
+        write_files(dir.path(), setup, &hub);
         Self {
             dir,
             hub,
-            port,
             daemon: None,
         }
     }
@@ -228,7 +225,10 @@ impl World {
 
     /// Ask the daemon to retry ticket `id` now, as the Retry button does.
     async fn retry(&self, id: &Value) {
-        let url = format!("http://127.0.0.1:{}/api/tickets/{id}/retry", self.port);
+        let url = format!(
+            "http://127.0.0.1:{}/api/tickets/{id}/retry",
+            self.port().await
+        );
         let out = Command::new("curl")
             .args([
                 "-sSf",
@@ -251,8 +251,30 @@ impl World {
         std::fs::read_to_string(self.root().join("daemon.log")).unwrap_or_default()
     }
 
+    /// The port the running daemon listens on. It listens on port 0, so the
+    /// system picks a free port when the daemon binds, and no two tests can be
+    /// given the same one; the daemon names it in its `web: http://…` line.
+    /// `start` writes a new `daemon.log`, so the line is the running daemon's.
+    async fn port(&self) -> u16 {
+        for _ in 0..1200 {
+            let log = self.log();
+            let line = log.lines().find_map(|l| l.split_once(" web: http://"));
+            if let Some((_, addr)) = line {
+                let port = addr.trim().rsplit_once(':').map(|(_, p)| p.parse());
+                if let Some(Ok(port)) = port {
+                    return port;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "the daemon never listened\n--- daemon log ---\n{}",
+            self.log()
+        );
+    }
+
     async fn tickets(&self) -> Vec<Value> {
-        let url = format!("http://127.0.0.1:{}/api/tickets", self.port);
+        let url = format!("http://127.0.0.1:{}/api/tickets", self.port().await);
         let out = Command::new("curl")
             .args(["-sS", "--noproxy", "*", "--max-time", "5", &url])
             .output()
@@ -343,18 +365,13 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
     command.envs(set);
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// What a daemon file of an earlier release has besides its runtimes.
 const DECLARED: &str =
     "poll_interval: 1s\nbot_login: bot\nguard: {enabled: false}\nprojects: [project.yaml]\n";
 
 /// The daemon file, and unless it declares them, the runtimes and the policy
 /// for `config apply`.
-fn write_daemon_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
+fn write_daemon_files(root: &Path, setup: &Setup, hub: &Simhub) {
     let driver = setup.driver;
     let bin = agent_binary().display().to_string();
     let extra_agents = setup.extra_agents.replace("{bin}", &bin);
@@ -363,7 +380,7 @@ fn write_daemon_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
         setup.runtime
     );
     let bootstrap = format!(
-        "state_dir: state\ngh: gh\ngithub_host: github.localhost\nweb: {{listen: \"127.0.0.1:{port}\"}}\n{}",
+        "state_dir: state\ngh: gh\ngithub_host: github.localhost\nweb: {{listen: \"127.0.0.1:0\"}}\n{}",
         setup.daemon.replace("{wanaku}", &hub.wanaku_url())
     );
     let daemon = if setup.declared {
@@ -376,11 +393,11 @@ fn write_daemon_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
     std::fs::write(root.join("daemon.yaml"), daemon).unwrap();
 }
 
-fn write_files(root: &Path, port: u16, setup: &Setup, hub: &Simhub) {
+fn write_files(root: &Path, setup: &Setup, hub: &Simhub) {
     let jira = &hub.jira_url();
     std::fs::create_dir_all(root.join("home")).unwrap();
     std::fs::create_dir_all(root.join("agent")).unwrap();
-    write_daemon_files(root, port, setup, hub);
+    write_daemon_files(root, setup, hub);
     let driver = setup.driver;
     let fork = if setup.fork.is_empty() {
         String::new()
@@ -634,7 +651,7 @@ impl Live {
     async fn open(world: &World, name: &str, last: Option<&str>) -> Self {
         api_json(world, "GET", "/api/health").await;
         let file = world.root().join(name);
-        let url = format!("http://127.0.0.1:{}/api/live", world.port);
+        let url = format!("http://127.0.0.1:{}/api/live", world.port().await);
         let last = format!("last-event-id: {}", last.unwrap_or_default());
         // curl leaves out a header without a value.
         let curl = Command::new("curl")
@@ -1912,7 +1929,7 @@ const API_POST: [&str; 11] = [
 
 /// Send `body` to the daemon's API as the page does; the answer's status.
 async fn api(world: &World, method: &str, path: &str, body: &Value) -> u16 {
-    let url = format!("http://127.0.0.1:{}{path}", world.port);
+    let url = format!("http://127.0.0.1:{}{path}", world.port().await);
     let body = body.to_string();
     for _ in 0..40 {
         let out = Command::new("curl")
@@ -4008,7 +4025,10 @@ async fn answers_a_review_of_a_jira_ticket_on_its_pull_request() {
 /// status and the parsed answer.
 async fn resolve(world: &World, reference: &str) -> (u16, Value) {
     let encoded = reference.replace('#', "%23");
-    let url = format!("http://127.0.0.1:{}/api/resolve?ref={encoded}", world.port);
+    let url = format!(
+        "http://127.0.0.1:{}/api/resolve?ref={encoded}",
+        world.port().await
+    );
     for _ in 0..40 {
         let out = Command::new("curl")
             .args(["-sS", "--noproxy", "*", "-w", "\n%{http_code}", &url])
@@ -4132,7 +4152,7 @@ async fn a_jira_issue_asks_how_to_adopt_a_pull_request_naming_its_key() {
 
 /// Call the daemon's API as the page does; the status and the JSON answer.
 async fn api_json(world: &World, method: &str, path: &str) -> (u16, Value) {
-    let url = format!("http://127.0.0.1:{}{path}", world.port);
+    let url = format!("http://127.0.0.1:{}{path}", world.port().await);
     for _ in 0..40 {
         let out = Command::new("curl")
             .args(["-sS", "--noproxy", "*", "-w", "\n%{http_code}"])
@@ -4309,7 +4329,7 @@ async fn claim(world: &World, reference: &str, mode: &str) -> (u16, String) {
 }
 
 async fn claim_with(world: &World, body: &Value) -> (u16, String) {
-    let url = format!("http://127.0.0.1:{}/api/tickets", world.port);
+    let url = format!("http://127.0.0.1:{}/api/tickets", world.port().await);
     let body = body.to_string();
     for _ in 0..40 {
         let mut curl = Command::new("curl");
@@ -5465,7 +5485,7 @@ async fn a_blocked_ticket_shows_that_its_pull_request_was_approved() {
 /// Send `body` to the daemon's API as the page does; the status and the
 /// parsed answer.
 async fn call(world: &World, method: &str, path: &str, body: &Value) -> (u16, Value) {
-    let url = format!("http://127.0.0.1:{}{path}", world.port);
+    let url = format!("http://127.0.0.1:{}{path}", world.port().await);
     let body = body.to_string();
     for _ in 0..40 {
         let out = Command::new("curl")

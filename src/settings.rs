@@ -560,7 +560,8 @@ pub struct WebSettings {
     #[serde(default = "yes")]
     pub enabled: bool,
     /// Address and port to listen on. Only this machine can connect to the
-    /// default; a container needs `0.0.0.0:8765` and a port mapping.
+    /// default; a container needs `0.0.0.0:8765` and a port mapping. Port 0
+    /// picks a free port, which the `web: http://…` log line names.
     #[serde(default = "default_listen")]
     pub listen: String,
 }

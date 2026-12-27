@@ -122,7 +122,9 @@ pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
 }
 
 /// Listen on `web.listen` and serve the page in the background until `stop`
-/// is set. Fails at once when the address cannot be used.
+/// is set. Fails at once when the address cannot be used. Port 0 lets the
+/// system pick a free port; the `web: http://…` log line names the port it
+/// picked.
 pub async fn start(
     live: Arc<Live>,
     mut stop: watch::Receiver<bool>,
@@ -135,7 +137,10 @@ pub async fn start(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("cannot listen on {addr} (web.listen)"))?;
-    log(&format!("web: http://{addr}"));
+    let bound = listener
+        .local_addr()
+        .context("cannot read the address the web page listens on")?;
+    log(&format!("web: http://{bound}"));
     let app = live_router(live, token);
     tokio::spawn(changes::follow_others(Arc::clone(&svc.store), stop.clone()));
     Ok(tokio::spawn(async move {
