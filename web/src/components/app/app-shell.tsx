@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils'
 import { CommandPalette } from './command-palette'
 import { ConnectionIndicator } from './connection'
 import { isLink, navItems } from './nav'
+import { NotificationBell } from './notifications'
 import { ShellContext } from './shell-context'
 import { ThemeToggle } from './theme-toggle'
 
@@ -238,6 +239,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </Button>
             <div className="ml-auto flex items-center gap-1">
               <ConnectionIndicator className="mr-2" />
+              <NotificationBell />
               <Button
                 variant="primary"
                 size="sm"

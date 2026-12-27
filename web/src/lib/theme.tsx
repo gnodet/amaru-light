@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react'
 import { KEYS, load, save } from './storage'
+import { useMediaQuery } from './use-media-query'
 
 export type ThemeChoice = 'system' | 'light' | 'dark'
 type Resolved = 'light' | 'dark'
@@ -26,21 +27,10 @@ function saved(): ThemeChoice {
   return value === 'light' || value === 'dark' ? value : 'system'
 }
 
-function systemTheme(): Resolved {
-  return window.matchMedia(query).matches ? 'dark' : 'light'
-}
-
 /** Light, dark or the system's, kept in the same storage key as the old page. */
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [choice, setChoiceState] = useState<ThemeChoice>(saved)
-  const [system, setSystem] = useState<Resolved>(systemTheme)
-
-  useEffect(() => {
-    const media = window.matchMedia(query)
-    const change = () => setSystem(media.matches ? 'dark' : 'light')
-    media.addEventListener('change', change)
-    return () => media.removeEventListener('change', change)
-  }, [])
+  const system: Resolved = useMediaQuery(query) ? 'dark' : 'light'
 
   const resolved = choice === 'system' ? system : choice
 

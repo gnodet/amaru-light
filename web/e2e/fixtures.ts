@@ -16,6 +16,8 @@ import type {
   LoginStatus,
   McpCatalogEntry,
   McpServer,
+  Notification,
+  NotificationPage,
   Profile,
   Pending,
   Project,
@@ -1443,6 +1445,114 @@ const accounts: Account[] = [
   },
 ]
 
+const notification = (n: Partial<Notification> & Pick<Notification, 'id' | 'kind' | 'title'>) => ({
+  subject: `made-up:${n.id}`,
+  source: `event:${n.id}`,
+  severity: 'info' as const,
+  description: null,
+  ticket_id: null,
+  run_id: null,
+  step_id: null,
+  cron_job_id: null,
+  repo: null,
+  count: 1,
+  created_at: at(n.id),
+  updated_at: at(n.id),
+  read_at: null,
+  resolved_at: null,
+  ...n,
+})
+
+/** The notification center's rows, newest first: one of each kind of item. */
+const notifications: Notification[] = [
+  notification({
+    id: 6,
+    kind: 'approval',
+    severity: 'action_required',
+    title: `${REPO}#42 waits for an approval`,
+    description:
+      'The plan step asks a person to approve the plan before the implementation starts.',
+    ticket_id: run.ticket_id,
+    run_id: run.id,
+    step_id: 1,
+    repo: REPO,
+    created_at: at(3),
+    updated_at: at(3),
+  }),
+  notification({
+    id: 5,
+    kind: 'sign_in',
+    severity: 'action_required',
+    subject: 'agent:claude-work:sign_in',
+    title: 'claude-work is not signed in',
+    description: 'Two tickets wait until someone signs in again.',
+    created_at: at(18),
+    updated_at: at(18),
+  }),
+  notification({
+    id: 4,
+    kind: 'cron_failed',
+    severity: 'error',
+    title: 'Cron job nightly-clean failed',
+    description: 'exit status 1: rm: cannot remove the worktree, it is in use',
+    cron_job_id: 1,
+    count: 3,
+    created_at: at(95),
+    updated_at: at(40),
+  }),
+  notification({
+    id: 3,
+    kind: 'failed',
+    severity: 'error',
+    title: 'acme/old#12 failed',
+    description: 'The checks failed three times in a row.',
+    ticket_id: 3,
+    repo: 'acme/old',
+    created_at: at(130),
+    updated_at: at(130),
+    read_at: at(120),
+  }),
+  notification({
+    id: 2,
+    kind: 'review',
+    severity: 'action_required',
+    title: `${REPO}#38 waits for your review`,
+    ticket_id: 2,
+    repo: REPO,
+    created_at: at(300),
+    updated_at: at(300),
+    read_at: at(240),
+    resolved_at: at(200),
+  }),
+  notification({
+    id: 1,
+    kind: 'finished',
+    severity: 'success',
+    title: `${REPO}#35 is done`,
+    description: 'Its pull request merged.',
+    ticket_id: 2,
+    repo: REPO,
+    created_at: at(1500),
+    updated_at: at(1500),
+    read_at: at(1400),
+  }),
+]
+
+const NOTIFICATION_FILTERS: Record<string, (n: Notification) => boolean> = {
+  action_required: (n) => n.severity === 'action_required' && !n.resolved_at,
+  errors: (n) => n.severity === 'error',
+  activity: (n) => n.severity === 'success' || n.severity === 'info',
+}
+
+function notificationPage(url: URL): NotificationPage {
+  const keep = NOTIFICATION_FILTERS[url.searchParams.get('filter') ?? 'all'] ?? (() => true)
+  return {
+    notifications: notifications.filter(keep),
+    next_before: null,
+    unread: notifications.filter((n) => !n.read_at).length,
+  }
+}
+
 /** The daemon's answers to POST requests that change nothing, by path. */
 export const READS: Record<string, unknown> = {
   '/api/workflows/validate': { valid: true, issues: [] },
@@ -1455,6 +1565,7 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/tickets': page,
   '/api/tickets/counts': counts,
   '/api/projects/events': activity,
+  '/api/notifications': notificationPage,
   [`/api/runs/${run.id}`]: runDetail,
   [`/api/runs/${run.id}/steps/1`]: {
     step: planStep,

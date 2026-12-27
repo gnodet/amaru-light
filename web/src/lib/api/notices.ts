@@ -27,6 +27,7 @@ export type Notice =
   | { kind: 'sign_in'; account: string }
   | { kind: 'install'; runtime: string }
   | { kind: 'worktrees' }
+  | { kind: 'notifications' }
   | { kind: 'resync' }
 
 /** The queries of a key, and of the longer keys it starts unless `exact`. */
@@ -119,6 +120,9 @@ export function staleAfter(notice: Notice): Stale[] {
       return [only(keys.install(notice.runtime))]
     case 'worktrees':
       return [only(keys.worktreeList)]
+    case 'notifications':
+      // Also told when one is read, so other tabs follow.
+      return [under(keys.notifications)]
     case 'resync':
       return [under([])]
     default:

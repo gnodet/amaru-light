@@ -4,15 +4,20 @@ import {
   infiniteQueryOptions,
   keepPreviousData,
   queryOptions,
+  useInfiniteQuery,
   useMutation,
   useQueries,
   useQuery,
   useQueryClient,
+  type MutationObserverOptions,
   type QueryClient,
+  type QueryKey,
 } from '@tanstack/react-query'
 import { api, ApiError } from './client'
 import { liveStatus } from './live'
+import { toast } from '@/components/ui/toast'
 import { limiter } from '@/lib/limit'
+import { markRead, markReadUpTo, type NotificationPages } from '@/lib/notifications'
 import type {
   Account,
   Claimed,
@@ -28,6 +33,9 @@ import type {
   McpServerSpec,
   McpTest,
   LoginStatus,
+  Notification,
+  NotificationFilter,
+  NotificationPage,
   LoginView,
   Pending,
   Profile,
@@ -97,6 +105,8 @@ export const keys = {
   cronLogs: (id: number) => ['cron-logs', id] as const,
   costsOverviews: ['costs', 'overview'] as const,
   ticketCosts: (id: number) => ['costs', 'ticket', id] as const,
+  notifications: ['notifications'] as const,
+  notificationList: (filter: NotificationFilter) => ['notifications', filter] as const,
 }
 
 const runtimePath = (name: string) => `/api/runtimes/${encodeURIComponent(name)}`
@@ -848,4 +858,124 @@ export function useTriggerCronJob(id: number) {
       client.invalidateQueries({ queryKey: keys.cronLogs(id) })
     },
   })
+}
+
+// --- Notifications ---
+
+const NOTIFICATIONS_PER_PAGE = 30
+
+/** The notifications of a filter, newest first; each next page is older. */
+export const notificationsQuery = (filter: NotificationFilter) =>
+  infiniteQueryOptions({
+    queryKey: keys.notificationList(filter),
+    queryFn: ({ pageParam }) => {
+      const params = new URLSearchParams({ filter, limit: String(NOTIFICATIONS_PER_PAGE) })
+      if (pageParam !== null) params.set('before', String(pageParam))
+      return api.get<NotificationPage>(`/api/notifications?${params}`)
+    },
+    initialPageParam: null as number | null,
+    getNextPageParam: (last) => last.next_before,
+  })
+
+/** How many notifications are unread, of every filter. The bell keeps the
+ *  `all` list loaded, so the bell and the panel share its request. */
+export function useUnreadCount(): number {
+  const { data } = useInfiniteQuery({
+    ...notificationsQuery('all'),
+    select: (d) => d.pages[0]?.unread ?? 0,
+  })
+  return data ?? 0
+}
+
+/** Every notification list in the cache, to change them all and put them back. */
+type Snapshot = [QueryKey, NotificationPages | undefined][]
+
+const cachedLists = (client: QueryClient): Snapshot =>
+  client.getQueriesData<NotificationPages>({ queryKey: keys.notifications })
+
+/** The cached notifications, each once. */
+function cachedItems(snapshot: Snapshot): Map<number, Notification> {
+  const items = new Map<number, Notification>()
+  for (const [, data] of snapshot)
+    for (const page of data?.pages ?? []) for (const n of page.notifications) items.set(n.id, n)
+  return items
+}
+
+/** The newest notification the page has: what "mark all as read" covers. */
+export function newestNotification(client: QueryClient): number | undefined {
+  const ids = [...cachedItems(cachedLists(client)).keys()]
+  return ids.length ? Math.max(...ids) : undefined
+}
+
+function restore(client: QueryClient, snapshot: Snapshot) {
+  for (const [key, data] of snapshot) client.setQueryData(key, data)
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+interface ReadContext {
+  snapshot: Snapshot
+}
+
+/** Mark one notification read: at once on the page, and back if it fails. */
+export const readNotificationMutation = (
+  client: QueryClient,
+): MutationObserverOptions<Notification, Error, number, ReadContext> => ({
+  mutationFn: (id) => api.post<Notification>(`/api/notifications/${id}/read`),
+  onMutate: async (id) => {
+    await client.cancelQueries({ queryKey: keys.notifications })
+    const snapshot = cachedLists(client)
+    const item = cachedItems(snapshot).get(id)
+    const drop = item && item.read_at === null ? 1 : 0
+    const at = new Date().toISOString()
+    client.setQueriesData<NotificationPages>({ queryKey: keys.notifications }, (data) =>
+      data ? markRead(data, id, at, drop) : data,
+    )
+    return { snapshot }
+  },
+  onError: (error, _id, context) => {
+    if (context) restore(client, context.snapshot)
+    toast.error('Could not mark the notification as read', message(error))
+  },
+  onSettled: () => client.invalidateQueries({ queryKey: keys.notifications }),
+})
+
+/**
+ * Mark every notification up to `upTo` read. One that arrives meanwhile has a
+ * higher id, so it stays unread, on the page as in the daemon.
+ */
+export const readAllNotificationsMutation = (
+  client: QueryClient,
+): MutationObserverOptions<{ unread: number }, Error, number, ReadContext> => ({
+  mutationFn: (upTo) => api.post<{ unread: number }>('/api/notifications/read', { up_to: upTo }),
+  onMutate: async (upTo) => {
+    await client.cancelQueries({ queryKey: keys.notifications })
+    const snapshot = cachedLists(client)
+    const left = [...cachedItems(snapshot).values()].filter(
+      (n) => n.id > upTo && n.read_at === null,
+    ).length
+    const at = new Date().toISOString()
+    client.setQueriesData<NotificationPages>({ queryKey: keys.notifications }, (data) =>
+      data ? markReadUpTo(data, upTo, at, left) : data,
+    )
+    return { snapshot }
+  },
+  onSuccess: ({ unread }) => {
+    client.setQueriesData<NotificationPages>({ queryKey: keys.notifications }, (data) =>
+      data ? { ...data, pages: data.pages.map((p) => ({ ...p, unread })) } : data,
+    )
+  },
+  onError: (error, _upTo, context) => {
+    if (context) restore(client, context.snapshot)
+    toast.error('Could not mark the notifications as read', message(error))
+  },
+  onSettled: () => client.invalidateQueries({ queryKey: keys.notifications }),
+})
+
+export function useReadNotification() {
+  return useMutation(readNotificationMutation(useQueryClient()))
+}
+
+export function useReadAllNotifications() {
+  return useMutation(readAllNotificationsMutation(useQueryClient()))
 }

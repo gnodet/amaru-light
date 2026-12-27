@@ -1057,3 +1057,57 @@ export interface WanakuUi {
   ui_port: number
   ui_url: string | null
 }
+
+/** What a notification asks of the user (`Severity` in src/notify.rs). */
+export type NotificationSeverity = 'action_required' | 'error' | 'success' | 'info'
+
+/** What a notification is about (`Kind` in src/notify.rs). */
+export type NotificationKind =
+  | 'review'
+  | 'approval'
+  | 'input'
+  | 'question'
+  | 'unblock'
+  | 'blocked'
+  | 'sign_in'
+  | 'failed'
+  | 'run_failed'
+  | 'finished'
+  | 'cron_failed'
+
+/** Which notifications a list has (`NotificationFilter` in src/db/notifications.rs). */
+export type NotificationFilter = 'all' | 'action_required' | 'errors' | 'activity'
+
+/** Something the user should know (`Notification` in src/db/notifications.rs). */
+export interface Notification {
+  id: number
+  /** What it is about, e.g. `agent:<name>:sign_in`; an open alert of a subject
+   *  is rewritten in place. */
+  subject: string
+  source: string
+  kind: NotificationKind
+  severity: NotificationSeverity
+  /** May hold text from issues: show it as plain text. */
+  title: string
+  description: string | null
+  ticket_id: number | null
+  run_id: number | null
+  step_id: number | null
+  cron_job_id: number | null
+  repo: string | null
+  /** How many times it happened. */
+  count: number
+  created_at: string
+  updated_at: string
+  read_at: string | null
+  resolved_at: string | null
+}
+
+/** One page of `GET /api/notifications`, newest first. */
+export interface NotificationPage {
+  notifications: Notification[]
+  /** Ask with `before` set to this for older ones; null at the oldest. */
+  next_before: number | null
+  /** Unread notifications of every filter. */
+  unread: number
+}

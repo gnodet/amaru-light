@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { ArrowLeft, FolderGit2, History, PenTool } from 'lucide-react'
 import { createContext, use, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { NotificationBell } from '@/components/app/notifications'
 import { EmptyState, ErrorState } from '@/components/app/page'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -125,6 +126,7 @@ export function EditorLayout({ owner, name, id, tab, children }: Props) {
         <Tabs owner={owner} name={name} id={id} tab={tab} runs={runs} />
         <div className="flex-1" />
         <div ref={setSlot} className="flex items-center gap-2" />
+        <NotificationBell />
       </header>
       <main className="flex min-h-0 flex-1 flex-col">
         <ActionsSlot value={slot}>{body}</ActionsSlot>

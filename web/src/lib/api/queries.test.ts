@@ -1,16 +1,41 @@
-import { environmentManager, QueryClient, QueryObserver } from '@tanstack/react-query'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import {
+  environmentManager,
+  InfiniteQueryObserver,
+  MutationObserver,
+  QueryClient,
+  QueryObserver,
+} from '@tanstack/react-query'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { QueryObserverOptions } from '@tanstack/react-query'
-import type { TicketEvents } from './types'
+import type { NotificationPages } from '@/lib/notifications'
+import type { Notification, NotificationPage, TicketEvents } from './types'
 
 const mockGet = vi.fn()
+const mockPost = vi.fn()
 vi.mock('@/lib/api/client', () => ({
-  api: { get: (...args: unknown[]) => mockGet(...args) },
+  api: {
+    get: (...args: unknown[]) => mockGet(...args),
+    post: (...args: unknown[]) => mockPost(...args),
+  },
   ApiError: class extends Error {},
+}))
+const mockToast = vi.fn()
+vi.mock('@/components/ui/toast', () => ({
+  toast: { error: (...args: unknown[]) => mockToast(...args) },
 }))
 
 // Import after the mock is in place.
-const { eventsQuery, installQuery, loginQuery, loadOlderEvents, keys } = await import('./queries')
+const {
+  eventsQuery,
+  installQuery,
+  loginQuery,
+  loadOlderEvents,
+  keys,
+  newestNotification,
+  notificationsQuery,
+  readAllNotificationsMutation,
+  readNotificationMutation,
+} = await import('./queries')
 const { liveStatus } = await import('./live')
 const { followStatus } = await import('./notices')
 
@@ -25,6 +50,8 @@ let client: QueryClient
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   mockGet.mockReset()
+  mockPost.mockReset()
+  mockToast.mockReset()
 })
 
 afterEach(() => {
@@ -238,4 +265,137 @@ it('concurrent loadOlderEvents and poll merge correctly', async () => {
 
   // The poll re-reads latest from cache (which loadOlderEvents updated) and appends.
   expect(result.events.map((e) => e.id)).toEqual([1, 2, 3, 4, 5, 6])
+})
+
+const note = (id: number, over: Partial<Notification> = {}): Notification => ({
+  id,
+  subject: `ticket:${id}:attention`,
+  source: `event:${id}`,
+  kind: 'approval',
+  severity: 'action_required',
+  title: `Approval ${id}`,
+  description: null,
+  ticket_id: id,
+  run_id: null,
+  step_id: null,
+  cron_job_id: null,
+  repo: 'acme/widgets',
+  count: 1,
+  created_at: '2026-12-01T10:00:00Z',
+  updated_at: '2026-12-01T10:00:00Z',
+  read_at: null,
+  resolved_at: null,
+  ...over,
+})
+
+const cached = (items: Notification[], unread: number): NotificationPages => ({
+  pages: [{ notifications: items, unread, next_before: null }],
+  pageParams: [null],
+})
+
+const list = (filter: 'all' | 'errors') =>
+  client.getQueryData<NotificationPages>(keys.notificationList(filter))
+
+const readIds = (data: NotificationPages | undefined) =>
+  data?.pages.flatMap((p) => p.notifications.filter((n) => n.read_at).map((n) => n.id))
+
+/** A promise the test settles. */
+function later<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+describe('notifications', () => {
+  it('a list asks by filter, then for older with next_before', async () => {
+    const first: NotificationPage = { notifications: [note(9)], next_before: 9, unread: 1 }
+    const second: NotificationPage = { notifications: [note(8)], next_before: null, unread: 1 }
+    mockGet.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    const observer = new InfiniteQueryObserver(client, notificationsQuery('errors'))
+    const stop = observer.subscribe(() => {})
+    await vi.waitFor(() => expect(observer.getCurrentResult().data).toBeDefined())
+    expect(mockGet).toHaveBeenLastCalledWith('/api/notifications?filter=errors&limit=30')
+    expect(observer.getCurrentResult().hasNextPage).toBe(true)
+    await observer.fetchNextPage()
+    expect(mockGet).toHaveBeenLastCalledWith('/api/notifications?filter=errors&limit=30&before=9')
+    expect(observer.getCurrentResult().hasNextPage).toBe(false)
+    stop()
+  })
+
+  it('reading one shows at once in every list, and goes back with a toast if it fails', async () => {
+    client.setQueryData(keys.notificationList('all'), cached([note(3), note(2)], 2))
+    client.setQueryData(
+      keys.notificationList('errors'),
+      cached([note(1, { severity: 'error' })], 2),
+    )
+    const sent = later<Notification>()
+    mockPost.mockReturnValueOnce(sent.promise)
+    const done = new MutationObserver(client, readNotificationMutation(client))
+      .mutate(2)
+      .catch(() => {})
+    await vi.waitFor(() => expect(mockPost).toHaveBeenCalledWith('/api/notifications/2/read'))
+    expect(readIds(list('all'))).toEqual([2])
+    expect(list('all')?.pages[0]?.unread).toBe(1)
+    // The count is of every filter, even of a list without the item.
+    expect(list('errors')?.pages[0]?.unread).toBe(1)
+
+    sent.reject(new Error('boom'))
+    await done
+    expect(readIds(list('all'))).toEqual([])
+    expect(list('all')?.pages[0]?.unread).toBe(2)
+    expect(list('errors')?.pages[0]?.unread).toBe(2)
+    expect(mockToast).toHaveBeenCalledWith('Could not mark the notification as read', 'boom')
+  })
+
+  it('mark all leaves unread what arrives while it is sent', async () => {
+    // The daemon: what it has, and what it marks read.
+    let server = [note(5), note(4)]
+    const answer = (): NotificationPage => ({
+      notifications: server.toSorted((a, b) => b.id - a.id),
+      next_before: null,
+      unread: server.filter((n) => !n.read_at).length,
+    })
+    mockGet.mockImplementation(() => Promise.resolve(answer()))
+    const observer = new InfiniteQueryObserver(client, notificationsQuery('all'))
+    const stop = observer.subscribe(() => {})
+    await vi.waitFor(() => expect(observer.getCurrentResult().data).toBeDefined())
+
+    const upTo = newestNotification(client)
+    expect(upTo).toBe(5)
+    const sent = later<{ unread: number }>()
+    mockPost.mockReturnValueOnce(sent.promise)
+    const done = new MutationObserver(client, readAllNotificationsMutation(client)).mutate(upTo!)
+    await vi.waitFor(() =>
+      expect(mockPost).toHaveBeenCalledWith('/api/notifications/read', { up_to: 5 }),
+    )
+    expect(readIds(list('all'))).toEqual([5, 4])
+    expect(list('all')?.pages[0]?.unread).toBe(0)
+
+    // A new one arrives, and its notice loads the list, before the daemon
+    // has marked anything.
+    server = [...server, note(6)]
+    await client.invalidateQueries({ queryKey: keys.notifications })
+    server = server.map((n) => (n.id <= 5 ? { ...n, read_at: '2026-12-01T11:00:00Z' } : n))
+    sent.resolve({ unread: 1 })
+    await done
+    await vi.waitFor(() => expect(readIds(list('all'))).toEqual([5, 4]))
+    expect(list('all')?.pages[0]?.notifications[0]).toMatchObject({ id: 6, read_at: null })
+    expect(list('all')?.pages[0]?.unread).toBe(1)
+    stop()
+  })
+
+  it('mark all goes back with a toast if it fails', async () => {
+    client.setQueryData(keys.notificationList('all'), cached([note(5), note(4)], 2))
+    mockPost.mockRejectedValueOnce(new Error('down'))
+    await new MutationObserver(client, readAllNotificationsMutation(client))
+      .mutate(5)
+      .catch(() => {})
+    expect(readIds(list('all'))).toEqual([])
+    expect(list('all')?.pages[0]?.unread).toBe(2)
+    expect(mockToast).toHaveBeenCalledWith('Could not mark the notifications as read', 'down')
+  })
 })

@@ -121,6 +121,31 @@ const SCREENS: Screen[] = [
       await page.getByText('Acceptance criteria').waitFor()
     },
   },
+  // The notification center: a popover, and a sheet on small screens.
+  { name: 'notifications', path: '/', setup: (page) => openNotifications(page) },
+  {
+    name: 'notifications-errors',
+    path: '/',
+    setup: async (page) => {
+      await openNotifications(page)
+      await page.getByRole('radio', { name: 'Errors' }).click()
+      await page.getByText('Cron job nightly-clean failed').waitFor()
+    },
+  },
+  {
+    name: 'notifications-empty-filter',
+    path: '/',
+    setup: async (page) => {
+      await page.route(
+        (url) =>
+          url.pathname === '/api/notifications' && url.searchParams.get('filter') === 'activity',
+        (route) => route.fulfill({ json: { notifications: [], next_before: null, unread: 2 } }),
+      )
+      await openNotifications(page)
+      await page.getByRole('radio', { name: 'Activity' }).click()
+      await page.getByText('No activity yet').waitFor()
+    },
+  },
   { name: 'run', path: '/#/tickets/1/runs/7' },
   { name: 'run-step', path: '/#/tickets/1/runs/7?node=plan' },
   {
@@ -218,6 +243,12 @@ async function openClaimDialog(page: Page, reference: string) {
   await page.getByPlaceholder('owner/name#42').fill(reference)
   await page.waitForResponse((r) => r.url().includes('/api/resolve'))
   await page.waitForLoadState('networkidle')
+}
+
+/** Open the notification center from the bell. */
+async function openNotifications(page: Page) {
+  await page.getByRole('button', { name: /^Notifications/ }).click()
+  await page.getByText('claude-work is not signed in').waitFor()
 }
 
 /**

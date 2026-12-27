@@ -275,3 +275,11 @@ it('a query that was loading when the change came loads again after', async () =
   await vi.advanceTimersByTimeAsync(1_000)
   expect(fetched).toEqual(['ticket', 'ticket'])
 })
+
+it('a notifications notice loads every notification list, and nothing else', async () => {
+  ticketPage()
+  show('all', keys.notificationList('all'))
+  show('errors', keys.notificationList('errors'))
+  expect(await after({ kind: 'notifications' })).toEqual(['all', 'errors'])
+  expect(await after({ kind: 'ticket', id: 5 })).toEqual(['counts'])
+})
