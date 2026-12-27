@@ -220,7 +220,10 @@ async fn two_tickets_go_to_two_hosts_and_a_third_waits() {
     assert_eq!(host_of(&fake, tickets[2].id).as_deref(), Some("a"));
     drop((slot, second));
     // The host is free again, and the ticket keeps it.
-    assert_eq!(hub.hosts().iter().filter(|h| h.ticket.is_some()).count(), 0);
+    assert_eq!(
+        hub.hosts().iter().filter(|h| !h.tickets.is_empty()).count(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -232,17 +235,17 @@ async fn a_ticket_waits_for_its_own_host_while_the_other_is_free() {
     let (hub, scheduler) = hosted(&fake);
     hello(&fake, &hub, "a");
     hello(&fake, &hub, "b");
-    let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
+    let busy = hub.reserve(99, Some("a"), &|_| true, &|_| 1).unwrap();
     tokio::time::pause();
 
     let mut slot = pin!(take_slot(&scheduler, &ticket));
     assert!(waits(&mut slot).await, "its host is busy");
     let b = hub.hosts().into_iter().find(|h| h.name == "b").unwrap();
-    assert_eq!(b.ticket, None, "the other host is not taken for it");
+    assert!(b.tickets.is_empty(), "the other host is not taken for it");
 
     drop(busy);
     let slot = slot.await.unwrap();
-    assert_eq!(hub.hosts()[0].ticket, Some(ticket.id));
+    assert_eq!(hub.hosts()[0].tickets, [ticket.id]);
     drop(slot);
 }
 
@@ -632,7 +635,7 @@ async fn a_ticket_that_does_not_use_a_worker_takes_neither_slot_nor_host() {
         "no worker slot should be taken"
     );
     assert!(
-        hub.hosts().iter().all(|h| h.ticket.is_none()),
+        hub.hosts().iter().all(|h| h.tickets.is_empty()),
         "the host should not be taken"
     );
 }
@@ -648,7 +651,7 @@ async fn queued_for_busy_host(
     // It answers the main loop's sign-in checks while it is online.
     let host = answering(&hub, "a");
     signed_in(fake, "a");
-    let busy = hub.reserve(99, Some("a"), &|_| true).unwrap();
+    let busy = hub.reserve(99, Some("a"), &|_| true, &|_| 1).unwrap();
     if paused {
         tokio::time::pause();
     }
@@ -712,7 +715,7 @@ async fn a_ticket_queued_for_a_busy_host_stops_when_cancelled() {
     assert!(hub.online("a"), "the host never went away");
     drop(busy);
     assert!(
-        hub.hosts().iter().all(|h| h.ticket.is_none()),
+        hub.hosts().iter().all(|h| h.tickets.is_empty()),
         "the cancelled ticket took no host"
     );
     assert_eq!(host_of(&fake, ticket.id), Some("a".into()));
@@ -750,4 +753,59 @@ async fn a_new_host_takes_work_only_once_its_sign_in_is_checked() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(host_of(&fake, ticket.id).as_deref(), Some("mac"));
+}
+
+/// A host with `slots: 2` runs two tickets at once through the scheduler,
+/// and a third waits. A reload that lowers it to 1 while both run keeps
+/// them, and the third gets the host only once neither holds it any more.
+#[tokio::test]
+async fn a_host_runs_as_many_tickets_as_its_slots_and_a_lowered_number_drops_none() {
+    let fake = Fake::new("").await;
+    let tickets = claimed(&fake, 3).await;
+    let hub = Hub::new();
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    let mut mac = crate::settings::HostSettings::default();
+    mac.slots = 2;
+    settings.daemon.hosts.hosts.insert("a".into(), mac);
+    svc.settings = Arc::new(settings.clone());
+    svc.hub = Some(Arc::clone(&hub));
+    let live = crate::live::Live::new(svc);
+    let mut scheduler = Scheduler::live(Arc::clone(&live), Intake::Manual);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    let scheduler = Arc::new(scheduler);
+    hello(&fake, &hub, "a");
+    tokio::time::pause();
+
+    let first = take_slot(&scheduler, &tickets[0]).await.unwrap();
+    let second = take_slot(&scheduler, &tickets[1]).await.unwrap();
+    assert_eq!(host_of(&fake, tickets[0].id).as_deref(), Some("a"));
+    assert_eq!(host_of(&fake, tickets[1].id).as_deref(), Some("a"));
+    assert_eq!(hub.hosts()[0].tickets, [tickets[0].id, tickets[1].id]);
+    let mut third = pin!(take_slot(&scheduler, &tickets[2]));
+    assert!(waits(&mut third).await, "both slots of the host are taken");
+
+    // The settings are read again with one slot while both tickets run.
+    let mut lowered = settings;
+    if let Some(mac) = lowered.daemon.hosts.hosts.get_mut("a") {
+        mac.slots = 1;
+    }
+    live.reload_file(lowered).unwrap();
+    assert_eq!(scheduler.svc().settings.daemon.hosts.slots("a"), 1);
+    assert_eq!(
+        hub.hosts()[0].tickets.len(),
+        2,
+        "no running ticket is dropped"
+    );
+
+    drop(first);
+    assert!(
+        waits(&mut third).await,
+        "the host still holds one, its new number"
+    );
+    drop(second);
+    let slot = third.await.unwrap();
+    assert_eq!(host_of(&fake, tickets[2].id).as_deref(), Some("a"));
+    assert_eq!(hub.hosts()[0].tickets, [tickets[2].id]);
+    drop(slot);
 }

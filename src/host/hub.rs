@@ -17,7 +17,7 @@ use crate::site::HostGone;
 use anyhow::Result;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     pin::pin,
     sync::{
@@ -85,8 +85,8 @@ pub struct HostView {
     pub name: String,
     pub platform: String,
     pub online: bool,
-    /// The ticket that holds the host.
-    pub ticket: Option<i64>,
+    /// The tickets that hold a slot of the host, by id.
+    pub tickets: Vec<i64>,
 }
 
 /// What a call reports, in order.
@@ -114,7 +114,8 @@ struct HostRec {
     root: PathBuf,
     platform: String,
     last_poll: Instant,
-    ticket: Option<i64>,
+    /// The tickets that hold a slot of the host.
+    tickets: BTreeSet<i64>,
     /// The calls that are not finished.
     calls: BTreeMap<String, CallRec>,
     /// Calls whose `done` arrived, until the host stops listing them.
@@ -122,14 +123,14 @@ struct HostRec {
 }
 
 impl HostRec {
-    fn new(h: &Hello, session: String, ticket: Option<i64>, now: Instant) -> Self {
+    fn new(h: &Hello, session: String, tickets: BTreeSet<i64>, now: Instant) -> Self {
         Self {
             instance: h.instance.clone(),
             session,
             root: h.root.clone(),
             platform: h.platform.clone(),
             last_poll: now,
-            ticket,
+            tickets,
             calls: BTreeMap::new(),
             finished: HashSet::new(),
         }
@@ -171,7 +172,7 @@ pub struct Hub {
     wake: Notify,
 }
 
-/// A host kept for one ticket, until dropped.
+/// A slot of a host kept for one ticket, until dropped.
 #[derive(Debug)]
 pub struct Permit {
     hub: Arc<Hub>,
@@ -189,10 +190,8 @@ impl Drop for Permit {
     fn drop(&mut self) {
         {
             let mut inner = self.hub.lock();
-            if let Some(rec) = inner.hosts.get_mut(&self.host)
-                && rec.ticket == Some(self.ticket)
-            {
-                rec.ticket = None;
+            if let Some(rec) = inner.hosts.get_mut(&self.host) {
+                rec.tickets.remove(&self.ticket);
             }
         }
         self.hub.announce();
@@ -317,7 +316,8 @@ impl Hub {
     }
 
     /// A host says hello. A new hello for a name fails the calls its old
-    /// session had in flight and replaces the session.
+    /// session had in flight and replaces the session. The tickets that
+    /// hold its slots keep them: their jobs still own the permits.
     pub fn hello(&self, h: Hello) -> Result<Welcome, HelloError> {
         let now = Instant::now();
         let session = random_id();
@@ -326,21 +326,21 @@ impl Hub {
             if inner.closed {
                 return Err(HelloError::Closed(Closed));
             }
-            let mut ticket = None;
+            let mut tickets = BTreeSet::new();
             if let Some(old) = inner.hosts.remove(&h.name) {
                 if old.instance != h.instance && now < old.last_poll + ONLINE {
                     inner.hosts.insert(h.name.clone(), old);
                     return Err(HelloError::Taken(NameTaken(h.name)));
                 }
                 inner.sessions.remove(&old.session);
-                ticket = old.ticket;
+                tickets = old.tickets;
                 for call in old.calls.into_values() {
                     // A handle that was dropped no longer listens.
                     let _ = call.tx.send(gone_for(&h.name));
                 }
             }
             inner.sessions.insert(session.clone(), h.name.clone());
-            let rec = HostRec::new(&h, session.clone(), ticket, now);
+            let rec = HostRec::new(&h, session.clone(), tickets, now);
             inner.hosts.insert(h.name, rec);
         }
         self.wake.notify_waiters();
@@ -437,7 +437,7 @@ impl Hub {
                 name: name.clone(),
                 platform: rec.platform.clone(),
                 online: Self::is_online(rec),
-                ticket: rec.ticket,
+                tickets: rec.tickets.iter().copied().collect(),
             })
             .collect()
     }
@@ -475,21 +475,31 @@ impl Hub {
         })
     }
 
-    /// A free online host that `usable` accepts, or only `sticky` when given.
+    /// A slot on an online host that `usable` accepts, or only on `sticky`
+    /// when given. A host has a free slot while it holds fewer tickets than
+    /// `slots` says it runs at once: one whose number was lowered under what
+    /// it holds keeps its tickets and takes no new one. A host that already
+    /// holds `ticket` is not given it twice. Of the hosts with a free slot,
+    /// the one that holds the fewest tickets is taken, so that the work
+    /// spreads over the hosts; the first by name on a tie.
     pub fn reserve(
         self: &Arc<Self>,
         ticket: i64,
         sticky: Option<&str>,
         usable: &(dyn Fn(&str) -> bool + Sync),
+        slots: &(dyn Fn(&str) -> usize + Sync),
     ) -> Option<Permit> {
         let mut inner = self.lock();
-        let (name, rec) = (inner.hosts.iter_mut()).find(|(name, rec)| {
-            sticky.is_none_or(|s| s == name.as_str())
-                && rec.ticket.is_none()
-                && Self::is_online(rec)
-                && usable(name)
-        })?;
-        rec.ticket = Some(ticket);
+        let (name, rec) = (inner.hosts.iter_mut())
+            .filter(|(name, rec)| {
+                sticky.is_none_or(|s| s == name.as_str())
+                    && rec.tickets.len() < slots(name)
+                    && !rec.tickets.contains(&ticket)
+                    && Self::is_online(rec)
+                    && usable(name)
+            })
+            .min_by_key(|(_, rec)| rec.tickets.len())?;
+        rec.tickets.insert(ticket);
         Some(Permit {
             hub: Arc::clone(self),
             host: name.clone(),
@@ -792,20 +802,21 @@ mod tests {
         hello(&hub, "a", "i");
         hello(&hub, "b", "i");
         let any = |_: &str| true;
-        let first = hub.reserve(1, None, &any).unwrap();
+        let one = |_: &str| 1;
+        let first = hub.reserve(1, None, &any, &one).unwrap();
         assert_eq!(first.host(), "a");
-        let second = hub.reserve(2, None, &any).unwrap();
+        let second = hub.reserve(2, None, &any, &one).unwrap();
         assert_eq!(second.host(), "b");
-        assert!(hub.reserve(3, None, &any).is_none());
-        let tickets: Vec<_> = hub.hosts().iter().map(|h| h.ticket).collect();
-        assert_eq!(tickets, [Some(1), Some(2)]);
+        assert!(hub.reserve(3, None, &any, &one).is_none());
+        let tickets: Vec<_> = hub.hosts().into_iter().map(|h| h.tickets).collect();
+        assert_eq!(tickets, [[1], [2]]);
         drop(first);
-        assert!(hub.reserve(3, Some("b"), &any).is_none());
-        let third = hub.reserve(3, Some("a"), &any).unwrap();
+        assert!(hub.reserve(3, Some("b"), &any, &one).is_none());
+        let third = hub.reserve(3, Some("a"), &any, &one).unwrap();
         assert_eq!(third.host(), "a");
         let only_b = |name: &str| name == "b";
         drop(second);
-        assert_eq!(hub.reserve(4, None, &only_b).unwrap().host(), "b");
+        assert_eq!(hub.reserve(4, None, &only_b, &one).unwrap().host(), "b");
         assert_eq!(hub.root("a"), Some(PathBuf::from("/root")));
         assert_eq!(hub.root("nope"), None);
     }
@@ -815,19 +826,115 @@ mod tests {
         let hub = Hub::new();
         hello(&hub, "a", "i");
         tokio::time::advance(ONLINE).await;
-        assert!(hub.reserve(1, None, &|_| true).is_none());
+        assert!(hub.reserve(1, None, &|_| true, &|_| 1).is_none());
         assert!(!hub.hosts()[0].online);
         let s = hello(&hub, "a", "i");
         // `hello` stored a wake for the scheduler.
         tokio::time::timeout(Duration::from_secs(1), hub.changed().notified())
             .await
             .unwrap();
-        let permit = hub.reserve(1, None, &|_| true).unwrap();
+        let permit = hub.reserve(1, None, &|_| true, &|_| 1).unwrap();
         drop(permit);
         tokio::time::timeout(Duration::from_secs(1), hub.changed().notified())
             .await
             .unwrap();
         assert!(hub.poll(poll(&s, &[]), Duration::ZERO).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_runs_as_many_tickets_as_its_slots_and_spreads_the_work() {
+        let hub = Hub::new();
+        hello(&hub, "a", "i");
+        hello(&hub, "b", "i");
+        let any = |_: &str| true;
+        let slots = |name: &str| if name == "a" { 3 } else { 1 };
+        // The least loaded host first, the first by name on a tie.
+        let permits: Vec<_> = (1..=4)
+            .map(|t| hub.reserve(t, None, &any, &slots).unwrap())
+            .collect();
+        let hosts: Vec<_> = permits.iter().map(Permit::host).collect();
+        assert_eq!(hosts, ["a", "b", "a", "a"]);
+        assert!(
+            hub.reserve(5, None, &any, &slots).is_none(),
+            "every slot is taken"
+        );
+        let held: Vec<_> = hub.hosts().into_iter().map(|h| h.tickets).collect();
+        assert_eq!(held, [vec![1, 3, 4], vec![2]]);
+        // Dropping one permit frees that slot only.
+        let mut permits = permits.into_iter();
+        let first = permits.next().unwrap();
+        drop(first);
+        assert_eq!(hub.hosts()[0].tickets, [3, 4]);
+        assert_eq!(hub.reserve(5, None, &any, &slots).unwrap().host(), "a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_never_holds_one_ticket_twice() {
+        let hub = Hub::new();
+        hello(&hub, "a", "i");
+        let any = |_: &str| true;
+        let two = |_: &str| 2;
+        let permit = hub.reserve(1, None, &any, &two).unwrap();
+        assert!(hub.reserve(1, None, &any, &two).is_none());
+        drop(permit);
+        assert!(hub.hosts()[0].tickets.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_over_its_lowered_slots_keeps_its_tickets_and_takes_no_new_one() {
+        let hub = Hub::new();
+        hello(&hub, "a", "i");
+        let any = |_: &str| true;
+        let three = |_: &str| 3;
+        let first = hub.reserve(1, None, &any, &three).unwrap();
+        let second = hub.reserve(2, None, &any, &three).unwrap();
+        let third = hub.reserve(3, None, &any, &three).unwrap();
+        // A reload lowers the host to one slot while the three run.
+        let one = |_: &str| 1;
+        assert!(hub.reserve(4, None, &any, &one).is_none());
+        assert_eq!(hub.hosts()[0].tickets, [1, 2, 3], "no ticket is dropped");
+        drop(first);
+        drop(second);
+        assert!(hub.reserve(4, None, &any, &one).is_none(), "still at one");
+        drop(third);
+        assert_eq!(hub.reserve(4, None, &any, &one).unwrap().host(), "a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_hello_keeps_every_ticket_that_holds_the_host() {
+        let hub = Hub::new();
+        hello(&hub, "a", "i1");
+        let any = |_: &str| true;
+        let two = |_: &str| 2;
+        let first = hub.reserve(1, None, &any, &two).unwrap();
+        let second = hub.reserve(2, None, &any, &two).unwrap();
+        // The host restarts and says hello again.
+        tokio::time::advance(ONLINE).await;
+        hello(&hub, "a", "i2");
+        assert_eq!(hub.hosts()[0].tickets, [1, 2]);
+        assert!(
+            hub.reserve(3, None, &any, &two).is_none(),
+            "both slots still held"
+        );
+        drop(second);
+        assert_eq!(hub.hosts()[0].tickets, [1]);
+        drop(first);
+        assert!(hub.hosts()[0].tickets.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_host_fails_the_calls_of_every_ticket_it_runs() {
+        let hub = Hub::new();
+        let s = hello(&hub, "mac", "i1");
+        let two = |_: &str| 2;
+        let _first = hub.reserve(1, None, &|_| true, &two).unwrap();
+        let _second = hub.reserve(2, None, &|_| true, &two).unwrap();
+        let mut one = hub.start("mac", op()).unwrap();
+        let mut other = hub.start("mac", op()).unwrap();
+        assert_eq!(once(&hub, &s, &[]).await.calls.len(), 2);
+        // The host stops polling: both tickets' calls fail.
+        assert!(matches!(one.next().await, CallEvent::Gone(_)));
+        assert!(matches!(other.next().await, CallEvent::Gone(_)));
     }
 
     #[tokio::test(start_paused = true)]
