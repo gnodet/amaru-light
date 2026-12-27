@@ -1608,6 +1608,106 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
+    /// Answer `GET path` as `me`, as the server does; the status and body.
+    async fn get(hub: &Hub, path: &str) -> Result<(StatusCode, String)> {
+        let uri: Uri = path.parse()?;
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("token me-token"));
+        let response = Box::pin(respond_to(hub, Method::GET, &uri, &headers, &Bytes::new())).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    /// While a person pushes to its branch, the pull request and its commits
+    /// are read many times at once and two other pull requests merge, as the
+    /// daemon's polls and people do: each moves `refs/pull/<n>/head` or the
+    /// base branch, and every one succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_reads_and_merges_of_pull_requests_all_succeed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sim = crate::Simhub::start(dir.path()).await?;
+        sim.add_user("me", "me-token");
+        sim.create_repo("me/app", &[("README", "hi\n")]).await?;
+        let number = open(&sim, "change", "a").await?;
+        for round in 1..=10 {
+            let mut others = Vec::new();
+            for side in ["a", "b"] {
+                let name = format!("{side}{round}");
+                others.push(open(&sim, &name, &name).await?);
+            }
+            let pushed = all_at_once(&sim.hub, number, &others, round).await?;
+            for side in ["a", "b"] {
+                // Neither merge undid the other.
+                let file = format!("refs/heads/main:{side}{round}");
+                git::git(&sim.repo_path("me/app"), &["cat-file", "-e", &file]).await?;
+            }
+            // The last read may have come before the last push.
+            get(&sim.hub, &format!("/repos/me/app/pulls/{number}")).await?;
+            let pulled = git::pull_head(&sim.repo_path("me/app"), number).await?;
+            assert_eq!(pulled, pushed, "round {round}");
+        }
+        Ok(())
+    }
+
+    /// Open a pull request on `me/app` from its new branch `branch`, which
+    /// adds `file`.
+    async fn open(sim: &crate::Simhub, branch: &str, file: &str) -> Result<u64> {
+        let pull = Item {
+            user: "me".into(),
+            title: format!("Change {branch}"),
+            ..Item::default()
+        };
+        sim.open_pull("me/app", ("me/app", branch), pull, &[(file, "x\n")])
+            .await
+    }
+
+    /// Push to the branch of pull request `number`, then once more while 16
+    /// callers each read it or its commits three times and `others` merge.
+    /// Fails unless every call succeeds; gives back the last commit pushed.
+    async fn all_at_once(
+        hub: &Arc<Hub>,
+        number: u64,
+        others: &[u64],
+        round: u32,
+    ) -> Result<String> {
+        // All the first reads find a new head to fetch.
+        push(hub, &format!("{round}\n")).await?;
+        let mut calls = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let hub = Arc::clone(hub);
+            let path = match i % 2 {
+                0 => format!("/repos/me/app/pulls/{number}"),
+                _ => format!("/repos/me/app/pulls/{number}/commits"),
+            };
+            calls.spawn(async move { read_three_times(&hub, &path).await });
+        }
+        for &other in others {
+            let merging = Arc::clone(hub);
+            calls.spawn(async move { merge(&merging, "me/app", other).await });
+        }
+        let pushed = push(hub, &format!("{round}.1\n")).await?;
+        while let Some(call) = calls.join_next().await {
+            call??;
+        }
+        Ok(pushed)
+    }
+
+    async fn read_three_times(hub: &Hub, path: &str) -> Result<()> {
+        for _ in 0..3 {
+            let (status, body) = Box::pin(get(hub, path)).await?;
+            anyhow::ensure!(status == StatusCode::OK, "GET {path}: {status} {body}");
+        }
+        Ok(())
+    }
+
+    /// Push a commit that writes `text` to `a` on `change` of `me/app`, as a
+    /// person does; gives back the commit.
+    async fn push(hub: &Hub, text: &str) -> Result<String> {
+        let (work, bare) = (hub.remotes.join(".push-test"), hub.path("me/app"));
+        git::push_files(&work, &bare, "change", &[("a", text)], "A change").await
+    }
+
     #[test]
     fn reads_basic_auth() {
         assert_eq!(base64("Ym90OnMzY3JldA=="), Some(b"bot:s3cret".to_vec()));
