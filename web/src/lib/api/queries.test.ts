@@ -326,6 +326,14 @@ describe('notifications', () => {
     stop()
   })
 
+  it('each filter asks the daemon for its own list', async () => {
+    mockGet.mockResolvedValue({ notifications: [], next_before: null, unread: 0 })
+    for (const filter of ['all', 'action_required', 'errors', 'activity'] as const) {
+      await client.fetchInfiniteQuery(notificationsQuery(filter))
+      expect(mockGet).toHaveBeenLastCalledWith(`/api/notifications?filter=${filter}&limit=30`)
+    }
+  })
+
   it('reading one shows at once in every list, and goes back with a toast if it fails', async () => {
     client.setQueryData(keys.notificationList('all'), cached([note(3), note(2)], 2))
     client.setQueryData(

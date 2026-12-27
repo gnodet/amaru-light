@@ -40,7 +40,7 @@ import {
 } from '@/lib/notifications'
 import { useMediaQuery } from '@/lib/use-media-query'
 import { cn } from '@/lib/utils'
-import { EmptyState, ErrorState } from './page'
+import { EmptyState, ErrorState, errorText } from './page'
 
 /** From here up the panel drops down from the bell; below, it is a sheet. */
 const WIDE = '(min-width: 40rem)'
@@ -51,7 +51,7 @@ const WIDE = '(min-width: 40rem)'
  */
 function useAnnouncement(): string {
   const { data } = useInfiniteQuery(notificationsQuery('all'))
-  const seen = useRef<Set<number> | undefined>(undefined)
+  const seen = useRef<Set<string> | undefined>(undefined)
   const [text, setText] = useState('')
   const newest = data?.pages[0]?.notifications
   useEffect(() => {
@@ -92,7 +92,9 @@ export function NotificationBell({ className }: { className?: string }) {
     </Button>
   )
 
-  const panel = <NotificationPanel titleId={titleId} onNavigate={() => setOpen(false)} />
+  const panel = (sheet: boolean) => (
+    <NotificationPanel titleId={titleId} sheet={sheet} onNavigate={() => setOpen(false)} />
+  )
 
   return (
     <>
@@ -107,7 +109,7 @@ export function NotificationBell({ className }: { className?: string }) {
             aria-labelledby={titleId}
             className="flex max-h-(--radix-popover-content-available-height) w-96 flex-col p-0"
           >
-            {panel}
+            {panel(false)}
           </PopoverContent>
         </Popover>
       ) : (
@@ -115,11 +117,10 @@ export function NotificationBell({ className }: { className?: string }) {
           {/* A trigger, so that closing the sheet gives the bell the focus back. */}
           <SheetTrigger asChild>{trigger}</SheetTrigger>
           <SheetContent side="right" closeLabel="Close notifications">
-            <SheetTitle className="sr-only">Notifications</SheetTitle>
             <SheetDescription className="sr-only">
               What needs you, what failed and what finished
             </SheetDescription>
-            {panel}
+            {panel(true)}
           </SheetContent>
         </Sheet>
       )}
@@ -127,7 +128,16 @@ export function NotificationBell({ className }: { className?: string }) {
   )
 }
 
-function NotificationPanel({ titleId, onNavigate }: { titleId: string; onNavigate: () => void }) {
+function NotificationPanel({
+  titleId,
+  sheet,
+  onNavigate,
+}: {
+  titleId: string
+  /** In the sheet, the heading is the dialog's title. */
+  sheet: boolean
+  onNavigate: () => void
+}) {
   const client = useQueryClient()
   const [filter, setFilter] = useState<NotificationFilter>('all')
   const list = useInfiniteQuery(notificationsQuery(filter))
@@ -197,7 +207,7 @@ function NotificationPanel({ titleId, onNavigate }: { titleId: string; onNavigat
           ))}
         </ul>
         {list.hasNextPage ? (
-          <div className="flex justify-center p-3">
+          <div className="flex flex-col items-center gap-2 p-3">
             <Button
               size="sm"
               variant="ghost"
@@ -206,18 +216,28 @@ function NotificationPanel({ titleId, onNavigate }: { titleId: string; onNavigat
             >
               {list.isFetchingNextPage ? 'Loading…' : 'Load older'}
             </Button>
+            {list.isFetchNextPageError ? (
+              <p role="alert" className="text-label text-destructive">
+                Could not load older notifications: {errorText(list.error)}
+              </p>
+            ) : null}
           </div>
         ) : null}
       </>
     )
   }
 
+  const heading = (
+    // The sheet's title names the dialog with an id of its own.
+    <h2 id={sheet ? undefined : titleId} className="flex-1 text-control font-semibold">
+      Notifications
+    </h2>
+  )
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-2 border-b border-border px-4 py-3 pr-12 sm:pr-4">
-        <h2 id={titleId} className="flex-1 text-control font-semibold">
-          Notifications
-        </h2>
+        {sheet ? <SheetTitle asChild>{heading}</SheetTitle> : heading}
         <Button
           size="sm"
           variant="ghost"
@@ -270,7 +290,7 @@ function NotificationItem({
 }) {
   const read = useReadNotification()
   const unread = n.read_at === null
-  const resolved = n.severity === 'action_required' && n.resolved_at !== null
+  const resolved = n.resolved_at !== null
   const severity = SEVERITY[n.severity]
   const Icon = resolved ? CircleCheck : severity.icon
   const entity = entityLabel(n)

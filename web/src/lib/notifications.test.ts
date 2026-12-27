@@ -202,4 +202,18 @@ describe('what screen readers hear', () => {
     ])
     expect(later.fresh).toEqual([])
   })
+
+  it('announces an alert rewritten under a seen id, once', () => {
+    const failed = note({ id: 1, severity: 'error', kind: 'failed' })
+    const start = newAlerts(undefined, [failed])
+    // The daemon rewrites the subject's open alert in place: same id, newer time.
+    const approval = note({ id: 1, kind: 'approval', updated_at: '2026-12-01T11:00:00Z' })
+    const rewritten = newAlerts(start.seen, [approval])
+    expect(rewritten.fresh.map((n) => n.id)).toEqual([1])
+    expect(newAlerts(rewritten.seen, [approval]).fresh).toEqual([])
+    // Read, then blocked again for another reason: unread anew.
+    const read = newAlerts(rewritten.seen, [{ ...approval, read_at: '2026-12-01T11:01:00Z' }])
+    const again = note({ id: 1, kind: 'blocked', updated_at: '2026-12-01T11:05:00Z' })
+    expect(newAlerts(read.seen, [again]).fresh.map((n) => n.id)).toEqual([1])
+  })
 })

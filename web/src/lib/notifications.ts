@@ -169,20 +169,28 @@ export function markReadUpTo(
   }
 }
 
+/** What makes an item that waits new to announce: the daemon rewrites an open
+ *  alert under its id, so the time it was rewritten is part of it. */
+const alertKey = (n: Notification) => `${n.id}@${n.updated_at}`
+
 /**
- * The action-required items to announce once: those not `seen` before. On
- * the first load (`seen` undefined) every item is taken as seen.
+ * The action-required items to announce once: those that wait for a person,
+ * unread and unresolved, and were not `seen` so before, including an alert
+ * rewritten under an id that was seen. On the first load (`seen` undefined)
+ * every item is taken as seen.
  */
 export function newAlerts(
-  seen: ReadonlySet<number> | undefined,
+  seen: ReadonlySet<string> | undefined,
   items: readonly Notification[],
-): { seen: Set<number>; fresh: Notification[] } {
+): { seen: Set<string>; fresh: Notification[] } {
   const next = new Set(seen)
   const fresh: Notification[] = []
   for (const n of items) {
-    if (next.has(n.id)) continue
-    next.add(n.id)
-    if (seen && needsAction(n) && n.read_at === null) fresh.push(n)
+    if (!needsAction(n) || n.read_at !== null) continue
+    const key = alertKey(n)
+    if (next.has(key)) continue
+    next.add(key)
+    if (seen) fresh.push(n)
   }
   return { seen: next, fresh }
 }

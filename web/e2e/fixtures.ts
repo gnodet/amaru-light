@@ -1499,6 +1499,8 @@ const notifications: Notification[] = [
     count: 3,
     created_at: at(95),
     updated_at: at(40),
+    // The job ran fine since: an error the daemon resolved.
+    resolved_at: at(10),
   }),
   notification({
     id: 3,
