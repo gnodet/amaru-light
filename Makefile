@@ -71,8 +71,12 @@ fmt-check:
 clippy:
 	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
 
+## The tests give Git the names their commits are made with; identity
+## variables in the environment would win over those and change the commits.
+NO_GIT_IDENTITY = env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_AUTHOR_DATE -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL -u GIT_COMMITTER_DATE
+
 test:
-	$(CARGO) test --locked --workspace
+	$(NO_GIT_IDENTITY) $(CARGO) test --locked --workspace
 
 ## The store of amaru-runtime on PostgreSQL: a server at AMARU_TEST_POSTGRES,
 ## whose user may create databases (it makes some named amaru_test_*).
@@ -82,7 +86,7 @@ test-postgres:
 ## `amaru serve` end to end against simhub and simhub-agent (needs gh and Git 2.38 or later).
 itest:
 	$(CARGO) build --locked -p simhub --bin simhub-agent
-	$(CARGO) test --locked -p amaru-light --test serve -- --ignored
+	$(NO_GIT_IDENTITY) $(CARGO) test --locked -p amaru-light --test serve -- --ignored
 
 doctor:
 	$(CARGO) run --locked --bin amaru -- -c "$(CONFIG)" doctor
