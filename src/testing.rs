@@ -1576,9 +1576,9 @@ impl Fake {
         upstream(dir.path()).await;
         write_guard(&dir.path().join("guard"));
         let guard = guard.replace("{root}", &dir.path().display().to_string());
-        let (store, settings) = adopted(&write_settings(dir.path(), check, extra, &guard));
-        let forge = Arc::new(FakeForge::default());
-        forge.state().remotes = Some(dir.path().join("remotes"));
+        let config = write_settings(dir.path(), check, extra, &guard);
+        let (store, settings) = adopted(&config);
+        let forge = forge_in(dir.path());
         let svc = Arc::new(Services {
             store: Arc::new(store),
             workspace: workspace(dir.path(), &settings),
@@ -2136,4 +2136,12 @@ impl crate::site::Site for MemorySite {
     fn host(&self) -> Option<&str> {
         Some("memory-host")
     }
+}
+
+/// A fake forge whose remotes are under `dir`, and the URL base of its
+/// clones.
+fn forge_in(dir: &Path) -> Arc<FakeForge> {
+    let forge = Arc::new(FakeForge::default());
+    forge.state().remotes = Some(dir.join("remotes"));
+    forge
 }

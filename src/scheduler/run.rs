@@ -585,11 +585,8 @@ impl Scheduler {
         let began = crate::db::now();
         // The job keeps the services it starts with, settings and all.
         // With a host, the workspace routes through the hub.
-        let svc = match svc_for_ticket(&self.svc(), &ticket) {
-            Ok(svc) => svc,
-            Err(e) if e.is::<HostGone>() => return Err(self.waiting_for_host(id, e)),
-            Err(e) => return Err(e),
-        };
+        let found = svc_for_ticket(&self.svc(), &ticket);
+        let svc = found.map_err(|e| self.when_gone(id, e))?;
         let had = svc.forget_stop(&ticket)?;
         // Boxed, and built outside this future: a job is large, and this
         // future holds two.
@@ -606,7 +603,7 @@ impl Scheduler {
         // A host that went away is not the ticket's fault either: it waits
         // for the host, and asking the same host again would only wait more.
         if error.is::<HostGone>() {
-            return Err(self.waiting_for_host(id, error));
+            return Err(self.when_gone(id, error));
         }
         // An agent signed out mid-run is not the ticket's fault: do not count
         // the error, and start the ticket again once the agent is signed in.
@@ -641,6 +638,15 @@ impl Scheduler {
             Err(e) => log(&format!("ticket {id}: cannot check the sign-in: {e:#}")),
         }
         Ok(None)
+    }
+
+    /// `error`, and when it says that the ticket's host is gone, recorded as
+    /// a wait for it ([`Self::waiting_for_host`]).
+    fn when_gone(&self, id: i64, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<HostGone>() {
+            return self.waiting_for_host(id, error);
+        }
+        error
     }
 
     /// Record that the ticket waits for its host: no error is counted, and

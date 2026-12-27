@@ -168,24 +168,7 @@ impl Settings {
         let mut all = self.clone();
         all.daemon.agents.clear();
         all.projects.clear();
-        match stored.policy.validate() {
-            Ok(()) => stored.policy.apply(&mut all.daemon),
-            Err(e) => {
-                Policy::default().apply(&mut all.daemon);
-                all.sources.problems.push(format!("policy: {e:#}"));
-            }
-        }
-        // `Policy::validate` checks one key at a time and cannot see the
-        // hosts, so the pair is checked here: a daemon that works on no
-        // ticket and has no host would never run anything.
-        if all.daemon.max_parallel == 0 && !all.daemon.hosts.enabled {
-            all.sources.problems.push(
-                "stored policy: max_parallel is 0 and hosts are off: nothing would run a \
-                 ticket; using the default"
-                    .to_owned(),
-            );
-            all.daemon.max_parallel = self.daemon.max_parallel;
-        }
+        self.compose_policy(&mut all, &stored.policy);
         for (name, runtime) in &stored.runtimes {
             match Self::validate_agent(name, runtime) {
                 Ok(()) => {
@@ -204,6 +187,29 @@ impl Settings {
             }
         }
         all
+    }
+
+    /// Put the stored `policy` in `all`, or the default when it does not
+    /// check out.
+    fn compose_policy(&self, all: &mut Self, policy: &Policy) {
+        match policy.validate() {
+            Ok(()) => policy.apply(&mut all.daemon),
+            Err(e) => {
+                Policy::default().apply(&mut all.daemon);
+                all.sources.problems.push(format!("policy: {e:#}"));
+            }
+        }
+        // `Policy::validate` checks one key at a time and cannot see the
+        // hosts, so the pair is checked here: a daemon that works on no
+        // ticket and has no host would never run anything.
+        if all.daemon.max_parallel == 0 && !all.daemon.hosts.enabled {
+            all.sources.problems.push(
+                "stored policy: max_parallel is 0 and hosts are off: nothing would run a \
+                 ticket; using the default"
+                    .to_owned(),
+            );
+            all.daemon.max_parallel = self.daemon.max_parallel;
+        }
     }
 }
 

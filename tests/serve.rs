@@ -78,8 +78,16 @@ struct Setup {
     extra_agents: &'static str,
     /// The project's fork; empty for a project the bot pushes to itself.
     fork: &'static str,
-    /// Enable remote hosts.
-    hosts: bool,
+}
+
+/// The daemon file of the host scenarios turns remote hosts on.
+const HOSTS_ON: &str = "hosts: {enabled: true}\n";
+
+impl Setup {
+    /// Whether the daemon file turns remote hosts on.
+    fn hosts(&self) -> bool {
+        self.daemon.contains(HOSTS_ON)
+    }
 }
 
 const DEFAULT: Setup = Setup {
@@ -97,7 +105,6 @@ const DEFAULT: Setup = Setup {
     daemon: "",
     extra_agents: "",
     fork: "bot/app",
-    hosts: false,
 };
 
 /// A running `amaru serve` that ends with this process, however that ends:
@@ -163,7 +170,7 @@ impl World {
             daemon: None,
             direct: "",
             hosts: Vec::new(),
-            hosts_enabled: setup.hosts,
+            hosts_enabled: setup.hosts(),
         }
     }
 
@@ -494,13 +501,8 @@ fn write_daemon_files(root: &Path, setup: &Setup, hub: &Simhub) {
         "  {driver}: {{driver: {driver}, command: \"{bin}\"{}}}\n{extra_agents}",
         setup.runtime
     );
-    let hosts = if setup.hosts {
-        "hosts: {enabled: true}\n"
-    } else {
-        ""
-    };
     let bootstrap = format!(
-        "state_dir: state\ngh: gh\ngithub_host: github.localhost\nweb: {{listen: \"127.0.0.1:0\"}}\n{hosts}{}",
+        "state_dir: state\ngh: gh\ngithub_host: github.localhost\nweb: {{listen: \"127.0.0.1:0\"}}\n{}",
         setup.daemon.replace("{wanaku}", &hub.wanaku_url())
     );
     let daemon = if setup.declared {
@@ -8217,7 +8219,7 @@ async fn a_project_reviews_with_a_workflow_of_its_own() {
 /// — without it the daemon claims and starts the ticket here before the
 /// host has said hello.
 const HOST_SETUP: Setup = Setup {
-    hosts: true,
+    daemon: HOSTS_ON,
     policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 0",
     ..DEFAULT
 };

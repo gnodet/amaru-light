@@ -10,11 +10,14 @@ use crate::{
     process::Exit,
     process::tail,
     settings::GuardInput,
-    site::{LocalSite, Site},
+    site::Site,
 };
 use anyhow::Result;
 use serde_json::json;
-use std::{path::Path, pin::Pin};
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 /// How many times a turn that ran out of time is resumed before the ticket
 /// stops.
@@ -103,6 +106,30 @@ fn one_line(text: &str, limit: usize) -> String {
     }
 }
 
+impl<'s> Job<'s> {
+    /// Where a turn of this ticket runs, what it goes without, and who its
+    /// commits are by.
+    async fn place<'a>(
+        &self,
+        cwd: &'a std::path::Path,
+        without: Vec<String>,
+    ) -> Result<Workplace<'a>>
+    where
+        's: 'a,
+    {
+        Ok(Workplace {
+            site: self.svc.workspace.site(),
+            cwd,
+            timeout: self.timeout.unwrap_or(self.project.step_timeout.0),
+            idle: Some(self.project.idle_timeout.0).filter(|d| !d.is_zero()),
+            report: Some(contract::RESULT_FILE),
+            cancel: self.cancel.clone(),
+            without,
+            env: self.author_env().await?,
+        })
+    }
+}
+
 impl Job<'_> {
     /// The settings `agent` runs with, once its account may run on this
     /// project. A refused account blocks the ticket before anything runs.
@@ -137,26 +164,6 @@ impl Job<'_> {
     /// need them.
     fn withheld(&self) -> Vec<String> {
         self.svc.withheld_tokens(self.tested_repo().is_some())
-    }
-
-    /// Where a turn of this ticket runs, what it goes without, and who its
-    /// commits are by.
-    async fn place<'a>(
-        &self,
-        cwd: &'a std::path::Path,
-        without: Vec<String>,
-    ) -> Result<Workplace<'a>> {
-        Ok(Workplace {
-            // The caller puts it on the ticket's site.
-            site: &LocalSite,
-            cwd,
-            timeout: self.timeout.unwrap_or(self.project.step_timeout.0),
-            idle: Some(self.project.idle_timeout.0).filter(|d| !d.is_zero()),
-            report: Some(contract::RESULT_FILE),
-            cancel: self.cancel.clone(),
-            without,
-            env: self.author_env().await?,
-        })
     }
 
     /// Run one turn of the CLI. A login without usage left fails it with
@@ -230,10 +237,10 @@ impl Job<'_> {
         let without = self.withheld();
         let mcp = self.mcp_servers(agent_name, agent, session, &without)?;
         let cwd = self.turn_cwd()?;
-        let svc = self.svc;
-        let site = svc.workspace.site();
-        let mcp = self.mcp_off_tracked_files(agent, site, &cwd, mcp).await?;
-        let place = self.place(&cwd, without).await?.on(site);
+        let mcp = self
+            .mcp_off_tracked_files(agent, self.site(), &cwd, mcp)
+            .await?;
+        let place = self.place(&cwd, without).await?;
         let read_only = self.read_only(&cwd);
         let how = session.map_or_else(|| "new session".to_owned(), |s| format!("session {s}"));
         self.log(&format!("{agent_name} turn started ({how})"));
@@ -492,6 +499,13 @@ impl Job<'_> {
             .await
     }
 
+    /// The settings `agent` runs with in the ticket's session, and the login
+    /// its sign-in is kept under.
+    fn settings_and_login(&self, agent: &str) -> Result<(crate::settings::AgentSettings, String)> {
+        let resolved = self.resolved(agent, self.ticket.session_id.as_deref())?;
+        Ok((resolved.settings.clone(), resolved.login()))
+    }
+
     /// After a failed turn, ask the CLI whether it is still signed in. A
     /// signed-out agent is not the ticket's fault: the error is not a block,
     /// and the scheduler starts the ticket again once the agent signs in.
@@ -499,10 +513,7 @@ impl Job<'_> {
         if result.succeeded() || result.exit == Some(Exit::Cancelled) {
             return Ok(());
         }
-        let (settings, login) = {
-            let resolved = self.resolved(agent, self.ticket.session_id.as_deref())?;
-            (resolved.settings.clone(), resolved.login())
-        };
+        let (settings, login) = self.settings_and_login(agent)?;
         // Asked where the turn ran, and kept under the host's key there.
         let key = crate::scheduler::sign_in_key(self.site().host(), agent);
         let found = login::readiness_at(self.site(), &settings).await?;
@@ -968,13 +979,7 @@ impl Job<'_> {
         mode: Session,
         read: contract::Reader<T>,
     ) -> Result<T> {
-        self.know_the_source().await?;
-        let worktree = self.turn_cwd()?;
-        self.ensure_remotes().await?;
-        contract::clear(self.site(), &worktree).await?;
-        let root = self.context_root()?;
-        let prompt = self.with_profile(agent, prompt, mode, &root)?;
-        self.send_context(&worktree, &root).await?;
+        let (worktree, prompt) = self.prepare_turn(agent, prompt, mode).await?;
         let first = self.attempt(agent, &prompt, mode).await?;
         let mut error = match contract::load(self.site(), &worktree, read).await? {
             Ok(report) => return Ok(report),
@@ -997,6 +1002,25 @@ impl Job<'_> {
             "the agent did not report its result: {error:#}{}",
             self.no_result_hint()
         )))
+    }
+
+    /// Make the worktree ready for a turn of `agent`: its remotes, no result
+    /// left from an earlier turn, and the context where the agent runs. The
+    /// worktree, and the prompt with the agent's profile.
+    async fn prepare_turn(
+        &mut self,
+        agent: &str,
+        prompt: &str,
+        mode: Session,
+    ) -> Result<(PathBuf, String)> {
+        self.know_the_source().await?;
+        let worktree = self.turn_cwd()?;
+        self.ensure_remotes().await?;
+        contract::clear(self.site(), &worktree).await?;
+        let root = self.context_root()?;
+        let prompt = self.with_profile(agent, prompt, mode, &root)?;
+        self.send_context(&worktree, &root).await?;
+        Ok((worktree, prompt))
     }
 
     /// On a remote host, copy the context staged on the server to the
