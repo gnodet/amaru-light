@@ -536,17 +536,49 @@ impl HostsSettings {
         };
         over.apply(settings)
     }
+
+    /// How many tickets `host` runs at once: its `slots`, or 1 for a host
+    /// the file does not name.
+    pub fn slots(&self, host: &str) -> usize {
+        self.hosts
+            .get(host)
+            .map_or_else(default_host_slots, |h| h.slots)
+    }
 }
 
 /// One host's own settings.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostSettings {
+    /// How many tickets the host runs at once, 1 by default. Each ticket
+    /// has its own worktree on the host, build output and all, so disk is
+    /// usually the limit before cores or memory: a Rust worktree with its
+    /// `target/` can take 10 to 20 GB. Lowered on a reload while tickets
+    /// run, the host keeps them and takes no new one until it is under the
+    /// new number.
+    #[serde(default = "default_host_slots")]
+    pub slots: usize,
     /// What this host runs each agent with, by runtime name. A runtime the
     /// host does not name runs with the daemon file's settings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentOverride>,
 }
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            slots: default_host_slots(),
+            agents: BTreeMap::new(),
+        }
+    }
+}
+
+const fn default_host_slots() -> usize {
+    1
+}
+
+/// The most tickets one host may run at once.
+pub const MAX_HOST_SLOTS: usize = 16;
 
 /// What one host changes about one runtime. Everything else — the driver,
 /// the login commands, the model — stays the runtime's.
@@ -1713,6 +1745,11 @@ impl Settings {
             bail!("max_parallel is 0 and hosts are off: nothing would run a ticket");
         }
         check_max_parallel(self.daemon.max_parallel, self.daemon.hosts.enabled)?;
+        for (name, host) in &self.daemon.hosts.hosts {
+            if !(1..=MAX_HOST_SLOTS).contains(&host.slots) {
+                bail!("hosts.hosts.{name}.slots must be between 1 and {MAX_HOST_SLOTS}");
+            }
+        }
         if self
             .daemon
             .web
@@ -2415,6 +2452,19 @@ mod tests {
         assert_eq!(project["review"]["self"], "off");
         assert_eq!(project["review"]["reaction"], "thumbs_up");
     }
+
+    #[test]
+    fn a_host_runs_as_many_tickets_as_its_slots() {
+        let hosts = "hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: 3\n";
+        let settings = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap();
+        assert_eq!(settings.daemon.hosts.slots("m4"), 3);
+        assert_eq!(settings.daemon.hosts.slots("other"), 1);
+        for bad in [0, MAX_HOST_SLOTS + 1] {
+            let hosts = format!("hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: {bad}\n");
+            let err = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap_err();
+            assert!(format!("{err:#}").contains("slots"), "{err:#}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2444,6 +2494,7 @@ mod example_tests {
             "enabled: true\n\
              hosts:\n  \
                macbook:\n    \
+                 slots: 2\n    \
                  agents:\n      \
                    claude:\n        \
                      command: /opt/homebrew/bin/claude\n        \
@@ -2470,5 +2521,8 @@ mod example_tests {
         assert_eq!(elsewhere.command, settings.command);
         let other = hosts.on_host("macbook", "codex", &settings);
         assert_eq!(other.command, settings.command);
+        assert_eq!(hosts.slots("macbook"), 2);
+        // A host the block does not name runs one ticket at a time.
+        assert_eq!(hosts.slots("linux-box"), 1);
     }
 }
