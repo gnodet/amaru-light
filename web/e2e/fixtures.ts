@@ -367,6 +367,14 @@ const tickets: Ticket[] = [
     // Stacked on two dependencies, through its integration branch.
     base: 'amaru/101-base',
     stacked_on: [104, 105],
+    effort: {
+      level: 'balanced',
+      source: 'escalated',
+      plan_needed: true,
+      reasons: ['Touches the theme tokens and several components.'],
+      escalations: ['lite'],
+      review: { level: 'balanced', reasons: ['The change is more than a one-liner.'] },
+    },
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
     pr_number: 210,
@@ -1872,6 +1880,19 @@ const accounts: Account[] = [
   },
 ]
 
+/** The plan the plan phase wrote for ticket #1, shown in its Effort block. */
+const TICKET_PLAN = [
+  '## Approach',
+  '',
+  'Add a `data-theme` attribute on the root and drive the tokens from it.',
+  '',
+  '1. Read the saved choice from `localStorage` before the first paint.',
+  '2. Follow the system theme when nothing is saved.',
+  '3. Add a toggle to the settings page.',
+  '',
+  'See `web/src/styles/foundations.css` for the tokens in play.',
+].join('\n')
+
 /** The daemon's answers to POST requests that change nothing, by path. */
 export const READS: Record<string, unknown> = {
   '/api/workflows/validate': { valid: true, issues: [] },
@@ -1971,6 +1992,7 @@ export const ANSWERS: Record<string, Answer> = {
     tickets.flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
+      [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? TICKET_PLAN : null }],
       [`/api/tickets/${t.id}/follow-ups`, t.id === 2 ? followUps : noFollowUps],
       [
         `/api/tickets/${t.id}/events`,

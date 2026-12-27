@@ -200,6 +200,8 @@ export interface Ticket {
   guard_allowed: string[]
   review: ReviewRound | null
   checks_skipped_by: string | null
+  /** How much effort the ticket is worth, and why; absent until it is set. */
+  effort?: Effort | null
   created_at: string
   updated_at: string
   reference: string
@@ -287,6 +289,33 @@ export interface CheckSkip {
 export interface Pending {
   guidance: Guidance[]
   check_skips: CheckSkip[]
+}
+
+/** `GET /api/tickets/{id}/plan`: the plan the plan phase wrote, if the worktree still holds it. */
+export interface Plan {
+  plan: string | null
+}
+
+/** Who decided a ticket's effort level (`EffortSource`). */
+export type EffortSource = 'default' | 'user' | 'triage' | 'rules' | 'escalated'
+
+/** What the adaptive self review made of the actual change (`ReviewEffort`). */
+export interface ReviewEffort {
+  level: EffortLevel
+  reasons?: string[]
+  skipped?: boolean
+}
+
+/** A ticket's effort level and why it has it (`Effort`, flattened on the ticket). */
+export interface Effort {
+  level: EffortLevel
+  /** Whether the ticket plans before implementing; absent until assessed. */
+  plan_needed?: boolean | null
+  source: EffortSource
+  reasons?: string[]
+  /** The levels the ticket left behind as it escalated. */
+  escalations?: EffortLevel[]
+  review?: ReviewEffort | null
 }
 
 export type SelfReview = 'off' | 'same_agent' | 'other_agent' | 'on' | 'adaptive'

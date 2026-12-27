@@ -32,6 +32,7 @@ import {
 import { TicketRunCard } from '@/features/workflows/ticket-run-card'
 import { AdoptPanel } from './adopt-panel'
 import { DescriptionPanel } from './description'
+import { EffortBlock } from './effort-block'
 import { FeedbackItem, FeedbackPanel } from './feedback-panel'
 import { FollowUpsPanel } from './follow-ups-panel'
 import { GuideForm } from './guide-form'
@@ -204,7 +205,10 @@ export function TicketPage({ id }: { id: number }) {
           <FollowUpsPanel id={t.id} />
           <Timeline id={t.id} />
         </div>
-        <TicketDetails ticket={t} />
+        <div className="flex min-w-0 flex-col gap-6">
+          <EffortBlock ticket={t} />
+          <TicketDetails ticket={t} />
+        </div>
       </div>
     </>
   )

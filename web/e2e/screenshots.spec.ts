@@ -15,6 +15,12 @@ const SCREENS: Screen[] = [
     setup: (page) => page.getByRole('button', { name: 'State: Custom: 2 states' }).click(),
   },
   { name: 'ticket', path: '/#/tickets/1' },
+  // The ticket's Effort block, with its plan unfolded.
+  {
+    name: 'ticket-effort',
+    path: '/#/tickets/1',
+    setup: (page) => page.getByRole('button', { name: 'Plan', exact: true }).click(),
+  },
   // Blocked until a workflow approval is answered on the page.
   { name: 'ticket-approval', path: '/#/tickets/6' },
   // Blocked until a person chooses babysit or takeover.

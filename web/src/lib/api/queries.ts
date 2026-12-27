@@ -25,6 +25,7 @@ import type {
   CronJobSpec,
   CronLog,
   Deleted,
+  EffortLevel,
   FollowUps,
   Info,
   InstallResult,
@@ -37,6 +38,7 @@ import type {
   NotificationFilter,
   NotificationPage,
   Pending,
+  Plan,
   Profile,
   ProfileSpec,
   ProjectEvents,
@@ -78,6 +80,7 @@ export const keys = {
   awaited: (id: number, since: string | null) => ['awaited', id, since] as const,
   events: (id: number) => ['tickets', id, 'events'] as const,
   pending: (id: number) => ['tickets', id, 'pending'] as const,
+  plan: (id: number) => ['tickets', id, 'plan'] as const,
   followUps: (id: number) => ['tickets', id, 'follow-ups'] as const,
   runtimes: ['runtimes'] as const,
   installs: ['install'] as const,
@@ -167,6 +170,13 @@ export const pendingQuery = (id: number) =>
   queryOptions({
     queryKey: keys.pending(id),
     queryFn: () => api.get<Pending>(`/api/tickets/${id}/pending`),
+  })
+
+/** The plan the plan phase wrote, while the worktree still holds it. */
+export const planQuery = (id: number) =>
+  queryOptions({
+    queryKey: keys.plan(id),
+    queryFn: () => api.get<Plan>(`/api/tickets/${id}/plan`),
   })
 
 export const followUpsQuery = (id: number) =>
@@ -469,6 +479,17 @@ export function useTicketAction(id: number) {
   const client = useQueryClient()
   return useMutation({
     mutationFn: (action: TicketAction) => api.post<Ticket>(`/api/tickets/${id}/${action}`),
+    onSuccess: (ticket) => refreshTicket(client, ticket),
+  })
+}
+
+/** Set a ticket's effort level and whether it plans, before implementation starts. */
+export function useSetEffort(id: number) {
+  const client = useQueryClient()
+  return useMutation({
+    // plan: true/false sets it, null clears it back to automatic, omitted keeps it.
+    mutationFn: (body: { level?: EffortLevel; plan?: boolean | null }) =>
+      api.post<Ticket>(`/api/tickets/${id}/effort`, body),
     onSuccess: (ticket) => refreshTicket(client, ticket),
   })
 }

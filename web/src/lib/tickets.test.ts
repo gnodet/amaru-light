@@ -4,6 +4,7 @@ import {
   awaitedMode,
   failedBuild,
   canPublish,
+  canSetEffort,
   canUnblock,
   guideDelivery,
   guideHint,
@@ -351,4 +352,13 @@ it('names the failed build only of a ticket about one', () => {
   expect(failedBuild({ data: { goal: 'implement', build } })).toBe(build)
   expect(failedBuild({ data: { goal: 'implement' } })).toBeUndefined()
   expect(failedBuild({ data: { goal: 'analyze' } })).toBeUndefined()
+})
+
+group('effort', () => {
+  it('lets a person set the effort only before implementation', () => {
+    expect(canSetEffort('QUEUED')).toBe(true)
+    expect(canSetEffort('PLANNING')).toBe(true)
+    expect(canSetEffort('IMPLEMENTING')).toBe(false)
+    expect(canSetEffort('DONE')).toBe(false)
+  })
 })

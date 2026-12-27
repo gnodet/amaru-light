@@ -249,7 +249,15 @@ export function guideDelivery(t: Pick<Ticket, 'state' | 'answer_on_page' | 'data
   return 'The daemon picks them up at its next poll.'
 }
 
-/** `SameAgent` from the daemon reads as "same agent". */
+/**
+ * Whether a person can still set the ticket's effort: only before it starts
+ * implementing (`before_implementation` in src/actions.rs). The daemon refuses
+ * it afterwards, so a running session is left alone.
+ */
+export function canSetEffort(state: TicketState): boolean {
+  return state === 'QUEUED' || state === 'WAITING' || state === 'PREPARING' || state === 'PLANNING'
+}
+
 /** `2 of 3`, or the count alone when the limit is unknown. */
 export function roundsText(done: number, max: number | undefined): string {
   return max === undefined ? String(done) : `${done} of ${max}`
