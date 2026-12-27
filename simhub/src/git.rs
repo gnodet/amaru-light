@@ -65,7 +65,9 @@ pub async fn pull_head(base: &Path, number: u64) -> Result<String> {
 }
 
 /// Copy a pull request's head into the base repository as
-/// `refs/pull/<number>/head`, as GitHub does.
+/// `refs/pull/<number>/head`, as GitHub does. Git refuses to move the ref
+/// while another fetch moves it, so callers go through
+/// `api::fetch_pull_head`, which holds the repository's lock.
 pub async fn fetch_head(base: &Path, head: &Path, branch: &str, number: u64) -> Result<String> {
     let target = format!("refs/pull/{number}/head");
     let spec = format!("+refs/heads/{branch}:{target}");

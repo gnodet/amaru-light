@@ -72,7 +72,8 @@ async fn handle(
 ) -> Response {
     let line = line_of(&method, &uri);
     hub.lock().requests.push(line.clone());
-    let response = respond_to(&hub, method, &uri, &headers, &body).await;
+    // Boxed: the routes' futures together are too large for the stack.
+    let response = Box::pin(respond_to(&hub, method, &uri, &headers, &body)).await;
     if response.status() != StatusCode::NOT_MODIFIED {
         hub.lock().full_cost.push(line);
     }
@@ -437,10 +438,12 @@ async fn commits(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer
         return Ok(not_found());
     };
     let base = hub.path(repo);
+    // Read the ref before another caller moves it again.
+    let _refs = hub.repo_lock(repo).await;
     let since = if pr.merged {
         format!("{}^1", pr.merge_commit)
     } else {
-        git::fetch_head(&base, &hub.path(&pr.head_repo), &pr.head_ref, number).await?;
+        fetch_pull_head(hub, repo, &pr, number).await?;
         format!("refs/heads/{}", pr.base)
     };
     let range = format!("{since}..refs/pull/{number}/head");
@@ -859,12 +862,20 @@ async fn pull(hub: &Hub, repo: &str, number: u64) -> Result<Option<Value>> {
     }
     let mut mergeable = None;
     if item.open && !sha.is_empty() {
-        let base = hub.path(&repo.full_name);
-        let fetched = git::fetch_head(&base, &head, &pr.head_ref, number).await?;
-        let base_ref = format!("refs/heads/{}", pr.base);
-        mergeable = Some(git::merge_tree(&base, &base_ref, &fetched).await?.is_some());
+        mergeable = Some(mergeable_now(hub, &repo.full_name, &pr, number).await?);
     }
     Ok(Some(model::pr_json(&repo, &item, &sha, mergeable)))
+}
+
+/// Whether pull request `number` of `repo` merges into its base without a
+/// conflict, with its head fetched first.
+async fn mergeable_now(hub: &Hub, repo: &str, pr: &Pr, number: u64) -> Result<bool> {
+    let _refs = hub.repo_lock(repo).await;
+    let fetched = fetch_pull_head(hub, repo, pr, number).await?;
+    let base_ref = format!("refs/heads/{}", pr.base);
+    Ok(git::merge_tree(&hub.path(repo), &base_ref, &fetched)
+        .await?
+        .is_some())
 }
 
 /// A branch's reference, as `GET /repos/{repo}/git/ref/heads/{branch}`, or 404
@@ -894,6 +905,7 @@ async fn delete_branch(hub: &Hub, req: &Req, repo: &str, branch: &str) -> Result
         ));
     }
     let path = hub.path(repo);
+    let _refs = hub.repo_lock(repo).await;
     if git::head_sha(&path, branch).await?.is_empty() {
         return Ok(invalid("Reference does not exist"));
     }
@@ -1555,6 +1567,14 @@ fn close_issues(state: &mut State, repo: &str, body: &str) {
     }
 }
 
+/// Copy pull request `number` of `repo` to its `refs/pull/<number>/head`, as
+/// [`git::fetch_head`]. The caller holds `repo`'s [`Hub::repo_lock`] until it
+/// is done with the ref. Gives back the ref.
+pub(crate) async fn fetch_pull_head(hub: &Hub, repo: &str, pr: &Pr, number: u64) -> Result<String> {
+    let head = hub.path(&pr.head_repo);
+    git::fetch_head(&hub.path(repo), &head, &pr.head_ref, number).await
+}
+
 /// Merge a pull request into its base and close the issues its body closes.
 pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
     let item = hub.lock().repo(repo).and_then(|r| r.item(number).cloned());
@@ -1562,10 +1582,13 @@ pub async fn merge(hub: &Hub, repo: &str, number: u64) -> Result<()> {
     let pr = item.pr.clone().context("not a pull request")?;
     anyhow::ensure!(item.open, "pull request #{number} is closed");
     let base = hub.path(repo);
-    let head_repo = hub.path(&pr.head_repo);
-    let head = git::fetch_head(&base, &head_repo, &pr.head_ref, number).await?;
-    let message = format!("Merge pull request #{number}");
-    let commit = git::merge(&base, &pr.base, &head, &message).await?;
+    let commit = {
+        // Also one merge into a base branch at a time.
+        let _refs = hub.repo_lock(repo).await;
+        let head = fetch_pull_head(hub, repo, &pr, number).await?;
+        let message = format!("Merge pull request #{number}");
+        git::merge(&base, &pr.base, &head, &message).await?
+    };
     let mut state = hub.lock();
     close_issues(&mut state, repo, &item.body);
     let r = state.repo_mut(repo).context("no such repository")?;
