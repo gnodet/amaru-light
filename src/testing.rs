@@ -65,7 +65,8 @@ fi
 while [ -f "$dir/hold" ]; do sleep 0.1; done
 # As many turns as `crashes` has lines end before the agent does anything.
 if [ -s "$dir/crashes" ]; then
-  sed -i 1d "$dir/crashes"
+  # Not `sed -i`: BSD sed on macOS reads `1d` as a backup suffix.
+  tail -n +2 "$dir/crashes" > "$dir/crashes.tmp"; mv "$dir/crashes.tmp" "$dir/crashes"
   echo '{"type":"system","subtype":"init","session_id":"sess-crashed"}'
   echo '{"type":"result","is_error":true,"result":"API unreachable","session_id":"sess-crashed"}'; exit 1
 fi
