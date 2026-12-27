@@ -1314,6 +1314,10 @@ pub fn unblock(ticket: &mut Ticket) {
     // blocked because a conflict outlasted its turns gets the agent again
     // instead of hitting the same spent budget and blocking at once.
     ticket.rebase_turns = 0;
+    // Forget the base a rebase was given up on, too: a conflict round stops
+    // on it (`require_rebase_left`), and a stacked ticket waits for its
+    // parent to move past it.
+    ticket.rebase_given_up_at = None;
     ticket.second_opinion = None;
     // It asks again if there is still something to choose. A block for another
     // reason must not look as if a choice of mode settled it.

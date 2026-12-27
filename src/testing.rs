@@ -309,8 +309,9 @@ pub struct PrState {
     pub mergeable: Option<bool>,
     /// Where the pull request was opened, for those Amaru opened.
     pub target: Option<Target>,
-    /// The head commit when it merged, as GitHub keeps naming it after the
-    /// branch moves on or goes. `None` reads as `abc`.
+    /// The head commit: the one it merged at, as GitHub keeps naming it after
+    /// the branch moves on or goes, or the one a test pushed
+    /// (`FakeForge::set_head`). `None` reads as `abc`.
     pub merged_head: Option<String>,
 }
 
@@ -574,6 +575,11 @@ impl FakeForge {
     pub fn set_mergeable(&self, mergeable: Option<bool>) {
         let index = self.latest();
         self.state().pr_states[index].mergeable = mergeable;
+    }
+    /// Name the head commit of the latest pull request, as a push moves it.
+    pub fn set_head(&self, sha: &str) {
+        let index = self.latest();
+        self.state().pr_states[index].merged_head = Some(sha.into());
     }
     /// Add a pre-existing pull request the forge knows about, as though
     /// someone else opened it.

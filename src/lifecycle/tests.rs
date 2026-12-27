@@ -2331,6 +2331,138 @@ async fn rebases_a_conflicting_pull_request_on_its_own() {
     assert_eq!(ticket.state, State::AwaitingReview);
 }
 
+/// The base moves under the pull request and it conflicts again, at a new
+/// head commit `sha`: what each push of a long-lived branch brings.
+async fn conflict_again(fake: &Fake, sha: &str) {
+    fake.upstream_commit("feature.txt", &format!("theirs at {sha}\n"))
+        .await;
+    fake.forge.set_head(sha);
+    fake.forge.set_mergeable(Some(false));
+}
+
+/// The kinds of feedback of each round counted against `max_rounds`.
+fn counted_kinds(fake: &Fake, ticket: &Ticket) -> Vec<serde_json::Value> {
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    events
+        .into_iter()
+        .filter(|e| e.kind == "REVIEW_ROUND_COUNTED")
+        .map(|e| e.payload["kinds"].clone())
+        .collect()
+}
+
+/// #612: a branch on a moving base conflicts after each push, and each
+/// conflict has a new id. Rebasing it must not spend the review rounds, so it
+/// rebases past `max_rounds` with nobody reviewing, and still has its round
+/// for the reviewer.
+#[tokio::test]
+async fn conflict_rounds_do_not_count_against_max_rounds() {
+    let fake = Fake::with_project("", "review: {reviewers: [me], max_rounds: 1}\n").await;
+    let mut ticket = drive(&fake, fake.claim(1).await).await;
+    let branch = ticket.branch.clone().unwrap();
+    for sha in ["sha-1", "sha-2", "sha-3"] {
+        conflict_again(&fake, sha).await;
+        ticket = poll_review(&fake.svc, ticket).await.unwrap();
+        assert_eq!(ticket.state, State::AddressingReview, "{sha}");
+        ticket = drive(&fake, ticket).await;
+        assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+        assert!(pushed_onto_main(&fake, &branch).await, "{sha}: rebased");
+        assert_eq!(ticket.review_rounds, 0, "{sha}: a conflict is not a round");
+    }
+    let conflicts = ["conflict-sha-1", "conflict-sha-2", "conflict-sha-3"];
+    assert_eq!(ticket.handled_feedback, conflicts);
+    assert!(counted_kinds(&fake, &ticket).is_empty());
+    // The reviewer's round is still there.
+    fake.forge.set_mergeable(Some(true));
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.review_rounds, 1);
+}
+
+/// A round that brings a conflict and a review comment together counts, once.
+#[tokio::test]
+async fn a_round_with_a_conflict_and_a_comment_counts_once() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    conflict_again(&fake, "sha-1").await;
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.review_rounds, 1);
+    assert_eq!(ticket.handled_feedback, ["line-7", "conflict-sha-1"]);
+    assert_eq!(
+        counted_kinds(&fake, &ticket),
+        [serde_json::json!(["review", "conflict"])]
+    );
+}
+
+/// A branch the agent cannot rebase is pushed as it is, and conflicts again
+/// at its new head. The next conflict round stops on the rebase, not on the
+/// review rounds it no longer spends; once unblocked, the agent tries again.
+#[tokio::test]
+async fn a_branch_that_cannot_be_rebased_stops_on_the_rebase() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let branch = ticket.branch.clone().unwrap();
+    std::fs::write(fake.dir.path().join("agent/half-rebase"), "").unwrap();
+    std::fs::write(fake.dir.path().join("agent/stubborn"), "").unwrap();
+    conflict_again(&fake, "sha-1").await;
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(has_event(&fake, &ticket, "REBASE_GIVEN_UP"));
+    // Pushed as it was: GitHub names the new head, which still conflicts.
+    fake.forge.set_head("sha-2");
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    let prompts = fake.prompts().len();
+    let mut ticket = drive(&fake, ticket).await;
+    let reason = ticket.reason.clone().unwrap();
+    assert!(reason.starts_with("the branch could not be rebased onto `upstream/main`"));
+    assert_eq!(fake.prompts().len(), prompts, "no turn ran");
+    assert_eq!(ticket.review_rounds, 0);
+    // A person fixed what stopped the agent: unblocking gives it a turn.
+    for file in ["half-rebase", "stubborn"] {
+        std::fs::remove_file(fake.dir.path().join("agent").join(file)).unwrap();
+    }
+    fake.unblock(&mut ticket);
+    fake.svc.store.save(&mut ticket).unwrap();
+    rebased_after_the_unblock(&fake, ticket, &branch).await;
+}
+
+/// The agent rebases the branch once the ticket is unblocked, and handles the
+/// conflict it stopped on.
+async fn rebased_after_the_unblock(fake: &Fake, ticket: Ticket, branch: &str) {
+    let ticket = drive(fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed_onto_main(fake, branch).await);
+    let handled = &ticket.handled_feedback;
+    assert!(
+        handled.contains(&"conflict-sha-2".to_owned()),
+        "{handled:?}"
+    );
+}
+
+/// The block on `max_rounds` says what the rounds were spent on.
+#[tokio::test]
+async fn the_block_on_max_rounds_names_what_the_rounds_were_spent_on() {
+    let fake = Fake::with_project("", "review: {reviewers: [me], max_rounds: 1}\n").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    conflict_again(&fake, "sha-1").await;
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.review_rounds, 1);
+    fake.forge.set_mergeable(Some(true));
+    fake.forge.add_feedback(feedback("line-9", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    assert_eq!(
+        ticket.reason.as_deref(),
+        Some(
+            "review feedback is still open after 1 rounds: 1 rounds used, \
+             1 with review comments, 1 with merge conflicts"
+        )
+    );
+}
+
 #[tokio::test]
 async fn leaves_conflicts_alone_without_respond() {
     let fake = Fake::with_project("", "review: {reviewers: [me], respond: false}\n").await;

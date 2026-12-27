@@ -68,6 +68,9 @@ struct Setup {
     runtime: &'static str,
     /// `review.resolve_threads`: offer again a line comment left unanswered.
     resolve_threads: bool,
+    /// More of the project's `review` settings, each after a comma, as
+    /// `", max_rounds: 1"`.
+    review: &'static str,
     /// `review.self`: the self-review mode (off | same_agent | other_agent |
     /// on | adaptive).
     review_self: &'static str,
@@ -91,6 +94,7 @@ const DEFAULT: Setup = Setup {
     declared: false,
     runtime: "",
     resolve_threads: false,
+    review: "",
     review_self: "off",
     daemon: "",
     extra_agents: "",
@@ -456,10 +460,11 @@ fn write_files(root: &Path, setup: &Setup, hub: &Simhub) {
     };
     let project = format!(
         "repo: me/app\n{fork}agent: {driver}\nintake: {{labels: [amaru]{}}}\n\
-         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
+         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
         setup.intake,
         setup.resolve_threads,
         setup.review_self,
+        setup.review,
         setup.check.replace("{root}", &root.display().to_string()),
         setup.check_timeout,
         setup.project.replace("{jira}", jira)
@@ -3919,6 +3924,61 @@ async fn commits_carry_the_projects_author_and_co_authors() {
     assert_eq!(lookups, 1, "asked once");
     world.wait_for(number, "AWAITING_REVIEW").await;
     check_invariants(&world);
+}
+
+/// #612: a branch on a moving base conflicts after each push, and each
+/// conflict is new feedback. With one review round allowed and nobody
+/// reviewing, the branch is rebased three times and never blocks: a merge
+/// conflict does not spend the review's rounds.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn rebases_past_max_rounds_with_nobody_reviewing() {
+    const ONE_ROUND: Setup = Setup {
+        review: ", max_rounds: 1",
+        ..DEFAULT
+    };
+    let mut world = World::new(&ONE_ROUND).await;
+    // The agent keeps its own side of each conflict.
+    let rebase = json!({ "when": "address_review", "run": ["git rebase -X theirs upstream/main"] });
+    world.scenario(&json!({ "turns": [rebase, rebase, rebase] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    let branch = ticket["branch"].as_str().unwrap();
+    for n in 1..=3 {
+        conflict_round(&world, number, branch, n).await;
+    }
+    assert_eq!(rounds(&world), 3);
+    let issue = world.hub.item("me/app", number).unwrap();
+    assert!(!issue.labels.iter().any(|l| l == "amaru:blocked"));
+    // Nobody reviewed it: the pull request still merges as the agent left it.
+    world.hub.merge("me/app", pr).await.unwrap();
+    let upstream = world.hub.repo_path("me/app");
+    assert_eq!(git(&upstream, &["show", "main:feature.txt"]).await, "done");
+    world.wait_for(number, "DONE").await;
+    check_invariants(&world);
+}
+
+/// Someone else changes `feature.txt` on main, each time anew, so the pull
+/// request conflicts; the agent's `n`-th round rebases `branch` onto main,
+/// and the round does not count against `max_rounds`.
+async fn conflict_round(world: &World, number: u64, branch: &str, n: usize) {
+    let theirs = world
+        .hub
+        .push(
+            "me/app",
+            "main",
+            &[("feature.txt", &format!("theirs {n}\n"))],
+        )
+        .await
+        .unwrap();
+    let waiting = world
+        .ticket_where(number, "the conflict round is over", |t| {
+            t["state"] == "AWAITING_REVIEW" && rounds(world) == n
+        })
+        .await;
+    assert_eq!(waiting["review_rounds"], 0, "round {n}: {waiting}");
+    let fork = world.hub.repo_path("bot/app");
+    git(&fork, &["merge-base", "--is-ancestor", &theirs, branch]).await;
 }
 
 /// How many address_review rounds the agent has run.

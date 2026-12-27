@@ -261,7 +261,10 @@ fn resolving_threads(round: &ReviewRound) -> Vec<&str> {
 
 /// The pull request conflicts with its base: feedback that asks for a rebase.
 /// Its id names the head commit, so a branch that conflicts again after a
-/// rebase is new feedback.
+/// rebase is new feedback. Every push of a branch on a moving base can bring
+/// one, so a round that only asks for a rebase does not count against
+/// `review.max_rounds` (`Job::round_counts`): the rebase turns bound it
+/// instead (`Job::require_rebase_left`).
 ///
 /// GitHub returns `mergeable: null` while it recomputes mergeability, so
 /// `poll_review` and `address_review` can read the same pull request
@@ -321,6 +324,73 @@ fn conflict_with_base(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> 
         review: None,
         url: None,
     })
+}
+
+/// The event a review round that counts against `max_rounds` is saved with.
+const ROUND_COUNTED: &str = "REVIEW_ROUND_COUNTED";
+
+/// Whether a round only asks for a rebase.
+fn conflict_only(feedback: &[Feedback]) -> bool {
+    !feedback.is_empty() && feedback.iter().all(|f| f.kind == FeedbackKind::Conflict)
+}
+
+/// The kind of feedback a round carried, as `REVIEW_ROUND_COUNTED` records
+/// it: `review` for reviews and comments, `check` for failing checks,
+/// `conflict` for a merge conflict.
+const fn kind_name(kind: FeedbackKind) -> &'static str {
+    match kind {
+        FeedbackKind::Review | FeedbackKind::LineComment | FeedbackKind::Comment => "review",
+        FeedbackKind::FailedCheck => "check",
+        FeedbackKind::Conflict => "conflict",
+    }
+}
+
+/// The kinds of feedback a round carried, each once, in a fixed order.
+fn round_kinds(feedback: &[Feedback]) -> Vec<&'static str> {
+    let names: BTreeSet<&str> = feedback.iter().map(|f| kind_name(f.kind)).collect();
+    ["review", "check", "conflict"]
+        .into_iter()
+        .filter(|k| names.contains(k))
+        .collect()
+}
+
+/// What the last `rounds` rounds were spent on, from the payloads of their
+/// `REVIEW_ROUND_COUNTED` events, as the end of the block reason: `: 3
+/// rounds used, 2 with review comments, 1 with failing checks`. A round
+/// carrying two kinds counts under each. Rounds counted before the events
+/// were kept are said to be unrecorded. Empty without rounds.
+fn spent_by_kind(rounds: u32, payloads: &[serde_json::Value]) -> String {
+    if rounds == 0 {
+        return String::new();
+    }
+    let wanted = usize::try_from(rounds).unwrap_or(usize::MAX);
+    let recent = &payloads[payloads.len().saturating_sub(wanted)..];
+    let mut parts = vec![format!("{rounds} rounds used")];
+    for (kind, label) in [
+        ("review", "review comments"),
+        ("check", "failing checks"),
+        ("conflict", "merge conflicts"),
+    ] {
+        let n = rounds_with(recent, kind);
+        if n > 0 {
+            parts.push(format!("{n} with {label}"));
+        }
+    }
+    let unrecorded = wanted.saturating_sub(recent.len());
+    if unrecorded > 0 {
+        parts.push(format!("{unrecorded} not recorded"));
+    }
+    format!(": {}", parts.join(", "))
+}
+
+/// How many of these `REVIEW_ROUND_COUNTED` payloads name `kind`.
+fn rounds_with(payloads: &[serde_json::Value], kind: &str) -> usize {
+    let names = |p: &&serde_json::Value| {
+        p["kinds"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|k| k == kind))
+    };
+    payloads.iter().filter(names).count()
 }
 
 /// The actionable feedback on `pr`, the ticket's own pull request `own` as
@@ -1027,8 +1097,7 @@ impl Job<'_> {
         Box::pin(self.repair_history()).await?;
         self.commit_leftovers("Address review feedback").await?;
         self.ticket.fix_rounds = 0;
-        self.count_round();
-        self.save()?;
+        self.count_round()?;
         Ok(StepEnd::Changed)
     }
 
@@ -1053,6 +1122,7 @@ impl Job<'_> {
         self.write_review_context(&feedback).await?;
         self.acknowledge(&feedback).await?;
         self.require_round_left(&feedback)?;
+        self.require_rebase_left(&feedback).await?;
         let prompt = self.review_prompt(pr, &feedback, notes)?;
         self.ticket.review = Some(Box::new(ReviewRound {
             feedback,
@@ -1172,36 +1242,83 @@ impl Job<'_> {
         self.save()
     }
 
-    /// Whether this round counts against `max_rounds`: not when it only offers
-    /// comments again (every item was already skipped in a previous round, so it is in
-    /// `unanswered_feedback`), nor when it is only about reviews that ask for
-    /// nothing: a person asked for each of those. Offering a nit once more must not, across
-    /// many reviewer rounds, block the ticket; `answer_round` still handles each
+    /// Whether this round counts against `max_rounds`. Not when it only asks
+    /// for a rebase: a merge conflict is feedback Amaru wrote itself, and a
+    /// branch on a moving base gets one after each push, so counting it would
+    /// block pull requests nobody reviewed (`require_rebase_left` bounds those
+    /// rounds instead). Nor when it only offers comments again (every item was
+    /// already skipped in a previous round, so it is in `unanswered_feedback`),
+    /// nor when it is only about reviews that ask for nothing: a person asked
+    /// for each of those. Offering a nit once more must not, across many
+    /// reviewer rounds, block the ticket; `answer_round` still handles each
     /// offered-again item after a second skip, so this cannot loop. With
     /// `review.resolve_threads` off, `unanswered_feedback` is always empty.
+    /// A round with a conflict and other feedback counts once.
     fn round_counts(&self, feedback: &[Feedback]) -> bool {
-        feedback
-            .iter()
-            .any(|f| !f.asks_nothing() && !self.ticket.unanswered_feedback.contains(&f.id))
+        feedback.iter().any(|f| {
+            f.kind != FeedbackKind::Conflict
+                && !f.asks_nothing()
+                && !self.ticket.unanswered_feedback.contains(&f.id)
+        })
     }
 
-    /// Count the round the agent just went through.
-    fn count_round(&mut self) {
-        let round = self.ticket.review.as_ref();
-        if round.is_some_and(|r| self.round_counts(&r.feedback)) {
-            self.ticket.review_rounds += 1;
+    /// Count the round the agent just went through, and save the ticket. A
+    /// round that counts is saved with a `REVIEW_ROUND_COUNTED` event naming
+    /// the kinds of feedback it carried, which the block on `max_rounds`
+    /// reports.
+    fn count_round(&mut self) -> Result<()> {
+        let Some(round) = self.ticket.review.as_ref() else {
+            return self.save();
+        };
+        if !self.round_counts(&round.feedback) {
+            return self.save();
         }
+        let kinds = round_kinds(&round.feedback);
+        self.ticket.review_rounds += 1;
+        let payload = json!({ "round": self.ticket.review_rounds, "kinds": kinds });
+        let run = self.step.map(|(run, step)| (run, Some(step)));
+        self.svc
+            .store
+            .save_with_event(&mut self.ticket, run, ROUND_COUNTED, &payload)
     }
 
-    /// Stop the ticket when the round would be one more than `max_rounds`.
+    /// Stop the ticket when the round would be one more than `max_rounds`,
+    /// saying what kinds of feedback the rounds were spent on.
     fn require_round_left(&self, feedback: &[Feedback]) -> Result<()> {
         let max = self.project.review.max_rounds;
         if self.round_counts(feedback) && self.ticket.review_rounds >= max {
+            let events = self
+                .svc
+                .store
+                .events_of_kind(self.ticket.id, ROUND_COUNTED)?;
+            let payloads: Vec<_> = events.into_iter().map(|e| e.payload).collect();
+            let spent = spent_by_kind(self.ticket.review_rounds, &payloads);
             return Err(blocked(format!(
-                "review feedback is still open after {max} rounds"
+                "review feedback is still open after {max} rounds{spent}"
             )));
         }
         Ok(())
+    }
+
+    /// Stop a round that only asks for a rebase when the last push already
+    /// gave up rebasing onto the base as it is now: the agent had its rebase
+    /// turns on this very base and the branch still conflicts, so another
+    /// round would only push it again, and conflict again, for ever. Such
+    /// rounds do not count against `max_rounds`; this is their stop. Once the
+    /// base moves, the agent gets another try.
+    async fn require_rebase_left(&self, feedback: &[Feedback]) -> Result<()> {
+        if !conflict_only(feedback) {
+            return Ok(());
+        }
+        let Some(base) = Box::pin(self.gave_up_on_base()).await? else {
+            return Ok(());
+        };
+        let turns = super::history::MAX_REBASE_TURNS;
+        Err(blocked(format!(
+            "the branch could not be rebased onto `{base}` after {turns} attempts of the \
+             agent: resolve the conflicts on the branch, or unblock the ticket to let the \
+             agent try again"
+        )))
     }
 
     /// Push the branch. A branch the agent rewrote, as by a rebase onto the
@@ -1669,6 +1786,26 @@ mod tests {
         ];
         let replied = ["review-1", "review-2", "review-3", "review-4"];
         assert!(rerequest_logins(&round(feedback, &replied), Some("bot"), "pr-author").is_empty());
+    }
+
+    #[test]
+    fn says_what_the_rounds_were_spent_on() {
+        let review = json!({ "kinds": ["review"] });
+        let both = json!({ "kinds": ["review", "check"] });
+        // Only the last `rounds` events: an older one is from before an unblock.
+        let old = json!({ "kinds": ["conflict"] });
+        let said = spent_by_kind(2, &[old, review.clone(), both.clone()]);
+        assert_eq!(
+            said,
+            ": 2 rounds used, 2 with review comments, 1 with failing checks"
+        );
+        // Rounds counted before the events were kept.
+        let said = spent_by_kind(3, &[both]);
+        assert_eq!(
+            said,
+            ": 3 rounds used, 1 with review comments, 1 with failing checks, 2 not recorded"
+        );
+        assert_eq!(spent_by_kind(0, &[review]), "");
     }
 
     #[test]

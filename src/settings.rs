@@ -901,6 +901,9 @@ pub struct ReviewSettings {
     /// Whose comments the agent reads as context.
     #[serde(default)]
     pub comments: CommentTrust,
+    /// Rounds of review feedback the agent addresses before the ticket
+    /// blocks. A round that only asks for a rebase onto the moved base does
+    /// not count: the rebase turns bound those.
     #[serde(default = "default_review_rounds")]
     pub max_rounds: u32,
     /// Treat failing check runs on the pull request as review feedback. The

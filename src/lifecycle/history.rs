@@ -92,6 +92,18 @@ impl Job<'_> {
         Ok(true)
     }
 
+    /// The base the branch should sit on, when the last push gave up rebasing
+    /// onto it as it is now (`rebase_given_up_at` is its current commit): the
+    /// agent had its rebase turns on this very base. Fetches the base.
+    pub(super) async fn gave_up_on_base(&self) -> Result<Option<String>> {
+        let Some(at) = self.ticket.rebase_given_up_at.as_deref() else {
+            return Ok(None);
+        };
+        let base = self.freshen_base().await?;
+        let now = self.svc.workspace.resolve(&self.worktree()?, &base).await?;
+        Ok((now == at).then_some(base))
+    }
+
     /// Stop rebasing the branch onto `base`, whose conflicts the agent did not
     /// solve, and remember the commit we gave up on so a stacked ticket is not
     /// republished for the same conflict. The fork point stays set for the next
