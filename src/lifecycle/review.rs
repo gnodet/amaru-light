@@ -277,6 +277,11 @@ fn conflict(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> Option<Fee
     if ticket.pr_on_base() && ticket.on_integration() {
         return None;
     }
+    conflict_with_base(ticket, project_base, pr)
+}
+
+/// The rebase feedback of [`conflict`], for any ticket.
+fn conflict_with_base(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> Option<Feedback> {
     let id = format!("conflict-{}", pr.head_sha);
     let conflicts = pr.mergeable == Some(false)
         || (pr.mergeable.is_none() && ticket.addressing_feedback.contains(&id));
