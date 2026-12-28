@@ -295,8 +295,10 @@ mod tests {
         let hub = crate::host::Hub::new();
         let mut svc = Arc::unwrap_or_clone(Arc::clone(&fake.svc));
         let mut settings = (*svc.settings).clone();
-        let mut mac = crate::settings::HostSettings::default();
-        mac.slots = 3;
+        let mac = crate::settings::HostSettings {
+            slots: 3,
+            ..Default::default()
+        };
         settings.daemon.hosts.hosts.insert("mac".into(), mac);
         svc.settings = Arc::new(settings);
         svc.hub = Some(Arc::clone(&hub));
