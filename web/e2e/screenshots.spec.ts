@@ -5,6 +5,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { NOW } from './fixtures'
 import { mockApi } from './mock-api'
+import { selectScreens } from './screen-selection'
 
 /** The screens to capture, as hash addresses. Add a screen a change adds or alters. */
 const SCREENS: Screen[] = [
@@ -274,12 +275,8 @@ const VARIANTS = [
   { name: 'mobile', theme: 'light', viewport: { width: 390, height: 844 } },
 ]
 
-/** `SCREENS=tickets,ticket` limits the run to those screens. */
-const only = process.env.SCREENS?.split(',').filter(Boolean)
-const unknown = only?.filter((name) => !SCREENS.some((s) => s.name === name)) ?? []
-if (unknown.length) {
-  throw new Error(`Unknown screens: ${unknown.join(', ')}; the screens are in SCREENS.`)
-}
+/** `SCREENS=tickets,ticket` limits the run to those screens; unset or empty means all. */
+const selected = selectScreens(SCREENS, process.env.SCREENS)
 
 /** Answer the page's API requests and return the paths no fixture answers. */
 async function openClaimDialog(page: Page, reference: string) {
@@ -381,7 +378,7 @@ async function openConditionEdge(page: Page) {
   await page.getByRole('textbox', { name: 'CEL expression' }).waitFor()
 }
 
-for (const screen of SCREENS.filter((s) => !only || only.includes(s.name))) {
+for (const screen of selected) {
   for (const variant of VARIANTS) {
     test(`${screen.name}-${variant.name}`, async ({ page }) => {
       await page.setViewportSize(variant.viewport)

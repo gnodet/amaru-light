@@ -118,6 +118,11 @@ fi
         if [ -n "$OWNER" ]; then chown -R "$OWNER" /out; fi'
 
 [ "$status" -eq 0 ] || fail "the screenshots failed; the ones taken are in $out, but cannot be attached"
+written=0
+for f in "$out"/*.png; do
+    [ -e "$f" ] && written=1
+done
+[ "$written" -eq 1 ] || fail "no screenshot was written to $out; check SCREENS"
 # The commit the screenshots show; attach-screenshots checks it.
 printf '%s\n' "$commit" >"$out/COMMIT"
 printf 'screenshots: %s, of %s\n' "$out" "$commit"
