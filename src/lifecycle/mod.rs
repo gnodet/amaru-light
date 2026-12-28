@@ -122,12 +122,16 @@ impl Services {
     /// worktree there. Without a host the ticket has not been assigned yet,
     /// and the base services are returned.
     pub fn for_ticket(self: &Arc<Self>, ticket: &Ticket, wait: Duration) -> Result<Arc<Self>> {
-        let Some(hub) = &self.hub else {
-            return Ok(Arc::clone(self));
-        };
-        let Some(host) = ticket.host.as_deref() else {
-            return Ok(Arc::clone(self));
-        };
+        match ticket.host.as_deref() {
+            Some(host) if self.hub.is_some() => self.on_host(host, wait),
+            _ => Ok(Arc::clone(self)),
+        }
+    }
+
+    /// A `Services` whose workspace is on `host`; `HostGone` when the host is
+    /// unknown or offline. `wait` is how long it may stay silent in a call.
+    pub fn on_host(self: &Arc<Self>, host: &str, wait: Duration) -> Result<Arc<Self>> {
+        let hub = self.hub.as_ref().context("hosts are not enabled")?;
         let root = hub
             .root(host)
             .ok_or_else(|| HostGone(format!("{host}: unknown")))?;
