@@ -951,7 +951,16 @@ mod tests {
         Json(poll): Json<Poll>,
     ) -> Result<Json<PollAnswer>, StatusCode> {
         locked(&s.seen).push(Seen::Poll(poll.running.clone()));
-        let step = locked(&s.steps).pop_front();
+        // A step that waits for a file stays queued until the file is
+        // there: waiting inside the poll could outlast the host's poll
+        // timeout, and the host would never hear the answer.
+        let step = {
+            let mut steps = locked(&s.steps);
+            match steps.front() {
+                Some(Step::CancelWhen(file, _) | Step::GoneWhen(file)) if !file_ready(file) => None,
+                _ => steps.pop_front(),
+            }
+        };
         let mut answer = PollAnswer {
             calls: vec![],
             cancel: vec![],
@@ -963,28 +972,16 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 answer.calls = calls;
             }
-            Some(Step::CancelWhen(file, ids)) => {
-                wait_for_file(&file).await;
-                answer.cancel = ids;
-            }
-            Some(Step::GoneWhen(file)) => {
-                wait_for_file(&file).await;
-                return Err(StatusCode::GONE);
-            }
+            Some(Step::CancelWhen(_, ids)) => answer.cancel = ids,
+            Some(Step::GoneWhen(_)) => return Err(StatusCode::GONE),
         }
         Ok(Json(answer))
     }
 
-    async fn wait_for_file(file: &Path) {
-        for _ in 0..200 {
-            if file.exists() {
-                // The pid is written before the newline.
-                if std::fs::read_to_string(file).is_ok_and(|t| t.ends_with('\n')) {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+    /// Whether the process wrote its pid to `file`: it is written before
+    /// the newline.
+    fn file_ready(file: &Path) -> bool {
+        std::fs::read_to_string(file).is_ok_and(|t| t.ends_with('\n'))
     }
 
     fn live(s: &Script, session: &str) -> bool {
