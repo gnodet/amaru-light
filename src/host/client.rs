@@ -1104,6 +1104,18 @@ mod tests {
         polls.collect()
     }
 
+    /// The polls of the live session: those after the last hello.
+    fn polls_since_hello(s: &Script) -> Vec<Vec<String>> {
+        let seen = locked(&s.seen);
+        let start = seen.iter().rposition(|seen| matches!(seen, Seen::Hello));
+        let polls = seen[start.map_or(0, |i| i + 1)..].iter();
+        let polls = polls.filter_map(|seen| match seen {
+            Seen::Poll(running) => Some(running.clone()),
+            _ => None,
+        });
+        polls.collect()
+    }
+
     fn hellos(s: &Script) -> usize {
         locked(&s.seen)
             .iter()
@@ -1204,11 +1216,14 @@ mod tests {
         until("a second hello", || hellos(&script) == 2).await;
         let pid = pid_in(&pid);
         until("the process to die", || !alive(pid)).await;
-        until("a poll of the new session", || polls(&script).len() >= 3).await;
+        until("a poll of the new session", || {
+            !polls_since_hello(&script).is_empty()
+        })
+        .await;
         // The killed call sent no result, and the new session lists none.
         assert!(dones(&script).is_empty());
         assert_eq!(attempts(&script, "done c1"), 0);
-        assert!(polls(&script).last().is_some_and(Vec::is_empty));
+        assert!(polls_since_hello(&script).iter().all(Vec::is_empty));
         assert!(locked(&host.calls).is_empty());
         stop(&host, handle).await;
     }
