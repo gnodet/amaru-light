@@ -15,7 +15,7 @@ mod read_only;
 
 pub use amaru_agent_cli::{Cli, Instructions, Refusal};
 pub use cli::{Identity, IdentitySource};
-pub use limit::Limit;
+pub use limit::{Limit, without_reset};
 pub use read_only::{ReadOnly, refused};
 
 use crate::{

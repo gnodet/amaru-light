@@ -249,6 +249,15 @@ impl UsageLimit {
         Utc::now() < self.until
     }
 
+    /// What the CLI said, without the reset when it named one: that is in
+    /// the CLI's time zone, and `until` says it in the chosen one.
+    pub fn said(&self) -> &str {
+        match self.resets_at {
+            Some(_) => crate::agent::without_reset(&self.message),
+            None => &self.message,
+        }
+    }
+
     /// The account's name for the log and events, where no email belongs.
     pub fn logged_name(&self) -> String {
         amaru_support::without_emails(&self.name)

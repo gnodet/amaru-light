@@ -437,11 +437,25 @@ impl DaemonSettings {
     }
 }
 
-/// This machine's time zone; UTC when it has none that is known by name.
+/// This machine's time zone, as `chrono::Local` takes it, which reads the
+/// times the CLIs write: `TZ` first, then the system's. UTC when neither is
+/// known by name.
 fn system_timezone() -> Tz {
-    iana_time_zone::get_timezone()
-        .ok()
-        .and_then(|name| name.parse().ok())
+    timezone_of(std::env::var("TZ").ok().as_deref(), || {
+        iana_time_zone::get_timezone().ok()
+    })
+}
+
+/// The time zone `TZ` names (`America/Sao_Paulo`, `:America/Sao_Paulo` or
+/// a path to a zone file), else the system's; UTC when neither is known.
+fn timezone_of(tz: Option<&str>, system: impl FnOnce() -> Option<String>) -> Tz {
+    let named = |name: &str| -> Option<Tz> {
+        let name = name.strip_prefix(':').unwrap_or(name);
+        let name = name.rsplit_once("zoneinfo/").map_or(name, |(_, n)| n);
+        name.parse().ok()
+    };
+    tz.and_then(named)
+        .or_else(|| system().as_deref().and_then(named))
         .unwrap_or(Tz::UTC)
 }
 
@@ -1635,6 +1649,24 @@ mod tests {
         std::fs::write(dir.path().join("daemon.yaml"), daemon)?;
         std::fs::write(dir.path().join("demo.yaml"), project)?;
         Settings::load_declared(&dir.path().join("daemon.yaml"))
+    }
+
+    /// `chrono::Local` follows `TZ`, so the messages must too.
+    #[test]
+    fn the_machines_time_zone_follows_tz_first() {
+        let system = || Some("Europe/Paris".to_owned());
+        let sao_paulo: Tz = "America/Sao_Paulo".parse().unwrap();
+        assert_eq!(timezone_of(Some("America/Sao_Paulo"), system), sao_paulo);
+        assert_eq!(timezone_of(Some(":America/Sao_Paulo"), system), sao_paulo);
+        let path = ":/usr/share/zoneinfo/America/Sao_Paulo";
+        assert_eq!(timezone_of(Some(path), system), sao_paulo);
+        let paris: Tz = "Europe/Paris".parse().unwrap();
+        assert_eq!(timezone_of(None, system), paris);
+        // A POSIX rule such as `<-03>3` names no zone: the system's.
+        assert_eq!(timezone_of(Some("<-03>3"), system), paris);
+        assert_eq!(timezone_of(Some(""), system), paris);
+        assert_eq!(timezone_of(None, || None), Tz::UTC);
+        assert_eq!(timezone_of(Some("Mars/Olympus"), || None), Tz::UTC);
     }
 
     #[test]

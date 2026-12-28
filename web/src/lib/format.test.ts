@@ -12,6 +12,7 @@ import {
   clock,
   hm,
   stamp,
+  dayTime,
 } from './format'
 
 it('formats sizes', () => {
@@ -105,4 +106,21 @@ it('splits an issue title at its code', () => {
   expect(plainTitle("Don't drop the ` key")).toBe("Don't drop the ` key")
   expect(plainTitle('`a` and `b` and `')).toBe('a and b and `')
   expect(titleParts('')).toEqual([])
+})
+
+it('says the time zone of a day and time', () => {
+  const at = '2026-12-16T20:40:00Z'
+  const told = dayTime(at, 'America/Sao_Paulo')
+  // The zone's short name, as the browser writes it, ends the text.
+  const zone = new Intl.DateTimeFormat(undefined, {
+    timeZone: 'America/Sao_Paulo',
+    timeZoneName: 'short',
+  })
+    .formatToParts(new Date(at))
+    .find((p) => p.type === 'timeZoneName')?.value
+  expect(zone).toBeTruthy()
+  expect(told).toContain(zone)
+  expect(told).toContain(':40')
+  expect(dayTime(at, 'UTC')).toMatch(/UTC|GMT/)
+  expect(dayTime(at, 'UTC')).not.toBe(told)
 })

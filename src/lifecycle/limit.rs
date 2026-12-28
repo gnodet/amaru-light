@@ -49,7 +49,7 @@ pub struct LimitStop {
 
 impl fmt::Display for UsageLimited {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (until, message) = (&self.until, &self.limit.message);
+        let (until, message) = (&self.until, self.limit.said());
         let name = self.limit.logged_name();
         write!(
             f,
@@ -279,5 +279,45 @@ impl Job<'_> {
         }
         self.svc.store.take_back_guidance(&ids)?;
         self.event("GUIDANCE_TAKEN_BACK", &json!({ "ids": ids }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The log says the reset once, in the chosen zone, and still which limit.
+    #[test]
+    fn the_log_says_the_reset_once_and_which_limit() {
+        let at = Utc::now();
+        let limited = |message: &str, resets_at| UsageLimited {
+            agent: "claude".into(),
+            limit: UsageLimit {
+                account: "claude".into(),
+                name: "Work".into(),
+                message: message.into(),
+                hit_at: at,
+                resets_at,
+                until: at,
+            },
+            until: "2026-12-16 02:10 (Asia/Kolkata)".into(),
+            session: None,
+        };
+        let told = limited(
+            "You've hit your 5-hour limit · resets 8:40pm (UTC)",
+            Some(at),
+        )
+        .to_string();
+        assert_eq!(
+            told,
+            "Work hit its usage limit; work goes on at 2026-12-16 02:10 (Asia/Kolkata): \
+             You've hit your 5-hour limit"
+        );
+        // A reset that was not read stays in the message: it is all there is.
+        let told = limited("You've hit your limit · resets soon", None).to_string();
+        assert!(
+            told.ends_with(": You've hit your limit · resets soon"),
+            "{told}"
+        );
     }
 }

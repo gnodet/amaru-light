@@ -48,6 +48,19 @@ export function zonedTime(iso: string, zone: string, now: number = Date.now()): 
   return `${local(now, zone).day === day ? '' : `${day} `}${time} (${zone})`
 }
 
+/** The day and time of an instant with the short name of its time zone:
+ *  "Dec 16, 17:40 GMT-3". */
+export function dayTime(iso: string, zone: string): string {
+  return new Date(iso).toLocaleString(undefined, {
+    timeZone: zone,
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  })
+}
+
 /** The date and time of an instant with its time zone, in full. */
 export function stamp(iso: string | null | undefined, zone: string): string {
   return iso

@@ -56,6 +56,38 @@ fn limit(text: &str, now: DateTime<Utc>) -> Limit {
     }
 }
 
+/// What a limit's message says without the part that names its reset, which
+/// is in the CLI's time zone and is shown apart: `You've hit your 5-hour
+/// limit · resets 8:40pm (UTC)` says `You've hit your 5-hour limit`. The
+/// sentence that names the reset goes, from the last separator before it; a
+/// message that is nothing but its reset stays whole.
+pub fn without_reset(message: &str) -> &str {
+    const MARKS: [&str; 3] = ["resets", "try again", "reached|"];
+    let lower = message.to_ascii_lowercase();
+    let Some(at) = MARKS.iter().filter_map(|m| lower.find(m)).min() else {
+        return message;
+    };
+    // `reached|1749924000` keeps `reached`.
+    let at = if lower[at..].starts_with("reached|") {
+        at + "reached".len()
+    } else {
+        at
+    };
+    let before = &message[..at];
+    let cut = [". ", "\u{b7}", "\u{2219}", "|", ";", "\n"]
+        .iter()
+        // A sentence keeps its full stop; a separator goes.
+        .filter_map(|sep| {
+            before
+                .rfind(sep)
+                .map(|i| if *sep == ". " { i + 1 } else { i })
+        })
+        .max()
+        .unwrap_or(at);
+    let kept = message[..cut].trim_end_matches([' ', ',', '-', '(']);
+    if kept.is_empty() { message } else { kept }
+}
+
 /// A reset given in Unix seconds, when it makes sense.
 pub(super) fn from_epoch(seconds: i64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     sensible(DateTime::from_timestamp(seconds, 0)?, now, LONGEST)
@@ -239,6 +271,40 @@ mod tests {
 
     fn reset(text: &str, now: &str) -> Option<DateTime<Utc>> {
         claude(text, utc(now)).unwrap().resets_at
+    }
+
+    /// The kind of limit stays; its reset, in the CLI's time zone, goes.
+    #[test]
+    fn a_message_without_its_reset_still_names_the_limit() {
+        let cases = [
+            (
+                "You've hit your 5-hour limit · resets 8:40pm (UTC)",
+                "You've hit your 5-hour limit",
+            ),
+            (
+                "5-hour limit reached ∙ resets 20:15 (UTC)",
+                "5-hour limit reached",
+            ),
+            (
+                "Claude AI usage limit reached|1749924000",
+                "Claude AI usage limit reached",
+            ),
+            (
+                "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/pricing) or try again at Dec 20th, 2026 3:40 PM.",
+                "You\u{2019}ve hit your usage limit.",
+            ),
+            (
+                "Rate limit reached for gpt-5. Please try again in 1m30.5s. Visit x",
+                "Rate limit reached for gpt-5.",
+            ),
+            ("You've hit your limit, resets 8pm", "You've hit your limit"),
+            // Nothing that names a reset, or nothing but it: whole.
+            ("Monthly spend limit reached", "Monthly spend limit reached"),
+            ("Resets 8pm (UTC)", "Resets 8pm (UTC)"),
+        ];
+        for (message, kept) in cases {
+            assert_eq!(without_reset(message), kept, "{message}");
+        }
     }
 
     #[test]

@@ -204,13 +204,10 @@ fn within_limit(svc: &Services, resolved: &Resolved) -> Result<(), Output> {
         Ok(Some(limit)) => {
             let until = svc.settings.daemon.local_time(limit.until);
             let name = limit.logged_name();
-            let mut why = format!("{name} hit its usage limit, which holds until {until}");
-            // A message that says when it resets says it in the CLI's time
-            // zone: the same time twice, written differently.
-            if limit.resets_at.is_none() {
-                why = format!("{why}: {}", limit.message);
-            }
-            Err(fail(why))
+            let said = limit.said();
+            Err(fail(format!(
+                "{name} hit its usage limit, which holds until {until}: {said}"
+            )))
         }
         Err(e) => Err(fail(format!("{e:#}"))),
     }
@@ -481,7 +478,9 @@ mod tests {
         let (_, _, why) = resolve_agent(&svc, "me/app").unwrap_err();
         let local = resets.with_timezone(&chrono_tz::Asia::Kolkata);
         let local = local.format("%Y-%m-%d %H:%M (Asia/Kolkata)").to_string();
-        assert!(why.ends_with(&local), "{why}");
+        // Which limit it was stays; its reset, in the CLI's zone, goes.
+        let told = format!("holds until {local}: You've hit your 5-hour limit");
+        assert!(why.ends_with(&told), "{why}");
         assert!(!why.contains("UTC"), "{why}");
     }
 

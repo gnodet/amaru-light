@@ -11,7 +11,7 @@ import { toast } from '@/components/ui/toast'
 import { ApiError } from '@/lib/api/client'
 import { cronJobQuery, cronLogsQuery, useDeleteCronJob } from '@/lib/api/queries'
 import type { CronJob, CronLog } from '@/lib/api/types'
-import { elapsed, relative } from '@/lib/format'
+import { dayTime, elapsed, relative, stamp } from '@/lib/format'
 import { useTimeZone } from '@/lib/time-zone'
 import { cn } from '@/lib/utils'
 import { usePauseJob, useRunNow } from './cron-page'
@@ -19,14 +19,6 @@ import { CronJobDialog } from './job-dialog'
 import { JOB_TYPE, JobStatusBadge, nextRunText, RunBadge } from './job-status'
 import { describeSchedule } from './schedule'
 
-const when = (iso: string, zone: string) =>
-  new Date(iso).toLocaleString(undefined, {
-    timeZone: zone,
-    day: 'numeric',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
 const time = (iso: string, zone: string) =>
   new Date(iso).toLocaleTimeString(undefined, { timeZone: zone, hour12: false })
 
@@ -62,11 +54,13 @@ function Details({ job }: { job: CronJob }) {
           </span>
         </Row>
         <Row label="Next run">
-          {job.next_run ? `${when(job.next_run, zone)} · ${nextRunText(job.next_run, zone)}` : '—'}
+          {job.next_run
+            ? `${dayTime(job.next_run, zone)} · ${nextRunText(job.next_run, zone)}`
+            : '—'}
         </Row>
         <Row label="Last run">
           {job.last_run
-            ? `${when(job.last_run.started_at, zone)} · ${relative(job.last_run.started_at)}`
+            ? `${dayTime(job.last_run.started_at, zone)} · ${relative(job.last_run.started_at)}`
             : 'Never'}
         </Row>
         <Row label="Type">{JOB_TYPE[job.type]}</Row>
@@ -128,8 +122,11 @@ function Output({ log }: { log: CronLog }) {
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-3 md:border-l md:border-border md:pl-4">
       <div className="flex flex-wrap items-baseline gap-2">
-        <h3 className="text-control font-semibold">Run of {when(log.started_at, zone)}</h3>
-        <span className="text-caption text-muted-foreground">
+        <h3 className="text-control font-semibold">Run of {dayTime(log.started_at, zone)}</h3>
+        <span
+          className="text-caption text-muted-foreground"
+          title={`${stamp(log.started_at, zone)} → ${stamp(log.finished_at, zone) || '…'}`}
+        >
           {time(log.started_at, zone)} → {log.finished_at ? time(log.finished_at, zone) : '…'}
           {log.exit_code === null ? ' · still running' : ` · exit ${log.exit_code}`}
         </span>
@@ -184,7 +181,7 @@ function Runs({ job, run, onRun }: { job: CronJob; run?: number; onRun: (id: num
                 </span>
                 <span className="flex min-w-0 flex-col">
                   <span className={cn('text-body-sm', l.id === shown.id && 'font-medium')}>
-                    {when(l.started_at, zone)}
+                    {dayTime(l.started_at, zone)}
                   </span>
                   <span className="text-caption text-muted-foreground">
                     {l.finished_at ? `took ${elapsed(l.started_at, l.finished_at)}` : 'running'}
