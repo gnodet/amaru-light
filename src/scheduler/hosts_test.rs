@@ -512,10 +512,14 @@ async fn awaiting(fake: &Fake) -> Ticket {
     fake.forge.update_issue(1, |_| {});
     let plain = Arc::new(Scheduler::new(Arc::clone(&fake.svc), Intake::Autonomous));
     plain.tick().await.unwrap();
-    for _ in 0..200 {
-        if lock(&plain.running).is_empty() {
-            break;
-        }
+    // The run makes real git commits and pushes: on a loaded machine it
+    // takes well over ten seconds, so wait for it rather than for a count.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !lock(&plain.running).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run did not end in two minutes"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let t = fake.svc.store.recent(1).unwrap().remove(0);
