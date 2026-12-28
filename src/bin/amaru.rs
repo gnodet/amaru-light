@@ -452,6 +452,7 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         adopt_mode: adopt_mode(babysit, takeover),
         effort,
         plan: plan.then_some(true).or(no_plan.then_some(false)),
+        workflow: None,
     };
     claim(live, &issue, now, opts).await
 }

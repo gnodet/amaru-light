@@ -474,6 +474,7 @@ async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response 
         adopt_mode: body.adopt_mode,
         effort: body.effort,
         plan: body.plan,
+        workflow: None,
     };
     let (status, outcome, ticket) = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => (StatusCode::CREATED, "queued", t),

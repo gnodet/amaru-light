@@ -307,3 +307,55 @@ async fn a_copy_of_review_names_a_reviewer_and_takes_no_issue() {
     let (_, tickets) = call(&app, get("/api/tickets")).await;
     assert_eq!(tickets.as_array().map(Vec::len), Some(0), "{tickets}");
 }
+
+/// The scheduler polls right after the claim's first write: it must find the
+/// ticket with the run of the chosen workflow, and leave it to that run (#746).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chosen_workflow_is_the_one_that_runs() {
+    let (fake, app) = with_draft().await;
+    let (status, body) = call(&app, post(PUBLISH, "")).await;
+    assert!(status.is_success(), "{body}");
+    let scheduler = Arc::new(crate::scheduler::Scheduler::new(
+        Arc::clone(&fake.svc),
+        crate::scheduler::Intake::Manual,
+    ));
+    let runtime = tokio::runtime::Handle::current();
+    fake.svc.store.after_next_write(move || {
+        tokio::task::block_in_place(|| {
+            runtime.block_on(async {
+                scheduler.tick().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            });
+        });
+    });
+    let body = r#"{"issue":"me/app#5","workflow":"review-flow"}"#;
+    let (status, run) = call(&app, post("/api/runs", body)).await;
+    let (_, list) = call(&app, get("/api/runs?repo=me/app")).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}\n{list}");
+    assert_eq!(run["workflow_id"], "review-flow", "{run}");
+    assert_eq!(list["total"], 1, "{list}");
+    assert_eq!(list["runs"][0]["workflow_id"], "review-flow", "{list}");
+}
+
+/// A workflow that cannot start leaves no ticket behind for the scheduler to
+/// run with another one.
+#[tokio::test]
+async fn leaves_no_ticket_when_the_workflow_cannot_start() {
+    let (fake, app) = with_draft().await;
+    let body = r#"{"issue":"me/app#5","workflow":"review-flow"}"#;
+    let (status, body) = call(&app, post("/api/runs", body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // A run that fails to start in the claim's transaction undoes the ticket.
+    let opts = crate::actions::ClaimOpts {
+        workflow: Some(("review-flow", 1)),
+        ..Default::default()
+    };
+    let claimed = crate::actions::claim(&fake.svc, "me/app#5", opts).await;
+    let error = claimed.err().map(|e| format!("{e:#}"));
+    let refused = error
+        .as_ref()
+        .is_some_and(|e| e.contains("no published version"));
+    assert!(refused, "{error:?}");
+    let (_, tickets) = call(&app, get("/api/tickets")).await;
+    assert_eq!(tickets.as_array().map(Vec::len), Some(0), "{tickets}");
+}

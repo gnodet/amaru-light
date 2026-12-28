@@ -441,12 +441,16 @@ async fn start_on_ticket(
 }
 
 fn start(web: &Web, ticket: i64, workflow: &str) -> Result<Run, ApiError> {
-    let flow = found(web, workflow)?;
-    let version = flow
-        .published
-        .filter(|_| !flow.archived)
-        .ok_or_else(|| unprocessable(format!("{} has no published version", flow.name)))?;
+    let version = startable(&found(web, workflow)?)?;
     lifecycle::start_run(&web.svc, ticket, workflow, version).map_err(|e| ApiError::rejected(&e))
+}
+
+/// The version a new run of `flow` starts with: the published one, unless the
+/// workflow is archived.
+fn startable(flow: &Workflow) -> Result<i64, ApiError> {
+    flow.published
+        .filter(|_| !flow.archived)
+        .ok_or_else(|| unprocessable(format!("{} has no published version", flow.name)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -460,7 +464,9 @@ struct IssueBody {
 }
 
 /// Claim an issue and run a workflow on it. PR references are rejected;
-/// use the claim endpoint to adopt a PR instead.
+/// use the claim endpoint to adopt a PR instead. The run starts in the
+/// transaction that adds the ticket, so the scheduler never starts the ticket
+/// with another workflow, and no ticket is left when the run cannot start.
 async fn start_on_issue(
     State(web): State<Web>,
     Json(body): Json<IssueBody>,
@@ -473,12 +479,12 @@ async fn start_on_issue(
             "use the claim endpoint to adopt a pull request"
         )));
     }
-    if let Some(version) = flow.published {
-        let graph = found_version(&web, &flow.id, version)?.graph;
-        lifecycle::refuse_other_item(&graph, Item::Issue).map_err(|e| ApiError::rejected(&e))?;
-    }
+    let version = startable(&flow)?;
+    let graph = found_version(&web, &flow.id, version)?.graph;
+    lifecycle::refuse_other_item(&graph, Item::Issue).map_err(|e| ApiError::rejected(&e))?;
     let opts = actions::ClaimOpts {
         agent: body.agent.as_deref().filter(|a| !a.is_empty()),
+        workflow: Some((&flow.id, version)),
         ..Default::default()
     };
     let ticket = match actions::claim(&web.svc, &body.issue, opts).await {
@@ -488,8 +494,19 @@ async fn start_on_issue(
         }
         Err(e) => return Err(ApiError::rejected(&e)),
     };
-    let run = start(&web, ticket.id, &body.workflow)?;
-    Ok((StatusCode::CREATED, Json(run)))
+    Ok((StatusCode::CREATED, Json(first_run(&web, ticket.id)?)))
+}
+
+/// The run that the claim of a new ticket started. The ticket's job may have
+/// moved it on, or ended it, already.
+fn first_run(web: &Web, ticket: i64) -> Result<Run, ApiError> {
+    let query = crate::db::RunQuery {
+        ticket: Some(ticket),
+        limit: 1,
+        ..crate::db::RunQuery::default()
+    };
+    let run = web.svc.store.runs(&query)?.0.pop();
+    run.ok_or_else(|| ApiError::rejected(&anyhow::anyhow!("the run was not saved")))
 }
 
 fn found_run(web: &Web, id: i64) -> Result<Run, ApiError> {
