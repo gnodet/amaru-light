@@ -192,8 +192,10 @@ fn enqueue_review(
         pull,
         origin: Origin::Manual,
     };
-    if let Some(ticket) = svc.store.claim_review(&new)?.map(Box::new) {
-        let ticket = setup(svc, ticket, agent)?;
+    let claimed = svc
+        .store
+        .claim_review_with(&new, |t| choose_at_claim(svc, t, agent))?;
+    if let Some(ticket) = claimed.map(Box::new) {
         return wake_on_queued(svc, Ok(Claimed::Queued(ticket)));
     }
     // It may be an issue's ticket, which opened or adopted the pull request.
@@ -577,8 +579,11 @@ fn enqueue_adopted(
 ) -> Result<Claimed> {
     let repo = &adopt.repo;
     let number = adopt.number;
-    match svc.store.claim_pr(adopt)? {
-        Some(t) => Ok(Claimed::Queued(setup(svc, Box::new(t), agent)?)),
+    match svc
+        .store
+        .claim_pr_with(adopt, |t| choose_at_claim(svc, t, agent))?
+    {
+        Some(t) => Ok(Claimed::Queued(Box::new(t))),
         None => Ok(Claimed::Exists(Box::new(
             svc.store
                 .open_ticket(repo, &Kind::PullRequest, number)?
@@ -609,18 +614,17 @@ fn enqueue(
         goal,
         origin: Origin::Manual,
     };
+    // What came with the claim is stored in the transaction that adds the
+    // ticket: the scheduler may start it as soon as it is there.
+    let complete = |ticket: &mut Ticket| complete_claim(svc, project, opts, agent, ticket);
     // Boxed at once: a `Ticket` on the stack here, and another in `Claimed`,
     // go over the `large_stack_frames` threshold.
-    match svc.store.claim_issue(repo, &new)?.map(Box::new) {
-        Some(mut ticket) => {
-            if let Some(mode) = opts.adopt_mode {
-                ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
-                svc.store.save(&mut ticket)?;
-            }
-            let mut ticket = setup(svc, ticket, agent)?;
-            set_user_effort(svc, &mut ticket, "claim", opts.effort, opts.plan)?;
-            Ok(Claimed::Queued(ticket))
-        }
+    match svc
+        .store
+        .claim_issue_with(repo, &new, complete)?
+        .map(Box::new)
+    {
+        Some(ticket) => Ok(Claimed::Queued(ticket)),
         None => {
             let existing = svc.store.open_ticket(repo, &kind, issue.number)?;
             Ok(Claimed::Exists(
@@ -630,54 +634,79 @@ fn enqueue(
     }
 }
 
-/// Give a newly claimed ticket the agent chosen for it. The ticket stays
-/// boxed, so the claim paths that build a `Claimed` keep their stack frames
-/// under the `large_stack_frames` threshold. The goal is already set at claim
-/// time (`Store::claim_issue`).
-fn setup(svc: &Services, ticket: Box<Ticket>, agent: Option<&str>) -> Result<Box<Ticket>> {
+/// Give an issue's ticket being claimed what came with the claim: the mode,
+/// the agent and the effort and plan, with their events. Called in the
+/// transaction that adds the ticket.
+fn complete_claim(
+    svc: &Services,
+    project: &ProjectSettings,
+    opts: &ClaimOpts<'_>,
+    agent: Option<&str>,
+    ticket: &mut Ticket,
+) -> Result<()> {
+    if let Some(mode) = opts.adopt_mode {
+        ticket.impl_data_mut_or_err()?.adopt_mode = Some(mode);
+    }
+    choose_at_claim(svc, ticket, agent)?;
+    if let Some(effort) = user_effort(project, ticket, "claim", opts.effort, opts.plan) {
+        record_user_effort(svc, ticket, "claim", effort)?;
+    }
+    Ok(())
+}
+
+/// Give a ticket being claimed the agent chosen for it, with its
+/// `AGENT_CHOSEN` event. Called in the transaction that adds the ticket
+/// (`Store::claim_issue_with` and the like), so the ticket is never seen
+/// without it.
+fn choose_at_claim(svc: &Services, ticket: &Ticket, agent: Option<&str>) -> Result<()> {
     if let Some(agent) = agent {
         svc.store
             .choose_agent(&AgentScope::Ticket(ticket.id), Some(agent))?;
         let details = serde_json::json!({ "agent": agent });
         svc.store.event(ticket.id, "AGENT_CHOSEN", &details)?;
     }
-    Ok(ticket)
+    Ok(())
 }
 
-/// Store the effort a person chose on the ticket, as `source: User`, and
-/// announce it. Nothing happens when neither effort nor plan is given.
-/// `phase` names where the choice came from (claim or endpoint).
-fn set_user_effort(
-    svc: &Services,
-    ticket: &mut Ticket,
+/// The effort a person chose for the ticket, as `source: User`; `None` when
+/// neither effort nor plan is given. `phase` names where the choice came from
+/// (claim or endpoint).
+fn user_effort(
+    project: &ProjectSettings,
+    ticket: &Ticket,
     phase: &str,
     effort: Option<Level>,
     plan: Option<bool>,
-) -> Result<()> {
+) -> Option<Effort> {
     if effort.is_none() && plan.is_none() {
-        return Ok(());
+        return None;
     }
-    let project = svc
-        .settings
-        .project(&ticket.repo)
-        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
     let plan_needed = plan.or_else(|| ticket.effort.as_ref().and_then(|e| e.plan_needed));
     let level = effort.unwrap_or_else(|| ticket.effort_level(project));
-    let effort = Effort {
+    Some(Effort {
         level,
         plan_needed,
         source: EffortSource::User,
         reasons: vec![format!("set from the {phase}")],
         escalations: Vec::new(),
         review: None,
-    };
+    })
+}
+
+/// Put `effort` on the ticket and record its `EFFORT_ASSESSED` event, without
+/// saving the ticket: for the claim, whose insert writes the row.
+fn record_user_effort(
+    svc: &Services,
+    ticket: &mut Ticket,
+    phase: &str,
+    effort: Effort,
+) -> Result<()> {
     svc.store.event(
         ticket.id,
         "EFFORT_ASSESSED",
         &effort_assessed(phase, &effort, false),
     )?;
     ticket.effort = Some(Box::new(effort));
-    svc.store.save(ticket)?;
     Ok(())
 }
 
@@ -705,7 +734,20 @@ pub fn set_effort(
             ticket.state
         );
     }
-    set_user_effort(svc, &mut ticket, "endpoint", level, plan)?;
+    if level.is_none() && plan.is_none() {
+        return Ok(ticket);
+    }
+    let project = svc
+        .settings
+        .project(&ticket.repo)
+        .with_context(|| format!("{} is not a configured project", ticket.repo))?;
+    // The event and the effort it announces are saved together.
+    if let Some(effort) = user_effort(project, &ticket, "endpoint", level, plan) {
+        let payload = effort_assessed("endpoint", &effort, false);
+        ticket.effort = Some(Box::new(effort));
+        svc.store
+            .save_with_event(&mut ticket, None, "EFFORT_ASSESSED", &payload)?;
+    }
     Ok(ticket)
 }
 
@@ -1278,6 +1320,7 @@ pub async fn cancel(svc: &Services, id: i64) -> Result<Ticket> {
 mod tests {
     use super::*;
     use crate::testing::Fake;
+    use std::sync::Arc;
 
     fn opts(agent: Option<&str>, adopt_mode: Option<AdoptMode>) -> ClaimOpts<'_> {
         ClaimOpts {
@@ -1857,5 +1900,174 @@ mod tests {
         let after = fake.svc.store.get(ticket.id).unwrap().unwrap();
         assert_eq!(after.version, before.version);
         assert_eq!(after.addressing_feedback, ["line-7"]);
+    }
+
+    /// What a reader such as the scheduler sees of ticket `kind` `number`,
+    /// and of the agent chosen for it, at each commit from now on.
+    type Seen = Arc<parking_lot::Mutex<Vec<(Ticket, Option<String>)>>>;
+
+    fn watch(fake: &Fake, kind: Kind, number: u64) -> Seen {
+        let seen = Seen::default();
+        let out = Arc::clone(&seen);
+        fake.svc.store.on_commit(move |store| {
+            let Some(ticket) = store.open_ticket("me/app", &kind, number).unwrap() else {
+                return;
+            };
+            let agent = store.chosen_agent(&AgentScope::Ticket(ticket.id)).unwrap();
+            out.lock().push((ticket, agent));
+        });
+        seen
+    }
+
+    /// The kinds of the ticket's events, oldest first, with their payloads.
+    fn events(fake: &Fake, id: i64) -> Vec<(String, serde_json::Value)> {
+        let events = fake.svc.store.events(id, 0).unwrap();
+        events.into_iter().map(|e| (e.kind, e.payload)).collect()
+    }
+
+    /// Each ticket seen has the mode, agent, effort and plan of the claim.
+    fn assert_complete(seen: &[(Ticket, Option<String>)]) {
+        assert!(!seen.is_empty(), "the claim committed nothing");
+        for (t, agent) in seen {
+            assert_eq!(t.state, State::Queued);
+            let mode = t.impl_data().unwrap().adopt_mode;
+            assert_eq!(mode, Some(AdoptMode::Takeover), "seen without its mode");
+            assert_eq!(agent.as_deref(), Some("other"), "seen without its agent");
+            let effort = t.effort.as_deref().expect("seen without its effort");
+            assert_eq!(effort.level, Level::Max);
+            assert_eq!(effort.source, EffortSource::User);
+            assert_eq!(effort.plan_needed, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_issue_is_never_seen_without_what_came_with_the_claim() {
+        let fake = Fake::new("").await;
+        let kind = fake
+            .svc
+            .settings
+            .project("me/app")
+            .unwrap()
+            .provider()
+            .kind();
+        let seen = watch(&fake, kind, 7);
+        let claim_opts = ClaimOpts {
+            effort: Some(Level::Max),
+            plan: Some(true),
+            ..opts(Some("other"), Some(AdoptMode::Takeover))
+        };
+        let Claimed::Queued(ticket) = claim(&fake.svc, "me/app#7", claim_opts).await.unwrap()
+        else {
+            unreachable!("a new issue is queued")
+        };
+        assert_complete(&seen.lock());
+        let kinds: Vec<_> = events(&fake, ticket.id);
+        let names: Vec<&str> = kinds.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["CLAIMED", "AGENT_CHOSEN", "EFFORT_ASSESSED"]);
+        assert_eq!(kinds[1].1, serde_json::json!({ "agent": "other" }));
+        assert_eq!(kinds[2].1["phase"], "claim");
+        assert_eq!(kinds[2].1["source"], "user");
+        assert_eq!(kinds[2].1["level"], "max");
+        assert_eq!(kinds[2].1["plan_needed"], true);
+        // The ticket the claim returns is the stored one.
+        let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+        assert_eq!(stored.version, ticket.version);
+    }
+
+    #[tokio::test]
+    async fn an_adopted_pull_request_is_never_seen_without_its_agent() {
+        let fake = Fake::new("").await;
+        fake.forge.add_pr(crate::forge::NewPullRequest {
+            branch: "fix-bug".into(),
+            base: "main".into(),
+            title: "Fix a bug".into(),
+            body: "Details".into(),
+        });
+        let seen = watch(&fake, Kind::PullRequest, 100);
+        let pr_url = "https://github.com/me/app/pull/100";
+        let mode = Some(AdoptMode::Takeover);
+        let Claimed::Queued(ticket) = claim(&fake.svc, pr_url, opts(Some("other"), mode))
+            .await
+            .unwrap()
+        else {
+            unreachable!("a new PR is adopted")
+        };
+        let seen = seen.lock();
+        assert!(!seen.is_empty(), "the claim committed nothing");
+        for (t, agent) in seen.iter() {
+            assert_eq!(t.impl_data().unwrap().adopt_mode, mode);
+            assert_eq!(agent.as_deref(), Some("other"), "seen without its agent");
+        }
+        let names: Vec<_> = events(&fake, ticket.id)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(names, ["CLAIMED", "AGENT_CHOSEN"]);
+    }
+
+    #[tokio::test]
+    async fn a_review_is_never_seen_without_its_agent() {
+        let fake = Fake::new("").await;
+        fake.push_pull(100, "parser.txt", "new").await;
+        let seen = watch(&fake, Kind::PullRequest, 100);
+        let review = ClaimOpts {
+            review: true,
+            ..opts(Some("other"), None)
+        };
+        let Claimed::Queued(ticket) = claim(&fake.svc, "me/app#100", review).await.unwrap() else {
+            unreachable!("a new review is queued")
+        };
+        assert_eq!(ticket.goal(), Goal::Review);
+        let seen = seen.lock();
+        assert!(!seen.is_empty(), "the claim committed nothing");
+        for (_, agent) in seen.iter() {
+            assert_eq!(agent.as_deref(), Some("other"), "seen without its agent");
+        }
+        let names: Vec<_> = events(&fake, ticket.id)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(names, ["CLAIMED", "AGENT_CHOSEN"]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_agent_cannot_be_chosen_leaves_no_ticket() {
+        let fake = Fake::new("").await;
+        let project = fake.svc.settings.project("me/app").unwrap();
+        let issue = fake.forge.lookup(7);
+        // No runtime of that name is stored: choosing it fails.
+        let claimed = enqueue(&fake.svc, project, &issue, &opts(None, None), Some("nope"));
+        assert!(claimed.is_err());
+        let kind = project.provider().kind();
+        assert!(
+            fake.svc
+                .store
+                .open_ticket("me/app", &kind, 7)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fake.svc.store.had_ticket("me/app", &kind, 7).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_effort_endpoint_saves_the_effort_with_its_event() {
+        let fake = Fake::new("").await;
+        let ticket = fake.claim(7).await;
+        let seen = watch(&fake, ticket.kind.clone(), 7);
+        let set = set_effort(&fake.svc, ticket.id, Some(Level::Lite), Some(false)).unwrap();
+        let effort = set.effort.as_deref().unwrap();
+        assert_eq!(
+            (effort.level, effort.plan_needed),
+            (Level::Lite, Some(false))
+        );
+        // One commit: the effort and its event together.
+        assert_eq!(seen.lock().len(), 1);
+        let events = events(&fake, ticket.id);
+        let (kind, payload) = events.last().unwrap();
+        assert_eq!(kind, "EFFORT_ASSESSED");
+        assert_eq!(payload["phase"], "endpoint");
+        let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+        assert_eq!(stored.effort.as_deref().map(|e| e.level), Some(Level::Lite));
+        assert_eq!(stored.version, set.version);
     }
 }

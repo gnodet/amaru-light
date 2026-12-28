@@ -262,6 +262,24 @@ pub struct Store {
     conn: ReentrantMutex<Connection>,
     /// Tells the open web pages what changed.
     teller: notices::Teller,
+    /// Called after each transaction commits, with the lock still held: lets
+    /// a test look at the store as another reader, such as the scheduler,
+    /// may see it between two writes.
+    #[cfg(test)]
+    after_commit: parking_lot::Mutex<Option<CommitHook>>,
+}
+
+#[cfg(test)]
+type HookFn = dyn Fn(&Store) + Send;
+
+#[cfg(test)]
+struct CommitHook(Box<HookFn>);
+
+#[cfg(test)]
+impl std::fmt::Debug for CommitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CommitHook")
+    }
 }
 
 /// Whether a ticket of the repository `?1` has the branch `?2`: its own, or
@@ -470,6 +488,8 @@ impl Store {
         let mut store = Self {
             conn: ReentrantMutex::new(conn),
             teller: notices::Teller::default(),
+            #[cfg(test)]
+            after_commit: parking_lot::Mutex::new(None),
         };
         store.seed_roles()?;
         store.seed_workflows()?;
@@ -500,8 +520,19 @@ impl Store {
             let out = f(&tx)?;
             notifications::settle_written(&tx, &self.teller)?;
             tx.commit()?;
+            #[cfg(test)]
+            if let Some(hook) = self.after_commit.lock().as_ref() {
+                (hook.0)(self);
+            }
             Ok(out)
         })
+    }
+
+    /// Call `hook` after each transaction commits from now on; it must only
+    /// read the store.
+    #[cfg(test)]
+    pub(crate) fn on_commit(&self, hook: impl Fn(&Self) + Send + 'static) {
+        *self.after_commit.lock() = Some(CommitHook(Box::new(hook)));
     }
 
     /// Make every store call in `f` in one transaction: all are kept, or none
@@ -523,7 +554,9 @@ impl Store {
     ) -> Result<Option<Ticket>> {
         let mut ticket = Ticket::new(0, repo.into(), number, title.into(), origin);
         let claimed = serde_json::json!({ "origin": origin });
-        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
+        Ok(self
+            .insert(&mut ticket, &claimed, |_| Ok(()))?
+            .then_some(ticket))
     }
 
     /// Add a new ticket with its `CLAIMED` event, unless an unfinished ticket
@@ -531,21 +564,39 @@ impl Store {
     /// returns whether it was added. The check and the insert run under
     /// separate locks, so two claims can both pass the check: the
     /// `tickets_open_item` index then refuses the second insert, which is
-    /// reported the same way, as already claimed.
-    fn insert(&self, ticket: &mut Ticket, claimed: &Value) -> Result<bool> {
+    /// reported the same way, as already claimed. `also` is as in
+    /// [`Store::insert_row`].
+    fn insert(
+        &self,
+        ticket: &mut Ticket,
+        claimed: &Value,
+        also: impl FnOnce(&mut Ticket) -> Result<()>,
+    ) -> Result<bool> {
         if self
             .open_ticket(&ticket.repo, &ticket.kind, ticket.number)?
             .is_some()
         {
             return Ok(false);
         }
-        self.insert_row(ticket, claimed)
+        self.insert_row(ticket, claimed, also)
     }
 
     /// Insert the complete ticket and its `CLAIMED` event in one transaction,
-    /// so no other claim ever reads a half-written row; `false` when the
-    /// `tickets_open_item` index refuses it: another claim of the item won.
-    fn insert_row(&self, ticket: &mut Ticket, claimed: &Value) -> Result<bool> {
+    /// so no other claim, and not the scheduler, ever reads a half-written
+    /// row; `false` when the `tickets_open_item` index refuses it: another
+    /// claim of the item won. `also` runs in that transaction once the ticket
+    /// has its id and its `CLAIMED` event, and before the row is written: it
+    /// gives the ticket what came with the claim (the mode, the effort) and
+    /// makes the store calls that go with it (the agent chosen, its events),
+    /// so that nobody sees the ticket without them. It must not save the
+    /// ticket, nor record an event that makes a notification: the row is still
+    /// empty then. When it fails, nothing is kept.
+    fn insert_row(
+        &self,
+        ticket: &mut Ticket,
+        claimed: &Value,
+        also: impl FnOnce(&mut Ticket) -> Result<()>,
+    ) -> Result<bool> {
         self.write(|tx| {
             let at = now();
             let inserted = tx.execute(
@@ -569,8 +620,9 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
             ticket.id = tx.last_insert_rowid();
-            write_ticket(tx, ticket)?;
             record_event(tx, ticket.id, &Note::of("CLAIMED", claimed))?;
+            also(ticket)?;
+            write_ticket(tx, ticket)?;
             ticket.version += 1;
             Ok(true)
         })
@@ -580,13 +632,24 @@ impl Store {
     /// winner of a claim race.
     #[cfg(test)]
     pub(crate) fn insert_unchecked(&self, ticket: &mut Ticket) -> Result<bool> {
-        self.insert_row(ticket, &serde_json::json!({ "origin": ticket.origin }))
+        let claimed = serde_json::json!({ "origin": ticket.origin });
+        self.insert_row(ticket, &claimed, |_| Ok(()))
     }
 
     /// Queue a pull request for adoption: creates a ticket from a PR number,
     /// setting its PR number and branch so the lifecycle checks out the
     /// existing branch instead of creating one.
     pub fn claim_pr(&self, pr: &AdoptPr) -> Result<Option<Ticket>> {
+        self.claim_pr_with(pr, |_| Ok(()))
+    }
+
+    /// [`Store::claim_pr`], with `also` run in the transaction that adds the
+    /// ticket, as in [`Store::insert_row`].
+    pub fn claim_pr_with(
+        &self,
+        pr: &AdoptPr,
+        also: impl FnOnce(&mut Ticket) -> Result<()>,
+    ) -> Result<Option<Ticket>> {
         let mut ticket = Ticket::new(0, pr.repo.clone(), pr.number, pr.title.clone(), pr.origin);
         ticket.kind = Kind::PullRequest;
         ticket.pr_number = Some(pr.number);
@@ -600,7 +663,7 @@ impl Store {
         ticket.head_ref.clone_from(&pr.head_ref);
         ticket.push_to.clone_from(&pr.push_to);
         let claimed = serde_json::json!({ "origin": pr.origin, "pr": pr.number, "adopt_mode": pr.adopt_mode });
-        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
+        Ok(self.insert(&mut ticket, &claimed, also)?.then_some(ticket))
     }
 
     /// The unfinished ticket that has pull request `pr` of `repo`, whatever its
@@ -625,6 +688,16 @@ impl Store {
     /// already ([`Store::pull_owner`]). Checked in the transaction that adds the
     /// ticket, as the adoption of one is, so that only one of the two wins.
     pub fn claim_review(&self, new: &NewReviewTicket) -> Result<Option<Ticket>> {
+        self.claim_review_with(new, |_| Ok(()))
+    }
+
+    /// [`Store::claim_review`], with `also` run in the transaction that adds
+    /// the ticket, as in [`Store::insert_row`].
+    pub fn claim_review_with(
+        &self,
+        new: &NewReviewTicket,
+        also: impl FnOnce(&mut Ticket) -> Result<()>,
+    ) -> Result<Option<Ticket>> {
         let has_one = || Ok(self.pull_owner(new.repo, new.pull.number, 0)?.is_some());
         // Most often it has, and a read is enough to know.
         let has: Result<bool> = has_one();
@@ -635,11 +708,15 @@ impl Store {
             if has_one()? {
                 return Ok(None);
             }
-            self.insert_review(new)
+            self.insert_review(new, also)
         })
     }
 
-    fn insert_review(&self, new: &NewReviewTicket) -> Result<Option<Ticket>> {
+    fn insert_review(
+        &self,
+        new: &NewReviewTicket,
+        also: impl FnOnce(&mut Ticket) -> Result<()>,
+    ) -> Result<Option<Ticket>> {
         let (repo, pull) = (new.repo.to_owned(), new.pull);
         let mut ticket = Ticket::new(0, repo, pull.number, pull.title.clone(), new.origin);
         ticket.kind = Kind::PullRequest;
@@ -648,7 +725,7 @@ impl Store {
         let claimed = serde_json::json!({
             "origin": new.origin, "goal": Goal::Review.as_str(), "pr": pull.number,
         });
-        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
+        Ok(self.insert(&mut ticket, &claimed, also)?.then_some(ticket))
     }
 
     /// Queue the backport of a merged pull request to a branch, unless an
@@ -662,7 +739,9 @@ impl Store {
         let claimed = serde_json::json!({
             "origin": new.origin, "goal": Goal::Backport.as_str(), "onto": new.onto,
         });
-        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
+        Ok(self
+            .insert(&mut ticket, &claimed, |_| Ok(()))?
+            .then_some(ticket))
     }
 
     /// Whether the item ever had a ticket, finished or not.
@@ -679,6 +758,18 @@ impl Store {
     /// `--analyze` passes `Goal::Analyze` so the ticket is created with its
     /// goal from the start.
     pub fn claim_issue(&self, repo: &str, new: &NewIssue) -> Result<Option<Ticket>> {
+        self.claim_issue_with(repo, new, |_| Ok(()))
+    }
+
+    /// [`Store::claim_issue`], with `also` run in the transaction that adds
+    /// the ticket, as in [`Store::insert_row`]: a person's claim gives the
+    /// ticket its mode, agent and effort there.
+    pub fn claim_issue_with(
+        &self,
+        repo: &str,
+        new: &NewIssue,
+        also: impl FnOnce(&mut Ticket) -> Result<()>,
+    ) -> Result<Option<Ticket>> {
         let mut ticket = Ticket::new(
             0,
             repo.into(),
@@ -692,7 +783,7 @@ impl Store {
             ticket.set_analyze();
         }
         let claimed = serde_json::json!({ "origin": new.origin, "goal": new.goal.as_str() });
-        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
+        Ok(self.insert(&mut ticket, &claimed, also)?.then_some(ticket))
     }
 
     /// Queue a failed build, unless an unfinished ticket for its run exists.
@@ -703,7 +794,9 @@ impl Store {
         ticket.body = new.body;
         ticket.impl_data_mut_or_err()?.build = Some(Box::new(new.build));
         let claimed = serde_json::json!({ "origin": origin, "run": new.run });
-        Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
+        Ok(self
+            .insert(&mut ticket, &claimed, |_| Ok(()))?
+            .then_some(ticket))
     }
 
     /// Give the tickets of `repo` claimed before tickets had a kind the
@@ -1780,7 +1873,9 @@ mod tests {
             .unwrap();
         // The other claim inserts between this one's check and its insert.
         let mut loser = Ticket::new(0, "me/app".into(), 1, "t".into(), Origin::Manual);
-        let lost = store.insert_row(&mut loser, &json!({})).unwrap();
+        let lost = store
+            .insert_row(&mut loser, &json!({}), |_| Ok(()))
+            .unwrap();
         assert!(!lost);
         let open = store
             .open_ticket("me/app", &Kind::GitHub, 1)
