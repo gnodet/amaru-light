@@ -165,6 +165,8 @@ impl Scheduler {
                 log(&format!("{}: {e:#}", ticket.reference()));
             }
         } else {
+            // Its place in the intake's budget is free.
+            self.intake_due.store(true, Ordering::SeqCst);
             self.queue_wake(ticket.id);
         }
     }

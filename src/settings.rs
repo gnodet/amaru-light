@@ -412,7 +412,8 @@ pub struct DaemonSettings {
     /// How often to look for work. Policy, kept in the database.
     #[serde(skip_deserializing, default = "default_poll")]
     pub poll_interval: Span,
-    /// Tickets in progress at once, up to [`MAX_PARALLEL`]. Policy.
+    /// Tickets in progress at once, up to [`MAX_PARALLEL`]. The intake claims
+    /// new issues only as these free up; the rest wait on the forge. Policy.
     #[serde(skip_deserializing, default = "default_parallel")]
     pub max_parallel: usize,
     /// The GitHub CLI; it reads the bot token from `GH_TOKEN`.

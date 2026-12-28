@@ -1194,10 +1194,26 @@ async fn waits_for_slot(world: &World, number: u64, before: usize) {
     world.until(&what, |w| slot_waits(w, number) > before).await;
 }
 
+/// Whether the ticket for issue `number` exists.
+async fn has_ticket(world: &World, number: u64) -> bool {
+    let tickets = world.tickets().await;
+    tickets.iter().any(|t| t["number"] == number)
+}
+
+/// Wait until a whole poll went by, intake and all, and check that issue
+/// `number` has no ticket still; `pr` is a pull request the daemon polls.
+async fn unclaimed_after_a_poll(world: &World, pr: u64, number: u64) {
+    polled_twice(world, pr).await;
+    assert!(
+        !has_ticket(world, number).await,
+        "no slot is free for #{number}"
+    );
+}
+
 /// With one worker slot, a review round goes before a ticket that has not
-/// started, even one that waited longer: B waits for the slot while C
-/// implements, A's review round comes in after it, and A gets the slot
-/// first when C lets go of it.
+/// started, even one whose issue came first: B stays on GitHub, unclaimed,
+/// while C implements, A's review round comes in after it, and A gets the
+/// slot first when C lets go of it. B is claimed only once A gives it back.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_review_round_gets_the_slot_before_a_new_ticket() {
@@ -1216,13 +1232,13 @@ async fn a_review_round_gets_the_slot_before_a_new_ticket() {
         .await;
     let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
     let b = b.unwrap();
-    waits_for_slot(&world, b, 0).await;
+    unclaimed_after_a_poll(&world, pr, b).await;
     // Count A's waits before its review round, so that only the round's
     // wait counts.
     let before = slot_waits(&world, a);
     review(&world, pr);
     waits_for_slot(&world, a, before).await;
-    assert_eq!(world.wait_for(b, "QUEUED").await["number"], b);
+    assert!(!has_ticket(&world, b).await, "no slot is free for B");
 
     std::fs::write(&gate, "").unwrap();
     world.answered(pr).await;
@@ -1272,8 +1288,58 @@ async fn a_finished_ticket_keeps_the_slot_up_to_its_pull_request() {
     check_invariants(&world);
 }
 
+/// Three labelled issues and one worker slot: the daemon claims one issue at a
+/// time, the urgent one first, and the next only once the one before has its
+/// pull request. The others wait on GitHub meanwhile, not in the daemon.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn claims_one_issue_per_free_slot_best_ranked_first() {
+    let setup = Setup {
+        policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 1",
+        intake: ", priority_labels: [urgent]",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let issues: Vec<u64> = [&["amaru"][..], &["amaru"], &["amaru", "urgent"]]
+        .iter()
+        .map(|labels| world.hub.open_issue("me/app", issue("Add it", labels)))
+        .map(Result::unwrap)
+        .collect();
+    world.start();
+    for number in &issues {
+        world.wait_for(*number, "AWAITING_REVIEW").await;
+    }
+    claimed_in_turn(&world.log(), issues[2], &issues[..2]);
+    assert_eq!(world.hub.pulls("me/app").len(), 3);
+    check_invariants(&world);
+}
+
+/// Check in the daemon's `log` that `first` was claimed first, then each of
+/// `rest` in some order, each only once the one before had its pull request.
+fn claimed_in_turn(log: &str, first: u64, rest: &[u64]) {
+    let claimed = |n: &u64| logged_where(log, &format!("claimed me/app#{n}\n"));
+    let mut order = rest.to_vec();
+    order.sort_by_key(claimed);
+    order.insert(0, first);
+    for pair in order.windows(2) {
+        let published = format!("me/app#{}: PUBLISHING -> AWAITING_REVIEW", pair[0]);
+        assert!(
+            logged_where(log, &published) < claimed(&pair[1]),
+            "#{} was claimed before #{} had its pull request:\n{log}",
+            pair[1],
+            pair[0]
+        );
+    }
+}
+
+/// Where `line` first is in the daemon's `log`.
+fn logged_where(log: &str, line: &str) -> usize {
+    log.find(line)
+        .unwrap_or_else(|| panic!("never logged {line:?}:\n{log}"))
+}
+
 /// Cancelling a ticket stops its agent in the middle of a turn: the one worker
-/// slot goes to the next ticket, although the agent would never have ended.
+/// slot goes to the next issue, although the agent would never have ended.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_cancelled_ticket_stops_its_agent_and_frees_the_slot() {
@@ -1284,7 +1350,8 @@ async fn a_cancelled_ticket_stops_its_agent_and_frees_the_slot() {
     let mut world = World::new(&setup).await;
     // Nobody opens the gate: only a stop ends the second turn.
     let _gate = hold_second_implement_turn(&world);
-    world.issue_to_pull_request().await;
+    let (a, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, a, &ticket).await;
     let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
     let b = b.unwrap();
     world
@@ -1292,7 +1359,7 @@ async fn a_cancelled_ticket_stops_its_agent_and_frees_the_slot() {
         .await;
     let c = world.hub.open_issue("me/app", issue("Add C", &["amaru"]));
     let c = c.unwrap();
-    waits_for_slot(&world, c, 0).await;
+    unclaimed_after_a_poll(&world, pr, c).await;
 
     let ticket = world.wait_for(b, "IMPLEMENTING").await;
     let path = format!("/api/tickets/{}/cancel", ticket["id"]);

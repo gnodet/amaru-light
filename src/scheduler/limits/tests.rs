@@ -182,7 +182,8 @@ fn waits_for(fake: &Fake, number: u64) -> Option<UsageLimit> {
 
 #[tokio::test]
 async fn a_limit_stops_every_ticket_on_the_login_and_no_other() {
-    let fake = Fake::new("").await;
+    // Slots to spare: the limit, not the intake's budget, keeps #4 out.
+    let fake = Fake::with_daemon("", "", "max_parallel: 4\n").await;
     let first = fake.claim(1).await;
     fake.limit(HOUR, "");
     let scheduler = scheduler(&fake, Intake::Autonomous);
@@ -209,9 +210,20 @@ async fn a_limit_stops_every_ticket_on_the_login_and_no_other() {
 
     fake.buy_usage();
     try_now(&fake);
-    settle(&scheduler).await;
     let all = [1, 2, 3, 4].map(|n| (n, State::AwaitingReview));
-    assert_eq!(states(&fake), all);
+    settle_until(&fake, &scheduler, &all).await;
+}
+
+/// Settle until the tickets are in `states`. Worktrees added at once may meet
+/// on the lock of the clone's config: that ticket is retried at the next poll.
+async fn settle_until(fake: &Fake, scheduler: &Arc<Scheduler>, wanted: &[(u64, State)]) {
+    for _ in 0..3 {
+        settle(scheduler).await;
+        if states(fake) == wanted {
+            return;
+        }
+    }
+    assert_eq!(states(fake), wanted);
 }
 
 /// With self review off its step takes no turn, so that it and the publish

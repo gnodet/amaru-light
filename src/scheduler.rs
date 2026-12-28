@@ -78,6 +78,12 @@ pub struct Scheduler {
     /// Whether a pass freeing build output runs: it can take minutes, so it
     /// runs beside the loop, one at a time.
     freeing: Arc<AtomicBool>,
+    /// Whether the last intake left issues that may start unclaimed, for
+    /// want of a free slot: a milestone drain waits for them.
+    backlog: AtomicBool,
+    /// A ticket stopped needing a slot since the last intake: the next wake
+    /// claims new issues for it, without waiting for the poll.
+    intake_due: AtomicBool,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -147,6 +153,8 @@ impl Scheduler {
             wake_ids: Mutex::default(),
             checking_access: Arc::default(),
             freeing: Arc::default(),
+            backlog: AtomicBool::new(false),
+            intake_due: AtomicBool::new(false),
         }
     }
 
@@ -246,6 +254,13 @@ impl Scheduler {
                 log(&format!("ticket update failed: {e:#}"));
             }
         }
+        // The builds wait for the poll: this lists the issues only, once
+        // per project.
+        if self.intake_due.swap(false, Ordering::SeqCst)
+            && let Err(e) = self.claim_from_intake(false).await
+        {
+            log(&format!("intake after a freed slot failed: {e:#}"));
+        }
         if let Err(e) = self.dispatch() {
             log(&format!("dispatch after wake failed: {e:#}"));
         }
@@ -325,6 +340,8 @@ impl Scheduler {
 
     async fn poll(self: &Arc<Self>) -> Result<()> {
         self.check_agents().await;
+        // This intake covers what the woken jobs freed so far.
+        self.intake_due.store(false, Ordering::SeqCst);
         self.claim_new().await?;
         self.claim_reviews().await?;
         self.claim_backports().await?;
@@ -376,6 +393,10 @@ impl Scheduler {
             .iter()
             .all(|p| self.can_work(p))
         {
+            return Ok(false);
+        }
+        // Issues left for want of a slot start at a later poll.
+        if self.backlog.load(Ordering::SeqCst) {
             return Ok(false);
         }
         let svc = self.svc();

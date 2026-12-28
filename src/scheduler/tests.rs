@@ -3603,3 +3603,101 @@ async fn a_failing_clean_command_does_not_run_at_every_poll() {
     crate::cleanup::free_build(&fake.svc, &asked).await.unwrap();
     assert_eq!(runs(), 3);
 }
+
+/// The issues claimed so far, in the order they were claimed.
+fn claimed(fake: &Fake) -> Vec<u64> {
+    let mut all = fake.svc.store.recent(50).unwrap();
+    all.sort_unstable_by_key(|t| t.id);
+    all.iter().map(|t| t.number).collect()
+}
+
+/// More eligible issues than slots: each poll claims only what the free slots
+/// take, best ranked first, and an urgent issue that comes late goes before
+/// the older ones still on the forge.
+#[tokio::test]
+async fn the_intake_claims_only_what_the_free_slots_take() {
+    let intake = "intake: {labels: [amaru], priority_labels: [urgent]}\n";
+    let fake = Fake::with_project("", intake).await;
+    for number in 1..=5 {
+        fake.forge.update_issue(number, |_| {});
+    }
+    fake.forge
+        .update_issue(4, |i| i.labels.push("urgent".into()));
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    let max = fake.svc.settings.daemon.max_parallel;
+    assert_eq!(max, 2);
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(claimed(&fake), [4, 1]);
+    // Both queued: no slot is left to claim for.
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(claimed(&fake), [4, 1]);
+
+    settle(&scheduler).await;
+    fake.forge
+        .update_issue(6, |i| i.labels.push("urgent".into()));
+    settle_claiming(&fake, &scheduler, 6, max).await;
+    assert_eq!(claimed(&fake), [4, 1, 6, 2, 3, 5]);
+}
+
+/// Settle until `count` issues are claimed and every ticket waits for its
+/// review, checking that no poll claims more than `max`.
+async fn settle_claiming(fake: &Fake, scheduler: &Arc<Scheduler>, count: usize, max: usize) {
+    let done = || {
+        states(fake)
+            .iter()
+            .all(|(_, s)| *s == State::AwaitingReview)
+    };
+    for _ in 0..count {
+        let before = claimed(fake).len();
+        settle(scheduler).await;
+        assert!(claimed(fake).len() - before <= max, "{:?}", claimed(fake));
+        if claimed(fake).len() == count && done() {
+            return;
+        }
+    }
+    assert!(done(), "{:?}", states(fake));
+}
+
+/// A job that gives its slot back has the next issue claimed at the wake it
+/// sends, not at the next poll.
+#[tokio::test]
+async fn a_freed_slot_claims_the_next_issue_at_once() {
+    let fake = Fake::with_daemon("", "", "max_parallel: 1\n").await;
+    fake.forge.update_issue(1, |_| {});
+    fake.forge.update_issue(2, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
+    scheduler.maintain_woken().await;
+    assert_eq!(claimed(&fake), [1, 2]);
+}
+
+/// A milestone whose issues outnumber the slots is drained only once each is
+/// claimed, even when the poll that found no slot free leaves nothing busy:
+/// here the ticket that held the slot ends there, as its issue closed.
+#[tokio::test]
+async fn a_milestone_drain_waits_for_the_issues_left_for_want_of_a_slot() {
+    let fake = Fake::with_daemon("", "", "max_parallel: 1\n").await;
+    for number in 1..=2 {
+        fake.forge
+            .update_issue(number, |i| i.milestone = Some("M1".into()));
+    }
+    fake.claim(9).await;
+    fake.forge.update_issue(9, |i| i.open = false);
+    let intake = Intake::Milestone {
+        repo: "me/app".into(),
+        milestone: "M1".into(),
+    };
+    let scheduler = scheduler(&fake, intake);
+    let (_stop, stop_rx) = watch::channel(false);
+    let run = tokio::time::timeout(Duration::from_secs(60), Box::pin(scheduler.run(stop_rx)));
+    run.await.unwrap().unwrap();
+    assert_eq!(
+        states(&fake),
+        [
+            (1, State::AwaitingReview),
+            (2, State::AwaitingReview),
+            (9, State::Cancelled)
+        ]
+    );
+}
