@@ -3,6 +3,11 @@ RUNTIME ?= $(shell command -v podman >/dev/null 2>&1 && echo podman || echo dock
 IMAGE ?= localhost/amaru-light:latest
 TARGET ?=
 CONFIG ?= amaru.yaml
+# The unit tests make many throwaway commits and pushes. Keep them off the
+# developer's own Git settings: a global hook (a secret scanner, say) can take
+# seconds per commit and push the tests past their timeouts. The tests set
+# the identity they commit with themselves; tests/serve.rs isolates its own.
+TEST_GIT = GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 .PHONY: help web web-dev web-check screenshots attach-screenshots install package image image-check check fmt fmt-check clippy test itest test-postgres doctor serve status clean
 
@@ -76,7 +81,7 @@ clippy:
 NO_GIT_IDENTITY = env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_AUTHOR_DATE -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL -u GIT_COMMITTER_DATE
 
 test:
-	$(NO_GIT_IDENTITY) $(CARGO) test --locked --workspace
+	$(NO_GIT_IDENTITY) $(TEST_GIT) $(CARGO) test --locked --workspace
 
 ## The tests of amaru-runtime that need PostgreSQL: a server at AMARU_TEST_POSTGRES,
 ## whose user may create databases (it makes some named amaru_test_*).
