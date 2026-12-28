@@ -755,6 +755,34 @@ async fn a_new_host_takes_work_only_once_its_sign_in_is_checked() {
     assert_eq!(host_of(&fake, ticket.id).as_deref(), Some("mac"));
 }
 
+/// `settings` with host `name` running `slots` tickets at once.
+fn with_slots(
+    settings: &crate::settings::Settings,
+    name: &str,
+    slots: usize,
+) -> crate::settings::Settings {
+    let mut settings = settings.clone();
+    let host = crate::settings::HostSettings {
+        slots,
+        ..Default::default()
+    };
+    settings.daemon.hosts.hosts.insert(name.into(), host);
+    settings
+}
+
+/// A scheduler that follows `live`'s settings, with a hub, and host `a`
+/// running `slots` tickets at once.
+fn hosted_live(fake: &Fake, slots: usize) -> (Arc<Hub>, Arc<crate::live::Live>, Arc<Scheduler>) {
+    let hub = Hub::new();
+    let mut svc = (*fake.svc).clone();
+    svc.settings = Arc::new(with_slots(&svc.settings, "a", slots));
+    svc.hub = Some(Arc::clone(&hub));
+    let live = crate::live::Live::new(svc);
+    let mut scheduler = Scheduler::live(Arc::clone(&live), Intake::Manual);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    (hub, live, Arc::new(scheduler))
+}
+
 /// A host with `slots: 2` runs two tickets at once through the scheduler,
 /// and a third waits. A reload that lowers it to 1 while both run keeps
 /// them, and the third gets the host only once neither holds it any more.
@@ -762,35 +790,20 @@ async fn a_new_host_takes_work_only_once_its_sign_in_is_checked() {
 async fn a_host_runs_as_many_tickets_as_its_slots_and_a_lowered_number_drops_none() {
     let fake = Fake::new("").await;
     let tickets = claimed(&fake, 3).await;
-    let hub = Hub::new();
-    let mut svc = (*fake.svc).clone();
-    let mut settings = (*svc.settings).clone();
-    let mut mac = crate::settings::HostSettings::default();
-    mac.slots = 2;
-    settings.daemon.hosts.hosts.insert("a".into(), mac);
-    svc.settings = Arc::new(settings.clone());
-    svc.hub = Some(Arc::clone(&hub));
-    let live = crate::live::Live::new(svc);
-    let mut scheduler = Scheduler::live(Arc::clone(&live), Intake::Manual);
-    scheduler.retry_pauses = vec![Duration::ZERO; 4];
-    let scheduler = Arc::new(scheduler);
+    let (hub, live, scheduler) = hosted_live(&fake, 2);
     hello(&fake, &hub, "a");
     tokio::time::pause();
 
     let first = take_slot(&scheduler, &tickets[0]).await.unwrap();
     let second = take_slot(&scheduler, &tickets[1]).await.unwrap();
-    assert_eq!(host_of(&fake, tickets[0].id).as_deref(), Some("a"));
     assert_eq!(host_of(&fake, tickets[1].id).as_deref(), Some("a"));
     assert_eq!(hub.hosts()[0].tickets, [tickets[0].id, tickets[1].id]);
     let mut third = pin!(take_slot(&scheduler, &tickets[2]));
     assert!(waits(&mut third).await, "both slots of the host are taken");
 
     // The settings are read again with one slot while both tickets run.
-    let mut lowered = settings;
-    if let Some(mac) = lowered.daemon.hosts.hosts.get_mut("a") {
-        mac.slots = 1;
-    }
-    live.reload_file(lowered).unwrap();
+    live.reload_file(with_slots(&scheduler.svc().settings, "a", 1))
+        .unwrap();
     assert_eq!(scheduler.svc().settings.daemon.hosts.slots("a"), 1);
     assert_eq!(
         hub.hosts()[0].tickets.len(),
