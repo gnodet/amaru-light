@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -81,9 +81,13 @@ pub struct Scheduler {
     /// Whether the last intake left issues that may start unclaimed, for
     /// want of a free slot: a milestone drain waits for them.
     backlog: AtomicBool,
-    /// A ticket stopped needing a slot since the last intake: the next wake
-    /// claims new issues for it, without waiting for the poll.
+    /// A job ended with its ticket out of the states that need a slot since
+    /// the last intake: the next wake claims new issues for it, without
+    /// waiting for the poll. A slot freed elsewhere, as when `maintain`
+    /// finds the issue closed, waits for the poll.
     intake_due: AtomicBool,
+    /// The project the next intake starts with, counted round by round.
+    first_project: AtomicUsize,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -155,6 +159,7 @@ impl Scheduler {
             freeing: Arc::default(),
             backlog: AtomicBool::new(false),
             intake_due: AtomicBool::new(false),
+            first_project: AtomicUsize::new(0),
         }
     }
 

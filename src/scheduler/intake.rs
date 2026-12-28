@@ -137,10 +137,15 @@ impl Scheduler {
     /// Claim new issues for the free worker slots (see [`Scheduler::budget`]),
     /// and the failed builds too when `builds` is set; note in `backlog`
     /// whether startable issues were left unclaimed.
+    ///
+    /// Each call starts one project further down the list, so that a project
+    /// with a long backlog does not take every slot that frees from the
+    /// projects after it.
     pub(super) async fn claim_from_intake(&self, builds: bool) -> Result<()> {
         let projects = self.svc().settings.projects.clone();
+        let first = self.first_project.fetch_add(1, Ordering::SeqCst) % projects.len().max(1);
         let mut backlog = false;
-        for project in &projects {
+        for project in projects.iter().cycle().skip(first).take(projects.len()) {
             if self.can_work(project) {
                 backlog |= self.claim_in(project, builds).await?;
             }
@@ -166,7 +171,9 @@ impl Scheduler {
         // Every slot is taken or soon needed: the issues wait on the forge,
         // where the other installations see them too, and are ranked again
         // when a slot frees. Nothing is listed, so a milestone cannot tell
-        // whether any is left: it waits.
+        // whether any is left: it waits. Nor are held issues that left the
+        // intake let go: that only lets them be claimed again, which waits
+        // for a free slot anyway.
         let budget = self.budget()?;
         if budget == 0 {
             return Ok(milestone.is_some());
@@ -176,9 +183,11 @@ impl Scheduler {
                 self.release_held(project, &issues).await?;
                 self.claim_ready(project, issues, budget).await
             }
+            // A milestone cannot tell what is left either: it waits for a
+            // poll that lists its issues.
             Err(e) => {
                 log(&format!("{}: cannot list issues: {e:#}", project.repo));
-                Ok(false)
+                Ok(milestone.is_some())
             }
         }
     }
@@ -189,11 +198,16 @@ impl Scheduler {
     /// checks that run elsewhere hold no slot, since the ticket comes back to
     /// one within minutes. Tickets that wait for a person or another issue
     /// (`AWAITING_REVIEW`, `WAITING`, `BLOCKED`) do not count: they would stop
-    /// the intake for days. Issues claimed by hand are never limited.
+    /// the intake for days. Nor do tickets held back by a usage limit or a
+    /// signed-out agent: they may wait as long, and another project's agent
+    /// may still work. Issues claimed by hand are never limited.
     fn budget(&self) -> Result<usize> {
         let svc = self.svc();
         let unfinished = svc.store.unfinished()?;
-        let busy = unfinished.iter().filter(|t| t.state.needs_slot()).count();
+        let busy = unfinished
+            .iter()
+            .filter(|t| t.state.needs_slot() && !self.held_back(t))
+            .count();
         Ok(svc.settings.daemon.max_parallel.saturating_sub(busy))
     }
 

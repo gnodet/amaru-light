@@ -1210,10 +1210,21 @@ async fn unclaimed_after_a_poll(world: &World, pr: u64, number: u64) {
     );
 }
 
+/// Open an issue without the intake's label, claim it on the web page, and
+/// return its number. Claims by hand do not wait for a free slot.
+async fn claim_by_hand(world: &World, title: &str) -> u64 {
+    let number = world.hub.open_issue("me/app", issue(title, &[])).unwrap();
+    let claim = json!({ "issue": format!("me/app#{number}") });
+    let (status, claimed) = call(world, "POST", "/api/tickets", &claim).await;
+    assert_eq!(status, 201, "{claimed}");
+    number
+}
+
 /// With one worker slot, a review round goes before a ticket that has not
-/// started, even one whose issue came first: B stays on GitHub, unclaimed,
-/// while C implements, A's review round comes in after it, and A gets the
-/// slot first when C lets go of it. B is claimed only once A gives it back.
+/// started, even one that waited longer: B, claimed by hand (the intake would
+/// leave it on GitHub with no slot free), waits for the slot while C
+/// implements, A's review round comes in after it, and A gets the slot first
+/// when C lets go of it.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_review_round_gets_the_slot_before_a_new_ticket() {
@@ -1230,15 +1241,14 @@ async fn a_review_round_gets_the_slot_before_a_new_ticket() {
     world
         .until("C holds the slot", |w| w.turns().len() == 2)
         .await;
-    let b = world.hub.open_issue("me/app", issue("Add B", &["amaru"]));
-    let b = b.unwrap();
-    unclaimed_after_a_poll(&world, pr, b).await;
+    let b = claim_by_hand(&world, "Add B").await;
+    waits_for_slot(&world, b, 0).await;
     // Count A's waits before its review round, so that only the round's
     // wait counts.
     let before = slot_waits(&world, a);
     review(&world, pr);
     waits_for_slot(&world, a, before).await;
-    assert!(!has_ticket(&world, b).await, "no slot is free for B");
+    assert_eq!(world.wait_for(b, "QUEUED").await["number"], b);
 
     std::fs::write(&gate, "").unwrap();
     world.answered(pr).await;

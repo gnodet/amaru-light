@@ -829,6 +829,7 @@ impl TicketSource for FakeForge {
             .collect())
     }
     async fn milestone(&self, _: &str, milestone: &str) -> Result<Vec<Issue>> {
+        self.state().connected()?;
         let issues = self.state().issues.clone();
         Ok(issues
             .into_iter()

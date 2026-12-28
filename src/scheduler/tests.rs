@@ -3701,3 +3701,58 @@ async fn a_milestone_drain_waits_for_the_issues_left_for_want_of_a_slot() {
         ]
     );
 }
+
+/// A milestone whose listing fails at the poll after the first claim is not
+/// drained: the issue it could not see is still to claim.
+#[tokio::test]
+async fn a_failed_listing_does_not_end_a_milestone_drain() {
+    let fake = Fake::with_daemon("", "", "max_parallel: 1\n").await;
+    for number in 1..=2 {
+        fake.forge
+            .update_issue(number, |i| i.milestone = Some("M1".into()));
+    }
+    let intake = Intake::Milestone {
+        repo: "me/app".into(),
+        milestone: "M1".into(),
+    };
+    let scheduler = scheduler(&fake, intake);
+    settle(&scheduler).await;
+    assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
+    fake.forge.state().outage = Some("GitHub is down");
+    scheduler.claim_new().await.unwrap();
+    assert!(!scheduler.drained().unwrap());
+}
+
+/// A second project `repo` with the same agent and intake as `me/app`.
+pub(super) fn add_project(scheduler: &Arc<Scheduler>, repo: &str, agent: &str) {
+    let project = serde_json::json!({
+        "repo": repo, "agent": agent, "intake": { "labels": ["amaru"] },
+    });
+    let project = serde_json::from_value(project).unwrap();
+    scheduler.svc().store.save_project(&project).unwrap();
+    scheduler.live.reload().unwrap();
+}
+
+/// Two projects with more issues than slots: the slot that frees goes to the
+/// other project in turn, not always to the first one in the settings.
+#[tokio::test]
+async fn projects_take_the_freed_slots_in_turn() {
+    let fake = Fake::with_daemon("", "", "max_parallel: 1\n").await;
+    for number in 1..=3 {
+        fake.forge.update_issue(number, |_| {});
+    }
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    add_project(&scheduler, "me/web", "claude");
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    let mut repos: Vec<String> = fake
+        .svc
+        .store
+        .recent(50)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.repo)
+        .collect();
+    repos.sort();
+    assert_eq!(repos, ["me/app", "me/web"]);
+}
