@@ -2210,11 +2210,11 @@ async fn a_cancelled_ticket_is_guided_after_polls_that_list_its_issue() {
 /// list with its label on, or still assigned to the bot, stays held.
 #[tokio::test]
 async fn a_cancelled_issue_the_list_left_out_stays_held() {
-    stays_held_unlisted(Fake::new("").await).await;
+    Box::pin(stays_held_unlisted(Fake::new("").await)).await;
     let fake = Fake::with_project("", "intake: {assignee: bot}\n").await;
     fake.forge
         .update_issue(1, |i| i.assignees = vec!["Bot".into()]);
-    stays_held_unlisted(fake).await;
+    Box::pin(stays_held_unlisted(fake)).await;
 }
 
 async fn stays_held_unlisted(fake: Fake) {
