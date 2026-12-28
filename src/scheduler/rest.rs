@@ -8,6 +8,7 @@ use crate::{
     ticket::{Goal, Ticket},
 };
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -179,13 +180,14 @@ impl Scheduler {
         errors.get(&id).is_some_and(|e| e.rest.is_some())
     }
 
-    /// Whether the time of the ticket's rest is over. Not while it waits for a
-    /// usage limit: what a person says meanwhile is read after that.
-    pub(super) fn rested(&self, ticket: &Ticket) -> bool {
+    /// Whether the time of the ticket's rest is over, as of `now`. Not while
+    /// it waits for a usage limit: what a person says meanwhile is read
+    /// after that.
+    pub(super) fn rested(&self, ticket: &Ticket, now: DateTime<Utc>) -> bool {
         let rested = lock(&self.errors)
             .get(&ticket.id)
             .is_some_and(Errors::rested);
-        rested && !self.waits_for_limit(ticket)
+        rested && !self.waits_for_limit(ticket, now)
     }
 
     /// Let a ticket whose rest is over start, its errors in a row as they were.
@@ -207,7 +209,7 @@ impl Scheduler {
         let Some(errors) = errors.filter(|e| e.rest.is_some()) else {
             return Ok(());
         };
-        if self.waits_for_limit(ticket) {
+        if self.waits_for_limit(ticket, Utc::now()) {
             return Ok(());
         }
         let mut heard = self.new_comments(ticket, &errors).await?;

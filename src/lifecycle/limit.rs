@@ -12,7 +12,7 @@ use crate::{
     agent::Limit, db::UsageLimit, scheduler::lock, settings::ProjectSettings, ticket::Ticket,
 };
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use std::fmt;
 
@@ -60,10 +60,11 @@ impl fmt::Display for UsageLimited {
 impl std::error::Error for UsageLimited {}
 
 impl Services {
-    /// The usage limit that holds now for the login `resolved` runs with.
-    pub fn limit_on(&self, resolved: &Resolved) -> Result<Option<UsageLimit>> {
+    /// The usage limit that holds at `now` for the login `resolved` runs
+    /// with.
+    pub fn limit_on(&self, resolved: &Resolved, now: DateTime<Utc>) -> Result<Option<UsageLimit>> {
         let limit = self.store.usage_limit(&resolved.login())?;
-        Ok(limit.filter(UsageLimit::holds))
+        Ok(limit.filter(|l| l.holds(now)))
     }
 
     /// Record a limit a turn hit. One that holds longer stays: a weekly
@@ -78,7 +79,10 @@ impl Services {
             resets_at: hit.resets_at,
             until: hit.resets_at.unwrap_or(now + UNKNOWN_WAIT),
         };
-        if let Some(kept) = self.limit_on(resolved)?.filter(|k| k.until > limit.until) {
+        if let Some(kept) = self
+            .limit_on(resolved, now)?
+            .filter(|k| k.until > limit.until)
+        {
             return Ok(kept);
         }
         self.store.save_usage_limit(&limit)?;
@@ -90,10 +94,10 @@ impl Services {
         Ok(limit)
     }
 
-    /// The limits that hold for the agents `names`, each once.
-    pub fn limits_of(&self, names: &[String]) -> Result<Vec<UsageLimit>> {
+    /// The limits that hold at `now` for the agents `names`, each once.
+    pub fn limits_of(&self, names: &[String], now: DateTime<Utc>) -> Result<Vec<UsageLimit>> {
         let mut found: Vec<UsageLimit> = Vec::new();
-        if !self.any_limit()? {
+        if !self.any_limit(now)? {
             return Ok(found);
         }
         for name in names {
@@ -102,19 +106,24 @@ impl Services {
             let Ok(resolved) = self.resolve(name) else {
                 continue;
             };
-            let limit = self.limit_on(&resolved)?;
+            let limit = self.limit_on(&resolved, now)?;
             found.extend(limit.filter(|l| found.iter().all(|f| f.account != l.account)));
         }
         Ok(found)
     }
 
-    /// The limits that hold for the agents that work or review on `project`.
-    pub fn project_limits(&self, project: &ProjectSettings) -> Result<Vec<UsageLimit>> {
+    /// The limits that hold at `now` for the agents that work or review on
+    /// `project`.
+    pub fn project_limits(
+        &self,
+        project: &ProjectSettings,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<UsageLimit>> {
         let mut names = self.project_agents(project)?;
         if project.pr_review.enabled {
             names.extend(self.new_reviewers(project)?);
         }
-        self.limits_of(&names)
+        self.limits_of(&names, now)
     }
 
     /// The agents a person can change to get the work on `ticket` off a limited
@@ -142,47 +151,61 @@ impl Services {
         lock(&self.limit_stops).insert(ticket, LimitStop { agent, had });
     }
 
-    /// The limit that stopped `ticket`, while it still does: not once the
-    /// ticket has another agent, or the agent another account.
-    fn stopped_at(&self, ticket: &Ticket) -> Result<Option<UsageLimit>> {
+    /// The limit that stopped `ticket` as of `now`, while it still does: not
+    /// once the ticket has another agent, or the agent another account.
+    fn stopped_at(&self, ticket: &Ticket, now: DateTime<Utc>) -> Result<Option<UsageLimit>> {
         let stop = lock(&self.limit_stops)
             .get(&ticket.id)
             .map(|s| (s.agent.clone(), s.had.clone()));
         match stop {
-            Some((agent, had)) if had == self.agents_now(ticket)? => self.limit_for(ticket, &agent),
+            Some((agent, had)) if had == self.agents_now(ticket)? => {
+                self.limit_for(ticket, &agent, now)
+            }
             _ => Ok(None),
         }
     }
 
-    /// The limit that holds for a turn of `agent` on `ticket`. None for an agent
-    /// that is not defined any more: it fails its own turn, which says why.
-    fn limit_for(&self, ticket: &Ticket, agent: &str) -> Result<Option<UsageLimit>> {
+    /// The limit that holds at `now` for a turn of `agent` on `ticket`. None
+    /// for an agent that is not defined any more: it fails its own turn,
+    /// which says why.
+    fn limit_for(
+        &self,
+        ticket: &Ticket,
+        agent: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UsageLimit>> {
         let own = ticket.session_agent.as_deref() == Some(agent);
         let pin = ticket.session_pin.as_deref().filter(|_| own);
         match self.resolve_pinned(agent, pin) {
-            Ok(resolved) => self.limit_on(&resolved),
+            Ok(resolved) => self.limit_on(&resolved, now),
             Err(_) => Ok(None),
         }
     }
 
-    /// The limit `ticket` waits for: the one that stopped it, else the first to
-    /// end, when none of the agents its next step could start with has usage
-    /// left. A step that needs no agent, such as the checks or a push, waits for
-    /// none.
+    /// The limit `ticket` waits for as of `now`: the one that stopped it, else
+    /// the first to end, when none of the agents its next step could start
+    /// with has usage left. A step that needs no agent, such as the checks or
+    /// a push, waits for none.
+    ///
+    /// A caller that also asks [`Scheduler::lift_limits`](crate::scheduler)
+    /// which limits are over in the same breath must pass it the same `now`:
+    /// otherwise a reset that falls between the two calls answers them
+    /// differently, and a ticket starts while its limit stays in the store.
     pub fn waits_for_limit(
         &self,
         project: &ProjectSettings,
         ticket: &Ticket,
+        now: DateTime<Utc>,
     ) -> Result<Option<UsageLimit>> {
-        if !ticket.state.needs_slot() || !self.any_limit()? {
+        if !ticket.state.needs_slot() || !self.any_limit(now)? {
             return Ok(None);
         }
-        if let Some(limit) = self.stopped_at(ticket)? {
+        if let Some(limit) = self.stopped_at(ticket, now)? {
             return Ok(Some(limit));
         }
         let mut first: Option<UsageLimit> = None;
         for agent in graph::next_agents(self, project, ticket)? {
-            let Some(limit) = self.limit_for(ticket, &agent)? else {
+            let Some(limit) = self.limit_for(ticket, &agent, now)? else {
                 return Ok(None);
             };
             if first.as_ref().is_none_or(|f| limit.until < f.until) {
@@ -192,16 +215,17 @@ impl Services {
         Ok(first)
     }
 
-    /// Whether any limit holds: asked first, as most of the time none does.
-    fn any_limit(&self) -> Result<bool> {
-        Ok(self.store.usage_limits()?.iter().any(UsageLimit::holds))
+    /// Whether any limit holds at `now`: asked first, as most of the time
+    /// none does.
+    fn any_limit(&self, now: DateTime<Utc>) -> Result<bool> {
+        Ok(self.store.usage_limits()?.iter().any(|l| l.holds(now)))
     }
 }
 
 impl Job<'_> {
     /// Refuse a turn on a login that has no usage left.
     pub(super) fn within_limit(&self, agent: &str, resolved: &Resolved) -> Result<()> {
-        let Some(limit) = self.svc.limit_on(resolved)? else {
+        let Some(limit) = self.svc.limit_on(resolved, Utc::now())? else {
             return Ok(());
         };
         self.limited(agent, limit, None, false)

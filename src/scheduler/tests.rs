@@ -2406,7 +2406,7 @@ async fn claim_in(fake: &Fake, number: u64, state: State) -> crate::ticket::Tick
 async fn queue(fake: &Fake, scheduler: &Arc<Scheduler>, number: u64, state: State) -> i64 {
     let before = scheduler.slots.waiting();
     let ticket = claim_in(fake, number, state).await;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     for _ in 0..100 {
         if scheduler.slots.waiting() > before {
             return ticket.id;
@@ -2454,7 +2454,7 @@ async fn a_freed_slot_goes_to_the_ticket_nearest_done() {
 /// of ticket 2 waits for that slot.
 async fn checking_before_a_review_round(fake: &Fake, scheduler: &Arc<Scheduler>) -> [i64; 2] {
     let first = fake.claim(1).await.id;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     let checking = || open(fake, 1).is_some_and(|t| t.state == State::Checking);
     eventually(checking).await;
     assert!(checking());
@@ -2495,7 +2495,7 @@ async fn a_publish_that_goes_back_to_the_checks_keeps_its_place() {
     let old = queue(&fake, &scheduler, 3, State::Implementing).await;
     scheduler.slots.age(old, slots::AGEING * 9);
     fake.svc.store.save(&mut publishing).unwrap();
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     eventually(|| scheduler.slots.waiting() == 3).await;
     drop(slot);
     let order = granted(&scheduler, 3).await;
@@ -2551,7 +2551,7 @@ async fn the_api_says_which_tickets_wait_for_a_slot() {
     // As after a restart: both are dispatched together.
     let working = claim_in(&fake, 1, State::Queued).await.id;
     let waiting = claim_in(&fake, 2, State::Queued).await.id;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     // The agent holds the slot from here on, until `hold` is gone.
     eventually(|| fake.prompts().len() == 1).await;
     assert_eq!(scheduler.slots.waiting(), 1);
@@ -2614,7 +2614,7 @@ async fn tells_the_page_of_each_move_in_the_queue_for_a_slot() {
     let both = ticket_and_run(&fake, waiting);
     let place = |n: usize| serde_json::json!({ "position": n, "waiting": n });
     told(&mut reader).await;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     assert!(hears(&mut reader, &both).await, "it waits");
     assert_eq!(waits_for_slot(&fake, waiting).await, place(1));
 
@@ -2733,7 +2733,7 @@ async fn a_remote_check_runs_while_every_slot_is_held() {
     let (fake, scheduler) = one_slot("", project).await;
     fake.forge.update_issue(1, |_| {});
     let ticket = fake.claim(1).await;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     // The ticket implements on the slot, then gives it back for its check.
     eventually(|| {
         open(&fake, 1).is_some_and(|t| t.state == State::Checking) && scheduler.slots.free() == 1
@@ -2760,7 +2760,7 @@ async fn tickets_dispatched_together_get_free_slots_by_step() {
     let (fake, scheduler) = one_slot("", "").await;
     let queued = claim_in(&fake, 1, State::Queued).await;
     let publishing = claim_in(&fake, 2, State::Publishing).await;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     let order = granted(&scheduler, 2).await;
     assert_eq!(order[..2], [publishing.id, queued.id]);
     // The ticket that got the free slot did not wait for it.
@@ -2777,7 +2777,7 @@ async fn a_job_gives_its_slot_to_a_review_round_at_its_next_step() {
     let hold = fake.dir.path().join("agent/hold");
     std::fs::write(&hold, "").unwrap();
     let implementing = claim_in(&fake, 1, State::Queued).await;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     // X's agent turn holds the slot until the test lets it go.
     eventually(|| fake.dir.path().join("agent/prompt-0").exists()).await;
     let review = queue(&fake, &scheduler, 2, State::AddressingReview).await;
@@ -2917,7 +2917,7 @@ async fn guidance_for_a_step_waiting_on_remote_checks_takes_a_worker_slot() {
     owe_checks(&fake, id);
     guide(&fake, id).await;
     let (_, slot) = hold_slot(&fake, &scheduler, 9).await;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     eventually(|| scheduler.slots.waiting() == 1).await;
     let marker = "stepped in on your work";
     let guided = || fake.prompts().iter().any(|p| p.contains(marker));
@@ -3178,7 +3178,7 @@ async fn a_retry_that_cannot_read_the_merged_pull_request_tries_again() {
     crate::actions::retry(&fake.svc, id).await.unwrap();
     let turns = fake.prompts().len();
     fake.forge.state().pr_failures = 1;
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     eventually(|| lock(&scheduler.running).is_empty()).await;
     let ticket = fake.svc.store.get(id).unwrap().unwrap();
     assert_eq!(ticket.state, State::Queued);

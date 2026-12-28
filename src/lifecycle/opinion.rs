@@ -39,7 +39,7 @@ impl Job<'_> {
                 continue;
             }
             let rejected = self.svc.sign_ins.rejected_unseen(&resolved.login());
-            if !rejected && self.svc.limit_on(&resolved)?.is_none() {
+            if !rejected && self.svc.limit_on(&resolved, chrono::Utc::now())?.is_none() {
                 return Ok(Some(a.clone()));
             }
             fallback.get_or_insert_with(|| a.clone());

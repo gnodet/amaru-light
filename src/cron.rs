@@ -199,7 +199,7 @@ type CronAgent = (Agent, Option<McpSet>, Box<Resolved>);
 
 /// Refuse a job on an account without usage left: it runs on its next time.
 fn within_limit(svc: &Services, resolved: &Resolved) -> Result<(), Output> {
-    match svc.limit_on(resolved) {
+    match svc.limit_on(resolved, chrono::Utc::now()) {
         Ok(None) => Ok(()),
         Ok(Some(limit)) => Err(fail(format!(
             "{} hit its usage limit, which holds until {}: {}",

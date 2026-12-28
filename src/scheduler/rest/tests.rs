@@ -7,6 +7,7 @@ use crate::{
     testing::{Fake, told},
     ticket::{State, Ticket},
 };
+use chrono::Utc;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 fn failing(fake: &Fake) -> PathBuf {
@@ -179,7 +180,7 @@ async fn a_comment_at_the_end_of_the_rest_is_not_lost() {
         .await
         .unwrap();
     // Another ticket's job ends first: that starts nothing unread.
-    scheduler.dispatch().unwrap();
+    scheduler.dispatch(Utc::now()).unwrap();
     assert!(!scheduler.is_running(id));
     settle(&scheduler).await;
     let prompts = fake.prompts();

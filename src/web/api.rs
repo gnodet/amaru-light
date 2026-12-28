@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -215,13 +216,14 @@ fn waits_for_limit(svc: &Services, t: &crate::ticket::Ticket) -> Option<UsageLim
         return None;
     }
     let project = svc.settings.project(&t.repo)?;
-    svc.waits_for_limit(project, t).unwrap_or_else(|e| {
-        crate::scheduler::log(&format!(
-            "{}: cannot tell whether it waits for a usage limit: {e:#}",
-            t.reference()
-        ));
-        None
-    })
+    svc.waits_for_limit(project, t, Utc::now())
+        .unwrap_or_else(|e| {
+            crate::scheduler::log(&format!(
+                "{}: cannot tell whether it waits for a usage limit: {e:#}",
+                t.reference()
+            ));
+            None
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,7 +263,8 @@ fn or_none(limits: anyhow::Result<Vec<UsageLimit>>) -> Vec<UsageLimit> {
 /// The usage limits that hold now.
 fn limits(web: &Web) -> anyhow::Result<Vec<UsageLimit>> {
     let mut all = web.svc.store.usage_limits()?;
-    all.retain(UsageLimit::holds);
+    let now = Utc::now();
+    all.retain(|l| l.holds(now));
     Ok(all)
 }
 
@@ -295,7 +298,7 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
         "plan": p.plan,
         "effort": p.effort,
         "waiting_for_sign_in": waiting,
-        "usage_limits": or_none(svc.project_limits(p)),
+        "usage_limits": or_none(svc.project_limits(p, Utc::now())),
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
         "access": web.live.access(svc, p),
         "settings": p,

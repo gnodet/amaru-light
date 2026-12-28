@@ -11,6 +11,7 @@ use crate::{
     ticket::Ticket,
 };
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::{
     sync::{
@@ -32,11 +33,12 @@ struct Seat {
 }
 
 impl Scheduler {
-    /// Start every ticket that needs a slot and is not already running.
-    /// Their requests for a worker slot are made here, in one batch, so
-    /// that tickets started together are served by step, not in the order
-    /// their jobs happen to run. The jobs start once the batch is closed.
-    pub(super) fn dispatch(self: &Arc<Self>) -> Result<()> {
+    /// Start every ticket that needs a slot and is not already running, as
+    /// of `now`. Their requests for a worker slot are made here, in one
+    /// batch, so that tickets started together are served by step, not in
+    /// the order their jobs happen to run. The jobs start once the batch is
+    /// closed.
+    pub(super) fn dispatch(self: &Arc<Self>, now: DateTime<Utc>) -> Result<()> {
         self.drain_retries();
         let batch = self.slots.batch();
         let mut start = Vec::new();
@@ -46,7 +48,9 @@ impl Scheduler {
             }
             let svc = self.svc();
             let project = svc.settings.project(&ticket.repo);
-            if project.is_some_and(|p| !self.can_run(p, &ticket)) || self.waits_for_limit(&ticket) {
+            if project.is_some_and(|p| !self.can_run(p, &ticket))
+                || self.waits_for_limit(&ticket, now)
+            {
                 continue;
             }
             let (stop, cancel) = watch::channel(false);
@@ -127,7 +131,7 @@ impl Scheduler {
                 if current.state.needs_slot()
                     && slot.is_some() == worker
                     && self.uses_worker(&current) == worker
-                    && !self.waits_for_limit(&current) =>
+                    && !self.waits_for_limit(&current, Utc::now()) =>
             {
                 Box::pin(self.run_ticket(current, cancel, worker, outranked)).await;
             }
@@ -162,7 +166,7 @@ impl Scheduler {
         };
         if t.state.needs_slot() {
             if (yielded || self.uses_worker(&t) != worker)
-                && let Err(e) = self.dispatch()
+                && let Err(e) = self.dispatch(Utc::now())
             {
                 log(&format!("{}: {e:#}", ticket.reference()));
             }

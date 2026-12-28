@@ -4,6 +4,7 @@ use crate::{forge::Issue, lifecycle::Services, live::Live};
 pub(crate) use amaru_support::lock;
 pub use amaru_support::log;
 use anyhow::Result;
+use chrono::Utc;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -216,7 +217,7 @@ impl Scheduler {
                 log(&format!("ticket update failed: {e:#}"));
             }
         }
-        if let Err(e) = self.dispatch() {
+        if let Err(e) = self.dispatch(Utc::now()) {
             log(&format!("dispatch after wake failed: {e:#}"));
         }
     }
@@ -260,13 +261,15 @@ impl Scheduler {
 
     async fn poll(self: &Arc<Self>) -> Result<()> {
         self.check_agents().await;
-        // Before the first dispatch of the poll, which starts what waited.
-        log_err(self.lift_limits(), "cannot update the usage limits");
+        // One instant for every question this poll asks about usage limits,
+        // lifting them first and dispatching tickets last: see `lift_limits`.
+        let now = Utc::now();
+        log_err(self.lift_limits(now), "cannot update the usage limits");
         self.claim_new().await?;
         self.claim_reviews().await?;
         self.claim_backports().await?;
         for ticket in self.svc().store.unfinished()? {
-            let (id, rested) = (ticket.id, self.rested(&ticket));
+            let (id, rested) = (ticket.id, self.rested(&ticket, now));
             if let Err(e) = Box::pin(self.maintain(ticket)).await {
                 log(&format!("ticket update failed: {e:#}"));
             }
@@ -275,7 +278,7 @@ impl Scheduler {
                 self.end_rested(id);
             }
         }
-        self.dispatch()
+        self.dispatch(now)
     }
 
     /// Delete the worktrees no unfinished ticket uses, build output and all.

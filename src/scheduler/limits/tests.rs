@@ -111,6 +111,37 @@ async fn a_round_waits_for_the_reset(restart: bool) {
     assert!(fake.svc.store.usage_limits().unwrap().is_empty());
 }
 
+/// Issue #717: a poll first lifts the limits that are over, then asks for
+/// each ticket whether it still waits. Both questions must use the same
+/// `now`: with two separate reads of the clock, a reset that falls between
+/// them makes the first keep the limit and the second say the ticket does
+/// not wait for it, so the ticket starts while its limit stays in the store.
+#[tokio::test]
+async fn a_reset_between_lifting_and_asking_does_not_confuse_them() {
+    let fake = Fake::new("").await;
+    let ticket = fake.claim(1).await;
+    let resolved = fake.svc.resolve("claude").unwrap();
+    let now = Utc::now();
+    let hit = crate::agent::Limit {
+        message: "You hit your limit".into(),
+        resets_at: Some(now + Duration::milliseconds(50)),
+    };
+    fake.svc.record_limit(&resolved, &hit).unwrap();
+    let scheduler = scheduler(&fake, Intake::Manual);
+
+    // The poll's first question, at `now`: the limit still holds, so it stays.
+    scheduler.lift_limits(now).unwrap();
+    assert_eq!(fake.svc.store.usage_limits().unwrap().len(), 1);
+
+    // The reset falls here, between the two questions of the poll.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // The poll's second question must use the same `now`, and so agree with
+    // the first: the ticket still waits, since at `now` the limit held.
+    assert!(scheduler.waits_for_limit(&ticket, now));
+    assert_eq!(fake.svc.store.usage_limits().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_review_round_waits_for_the_reset_and_resumes_its_session() {
     Box::pin(a_round_waits_for_the_reset(false)).await;
@@ -151,7 +182,9 @@ async fn claim_for(fake: &Fake, number: u64, agent: &str) {
 fn waits_for(fake: &Fake, number: u64) -> Option<UsageLimit> {
     let project = fake.svc.settings.project("me/app").unwrap();
     let ticket = open(fake, number).unwrap();
-    fake.svc.waits_for_limit(project, &ticket).unwrap()
+    fake.svc
+        .waits_for_limit(project, &ticket, Utc::now())
+        .unwrap()
 }
 
 #[tokio::test]
@@ -519,7 +552,11 @@ async fn a_ticket_starts_when_the_project_gets_another_reviewer() {
     let mut svc = crate::lifecycle::Services::clone(&fake.svc);
     svc.settings = Arc::new(settings);
     let project = svc.settings.project("me/app").unwrap();
-    assert_eq!(svc.waits_for_limit(project, &ticket(&fake)).unwrap(), None);
+    assert_eq!(
+        svc.waits_for_limit(project, &ticket(&fake), Utc::now())
+            .unwrap(),
+        None
+    );
 }
 
 /// Its workflow starts with a step for an agent on another account.

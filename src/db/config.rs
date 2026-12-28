@@ -245,8 +245,12 @@ pub struct UsageLimit {
 }
 
 impl UsageLimit {
-    pub fn holds(&self) -> bool {
-        Utc::now() < self.until
+    /// Whether the limit still holds at `now`. Callers that ask two
+    /// questions about the same limits in one breath, such as a scheduler
+    /// poll, must pass the same `now` to both: a reset between two calls to
+    /// [`Utc::now`] would answer them differently.
+    pub fn holds(&self, now: DateTime<Utc>) -> bool {
+        now < self.until
     }
 
     /// The account's name for the log and events, where no email belongs.
