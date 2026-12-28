@@ -5,7 +5,7 @@ use crate::{
     forge::{Feedback, FeedbackKind},
     scheduler::{
         Intake, Scheduler,
-        tests::{kinds, open, scheduler, settle, states},
+        tests::{eventually, kinds, open, scheduler, settle, states},
     },
     testing::Fake,
     ticket::{State, Ticket},
@@ -112,34 +112,49 @@ async fn a_round_waits_for_the_reset(restart: bool) {
 }
 
 /// Issue #717: a poll first lifts the limits that are over, then asks for
-/// each ticket whether it still waits. Both questions must use the same
-/// `now`: with two separate reads of the clock, a reset that falls between
-/// them makes the first keep the limit and the second say the ticket does
-/// not wait for it, so the ticket starts while its limit stays in the store.
+/// each ticket whether it still waits. Both questions must share one `now`:
+/// held between the two, with a reset in between, the fix leaves the limit
+/// in the store and the ticket queued until the next poll; without it, the
+/// poll would read the clock twice, see the reset only the second time, and
+/// start the ticket while its limit stayed in the store.
 #[tokio::test]
-async fn a_reset_between_lifting_and_asking_does_not_confuse_them() {
+async fn a_reset_during_a_poll_does_not_start_its_ticket_early() {
     let fake = Fake::new("").await;
-    let ticket = fake.claim(1).await;
+    fake.claim(1).await;
     let resolved = fake.svc.resolve("claude").unwrap();
-    let now = Utc::now();
     let hit = crate::agent::Limit {
         message: "You hit your limit".into(),
-        resets_at: Some(now + Duration::milliseconds(50)),
+        resets_at: Some(Utc::now() + Duration::milliseconds(150)),
     };
     fake.svc.record_limit(&resolved, &hit).unwrap();
     let scheduler = scheduler(&fake, Intake::Manual);
 
-    // The poll's first question, at `now`: the limit still holds, so it stays.
-    scheduler.lift_limits(now).unwrap();
+    // Hold the poll's maintenance of the ticket (after `lift_limits`, which
+    // runs first, and before `dispatch`, which runs last) so the reset falls
+    // between the two.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    fake.forge.state().issue_gate = Some(Arc::clone(&gate));
+    let held = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move { scheduler.tick().await })
+    };
+    eventually(|| fake.forge.state().issue_waits == 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    fake.forge.state().issue_gate = None;
+    gate.add_permits(1);
+    held.await.unwrap().unwrap();
+
+    // The limit still held when the poll began: its ticket does not start,
+    // and the limit is not lifted until the next poll.
+    assert!(fake.turns().is_empty(), "{:?}", fake.turns());
+    assert_eq!(ticket(&fake).state, State::Queued);
     assert_eq!(fake.svc.store.usage_limits().unwrap().len(), 1);
 
-    // The reset falls here, between the two questions of the poll.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    // The poll's second question must use the same `now`, and so agree with
-    // the first: the ticket still waits, since at `now` the limit held.
-    assert!(scheduler.waits_for_limit(&ticket, now));
-    assert_eq!(fake.svc.store.usage_limits().unwrap().len(), 1);
+    // The next poll reads a `now` that is past the reset for both questions:
+    // it lifts the limit and starts the ticket in the same breath.
+    settle(&scheduler).await;
+    assert_eq!(fake.turns().len(), 1);
+    assert!(fake.svc.store.usage_limits().unwrap().is_empty());
 }
 
 #[tokio::test]

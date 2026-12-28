@@ -261,8 +261,12 @@ impl Scheduler {
 
     async fn poll(self: &Arc<Self>) -> Result<()> {
         self.check_agents().await;
-        // One instant for every question this poll asks about usage limits,
-        // lifting them first and dispatching tickets last: see `lift_limits`.
+        // The same instant for lifting the limits that are over and for
+        // deciding, at the end of the poll, which tickets still wait for one:
+        // see `lift_limits`. Dispatching after a wake or a finished job, and a
+        // resting ticket a comment wakes mid-poll, still read the clock fresh;
+        // a poll that runs long enough for a limit to reset in between keeps
+        // such a ticket waiting only until its next poll, same as before.
         let now = Utc::now();
         log_err(self.lift_limits(now), "cannot update the usage limits");
         self.claim_new().await?;

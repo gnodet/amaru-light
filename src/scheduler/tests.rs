@@ -2417,7 +2417,7 @@ async fn queue(fake: &Fake, scheduler: &Arc<Scheduler>, number: u64, state: Stat
 }
 
 /// Wait up to ten seconds for `done` to hold.
-async fn eventually(done: impl Fn() -> bool) {
+pub(super) async fn eventually(done: impl Fn() -> bool) {
     for _ in 0..200 {
         if done() {
             return;

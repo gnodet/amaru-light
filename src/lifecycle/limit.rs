@@ -187,8 +187,8 @@ impl Services {
     /// with has usage left. A step that needs no agent, such as the checks or
     /// a push, waits for none.
     ///
-    /// A caller that also asks [`Scheduler::lift_limits`](crate::scheduler)
-    /// which limits are over in the same breath must pass it the same `now`:
+    /// A caller that also asks, in the same breath, which limits are over
+    /// (the scheduler's `lift_limits`) must pass it the same `now`:
     /// otherwise a reset that falls between the two calls answers them
     /// differently, and a ticket starts while its limit stays in the store.
     pub fn waits_for_limit(

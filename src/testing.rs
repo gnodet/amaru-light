@@ -448,6 +448,11 @@ pub struct ForgeState {
     pub pull_commits: Vec<(u64, PullCommit)>,
     /// Calls to `add_label` waiting at the gate, or past it.
     pub label_waits: usize,
+    /// When set, `issue` waits for a permit before it answers, so a test can
+    /// hold a poll's maintenance of a ticket open while another thing happens.
+    pub issue_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Calls to `issue` waiting at the gate, or past it.
+    pub issue_waits: usize,
 }
 
 /// A pull request the forge knows about, opened outside Amaru, with the title
@@ -701,6 +706,14 @@ impl TicketSource for FakeForge {
             .collect())
     }
     async fn issue(&self, repo: &str, number: u64) -> Result<Issue> {
+        let gate = {
+            let mut state = self.state();
+            state.issue_waits += 1;
+            state.issue_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.acquire().await?.forget();
+        }
         self.state().connected()?;
         if self.state().missing.contains(&number) {
             return Err(not_found());
