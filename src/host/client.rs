@@ -1047,15 +1047,16 @@ mod tests {
     }
 
     async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-        let mut ok = ready();
-        for _ in 0..400 {
-            if ok {
-                break;
-            }
+        // Real processes start and die here: on a loaded machine that takes
+        // well over ten seconds, so wait by the clock rather than a count.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
-            ok = ready();
         }
-        assert!(ok, "timed out waiting for {what}");
     }
 
     fn sh(id: &str, script: &str) -> Call {
