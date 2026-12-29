@@ -4,6 +4,8 @@ import { defineConfig } from '@playwright/test'
 // Playwright image, without network access, against the built page.
 export default defineConfig({
   testDir: 'e2e',
+  // Not screen-selection.test.ts: that one is for Vitest, not Playwright.
+  testMatch: '**/*.spec.ts',
   outputDir: 'screenshots/.results',
   reporter: 'list',
   use: {
