@@ -237,9 +237,7 @@ impl Job<'_> {
         let without = self.withheld();
         let mcp = self.mcp_servers(agent_name, agent, session, &without)?;
         let cwd = self.turn_cwd()?;
-        let mcp = self
-            .mcp_off_tracked_files(agent, self.site(), &cwd, mcp)
-            .await?;
+        let mcp = self.mcp_off_tracked_files(agent, &cwd, mcp).await?;
         let place = self.place(&cwd, without).await?;
         let read_only = self.read_only(&cwd);
         let how = session.map_or_else(|| "new session".to_owned(), |s| format!("session {s}"));
