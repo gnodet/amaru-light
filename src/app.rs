@@ -78,6 +78,15 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
     Ok(live)
 }
 
+/// The issue trackers of a project's settings, reached through `github`.
+fn make_source(github: &Arc<GitHub>) -> MakeSource {
+    let clients = Clients {
+        github: Arc::clone(github),
+        http: Arc::new(Curl),
+    };
+    Box::new(move |settings| Arc::new(trackers(settings, &clients)))
+}
+
 /// GitHub as the daemon file names it, with its pages at `web`.
 fn github(file: &Settings, web: &str) -> Arc<GitHub> {
     crate::process::share_github_host(&file.daemon.github_host);

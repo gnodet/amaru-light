@@ -52,7 +52,7 @@ fn run_op(spec: &Spec) -> Op {
     let idle_ms = spec
         .idle
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    Op::Run(RunOp {
+    Op::Run(Box::new(RunOp {
         program: spec.program.clone(),
         args: spec.args.clone(),
         env: spec.env.clone(),
@@ -63,7 +63,7 @@ fn run_op(spec: &Spec) -> Op {
         without: spec.without.clone(),
         lossy: spec.lossy,
         max_stdout: spec.max_stdout,
-    })
+    }))
 }
 
 /// Resolves when `cancel` turns true; never when it is `None` or closed.
