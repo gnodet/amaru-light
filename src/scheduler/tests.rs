@@ -16,10 +16,13 @@ pub(super) fn scheduler(fake: &Fake, intake: Intake) -> Arc<Scheduler> {
     Arc::new(scheduler)
 }
 
-/// Run one poll and wait for the tickets it started.
+/// Run one poll and wait for the tickets it started. The whole workspace's
+/// tests run at once, each spawning its own subprocesses, so a ticket that
+/// takes several real turns can take much longer than it would alone; the
+/// budget below is sized for that contention, not for one test in isolation.
 pub(super) async fn settle(scheduler: &Arc<Scheduler>) {
     scheduler.tick().await.unwrap();
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if lock(&scheduler.running).is_empty() {
             return;
         }
