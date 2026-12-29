@@ -179,7 +179,7 @@ impl Workspace {
         let mut tip = self.resolve(&mirror, onto).await?;
         for (k, (branch, parent)) in parents.iter().enumerate().skip(from) {
             let Some(tree) = merge_tree(site, &mirror, &tip, parent).await? else {
-                return stopped(site, &mirror, base, &tip, parents, k).await;
+                return stopped((site, &mirror), base, &tip, parents, k).await;
             };
             let message = merge_message(branch);
             let args = [
@@ -400,8 +400,7 @@ impl Workspace {
 /// the first earlier parent it conflicts with on its own, or with their merge
 /// together, named by the parent just before it.
 async fn stopped(
-    site: &dyn Site,
-    mirror: &Path,
+    (site, mirror): (&dyn Site, &Path),
     base: &str,
     tip: &str,
     parents: &[(String, String)],
