@@ -826,3 +826,42 @@ async fn a_host_runs_as_many_tickets_as_its_slots_and_a_lowered_number_drops_non
     assert_eq!(hub.hosts()[0].tickets, [tickets[2].id]);
     drop(slot);
 }
+
+/// A host lowered from 2 slots to 1 while two tickets run is still full
+/// when one of them lets go: a waiting ticket that outranks them does not
+/// make them give up their slots one by one for nothing. Once the host is
+/// at its new number, the next ticket to change step gives way as usual.
+#[tokio::test]
+async fn a_host_over_its_lowered_slots_keeps_them_from_an_outranking_waiter() {
+    let fake = Fake::new("").await;
+    let tickets = claimed(&fake, 3).await;
+    let (hub, live, scheduler) = hosted_live(&fake, 2);
+    hello(&fake, &hub, "a");
+    tokio::time::pause();
+
+    let first = take_slot(&scheduler, &tickets[0]).await.unwrap();
+    let second = take_slot(&scheduler, &tickets[1]).await.unwrap();
+    let mut third = pin!(take_slot(&scheduler, &tickets[2]));
+    assert!(waits(&mut third).await, "both slots of the host are taken");
+    live.reload_file(with_slots(&scheduler.svc().settings, "a", 1))
+        .unwrap();
+
+    // The third ticket waits for the host and outranks any step at rank 0.
+    assert!(
+        !scheduler.outranked_on("a", 0),
+        "with one slot let go the host would still hold its new number"
+    );
+    drop(first);
+    assert!(
+        waits(&mut third).await,
+        "the host still holds one, its new number"
+    );
+    assert!(
+        scheduler.outranked_on("a", 0),
+        "the slot the holder lets go now is the one the waiter needs"
+    );
+    drop(second);
+    let slot = third.await.unwrap();
+    assert_eq!(hub.hosts()[0].tickets, [tickets[2].id]);
+    drop(slot);
+}
