@@ -103,3 +103,4 @@ github_host                   other: the settings file of Runtime, with the GitH
 guard.command                 other: the settings file of Runtime, with the prompt guard (#530)
 guard.config                  other: the settings file of Runtime, with the prompt guard (#530)
 wanaku                        other: MCP servers (#543)
+hosts                         other: the Hosts that take attempts with a Lease
