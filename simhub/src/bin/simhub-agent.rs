@@ -341,7 +341,10 @@ fn opencode_providers(driver: Driver) -> Value {
     serde_json::from_str::<Value>(&config).map_or(Value::Null, |c| c["providers"].clone())
 }
 
-/// Log the turn and give back how many turns of its kind came before.
+/// Log the turn and give back how many turns of its kind came before. The
+/// log is locked from the count to the write: two agents that start at once
+/// (the parents of a ticket) would otherwise both count the same turns
+/// before them and take the same scenario turn.
 fn log_turn(
     dir: &Path,
     kind: &str,
@@ -349,8 +352,14 @@ fn log_turn(
     args: &[String],
     prompt: &str,
 ) -> Result<usize> {
-    let log = dir.join("turns.jsonl");
-    let before = std::fs::read_to_string(&log).unwrap_or_default();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(dir.join("turns.jsonl"))?;
+    file.lock()?;
+    let mut before = String::new();
+    file.read_to_string(&mut before)?;
     let nth = before
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -366,10 +375,6 @@ fn log_turn(
         "providers": opencode_providers(driver),
         "prompt": prompt,
     });
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log)?;
     // In one write, so that a test never reads half a line.
     file.write_all(format!("{entry}\n").as_bytes())?;
     Ok(nth)
@@ -621,4 +626,32 @@ fn omp_end(text: &str, failed: bool) -> Vec<Value> {
         json!({ "type": "message_end", "message": message }),
         json!({ "type": "agent_end" }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Agents that start at once each take a turn of their own: no two of
+    /// them count the same turns before them.
+    #[test]
+    fn turns_logged_at_once_each_get_their_own_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut numbers: Vec<usize> = std::thread::scope(|scope| {
+            let agents: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..25)
+                            .map(|_| log_turn(dir.path(), "implement", Driver::Claude, &[], "go"))
+                            .collect::<Result<Vec<_>>>()
+                            .unwrap()
+                    })
+                })
+                .collect();
+            agents.into_iter().flat_map(|a| a.join().unwrap()).collect()
+        });
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..200).collect::<Vec<_>>());
+    }
 }
