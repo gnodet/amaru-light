@@ -969,7 +969,8 @@ mod tests {
             None => tokio::time::sleep(Duration::from_millis(30)).await,
             Some(Step::Calls(calls)) => answer.calls = calls,
             Some(Step::Dropped(calls)) => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Longer than the host's poll timeout: it has given up.
+                tokio::time::sleep(Duration::from_secs(4)).await;
                 answer.calls = calls;
             }
             Some(Step::CancelWhen(_, ids)) => answer.cancel = ids,
@@ -1031,7 +1032,10 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
         let mut config = Config::new(&url, "mac1", &dir.join("root"), TOKEN).unwrap();
         config.tuning = Tuning {
-            poll_timeout: Duration::from_millis(400),
+            // Well above an idle poll (30 ms): a poll the host gives up on
+            // loses the calls this scripted daemon handed out, so a busy
+            // machine must not reach it.
+            poll_timeout: Duration::from_secs(3),
             call_timeout: Duration::from_secs(5),
             retry_min: Duration::from_millis(10),
             retry_max: Duration::from_millis(40),
