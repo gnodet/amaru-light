@@ -781,22 +781,12 @@ impl Host {
 
     async fn run_process(
         &self,
-        run: RunOp,
+        run: Box<RunOp>,
         cancel: Cancel,
         lines: mpsc::UnboundedSender<String>,
     ) -> Result<Answer> {
-        let spec = Spec {
-            cwd: self.root.resolve(&run.cwd).await?,
-            program: run.program,
-            args: run.args,
-            env: run.env,
-            stdin: run.stdin,
-            timeout: Duration::from_millis(run.timeout_ms),
-            idle: run.idle_ms.map(Duration::from_millis),
-            without: run.without,
-            lossy: run.lossy,
-            max_stdout: run.max_stdout,
-        };
+        let cwd = self.root.resolve(&run.cwd).await?;
+        let spec = spec(*run, cwd);
         // Agent turns and checks are worth a line; Git commands are not.
         let logged = spec.program != "git";
         if logged {
@@ -865,6 +855,22 @@ fn decode(data: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .context("the data is not base64")
+}
+
+/// The process a hub's call asks for, run in `cwd` on this machine.
+fn spec(run: RunOp, cwd: PathBuf) -> Spec {
+    Spec {
+        cwd,
+        program: run.program,
+        args: run.args,
+        env: run.env,
+        stdin: run.stdin,
+        timeout: Duration::from_millis(run.timeout_ms),
+        idle: run.idle_ms.map(Duration::from_millis),
+        without: run.without,
+        lossy: run.lossy,
+        max_stdout: run.max_stdout,
+    }
 }
 
 #[cfg(test)]
@@ -1067,7 +1073,7 @@ mod tests {
         };
         Call {
             id: id.into(),
-            op: Op::Run(run),
+            op: Op::Run(Box::new(run)),
         }
     }
 
