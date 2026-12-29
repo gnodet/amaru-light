@@ -30,7 +30,7 @@ mod tests {
     }
 
     fn run_op(program: &str, args: &[&str], timeout_ms: u64) -> Op {
-        Op::Run(RunOp {
+        Op::Run(Box::new(RunOp {
             program: program.into(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             env: Default::default(),
@@ -41,7 +41,7 @@ mod tests {
             max_stdout: None,
             timeout_ms,
             idle_ms: None,
-        })
+        }))
     }
 
     async fn server() -> (Arc<Hub>, axum::Router) {

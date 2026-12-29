@@ -45,7 +45,7 @@ pub struct Call {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
-    Run(RunOp),
+    Run(Box<RunOp>),
     Exists {
         path: PathBuf,
     },
@@ -166,7 +166,7 @@ mod tests {
     fn round_trip_call() {
         let call = Call {
             id: "c1".into(),
-            op: Op::Run(RunOp {
+            op: Op::Run(Box::new(RunOp {
                 program: "git".into(),
                 args: vec!["status".into()],
                 env: Default::default(),
@@ -177,7 +177,7 @@ mod tests {
                 max_stdout: None,
                 timeout_ms: 60_000,
                 idle_ms: None,
-            }),
+            })),
         };
         let json = serde_json::to_string(&call).unwrap();
         let back: Call = serde_json::from_str(&json).unwrap();
