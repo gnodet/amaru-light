@@ -818,16 +818,17 @@ impl<'a> Job<'a> {
         self.svc.workspace.site()
     }
 
-    /// Where the issue and review context is written: the worktree itself
-    /// on the daemon's machine; for a remote host a directory on the
-    /// server, which `turn_reading` then copies to the worktree.
+    /// Where the issue and review context is written: the turn's folder
+    /// itself on the daemon's machine (the worktree, unless `turn_in` runs
+    /// the turn elsewhere); for a remote host a directory on the server,
+    /// which `turn_reading` then copies to the turn's folder.
     fn context_root(&self) -> Result<PathBuf> {
         let state = self.svc.settings.state_dir();
         Ok(context_root_at(
             self.site(),
             &state,
             self.ticket.id,
-            self.worktree()?,
+            self.turn_cwd()?,
         ))
     }
 
