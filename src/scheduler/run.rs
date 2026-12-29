@@ -162,10 +162,18 @@ impl Scheduler {
     }
 
     /// Whether a job that waits for `host`, and whose agents are signed in
-    /// there, ranks above `rank`.
-    fn outranked_on(&self, host: &str, rank: u32) -> bool {
-        self.host_queue
-            .outranked(host, rank, &|waiting| self.usable_by(waiting, host))
+    /// there, ranks above `rank`, and would get the host if the ticket that
+    /// asks let go of its slot. A host over its `slots` after a reload
+    /// lowered them would still be full: its tickets keep their slots
+    /// rather than give them up one by one for nothing.
+    pub(super) fn outranked_on(&self, host: &str, rank: u32) -> bool {
+        let svc = self.svc();
+        let Some(hub) = &svc.hub else { return false };
+        let freed = hub.held(host) <= svc.settings.daemon.hosts.slots(host);
+        freed
+            && self
+                .host_queue
+                .outranked(host, rank, &|waiting| self.usable_by(waiting, host))
     }
 
     async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>, seat: Seat) {

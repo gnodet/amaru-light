@@ -430,6 +430,15 @@ impl Hub {
         self.lock().hosts.get(host).is_some_and(Self::is_online)
     }
 
+    /// How many tickets hold a slot of `host`: 0 for a host it does not
+    /// know.
+    pub fn held(&self, host: &str) -> usize {
+        self.lock()
+            .hosts
+            .get(host)
+            .map_or(0, |rec| rec.tickets.len())
+    }
+
     /// The hosts that said hello since the daemon started, by name.
     pub fn hosts(&self) -> Vec<HostView> {
         (self.lock().hosts.iter())
