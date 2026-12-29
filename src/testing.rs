@@ -1576,8 +1576,7 @@ impl Fake {
         upstream(dir.path()).await;
         write_guard(&dir.path().join("guard"));
         let guard = guard.replace("{root}", &dir.path().display().to_string());
-        let config = write_settings(dir.path(), check, extra, &guard);
-        let (store, settings) = adopted(&config);
+        let (store, settings) = adopted(&write_settings(dir.path(), check, extra, &guard));
         let forge = forge_in(dir.path());
         let svc = Arc::new(Services {
             store: Arc::new(store),
