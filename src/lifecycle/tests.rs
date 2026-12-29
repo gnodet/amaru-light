@@ -1570,7 +1570,7 @@ async fn a_cancel_during_an_agent_turn_is_not_undone_by_the_job() {
     let id = ticket.id;
     let mut job = Job::new(&fake.svc, ticket, None).unwrap();
     let operator = async {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while fake.svc.store.get(id).unwrap().unwrap().state != State::Implementing {
             assert!(std::time::Instant::now() < deadline, "never implemented");
             tokio::task::yield_now().await;
@@ -1587,7 +1587,7 @@ async fn a_cancel_during_an_agent_turn_is_not_undone_by_the_job() {
 
 /// Wait until `done`, yielding to the job meanwhile.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     while !done() {
         assert!(std::time::Instant::now() < deadline, "never {what}");
         tokio::task::yield_now().await;

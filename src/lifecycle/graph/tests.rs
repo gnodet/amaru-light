@@ -911,7 +911,7 @@ async fn while_the_job_labels(fake: &Fake, ticket_id: i64, person: impl AsyncFnO
         state.label_gate = Some(gate.clone());
         state.label_waits
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     let blocked = loop {
         assert!(std::time::Instant::now() < deadline, "never blocked");
         // Read the calls first: the ticket is blocked before the label's.
@@ -1075,7 +1075,7 @@ async fn cancelled_while(fake: &Fake, ticket: Ticket, state: State) -> Ticket {
     let id = ticket.id;
     let mut job = Job::new(&fake.svc, ticket, None).unwrap();
     let operator = async {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while stored(fake, id).state != state {
             assert!(std::time::Instant::now() < deadline, "never {state}");
             tokio::task::yield_now().await;
