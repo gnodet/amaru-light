@@ -84,9 +84,10 @@ struct Setup {
 const HOSTS_ON: &str = "hosts: {enabled: true}\n";
 
 impl Setup {
-    /// Whether the daemon file turns remote hosts on.
+    /// Whether the daemon file turns remote hosts on, with `HOSTS_ON` or a
+    /// `hosts` block that starts as it does and says more.
     fn hosts(&self) -> bool {
-        self.daemon.contains(HOSTS_ON)
+        self.daemon.contains(HOSTS_ON.trim_end_matches("}\n"))
     }
 }
 
@@ -8345,6 +8346,94 @@ async fn two_hosts_work_two_issues_at_the_same_time() {
     );
     assert_ne!(t1["host"], t2["host"], "each ticket on its own host");
     assert_eq!(world.hub.pulls("me/app").len(), 2);
+    check_invariants(&world);
+}
+
+/// The daemon's `/api/hosts`.
+async fn hosts_api(world: &World) -> Value {
+    let url = world.url("/api/hosts").await;
+    let out = Command::new("curl")
+        .args(["-sS", "--noproxy", "*", "--max-time", "2", &url])
+        .output()
+        .await
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+/// Script implement turns that wait until two of them run at once, then
+/// until the gate file exists; the gate's path.
+fn two_turns_side_by_side(world: &World) -> PathBuf {
+    let (running, go) = (world.root().join("running"), world.root().join("go"));
+    std::fs::create_dir_all(&running).unwrap();
+    let both = format!(
+        "touch {0}/$$; while [ $(ls {0} | wc -l) -lt 2 ]; do sleep 0.2; done; \
+         while [ ! -f {1} ]; do sleep 0.2; done",
+        running.display(),
+        go.display()
+    );
+    let turn = json!({ "when": "implement", "files": { "feature.txt": "done\n" }, "run": [both] });
+    world.scenario(&json!({ "turns": [turn, turn] }));
+    go
+}
+
+/// Wait until both scripted turns run, and check that `/api/hosts` shows
+/// both tickets on `mac1` with its two slots.
+async fn both_hold_the_host(world: &World) {
+    let running = world.root().join("running");
+    let started = |_: &World| std::fs::read_dir(&running).map_or(0, Iterator::count) == 2;
+    world
+        .until("both implement turns run at once", started)
+        .await;
+    let hosts = hosts_api(world).await;
+    assert_eq!(hosts[0]["name"], "mac1", "{hosts:#}");
+    assert_eq!(hosts[0]["slots"], 2, "{hosts:#}");
+    let held = hosts[0]["tickets"].as_array().map_or(0, Vec::len);
+    assert_eq!(held, 2, "both tickets hold the host: {hosts:#}");
+}
+
+/// Both tickets ran on `mac1`, each in its own worktree there, and each
+/// opened a pull request.
+fn on_their_own_worktrees_on_mac1(world: &World, t1: &Value, t2: &Value) {
+    for ticket in [t1, t2] {
+        assert_eq!(ticket["host"], "mac1");
+        assert_work_on_host(world, "mac1", ticket);
+    }
+    assert_ne!(
+        t1["worktree"], t2["worktree"],
+        "each ticket has its own worktree"
+    );
+    assert_eq!(world.hub.pulls("me/app").len(), 2);
+}
+
+/// Scenario 2b: one host with `slots: 2` and two issues. Each implement
+/// turn waits until both have started, so they only get past it when the
+/// host runs the two tickets side by side under one root; they then wait
+/// for the test to have looked at `/api/hosts`.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_with_two_slots_works_two_issues_at_the_same_time() {
+    let setup = Setup {
+        daemon: "hosts: {enabled: true, hosts: {mac1: {slots: 2}}}\n",
+        ..HOST_SETUP
+    };
+    let mut world = World::new(&setup).await;
+    let go = two_turns_side_by_side(&world);
+    let numbers = ["Feature one", "Feature two"].map(|title| {
+        world
+            .hub
+            .open_issue("me/app", issue(title, &["amaru"]))
+            .unwrap()
+    });
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    both_hold_the_host(&world).await;
+    std::fs::write(&go, "").unwrap();
+    let (t1, t2) = tokio::join!(
+        world.wait_for(numbers[0], "AWAITING_REVIEW"),
+        world.wait_for(numbers[1], "AWAITING_REVIEW"),
+    );
+    on_their_own_worktrees_on_mac1(&world, &t1, &t2);
     check_invariants(&world);
 }
 
