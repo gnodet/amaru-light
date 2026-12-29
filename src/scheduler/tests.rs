@@ -9,24 +9,33 @@ use crate::{
 };
 use std::time::Duration;
 
-async fn wait_for_file(path: &std::path::Path) {
-    for _ in 0..200 {
-        if path.exists() {
-            return;
+/// How long a test waits for the scheduler's jobs before it fails. The jobs
+/// make real git commits and run real processes: on a loaded machine that
+/// takes far longer than the few seconds it takes on an idle one.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Poll `ready` until it holds or [`PATIENCE`] runs out; whether it holds.
+async fn waited(mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + PATIENCE;
+    loop {
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    waited(|| path.exists()).await;
     assert!(path.exists(), "{} never appeared", path.display());
 }
 
 /// The open ticket for issue `number` once it is in `state`.
 async fn wait_for_state(fake: &Fake, number: u64, state: State) -> crate::ticket::Ticket {
-    for _ in 0..200 {
-        if let Some(ticket) = open(fake, number).filter(|t| t.state == state) {
-            return ticket;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    waited(|| open(fake, number).is_some_and(|t| t.state == state)).await;
     let ticket = open(fake, number).unwrap();
     assert_eq!(ticket.state, state);
     ticket
@@ -274,7 +283,7 @@ async fn a_milestone_drain_stops_when_nothing_is_left() {
     };
     let scheduler = scheduler(&fake, intake);
     let (_stop, stop_rx) = watch::channel(false);
-    let run = tokio::time::timeout(Duration::from_secs(30), Box::pin(scheduler.run(stop_rx)));
+    let run = tokio::time::timeout(PATIENCE, Box::pin(scheduler.run(stop_rx)));
     run.await.unwrap().unwrap();
     assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
 }
@@ -485,12 +494,8 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
     scheduler.tick().await.unwrap();
     // The agent takes the file as it stalls, a moment after its prompt is
     // there: stopped in between, it would leave it to the next turn.
-    for _ in 0..200 {
-        if !stall.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    waited(|| !stall.exists()).await;
+    assert!(!stall.exists(), "the agent did not start stalling");
     let ticket = open(&fake, 1).unwrap();
     assert_eq!(ticket.state, State::Implementing);
     crate::actions::guide(&fake.svc, ticket.id, "Try the other way", "web")
@@ -968,15 +973,7 @@ async fn tests_for_an_item_that_stays_open_are_written_once() {
 /// Wait until ticket 1 is checking, and return the free worker slots then.
 async fn free_slots_while_checking(fake: &Fake, scheduler: &Arc<Scheduler>) -> usize {
     scheduler.tick().await.unwrap();
-    let mut checking = false;
-    for _ in 0..200 {
-        let ticket = open(fake, 1);
-        if ticket.is_some_and(|t| t.state == State::Checking) {
-            checking = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let checking = waited(|| open(fake, 1).is_some_and(|t| t.state == State::Checking)).await;
     assert!(checking, "the ticket never reached its checks");
     // The job that brought the ticket here hands it over, if it must.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1122,12 +1119,7 @@ async fn an_agent_that_fails_during_an_outage_does_not_count() {
         std::fs::write(agent.join("hold"), "").unwrap();
         let turns = fake.prompts().len();
         scheduler.tick().await.unwrap();
-        for _ in 0..200 {
-            if fake.prompts().len() > turns {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        waited(|| fake.prompts().len() > turns).await;
         assert!(fake.prompts().len() > turns, "the agent did not start");
         // The network goes away while the agent works, and comes back later.
         fake.forge.state().outage = OUTAGE;
@@ -1166,12 +1158,7 @@ async fn reaches_lines(file: &std::path::Path, count: usize) {
         let text = std::fs::read_to_string(file);
         text.unwrap_or_default().lines().count()
     };
-    for _ in 0..200 {
-        if lines() == count {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    waited(|| lines() == count).await;
     assert_eq!(lines(), count, "{}", file.display());
 }
 
@@ -1277,12 +1264,7 @@ async fn an_outage_during_a_second_opinion_does_not_use_it_up() {
     std::fs::write(agent.join("hold"), "").unwrap();
     std::fs::write(agent.join("fail"), "").unwrap();
     std::fs::write(go, "").unwrap();
-    for _ in 0..200 {
-        if opinions_asked(&fake) == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    waited(|| opinions_asked(&fake) == 1).await;
     assert_eq!(opinions_asked(&fake), 1);
     fake.forge.state().outage = OUTAGE;
     std::fs::remove_file(agent.join("hold")).unwrap();
@@ -2594,33 +2576,21 @@ async fn queue(fake: &Fake, scheduler: &Arc<Scheduler>, number: u64, state: Stat
     let before = scheduler.slots.waiting();
     let ticket = claim_in(fake, number, state).await;
     scheduler.dispatch().unwrap();
-    for _ in 0..100 {
-        if scheduler.slots.waiting() > before {
-            return ticket.id;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    if waited(|| scheduler.slots.waiting() > before).await {
+        return ticket.id;
     }
     unreachable!("#{number} did not wait for the slot");
 }
 
-/// Wait up to ten seconds for `done` to hold.
+/// Wait up to [`PATIENCE`] for `done` to hold.
 async fn eventually(done: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if done() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    waited(done).await;
 }
 
 /// Wait until `count` tickets got a slot, and return them in order.
 async fn granted(scheduler: &Arc<Scheduler>, count: usize) -> Vec<i64> {
-    for _ in 0..600 {
-        let granted = scheduler.slots.granted();
-        if granted.len() >= count {
-            return granted;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    if waited(|| scheduler.slots.granted().len() >= count).await {
+        return scheduler.slots.granted();
     }
     unreachable!("only {:?} got a slot", scheduler.slots.granted());
 }
@@ -3024,15 +2994,11 @@ async fn a_workflow_frees_the_slot_for_remote_checks_after_a_fix() {
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
-    let mut rechecking = false;
-    for _ in 0..200 {
+    let rechecking = waited(|| {
         let worktree = open(&fake, 1).and_then(|t| t.worktree);
-        rechecking = worktree.is_some_and(|w| w.join("../rechecking").exists());
-        if rechecking {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        worktree.is_some_and(|w| w.join("../rechecking").exists())
+    })
+    .await;
     assert!(rechecking, "the check never ran again after the fix");
     assert_eq!(open(&fake, 1).unwrap().fix_rounds, 1);
     let max = fake.svc.settings.daemon.max_parallel;
