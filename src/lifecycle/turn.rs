@@ -917,7 +917,7 @@ impl Job<'_> {
 
     /// Where a turn runs: the ticket's worktree, unless `turn_in` runs it
     /// elsewhere.
-    fn turn_cwd(&self) -> Result<std::path::PathBuf> {
+    pub(super) fn turn_cwd(&self) -> Result<std::path::PathBuf> {
         match &self.turn_dir {
             Some(dir) => Ok(dir.clone()),
             None => self.worktree(),
