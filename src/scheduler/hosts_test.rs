@@ -663,3 +663,30 @@ async fn a_host_runs_as_many_tickets_as_its_slots_and_a_lowered_number_drops_non
     assert_eq!(hub.hosts()[0].tickets, [tickets[2].id]);
     drop(slot);
 }
+
+/// Its host is busy with another ticket: a merge ends the ticket without it,
+/// and takes its job out of the queue of the hosts.
+#[tokio::test]
+async fn a_merge_ends_a_ticket_that_waits_for_its_host() {
+    let fake = Fake::new("").await;
+    let mut ticket = awaiting(&fake).await;
+    ticket.state = State::Publishing;
+    let (hub, scheduler) = hosted_with_host(&fake, &mut ticket, "a", true);
+    let _busy = hub.reserve(99, Some("a"), &|_| true, &|_| 1).unwrap();
+    scheduler.dispatch().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(lock(&scheduler.running).contains_key(&ticket.id), "waits");
+    fake.forge.merge().await;
+    let waiting = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    // The host never answers, so only its clean-up may fail.
+    let _ = Box::pin(scheduler.maintain(waiting)).await;
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(stored.state, State::Done);
+    for _ in 0..100 {
+        if lock(&scheduler.running).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(lock(&scheduler.running).is_empty(), "still in the queue");
+}

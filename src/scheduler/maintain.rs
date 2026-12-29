@@ -3,10 +3,11 @@
 use super::{Scheduler, has_label, lock, log};
 use crate::{
     db::CommentCursor,
-    forge::IssueComment,
+    forge::{IssueComment, PullRequest},
     lifecycle::{
-        BLOCKED_LABEL, drop_integration, drop_unused_integration, finish, poll_review_with,
-        stack_conflict_holds, sync_run, try_label, unblock, waiting_for, waits_on_page,
+        BLOCKED_LABEL, drop_integration, drop_unused_integration, end_with_pull, ended_pull,
+        finish, poll_review_with, stack_conflict_holds, sync_run, try_label, unblock, waiting_for,
+        waits_on_page,
     },
     settings::Retention,
     ticket::{State, Ticket},
@@ -17,8 +18,13 @@ use chrono::{DateTime, Utc};
 impl Scheduler {
     /// Keep an unfinished ticket in step with its issue or pull request.
     pub(super) async fn maintain(&self, mut ticket: Ticket) -> Result<()> {
+        // A job that ended its ticket asks for one more round.
+        if ticket.state.is_terminal() {
+            return Ok(());
+        }
         if self.is_running(ticket.id) {
-            return self.forward_stop(&ticket);
+            self.forward_stop(&ticket)?;
+            return Box::pin(self.stop_with_pull(ticket.id)).await;
         }
         if ticket.origin == crate::ticket::Origin::Adopted {
             return Box::pin(self.maintain_adopted(ticket)).await;
@@ -61,8 +67,55 @@ impl Scheduler {
                 let t = self.reviewed(ticket, deps).await?;
                 sync_run(&self.svc(), &t)
             }
-            _ => Ok(()),
+            _ => Box::pin(self.at_work(ticket)).await,
         }
+    }
+
+    /// A ticket whose job is not running: its pull request may have merged or
+    /// been closed.
+    async fn at_work(&self, ticket: &mut Ticket) -> Result<()> {
+        match ended_pull(&self.svc(), ticket).await? {
+            Some(pr) => self.end_with(ticket, &pr).await,
+            None => Ok(()),
+        }
+    }
+
+    /// End a ticket no job works on with its pull request, with its host given
+    /// a short time to answer.
+    async fn end_with(&self, ticket: &mut Ticket, pr: &PullRequest) -> Result<()> {
+        let svc = self.svc_for(ticket);
+        let stale = ticket.clone();
+        let ending = Box::pin(end_with_pull(&svc, ticket, pr));
+        self.quick(&stale, ending).await
+    }
+
+    /// Stop the job of a ticket whose pull request merged or was closed: the
+    /// job ends the ticket. One that still waits for its worker slot or its
+    /// host ends here, and leaves the queue.
+    async fn stop_with_pull(&self, id: i64) -> Result<()> {
+        let svc = self.svc();
+        let mut ticket = svc.store.get(id)?.context("ticket vanished")?;
+        if !ticket.state.needs_slot() {
+            return Ok(());
+        }
+        let Some(pr) = ended_pull(&svc, &ticket).await? else {
+            return Ok(());
+        };
+        log(&format!(
+            "{}: its pull request is not open any more",
+            ticket.reference()
+        ));
+        let waits = lock(&self.running).get(&id).is_some_and(|s| !s.seated);
+        let ended = if waits {
+            self.end_with(&mut ticket, &pr).await
+        } else {
+            Ok(())
+        };
+        if let Some(slot) = lock(&self.running).get(&id) {
+            // The job may have finished in the meantime; nothing to stop then.
+            let _ = slot.stop.send(true);
+        }
+        ended
     }
 
     /// Poll the review of a ticket, with a host given a short time to answer.

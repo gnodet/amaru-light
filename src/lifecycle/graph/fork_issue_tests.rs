@@ -369,7 +369,7 @@ async fn cancelled_after_the_upstream_issue(fake: &Fake) -> Ticket {
 async fn drafts_again_without_issue_texts_once_the_upstream_issue_exists() {
     let fake = fork_issues().await;
     let ticket = Box::pin(cancelled_after_the_upstream_issue(&fake)).await;
-    let ticket = actions::retry(&fake.svc, ticket.id).unwrap();
+    let ticket = actions::retry(&fake.svc, ticket.id).await.unwrap();
     let ticket = fake.drive(ticket).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     let ticket = promote_with(&fake, &ticket, NO_ISSUE_DRAFT).await;

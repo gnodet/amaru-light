@@ -368,6 +368,41 @@ fn has_new_feedback(ticket: &Ticket, feedback: &[Feedback]) -> bool {
     pending != addressing
 }
 
+/// The ticket's own pull request, when it merged or was closed: nothing more is
+/// written for it then. A takeover that did not open its own yet ends when the
+/// one it replaces merged: its work is in the base branch. That one closed, the
+/// takeover goes on. None too for one merged inside the fork, which takes
+/// nothing upstream: the ticket is still to be promoted (`merged_in_fork`).
+pub async fn ended_pull(svc: &Services, ticket: &Ticket) -> Result<Option<PullRequest>> {
+    let Some(own) = ticket.pr() else {
+        return Ok(None);
+    };
+    let pr = svc.forge.pr(&own.repo, own.number).await?;
+    let replaced = ticket.impl_data().and_then(|d| d.supersedes) == Some(own.number);
+    let ended = if pr.merged {
+        !ticket.fork_first_unpromoted()
+    } else {
+        !pr.open && !replaced
+    };
+    Ok(ended.then_some(pr))
+}
+
+/// End the ticket with its pull request, which is not open any more: done when
+/// it merged, cancelled when it was closed. Its run ends with it.
+pub async fn end_with_pull(svc: &Services, ticket: &mut Ticket, pr: &PullRequest) -> Result<()> {
+    let ended = if pr.merged {
+        Box::pin(finish(svc, ticket, &pr.head_sha)).await
+    } else {
+        Box::pin(cancel_closed(svc, ticket)).await
+    };
+    // The end is saved before the clean-up, which may fail on a host that is
+    // away: no later poll reads an ended ticket, so its run ends here.
+    if ticket.state.is_terminal() {
+        super::sync_run(svc, ticket)?;
+    }
+    ended
+}
+
 /// Check a ticket waiting for review: merged, closed, or new feedback.
 pub async fn poll_review(svc: &Services, ticket: Ticket) -> Result<Ticket> {
     Box::pin(poll_review_with(svc, ticket, None)).await
@@ -514,12 +549,12 @@ fn dependencies_changed(
 /// The pull request was closed without merging: cancel the ticket and let go.
 async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.reason = Some("the pull request was closed without merging".into());
-    ticket.state = State::Cancelled;
+    let from = std::mem::replace(&mut ticket.state, State::Cancelled);
     svc.store.save_with_event(
         ticket,
         None,
         "STATE",
-        &json!({ "from": State::AwaitingReview, "to": State::Cancelled, "why": "pull request closed" }),
+        &json!({ "from": from, "to": State::Cancelled, "why": "pull request closed" }),
     )?;
     tell_fork_issue_closed(svc, ticket).await;
     // Nothing targets the integration branch any more: it goes.

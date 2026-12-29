@@ -1161,6 +1161,13 @@ impl Ticket {
         self.pr_number
     }
 
+    /// Take from the ticket the pull request a person closed, with the review
+    /// round on it: the next one gets no replies to it.
+    pub fn leave_pull(&mut self) {
+        self.pr_number = None;
+        self.review = None;
+    }
+
     /// Record the ticket's pull request, in the ticket's repository.
     pub const fn set_pr(&mut self, number: u64) {
         self.pr_number = Some(number);

@@ -300,6 +300,8 @@ pub struct ForgeState {
     pub access_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     /// Calls to `repo_access` waiting at the gate, or past it.
     pub access_waits: usize,
+    /// How many of the next reads of a pull request fail, as GitHub's 502.
+    pub pr_failures: usize,
     /// The error `remove_label` fails with, as for a bot without triage
     /// rights.
     pub remove_label_error: Option<String>,
@@ -369,6 +371,17 @@ pub struct ExternalPr {
 
 #[derive(Debug, Default)]
 pub struct FakeForge(Mutex<ForgeState>);
+
+impl ForgeState {
+    /// Fail this read of a pull request, when it is one of `pr_failures`.
+    fn fail_pr(&mut self) -> Result<()> {
+        if self.pr_failures > 0 {
+            self.pr_failures -= 1;
+            anyhow::bail!("HTTP 502: Bad gateway");
+        }
+        Ok(())
+    }
+}
 
 impl FakeForge {
     pub fn state(&self) -> MutexGuard<'_, ForgeState> {
@@ -863,7 +876,9 @@ impl Forge for FakeForge {
     /// Like GitHub, the pull request of the branch in the target's upstream.
     async fn find_pr(&self, target: &Target, branch: &str) -> Result<Option<PullRequest>> {
         let count = self.state().prs.len();
+        // The newest, as GitHub lists them.
         let index = (0..count)
+            .rev()
             .find(|i| self.state().prs[*i].branch == branch && self.in_repo(*i, &target.upstream));
         Ok(index.map(|i| self.pr_for(i)))
     }
@@ -917,6 +932,7 @@ impl Forge for FakeForge {
         Ok(self.pr_for(index))
     }
     async fn pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        self.state().fail_pr()?;
         let index = number
             .checked_sub(100)
             .and_then(|i| usize::try_from(i).ok());

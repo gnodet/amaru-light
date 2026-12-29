@@ -1279,6 +1279,36 @@ fn by(user: &str, body: &str) -> Comment {
     }
 }
 
+/// A person merges the pull request while the agent answers its review: the
+/// agent stops, and nothing is pushed or opened after the merge.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_merge_stops_the_agent_at_work_on_a_review() {
+    let mut world = World::new(&DEFAULT).await;
+    // Only a stop ends the turn.
+    let docs = json!({ "docs.txt": "docs\n" });
+    world.scenario(&json!({ "turns": [
+        { "when": "address_review", "files": docs, "run": ["sleep 600"] },
+    ] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    review(&world, pr);
+    world
+        .until("the review turn starts", |w| {
+            kinds(w).iter().any(|k| k == "address_review")
+        })
+        .await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    let ticket = world.wait_for(number, "DONE").await;
+    assert_eq!(ticket["pr_number"], pr);
+    // A few more polls, in which a push would show.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(world.hub.pulls("me/app").len(), 1);
+    // The merge deletes the branch; a late push would bring it back.
+    assert_eq!(bot_branches(&world, "bot/app").await, "");
+    check_invariants(&world);
+}
+
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn addresses_a_review_and_ignores_strangers() {

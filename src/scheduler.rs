@@ -81,6 +81,9 @@ struct RunSlot {
     /// When this run was dispatched, so `forward_stop` can tell guidance
     /// that caused the wake-up from guidance that arrived during the run.
     dispatched_at: String,
+    /// Whether it has what it runs on: until then its job only waits, for a
+    /// worker slot or a host.
+    seated: bool,
 }
 
 /// Keeps tickets moving with at most `max_parallel` running at once.

@@ -538,11 +538,15 @@ fn settle_waiting(
     // An answer that ends the run ends it while no job runs it: the event
     // lets the next job stop the ticket for it rather than start over.
     if let Some((status, why)) = next.finish.as_ref().filter(|_| finished) {
+        // Unless the ticket ended already, as with its pull request: a person
+        // who takes it up again starts over.
+        let ticket = svc.store.get(run.ticket_id)?;
+        let settled = ticket.is_some_and(|t| t.state.is_terminal());
         svc.store.run_event(
             run.ticket_id,
             (run.id, None),
             "RUN_FINISHED",
-            &json!({ "status": status, "why": why }),
+            &json!({ "status": status, "why": why, "settled": settled }),
         )?;
     }
     open_for_new_steps(svc, run, graph)

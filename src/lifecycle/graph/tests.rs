@@ -801,7 +801,7 @@ async fn retrying_a_cancelled_workflow_ticket_starts_a_new_run() {
     let ticket = run_flow(&fake, &approve_then_b()).await;
     let run = last_run(&fake, &ticket);
     actions::cancel(&fake.svc, ticket.id).await.unwrap();
-    let retried = actions::retry(&fake.svc, ticket.id).unwrap();
+    let retried = actions::retry(&fake.svc, ticket.id).await.unwrap();
     let ticket = fake.drive(retried).await;
     assert_ne!(last_run(&fake, &ticket).id, run.id);
     assert_eq!(fake.prompts().len(), 2);
@@ -2390,11 +2390,11 @@ async fn a_refresh_leaves_a_merged_pull_request_alone() {
     // Merged while the refresh waits for a worker slot.
     fake.forge.merge().await;
     let second = fake.drive(second).await;
-    waits_for_review(&fake, &second);
-    assert!(pushed(&fake, &second, "parent.txt").await.is_none());
+    assert_eq!(second.state, State::Done, "{:?}", second.reason);
     assert_eq!(fake.forge.state().prs.len(), 2, "no new pull request");
-    let second = poll_review(&fake.svc, second).await.unwrap();
-    assert_eq!(second.state, State::Done);
+    let events = fake.svc.store.events(second.id, 0).unwrap();
+    let pushes = events.iter().filter(|e| e.kind == "BRANCH_PUSHED");
+    assert_eq!(pushes.count(), 1);
 }
 
 #[tokio::test]
@@ -2595,4 +2595,150 @@ async fn a_workflow_driven_ticket_drops_a_cancelled_parent_when_it_publishes() {
     assert_eq!(third.stacked_on, [2]);
     let events = fake.svc.store.events(third.id, 0).unwrap();
     assert!(events.iter().any(|e| e.kind == "PARENTS_CHANGED"));
+}
+
+/// Drive `ticket`, and run `person` once it is stored in `state`.
+async fn driven_while(
+    fake: &Fake,
+    ticket: Ticket,
+    state: State,
+    person: impl Future<Output = ()>,
+) -> Ticket {
+    let id = ticket.id;
+    let mut job = Job::new(&fake.svc, ticket, None).unwrap();
+    let meanwhile = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while fake.svc.store.get(id).unwrap().unwrap().state != state {
+            assert!(std::time::Instant::now() < deadline, "never {state}");
+            tokio::task::yield_now().await;
+        }
+        person.await;
+    };
+    let (driven, ()) = tokio::join!(Box::pin(job.drive()), meanwhile);
+    driven.unwrap();
+    fake.svc.store.get(id).unwrap().unwrap()
+}
+
+/// The scheduler has not seen the merge: the job reads the pull request itself
+/// before it pushes.
+#[tokio::test]
+async fn nothing_is_pushed_once_the_pull_request_ended() {
+    for (merged, end) in [(true, State::Done), (false, State::Cancelled)] {
+        let fake = Fake::new("sleep 1").await;
+        map(&fake, "", DEFAULT_ID);
+        let ticket = fake.drive(fake.claim(1).await).await;
+        fake.forge.add_feedback(feedback("line-7"));
+        let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+        let person = async {
+            if merged {
+                fake.forge.merge().await;
+            } else {
+                fake.forge.close();
+            }
+        };
+        let ticket = Box::pin(driven_while(&fake, ticket, State::Checking, person)).await;
+        assert_eq!(ticket.state, end, "{:?}", ticket.reason);
+        assert_eq!(fake.forge.state().prs.len(), 1);
+        let events = fake.svc.store.events(ticket.id, 0).unwrap();
+        let pushes = events.iter().filter(|e| e.kind == "BRANCH_PUSHED");
+        assert_eq!(pushes.count(), 1);
+        assert_ne!(last_run(&fake, &ticket).status, RunStatus::Running);
+    }
+}
+
+/// Poll the review of `ticket`, and its run with it, as the scheduler does.
+async fn polled(fake: &Fake, ticket: Ticket) -> Ticket {
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    sync_run(&fake.svc, &ticket).unwrap();
+    ticket
+}
+
+/// Who takes up a ticket whose pull request they closed wants another one.
+#[tokio::test]
+async fn a_ticket_taken_up_after_a_close_opens_another_pull_request() {
+    for guided in [true, false] {
+        let fake = Fake::new("").await;
+        map(&fake, "", DEFAULT_ID);
+        let ticket = fake.drive(fake.claim(1).await).await;
+        let first = ticket.pr_number();
+        fake.forge.close();
+        let mut ticket = polled(&fake, ticket).await;
+        assert_eq!(ticket.state, State::Cancelled);
+        assert_eq!(ticket.pr_number(), first, "the page still links it");
+        // The close cut a review round short.
+        ticket.review = Some(Box::default());
+        fake.svc.store.save(&mut ticket).unwrap();
+        let again = if guided {
+            actions::guide(&fake.svc, ticket.id, "Add guided.txt", "web").await
+        } else {
+            actions::retry(&fake.svc, ticket.id).await
+        };
+        let again = again.unwrap();
+        assert!(again.review.is_none());
+        let ticket = fake.drive(again).await;
+        assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+        assert!(ticket.has_pr() && ticket.pr_number() != first);
+        Box::pin(stays_on_its_second_pull_request(&fake, ticket)).await;
+    }
+}
+
+/// Another round stays on the new one, though the branch had two.
+async fn stays_on_its_second_pull_request(fake: &Fake, ticket: Ticket) {
+    let second = ticket.pr_number();
+    fake.forge.add_feedback(feedback("line-7"));
+    let ticket = polled(fake, ticket).await;
+    let ticket = fake.drive(ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr_number(), second);
+    assert_eq!(fake.forge.state().prs.len(), 2);
+}
+
+/// A close between the push and the look for the pull request opens no other.
+#[tokio::test]
+async fn a_pull_request_closed_after_the_push_is_not_replaced() {
+    let fake = Fake::new("").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    fake.forge.close();
+    let branch = ticket.branch.clone().unwrap();
+    let job = Job::new(&fake.svc, ticket, None).unwrap();
+    let error = job.ensure_pr(&job.target(), &branch).await.unwrap_err();
+    assert!(error.is::<crate::lifecycle::Cancelled>(), "{error:#}");
+    assert_eq!(fake.forge.state().prs.len(), 1);
+}
+
+/// A takeover's own pull request is the one it opens, not the one it replaces.
+#[tokio::test]
+async fn a_takeover_ends_with_the_pull_request_it_replaces_only_when_that_merged() {
+    let fake = Fake::new("").await;
+    map(&fake, "", DEFAULT_ID);
+    let mut ticket = fake.drive(fake.claim(1).await).await;
+    fake.forge.close();
+    let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
+    assert!(ended.unwrap().is_some());
+    ticket.impl_data_mut_or_err().unwrap().supersedes = ticket.pr_number();
+    let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
+    assert!(ended.unwrap().is_none());
+    fake.forge.merge().await;
+    let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
+    assert!(ended.unwrap().is_some());
+}
+
+/// A merge inside the fork takes nothing upstream: the ticket goes on, to be
+/// promoted. One closed there ends it.
+#[tokio::test]
+async fn a_merge_inside_the_fork_does_not_end_the_ticket() {
+    let fake = Fake::new("").await;
+    let mut ticket = fake.drive(fake.claim(1).await).await;
+    fake.forge.merge().await;
+    let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
+    assert!(ended.unwrap().is_some());
+    ticket.impl_data_mut_or_err().unwrap().fork_first = true;
+    ticket.push_to = Some(ticket.repo.clone());
+    assert!(ticket.fork_first_unpromoted());
+    let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
+    assert!(ended.unwrap().is_none());
+    fake.forge.close();
+    let ended = crate::lifecycle::ended_pull(&fake.svc, &ticket).await;
+    assert!(ended.unwrap().is_some());
 }

@@ -26,7 +26,7 @@ mod turn;
 
 use crate::{
     db::{AgentScope, Conflict, Store, now},
-    forge::{Forge, ForkError, Target, TicketSource},
+    forge::{Forge, ForkError, PullRequest, Target, TicketSource},
     host::{Hub, RemoteSite},
     login::SignIns,
     process::Cancel,
@@ -59,7 +59,7 @@ pub use plan::PLAN_FILE;
 pub use promote::parent_not_done;
 pub use resolve::Resolved;
 use review::release;
-pub use review::{finish, poll_review, poll_review_with};
+pub use review::{end_with_pull, ended_pull, finish, poll_review, poll_review_with};
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, stack_conflict_holds,
 };
@@ -370,7 +370,8 @@ pub fn struggle(reason: impl Into<String>) -> anyhow::Error {
     Struggle(reason.into()).into()
 }
 
-/// The ticket was cancelled while a step ran.
+/// The ticket was cancelled, or its pull request merged or was closed, while a
+/// step ran: `Job::halt` ends it.
 #[derive(Debug)]
 pub struct Cancelled;
 
@@ -801,6 +802,12 @@ impl<'a> Job<'a> {
     }
 
     async fn run_steps(&mut self) -> Result<()> {
+        // A person may have started the ticket again after the merge, and the
+        // scheduler starts it before it reads the pull request. When the read
+        // fails the ticket rests and tries again: nothing is known of its work.
+        if let Some(pr) = ended_pull(self.svc, &self.ticket).await? {
+            return Box::pin(self.end_with(&pr)).await;
+        }
         let mut at = self.ticket.state;
         while self.ticket.state.needs_slot() {
             if self.hands_back(&mut at) {
@@ -844,9 +851,16 @@ impl<'a> Job<'a> {
         Ok(true)
     }
 
-    /// The job was told to stop. Either the ticket was cancelled, or new
-    /// guidance came for its agent: then the job ends where it is, and the
-    /// scheduler starts it again on its next poll with the guidance first.
+    /// End the ticket with its pull request, which merged or was closed.
+    async fn end_with(&mut self, pr: &PullRequest) -> Result<()> {
+        self.log("its pull request is not open any more; stopped");
+        end_with_pull(self.svc, &mut self.ticket, pr).await
+    }
+
+    /// The job was told to stop: the ticket was cancelled, its pull request
+    /// merged or was closed, or new guidance came for its agent. For guidance
+    /// the job ends where it is, and the scheduler starts it again on its next
+    /// poll with the guidance first.
     ///
     /// Only a ticket stored as cancelled is cancelled: the stop may come
     /// after the job already used what it was for, such as skipped checks.
@@ -858,6 +872,12 @@ impl<'a> Job<'a> {
             .context("ticket vanished")?;
         if stored.state == State::Cancelled {
             return Box::pin(self.end_cancelled()).await;
+        }
+        match ended_pull(self.svc, &self.ticket).await {
+            Ok(Some(pr)) => return Box::pin(self.end_with(&pr)).await,
+            Ok(None) => {}
+            // The job ends here, and the next one reads it again.
+            Err(e) => self.log(&format!("cannot read its pull request: {e:#}")),
         }
         let why = if !self.pending_guidance()?.is_empty() {
             "guidance"

@@ -340,7 +340,7 @@ async fn retry_clears_error_backoff_via_the_retries_channel() {
     assert!(scheduler.resting(ticket.id));
     std::fs::remove_file(fake.dir.path().join("agent/fail")).unwrap();
     // The retry action signals via the shared retries set.
-    crate::actions::retry(&fake.svc, ticket.id).unwrap();
+    crate::actions::retry(&fake.svc, ticket.id).await.unwrap();
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
 }
@@ -1175,6 +1175,7 @@ async fn cancelling_a_running_ticket_stops_its_job_cancelled() {
     let (stop, cancel) = watch::channel(false);
     let dispatched_at = crate::db::now();
     let slot = RunSlot {
+        seated: true,
         stop,
         dispatched_at,
     };
@@ -1981,4 +1982,149 @@ async fn third_on_two_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> (i64, 
     let integration = third.base.clone().unwrap();
     assert!(integration.ends_with("-base") && fake.upstream_has(&integration).await);
     (third.id, integration)
+}
+
+/// Issue 1 in a second round: its pull request is open, a review asks for a
+/// change, and the ticket's job reached `state`.
+async fn working_on_a_review(fake: &Fake, scheduler: &Arc<Scheduler>, state: State) -> i64 {
+    fake.forge.update_issue(1, |_| {});
+    fake.claim(1).await;
+    settle(scheduler).await;
+    assert_eq!(states(fake), [(1, State::AwaitingReview)]);
+    let stall = fake.dir.path().join("agent/stall");
+    if state == State::AddressingReview {
+        std::fs::write(&stall, "").unwrap();
+    }
+    fake.forge.add_feedback(review_feedback("line-7"));
+    scheduler.tick().await.unwrap();
+    // The agent takes the file as it stalls.
+    eventually(|| !stall.exists() && open(fake, 1).is_some_and(|t| t.state == state)).await;
+    let ticket = open(fake, 1).unwrap();
+    assert_eq!(ticket.state, state);
+    ticket.id
+}
+
+/// The ticket ended as its pull request did, in one round, and nothing was
+/// written after: no push and no second pull request.
+fn ended_with_its_pull(fake: &Fake, id: i64, state: State) {
+    let ticket = fake.svc.store.get(id).unwrap().unwrap();
+    assert_eq!(ticket.state, state, "{:?}", ticket.reason);
+    assert!(ticket.pr_number().is_some());
+    assert!(ticket.worktree.is_none());
+    assert_eq!(fake.forge.state().prs.len(), 1);
+    let events = fake.svc.store.events(id, 0).unwrap();
+    let pushes = events.iter().filter(|e| e.kind == "BRANCH_PUSHED").count();
+    assert_eq!(pushes, 1, "pushed after the end");
+    let ended = events
+        .iter()
+        .filter(|e| e.kind == "STATE" && e.payload["to"] == serde_json::json!(state));
+    assert_eq!(ended.count(), 1);
+}
+
+#[tokio::test]
+async fn a_merge_or_a_close_stops_the_job_at_work() {
+    for working in [State::AddressingReview, State::Checking] {
+        for (merged, end) in [(true, State::Done), (false, State::Cancelled)] {
+            let fake = Fake::new("sleep 1").await;
+            // Manual: the intake would take the issue again after a close.
+            let scheduler = scheduler(&fake, Intake::Manual);
+            let id = working_on_a_review(&fake, &scheduler, working).await;
+            if merged {
+                fake.forge.merge().await;
+            } else {
+                fake.forge.close();
+            }
+            settle(&scheduler).await;
+            // The round a job asks for when it ends changes nothing more.
+            scheduler.maintain_woken().await;
+            ended_with_its_pull(&fake, id, end);
+        }
+    }
+}
+
+/// The only slot is taken: the ticket ends without it.
+#[tokio::test]
+async fn a_merge_or_a_close_ends_a_ticket_that_waits_for_a_slot() {
+    for (merged, end) in [(true, State::Done), (false, State::Cancelled)] {
+        let (fake, scheduler) = one_slot("", "").await;
+        fake.forge.update_issue(1, |_| {});
+        let id = fake.claim(1).await.id;
+        settle(&scheduler).await;
+        let (_, slot) = hold_slot(&fake, &scheduler, 2).await;
+        fake.forge.add_feedback(review_feedback("line-7"));
+        scheduler.tick().await.unwrap();
+        eventually(|| scheduler.slots.waiting() == 1).await;
+        if merged {
+            fake.forge.merge().await;
+        } else {
+            fake.forge.close();
+        }
+        scheduler.tick().await.unwrap();
+        eventually(|| scheduler.slots.waiting() == 0).await;
+        assert_eq!(scheduler.slots.waiting(), 0, "still in the queue");
+        ended_with_its_pull(&fake, id, end);
+        drop(slot);
+    }
+}
+
+/// A usage limit or a rest after an error keeps a ticket from its job, and the
+/// issue of a pull request that only refers to it stays open.
+#[tokio::test]
+async fn a_merge_ends_a_ticket_that_has_no_job() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    fake.forge.update_issue(1, |_| {});
+    let id = fake.claim(1).await.id;
+    settle(&scheduler).await;
+    let mut ticket = open(&fake, 1).unwrap();
+    ticket.state = State::Checking;
+    fake.svc.store.save(&mut ticket).unwrap();
+    fake.forge.merge().await;
+    fake.forge.update_issue(1, |i| i.open = true);
+    Box::pin(scheduler.maintain(ticket)).await.unwrap();
+    ended_with_its_pull(&fake, id, State::Done);
+}
+
+/// The issue closed with the merge. The wake of a retry starts the ticket
+/// without a poll before it.
+#[tokio::test]
+async fn retrying_a_cancelled_ticket_after_the_merge_ends_it_done() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    fake.forge.update_issue(1, |_| {});
+    let id = fake.claim(1).await.id;
+    settle(&scheduler).await;
+    crate::actions::cancel(&fake.svc, id).await.unwrap();
+    fake.forge.merge().await;
+    crate::actions::retry(&fake.svc, id).await.unwrap();
+    let turns = fake.prompts().len();
+    scheduler.maintain_woken().await;
+    eventually(|| lock(&scheduler.running).is_empty()).await;
+    ended_with_its_pull(&fake, id, State::Done);
+    assert_eq!(fake.prompts().len(), turns);
+}
+
+/// The read of the pull request that a retry starts with failed: the ticket
+/// tries again, and nothing takes it for one whose issue a person closed.
+#[tokio::test]
+async fn a_retry_that_cannot_read_the_merged_pull_request_tries_again() {
+    let fake = Fake::new("").await;
+    let scheduler = scheduler(&fake, Intake::Manual);
+    fake.forge.update_issue(1, |_| {});
+    let id = fake.claim(1).await.id;
+    settle(&scheduler).await;
+    crate::actions::cancel(&fake.svc, id).await.unwrap();
+    fake.forge.merge().await;
+    crate::actions::retry(&fake.svc, id).await.unwrap();
+    let turns = fake.prompts().len();
+    fake.forge.state().pr_failures = 1;
+    scheduler.dispatch().unwrap();
+    eventually(|| lock(&scheduler.running).is_empty()).await;
+    let ticket = fake.svc.store.get(id).unwrap().unwrap();
+    assert_eq!(ticket.state, State::Queued);
+    let mut job = crate::lifecycle::Job::new(&fake.svc, ticket, None).unwrap();
+    job.drive().await.unwrap();
+    drop(job);
+    ended_with_its_pull(&fake, id, State::Done);
+    assert_eq!(fake.prompts().len(), turns);
 }

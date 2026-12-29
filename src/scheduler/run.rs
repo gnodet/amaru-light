@@ -71,6 +71,7 @@ impl Scheduler {
                 super::RunSlot {
                     stop,
                     dispatched_at: crate::db::now(),
+                    seated: false,
                 },
             );
             let seat = self.seat(&ticket);
@@ -149,14 +150,9 @@ impl Scheduler {
     async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>, seat: Seat) {
         let id = ticket.id;
         let (worker, bonus) = (seat.worker, seat.bonus);
-        let slot = match Box::pin(self.seated(&ticket, seat)).await {
-            Ok(slot) => slot,
-            Err(e) => {
-                // The next poll starts the ticket again.
-                log(&format!("{}: no slot: {e:#}", ticket.reference()));
-                self.done_with(id);
-                return;
-            }
+        let Some(slot) = Box::pin(self.sit(&ticket, seat, &cancel)).await else {
+            self.done_with(id);
+            return;
         };
         let yielded = Arc::new(AtomicBool::new(false));
         let outranked = worker.then(|| self.outranked(bonus, &yielded, slot.host()));
@@ -238,6 +234,61 @@ impl Scheduler {
             }
         };
         u32::from(parent)
+    }
+
+    /// What the ticket runs on, once it has it. None when its job ends here:
+    /// the ticket ended while it waited, or nothing could be had, and then the
+    /// next poll starts it again.
+    async fn sit(&self, ticket: &Ticket, seat: Seat, stop: &watch::Receiver<bool>) -> Option<Slot> {
+        match Box::pin(self.seated_unless_ended(ticket, seat, stop.clone())).await {
+            Ok(Some(slot)) => {
+                if let Some(running) = lock(&self.running).get_mut(&ticket.id) {
+                    running.seated = true;
+                }
+                return Some(slot);
+            }
+            Ok(None) => log(&format!(
+                "{}: ended while it waited; it leaves the queue",
+                ticket.reference()
+            )),
+            Err(e) => log(&format!("{}: no slot: {e:#}", ticket.reference())),
+        }
+        None
+    }
+
+    /// [`Self::seated`], or none once the ticket ended while it waited:
+    /// dropping the wait takes the job out of the queue.
+    async fn seated_unless_ended(
+        &self,
+        ticket: &Ticket,
+        seat: Seat,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<Option<Slot>> {
+        let mut seated = pin!(self.seated(ticket, seat));
+        loop {
+            tokio::select! {
+                slot = &mut seated => return slot.map(Some),
+                stopped = stop.changed() => if stopped.is_err() {
+                    return seated.await.map(Some);
+                },
+            }
+            // New guidance stops a job too: the ticket then keeps its place.
+            if self.needs_no_slot(ticket) {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Whether the ticket, as it is stored now, works no more. On a failed read
+    /// it does: it is read again once it has its slot.
+    fn needs_no_slot(&self, ticket: &Ticket) -> bool {
+        match self.svc().store.get(ticket.id) {
+            Ok(stored) => stored.is_none_or(|t| !t.state.needs_slot()),
+            Err(e) => {
+                log(&format!("{}: {e:#}", ticket.reference()));
+                false
+            }
+        }
     }
 
     /// Wait for what `dispatch` asked for the ticket: a worker slot, or a

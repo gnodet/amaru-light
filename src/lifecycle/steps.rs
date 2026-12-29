@@ -1,8 +1,8 @@
 //! The steps from a laimed issue to an open pull request.
 
 use super::{
-    Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, effort_assessed, plan::LEVELS,
-    plan::Replan, risk, try_label, turn::Session, turn::as_refs,
+    Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, effort_assessed, ended_pull,
+    plan::LEVELS, plan::Replan, risk, try_label, turn::Session, turn::as_refs,
 };
 use crate::{
     checks::{self, Progress},
@@ -1054,6 +1054,10 @@ impl Job<'_> {
         if Box::pin(self.ready_to_push()).await? {
             return Ok(StepEnd::Changed);
         }
+        // Merged or closed while the agent worked: `halt` ends the ticket.
+        if ended_pull(self.svc, &self.ticket).await?.is_some() {
+            return Err(Cancelled.into());
+        }
         self.nothing_left_to_integrate().await?;
         self.require_adopt_mode()?;
         let target = self.target();
@@ -1205,8 +1209,17 @@ impl Job<'_> {
 
     pub(super) async fn ensure_pr(&self, target: &Target, branch: &str) -> Result<PullRequest> {
         let existing = self.svc.forge.find_pr(target, branch).await?;
+        let own = self.ticket.pr().map(|pr| pr.number);
+        // One merged inside the fork took nothing upstream (`ended_pull`).
+        let ended_own = existing.as_ref().is_some_and(|pr| {
+            !pr.open
+                && Some(pr.number) == own
+                && !(pr.merged && self.ticket.fork_first_unpromoted())
+        });
         match existing.filter(|pr| pr.open) {
             Some(pr) => Ok(pr),
+            // It ended since the push: another one would propose the same work.
+            None if ended_own => Err(Cancelled.into()),
             None => {
                 self.svc
                     .forge
