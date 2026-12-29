@@ -437,9 +437,11 @@ impl DaemonSettings {
     }
 }
 
-/// This machine's time zone, as `chrono::Local` takes it, which reads the
-/// times the CLIs write: `TZ` first, then the system's. UTC when neither is
-/// known by name.
+/// This machine's time zone, as `chrono::Local` takes it to read the times
+/// the CLIs write: `TZ` first, then the system's, else UTC. A `TZ` that is a
+/// POSIX rule (`<-03>3`, `EST5EDT,M3.2.0,M11.1.0`) is not followed: `Tz`
+/// cannot hold one, so the system's zone is used, where `chrono::Local`
+/// follows the rule.
 fn system_timezone() -> Tz {
     timezone_of(std::env::var("TZ").ok().as_deref(), || {
         iana_time_zone::get_timezone().ok()
@@ -447,8 +449,12 @@ fn system_timezone() -> Tz {
 }
 
 /// The time zone `TZ` names (`America/Sao_Paulo`, `:America/Sao_Paulo` or
-/// a path to a zone file), else the system's; UTC when neither is known.
+/// a path to a zone file), else the system's; UTC when neither is known. An
+/// empty `TZ` is UTC, as for `chrono::Local` and glibc.
 fn timezone_of(tz: Option<&str>, system: impl FnOnce() -> Option<String>) -> Tz {
+    if tz.is_some_and(|tz| tz.strip_prefix(':').unwrap_or(tz).is_empty()) {
+        return Tz::UTC;
+    }
     let named = |name: &str| -> Option<Tz> {
         let name = name.strip_prefix(':').unwrap_or(name);
         let name = name.rsplit_once("zoneinfo/").map_or(name, |(_, n)| n);
@@ -1664,7 +1670,8 @@ mod tests {
         assert_eq!(timezone_of(None, system), paris);
         // A POSIX rule such as `<-03>3` names no zone: the system's.
         assert_eq!(timezone_of(Some("<-03>3"), system), paris);
-        assert_eq!(timezone_of(Some(""), system), paris);
+        // An empty `TZ` is UTC for `chrono::Local`, as for glibc.
+        assert_eq!(timezone_of(Some(""), system), Tz::UTC);
         assert_eq!(timezone_of(None, || None), Tz::UTC);
         assert_eq!(timezone_of(Some("Mars/Olympus"), || None), Tz::UTC);
     }

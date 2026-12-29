@@ -74,7 +74,7 @@ pub fn without_reset(message: &str) -> &str {
         at
     };
     let before = &message[..at];
-    let cut = [". ", "\u{b7}", "\u{2219}", "|", ";", "\n"]
+    let cut = [". ", "\u{b7}", "\u{2219}", ";", "\n"]
         .iter()
         // A sentence keeps its full stop; a separator goes.
         .filter_map(|sep| {
@@ -298,6 +298,22 @@ mod tests {
                 "Rate limit reached for gpt-5.",
             ),
             ("You've hit your limit, resets 8pm", "You've hit your limit"),
+        ];
+        for (message, kept) in cases {
+            assert_eq!(without_reset(message), kept, "{message}");
+        }
+    }
+
+    /// Only the reset goes: a `|` is no separator, and a message that names no
+    /// reset, or nothing but it, stays whole.
+    #[test]
+    fn only_the_reset_is_taken_out() {
+        let cases = [
+            // A `|` in a link is no separator.
+            (
+                "Upgrade at https://x.y/a|b to go on, resets 8pm",
+                "Upgrade at https://x.y/a|b to go on",
+            ),
             // Nothing that names a reset, or nothing but it: whole.
             ("Monthly spend limit reached", "Monthly spend limit reached"),
             ("Resets 8pm (UTC)", "Resets 8pm (UTC)"),
