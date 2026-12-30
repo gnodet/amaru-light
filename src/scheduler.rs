@@ -81,11 +81,14 @@ struct RunSlot {
     dispatched_at: String,
 }
 
-/// Keeps tickets moving with at most `max_parallel` running at once.
+/// Keeps tickets moving with at most `max_parallel` running at once. At 0
+/// the daemon's machine finishes the tickets tied to it, one at a time, and
+/// takes no new one; while `paused`, no step that takes a worker starts on
+/// any machine.
 pub struct Scheduler {
     live: Arc<Live>,
-    /// The worker slots, `max_parallel` as of the last round, served by
-    /// step (see [`slots`]).
+    /// The worker slots, `max_parallel` and `paused` as of the last round or
+    /// dispatch, served by step (see [`slots`]).
     slots: Arc<slots::Slots>,
     /// The jobs that wait for a host, with hosts enabled: they take no
     /// worker slot, and are served by step too (see [`host_queue`]).
@@ -160,7 +163,8 @@ impl Scheduler {
     pub fn live(live: Arc<Live>, intake: Intake) -> Self {
         let svc = live.current();
         let slots = Arc::clone(&svc.slots);
-        slots.resize(svc.settings.daemon.max_parallel);
+        let daemon = &svc.settings.daemon;
+        slots.set(daemon.max_parallel, daemon.paused);
         let errors = Arc::clone(&svc.errors);
         Self {
             live,
@@ -182,10 +186,17 @@ impl Scheduler {
         self.live.current()
     }
 
-    /// Follow a changed `max_parallel`: hand out new slots, or take busy
-    /// ones away as they come free.
+    /// Follow a changed `max_parallel`, `paused` or hosts' `slots`: hand out
+    /// new slots, take busy ones away as they come free, and let the jobs
+    /// that wait for a host look again, since a host's `slots` or a resume
+    /// may let one of them in.
     fn resize(&self) {
-        self.slots.resize(self.svc().settings.daemon.max_parallel);
+        let svc = self.svc();
+        let daemon = &svc.settings.daemon;
+        self.slots.set(daemon.max_parallel, daemon.paused);
+        if let Some(hub) = &svc.hub {
+            hub.changed().notify_waiters();
+        }
     }
 
     /// Signal the main loop to run `maintain()` for one ticket now.
@@ -446,6 +457,7 @@ mod run;
 mod sign_in;
 mod slots;
 
+pub(crate) use hosts::tied_here;
 pub use rest::{Errors, Resting};
 pub(crate) use slots::{Place, Slots};
 

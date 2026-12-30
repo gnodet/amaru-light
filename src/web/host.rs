@@ -19,7 +19,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Serialize;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 /// The environment variable that holds the token hosts present.
 pub const HOST_TOKEN_ENV: &str = "AMARU_HOST_TOKEN";
@@ -70,28 +70,66 @@ fn gone(_: UnknownSession) -> Response {
     error(StatusCode::GONE, "unknown session: say hello again")
 }
 
-/// A host on the page: what the hub knows, and how many tickets the
-/// settings let it run at once. `tickets` may hold more than `slots` after
-/// a reload lowered it: the host keeps them and takes no new one.
+/// A host on the page: what the hub knows, how many tickets the settings
+/// let it run at once, and how many unfinished tickets are tied to it.
+/// `tickets` may hold more than `slots` after a reload lowered it: the host
+/// keeps them and takes no new one. At 0 `slots` it takes no new ticket and
+/// is `finishing` the tickets it has, one at a time.
 #[derive(Serialize)]
 struct HostEntry {
     #[serde(flatten)]
     view: HostView,
     slots: usize,
+    finishing: usize,
 }
 
-async fn list(State(web): State<Web>) -> Response {
+async fn list(State(web): State<Web>) -> Result<Response, super::api::ApiError> {
     let Some(hub) = &web.svc.hub else {
-        return Json(Vec::<HostEntry>::new()).into_response();
+        return Ok(Json(Vec::<HostEntry>::new()).into_response());
     };
     let settings = &web.svc.settings.daemon.hosts;
+    let tied = Finishing::read(&web.svc)?;
     let hosts: Vec<HostEntry> = (hub.hosts().into_iter())
         .map(|view| HostEntry {
             slots: settings.slots(&view.name),
+            finishing: tied.on_host(&view.name),
             view,
         })
         .collect();
-    Json(hosts).into_response()
+    Ok(Json(hosts).into_response())
+}
+
+/// The unfinished tickets tied to each machine, which a machine at 0 slots
+/// still finishes: those whose worktree is on the daemon's machine, and
+/// those of each host. Nothing is tied anywhere without hosts. One read of
+/// the store, and no call to the forge.
+#[derive(Debug, Default)]
+pub(super) struct Finishing {
+    /// On the daemon's machine.
+    pub here: usize,
+    /// By host name.
+    hosts: BTreeMap<String, usize>,
+}
+
+impl Finishing {
+    pub fn read(svc: &crate::lifecycle::Services) -> anyhow::Result<Self> {
+        let mut tied = Self::default();
+        if svc.hub.is_none() {
+            return Ok(tied);
+        }
+        for ticket in svc.store.unfinished()? {
+            if let Some(host) = ticket.host() {
+                *tied.hosts.entry(host.to_owned()).or_default() += 1;
+            } else if crate::scheduler::tied_here(&ticket, true) {
+                tied.here += 1;
+            }
+        }
+        Ok(tied)
+    }
+
+    pub fn on_host(&self, host: &str) -> usize {
+        self.hosts.get(host).copied().unwrap_or(0)
+    }
 }
 
 async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
@@ -155,6 +193,7 @@ mod tests {
         host::protocol::{Op, PROTOCOL},
         live::Live,
         testing::Fake,
+        ticket::State,
     };
     use axum::{
         Router,
@@ -314,6 +353,39 @@ mod tests {
         let (_, hosts) = send(&app, get).await;
         assert_eq!(hosts[0]["tickets"], json!([4, 7]));
         assert_eq!(hosts[0]["slots"], 3);
+        assert_eq!(hosts[0]["finishing"], 0, "no unfinished ticket is tied");
+    }
+
+    #[tokio::test]
+    async fn the_page_counts_the_tickets_a_host_at_zero_is_finishing() {
+        let fake = Fake::new("").await;
+        let hub = crate::host::Hub::new();
+        let mut svc = Arc::unwrap_or_clone(Arc::clone(&fake.svc));
+        let mut settings = (*svc.settings).clone();
+        let mac = crate::settings::HostSettings {
+            slots: 0,
+            ..Default::default()
+        };
+        settings.daemon.hosts.hosts.insert("mac".into(), mac);
+        svc.settings = Arc::new(settings);
+        svc.hub = Some(Arc::clone(&hub));
+        // Two unfinished tickets on mac, one finished there, one elsewhere.
+        for (number, host) in [(1, "mac"), (2, "mac"), (3, "mac"), (4, "mini")] {
+            fake.forge.update_issue(number, |_| {});
+            let mut ticket = fake.claim(number).await;
+            ticket.set_host(Some(host));
+            ticket.state = [State::Queued, State::Done][usize::from(number == 3)];
+            fake.svc.store.save(&mut ticket).unwrap();
+        }
+        let app = live_router_with(Live::new(svc), Some(WEB.into()), Some(HOST.into()));
+        say_hello(&app, "mac").await;
+        let get = Request::get("/api/hosts")
+            .header(header::AUTHORIZATION, format!("Bearer {WEB}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, hosts) = send(&app, get).await;
+        assert_eq!(hosts[0]["slots"], 0);
+        assert_eq!(hosts[0]["finishing"], 2, "{hosts:#}");
     }
 
     #[tokio::test]

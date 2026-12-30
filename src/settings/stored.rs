@@ -36,6 +36,10 @@ pub struct Policy {
     pub poll_interval: Option<Span>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<usize>,
+    /// Start no step that takes a worker, on any machine; see
+    /// [`DaemonSettings::paused`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_login: Option<String>,
     /// The time zone people read times in, by its IANA name. Unset: the
@@ -54,9 +58,10 @@ pub struct Policy {
 
 impl Policy {
     /// The policy keys, as the daemon file writes them.
-    pub const KEYS: [(&'static str, &'static str); 8] = [
+    pub const KEYS: [(&'static str, &'static str); 9] = [
         ("poll_interval", "poll_interval"),
         ("max_parallel", "max_parallel"),
+        ("paused", "paused"),
         ("bot_login", "bot_login"),
         ("timezone", "timezone"),
         ("guard_enabled", "guard.enabled"),
@@ -80,6 +85,7 @@ impl Policy {
         let set = [
             self.poll_interval.is_some(),
             self.max_parallel.is_some(),
+            self.paused.is_some(),
             self.bot_login.is_some(),
             self.timezone.is_some(),
             self.guard_enabled.is_some(),
@@ -142,6 +148,7 @@ impl Policy {
         let default = DaemonSettings::default();
         daemon.poll_interval = self.poll_interval.unwrap_or(default.poll_interval);
         daemon.max_parallel = self.max_parallel.unwrap_or(default.max_parallel);
+        daemon.paused = self.paused.unwrap_or(default.paused);
         daemon.bot_login.clone_from(&self.bot_login);
         daemon.timezone = self.timezone;
         let (guard, default) = (&mut daemon.guard, GuardSettings::default());

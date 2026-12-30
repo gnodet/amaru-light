@@ -8586,7 +8586,7 @@ async fn a_stopped_host_is_replaced_and_the_ticket_goes_on() {
 }
 
 /// Scenario 5: the daemon starts with hosts enabled and no slot of its own
-/// (`max_parallel: 0`, from `HOST_SETUP`), so it is an orchestrator. No
+/// (`max_parallel: 0`, from `HOST_SETUP`), so it takes no new ticket. No
 /// work is claimed until a host joins.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]

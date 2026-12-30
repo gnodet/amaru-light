@@ -2554,7 +2554,12 @@ async fn hold_slot(
     number: u64,
 ) -> (i64, slots::SlotGuard) {
     let holder = claim_in(fake, number, State::AwaitingReview).await;
-    match scheduler.slots.acquire(holder.id, State::Implementing, 4) {
+    match scheduler.slots.acquire(slots::Request {
+        id: holder.id,
+        state: State::Implementing,
+        rank: 4,
+        resident: true,
+    }) {
         slots::Take::Now(guard) => (holder.id, guard),
         slots::Take::Wait(..) => unreachable!("the slot was taken"),
     }
@@ -2808,7 +2813,12 @@ async fn a_ticket_with_a_slot_does_not_wait_for_a_usage_limit() {
         let path = format!("/api/tickets/{}", working.id);
         !api(&fake, &path).await["waits_for_limit"].is_null()
     };
-    let slot = scheduler.slots.acquire(working.id, State::Implementing, 4);
+    let slot = scheduler.slots.acquire(slots::Request {
+        id: working.id,
+        state: State::Implementing,
+        rank: 4,
+        resident: true,
+    });
     assert!(!waits().await);
     drop(slot);
     assert!(waits().await);

@@ -14,8 +14,9 @@ web:
 # Remote hosts: MacBooks that run agent turns and checks for the daemon.
 # They are capacity beside this machine: a new ticket runs on a connected
 # host when one can take it, and here when this machine has a slot of its
-# own (the policy's max_parallel). Set max_parallel to 0 to keep every
-# ticket on the hosts and leave this machine orchestrating. The host token
+# own (the policy's max_parallel). Set max_parallel to 0 to send every new
+# ticket to the hosts: this machine finishes the tickets whose worktree is
+# already here, one at a time, and takes no new one. The host token
 # comes from the AMARU_HOST_TOKEN environment variable. Read at start: a
 # change takes effect on the next start.
 #
@@ -29,12 +30,16 @@ web:
 # ticket has its own worktree on the host, build output and all, so disk
 # is usually the limit before cores or memory: a Rust worktree with its
 # target/ can take 10 to 20 GB. Lowered while tickets run, the host keeps
-# them and takes no new one until it is under the new number.
+# them and takes no new one until it is under the new number. 0 (from 0 to
+# 16) retires a host: the tickets already on it finish there, one at a time,
+# and it takes no new one.
 # hosts:
 #   enabled: true
 #   hosts:
 #     macbook:
 #       slots: 2
+#     old-laptop:
+#       slots: 0             # finishing its tickets, then it can go
 #       agents:
 #         claude:
 #           command: /opt/homebrew/bin/claude

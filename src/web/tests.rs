@@ -2112,6 +2112,59 @@ async fn the_places_follow_the_scheduler_with_no_slot_here() {
     );
 }
 
+/// At `max_parallel: 0` the page learns how many tickets the daemon's
+/// machine is still finishing (those whose worktree is there), and whether
+/// the daemon is paused. A host at 0 slots takes no new ticket, so it is no
+/// place for the agent either.
+#[tokio::test]
+async fn the_page_says_what_a_machine_at_zero_is_finishing() {
+    let fake = Fake::new("").await;
+    let hub = crate::host::Hub::new();
+    let app = at_zero_and_paused(&fake, &hub).await;
+    say_hello(&hub, "mac");
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["daemon"]["finishing"], 1, "{:#}", info["daemon"]);
+    assert_eq!(info["daemon"]["paused"], true);
+    let places = &info["projects"][0]["agent_places"]["profile:claude"];
+    assert_eq!(places, &json!([]), "mac at 0 takes no new ticket");
+    let (_, policy) = call(&app, get("/api/settings/policy")).await;
+    assert_eq!(policy["finishing"], 1);
+    assert_eq!(policy["effective"]["paused"], true);
+}
+
+/// The page of a daemon at `max_parallel: 0`, paused, with host `mac` at 0
+/// slots: ticket 1 has its worktree here, ticket 2 is on mac, and ticket 3
+/// has not started.
+async fn at_zero_and_paused(fake: &Fake, hub: &Arc<crate::host::Hub>) -> axum::Router {
+    for number in 1..=3 {
+        fake.forge.update_issue(number, |_| {});
+        let mut ticket = fake.claim(number).await;
+        match number {
+            1 => ticket.worktree = Some("/work/1".into()),
+            2 => {
+                ticket.worktree = Some("/work/2".into());
+                ticket.set_host(Some("mac"));
+            }
+            // Not started: tied to no machine.
+            _ => {}
+        }
+        fake.svc.store.save(&mut ticket).unwrap();
+    }
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.enabled = true;
+    settings.daemon.max_parallel = 0;
+    settings.daemon.paused = true;
+    let mac = crate::settings::HostSettings {
+        slots: 0,
+        ..Default::default()
+    };
+    settings.daemon.hosts.hosts.insert("mac".into(), mac);
+    svc.settings = Arc::new(settings);
+    svc.hub = Some(Arc::clone(hub));
+    router(Arc::new(svc), None)
+}
+
 /// Host `name` says hello to `hub`.
 fn say_hello(hub: &crate::host::Hub, name: &str) {
     let hello = crate::host::protocol::Hello {

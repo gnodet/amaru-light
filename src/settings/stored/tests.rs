@@ -115,6 +115,7 @@ fn stored_entries_are_laid_on_the_bootstrap_settings() {
         policy: Policy {
             poll_interval: Some(Span::secs(600)),
             max_parallel: Some(1),
+            paused: Some(true),
             guard_on_error: Some(GuardOnError::Block),
             ..Policy::default()
         },
@@ -127,9 +128,11 @@ fn stored_entries_are_laid_on_the_bootstrap_settings() {
     assert_eq!(all.daemon.poll_interval, Span::secs(600));
     assert_eq!(all.daemon.guard.on_error, GuardOnError::Block);
     assert_eq!(all.daemon.max_parallel, 1);
+    assert!(all.daemon.paused);
     // A key taken out of the policy has its default again.
     let none = all.compose(&Stored::default());
     assert_eq!(none.daemon.max_parallel, 2);
+    assert!(!none.daemon.paused);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use super::{
     host_queue::Asked,
     hosts::Place,
     lock, log, log_err,
-    slots::{SlotGuard, Take, Waiting, ticket_rank},
+    slots::{self, SlotGuard, Take, Waiting, ticket_rank},
 };
 use crate::{
     changes::Notice,
@@ -13,6 +13,7 @@ use crate::{
     host::hub::Permit,
     lifecycle::{Job, Outranked, Services, UsageLimited},
     process::{is_out_of_time, is_unreachable},
+    settings::slot_capacity,
     site::HostGone,
     ticket::Ticket,
 };
@@ -69,6 +70,8 @@ impl Scheduler {
     /// their jobs happen to run. The jobs start once the batch is closed.
     pub(super) fn dispatch(self: &Arc<Self>) -> Result<()> {
         self.drain_retries();
+        // Before the requests, so that they meet the settings of the moment.
+        self.resize();
         let batch = self.slots.batch();
         let mut start = Vec::new();
         for ticket in self.svc().store.unfinished()? {
@@ -127,7 +130,13 @@ impl Scheduler {
     fn request(&self, ticket: &Ticket, rank: u32) -> Request {
         let sticky = match self.place(ticket) {
             Place::Local => {
-                return Request::Local(self.slots.acquire(ticket.id, ticket.state, rank));
+                let request = slots::Request {
+                    id: ticket.id,
+                    state: ticket.state,
+                    rank,
+                    resident: self.tied_here(ticket),
+                };
+                return Request::Local(self.slots.acquire(request));
             }
             Place::Host(host) => Some(host),
             Place::Any => None,
@@ -138,22 +147,26 @@ impl Scheduler {
     /// Asked by a job at each state change: whether its ticket (with its
     /// stack `bonus`) should give its slot, or the `host` it holds, to a
     /// waiting job that outranks the new step. A yes is noted in `yielded`,
-    /// so that the job is started again at once.
+    /// so that the job is started again at once. While the daemon is
+    /// paused every job gives up what it holds at its next step, and waits.
     fn outranked(
         self: &Arc<Self>,
         bonus: u32,
         yielded: &Arc<AtomicBool>,
         host: Option<&str>,
     ) -> Outranked {
-        let slots = Arc::clone(&self.slots);
+        let me = Arc::clone(self);
         let yielded = Arc::clone(yielded);
-        let on_host = host.map(|host| (Arc::clone(self), host.to_owned()));
+        let host = host.map(str::to_owned);
         Arc::new(move |ticket| {
             let rank = ticket_rank(ticket) + bonus;
-            let outranked = match &on_host {
-                Some((me, host)) => me.outranked_on(host, rank),
-                None => slots.outranked(rank),
-            };
+            // From the settings of the moment: the slots learn of a pause
+            // only at the next dispatch.
+            let outranked = me.svc().settings.daemon.paused
+                || match &host {
+                    Some(host) => me.outranked_on(host, rank),
+                    None => me.slots.outranked(rank),
+                };
             if outranked {
                 yielded.store(true, Ordering::SeqCst);
             }
@@ -165,29 +178,30 @@ impl Scheduler {
     /// there, ranks above `rank`, and would get the host if the ticket that
     /// asks let go of its slot. A host over its `slots` after a reload
     /// lowered them would still be full: its tickets keep their slots
-    /// rather than give them up one by one for nothing.
+    /// rather than give them up one by one for nothing. A host at 0 slots
+    /// keeps one for the tickets tied to it, so only those count there.
     pub(super) fn outranked_on(&self, host: &str, rank: u32) -> bool {
         let svc = self.svc();
         let Some(hub) = &svc.hub else { return false };
-        let freed = hub.held(host) <= svc.settings.daemon.hosts.slots(host);
-        freed
-            && self
-                .host_queue
-                .outranked(host, rank, &|waiting| self.usable_by(waiting, host))
+        let slots = svc.settings.daemon.hosts.slots(host);
+        let freed = hub.held(host) <= slot_capacity(slots, true);
+        let takes = |waiting: &Ticket| {
+            (slots > 0 || waiting.host() == Some(host)) && self.usable_by(waiting, host)
+        };
+        freed && self.host_queue.outranked(host, rank, &takes)
     }
 
     async fn work(self: Arc<Self>, ticket: Ticket, cancel: watch::Receiver<bool>, seat: Seat) {
         let id = ticket.id;
         let (worker, bonus) = (seat.worker, seat.bonus);
-        let slot = match Box::pin(self.seated(&ticket, seat, cancel.clone())).await {
-            Ok(slot) => slot,
-            Err(e) => {
-                // The next poll starts the ticket again.
-                log(&format!("{}: no slot: {e:#}", ticket.reference()));
-                self.done_with(id);
-                return;
-            }
+        let Some(slot) = Box::pin(self.seated_or_done(&ticket, seat, cancel.clone())).await else {
+            return;
         };
+        // The queue let go of a job that takes a worker without giving it
+        // one: the machine it waited for takes no new ticket any more, or the
+        // daemon's machine takes them again. Dispatched again, it waits in
+        // the right place.
+        let moved = worker && !slot.held();
         let yielded = Arc::new(AtomicBool::new(false));
         let outranked = worker.then(|| self.outranked(bonus, &yielded, slot.host()));
         // The ticket may have waited for the slot for a long time; work on
@@ -212,7 +226,7 @@ impl Scheduler {
         // a limit stopped it, which shows once the ticket has no slot.
         self.svc().tell_ticket(id);
         self.done_with(id);
-        self.hand_over(&ticket, worker, yielded.load(Ordering::SeqCst));
+        self.hand_over(&ticket, worker, yielded.load(Ordering::SeqCst) || moved);
     }
 
     /// A job stops where the ticket starts or stops needing a slot (into or
@@ -274,6 +288,24 @@ impl Scheduler {
         u32::from(parent)
     }
 
+    /// `seated`, or None when the wait failed: the job is then done, and the
+    /// next poll starts the ticket again.
+    async fn seated_or_done(
+        &self,
+        ticket: &Ticket,
+        seat: Seat,
+        stop: watch::Receiver<bool>,
+    ) -> Option<Slot> {
+        match self.seated(ticket, seat, stop).await {
+            Ok(slot) => Some(slot),
+            Err(e) => {
+                log(&format!("{}: no slot: {e:#}", ticket.reference()));
+                self.done_with(ticket.id);
+                None
+            }
+        }
+    }
+
     /// Wait for what `dispatch` asked for the ticket: a worker slot, or a
     /// host. A ticket that takes no worker waits for nothing.
     pub(super) async fn seated(
@@ -289,7 +321,7 @@ impl Scheduler {
             },
             Some(Request::Host(asked)) => Slot {
                 _local: None,
-                host: Some(self.take_host(ticket, asked, stop).await?),
+                host: self.take_host(ticket, asked, stop).await?,
             },
             None => Slot::default(),
         })
@@ -436,16 +468,23 @@ impl Scheduler {
     /// cancel): the ticket then leaves `running`, so that the main loop can
     /// finish or cancel it while its host is away. Neither is the ticket's
     /// fault, and no error is counted; the next poll starts it again.
+    ///
+    /// None when a ticket that has no host yet would now run on the daemon's
+    /// machine (its `max_parallel` went up from 0, and no host can take the
+    /// ticket): it leaves the queue to be dispatched there.
     async fn take_host(
         &self,
         ticket: &Ticket,
         mut asked: Asked,
         mut cancel: watch::Receiver<bool>,
-    ) -> Result<Permit> {
+    ) -> Result<Option<Permit>> {
         let hub = self.svc().hub.clone().context("hosts are not enabled")?;
         let mut told = false;
         loop {
             still_wanted(ticket, &hub, &cancel)?;
+            if ticket.host().is_none() && self.place(ticket) == Place::Local {
+                return Ok(None);
+            }
             // Enabled before the offer, so that a host freed in between is
             // seen.
             let mut changed = pin!(hub.changed().notified());
@@ -453,7 +492,7 @@ impl Scheduler {
             self.host_queue
                 .offer(&|waiting, sticky| self.reserve(&hub, waiting, sticky));
             if let Some(permit) = asked.taken() {
-                return self.assigned(ticket, permit);
+                return self.assigned(ticket, permit).map(Some);
             }
             // A job that got a free host did not wait: say nothing.
             if !std::mem::replace(&mut told, true) {
@@ -464,7 +503,7 @@ impl Scheduler {
             tokio::select! {
                 granted = asked.granted() => {
                     let permit = granted.context("the queue of the hosts let go of the job")?;
-                    return self.assigned(ticket, permit);
+                    return self.assigned(ticket, permit).map(Some);
                 }
                 () = &mut changed => {}
                 () = tokio::time::sleep(again) => {}
@@ -482,7 +521,7 @@ impl Scheduler {
     /// Keep a slot of a host for `ticket`: on `sticky`, its own, or on any
     /// one where its agents are signed in. Each host runs as many tickets
     /// as its `slots` in the settings of the moment, so a reload applies to
-    /// the next reservation.
+    /// the next reservation. None while the daemon is paused.
     fn reserve(
         &self,
         hub: &Arc<crate::host::Hub>,
@@ -490,6 +529,9 @@ impl Scheduler {
         sticky: Option<&str>,
     ) -> Option<Permit> {
         let svc = self.svc();
+        if svc.settings.daemon.paused {
+            return None;
+        }
         let hosts = &svc.settings.daemon.hosts;
         hub.reserve(
             ticket.id,
@@ -802,7 +844,7 @@ impl Scheduler {
 impl Slot {
     /// Whether it holds a worker slot or a host: a ticket cancelled while it
     /// waited for its slot holds neither.
-    const fn held(&self) -> bool {
+    pub(super) const fn held(&self) -> bool {
         self._local.is_some() || self.host.is_some()
     }
 
