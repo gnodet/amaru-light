@@ -75,8 +75,11 @@ clippy:
 ## variables in the environment would win over those and change the commits.
 NO_GIT_IDENTITY = env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_AUTHOR_DATE -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL -u GIT_COMMITTER_DATE
 
+## The tests make commits and pushes in repositories of their own. Git must not
+## take the settings of the machine there: a `core.hooksPath` replaces the hooks
+## that a test installs, and runs the machine's on each of those commits.
 test:
-	$(NO_GIT_IDENTITY) $(CARGO) test --locked --workspace
+	$(NO_GIT_IDENTITY) GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null $(CARGO) test --locked --workspace
 
 ## The tests of amaru-runtime that need PostgreSQL: a server at AMARU_TEST_POSTGRES,
 ## whose user may create databases (it makes some named amaru_test_*).
