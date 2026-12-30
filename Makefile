@@ -78,6 +78,11 @@ NO_GIT_IDENTITY = env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_AUTHOR_DATE 
 test:
 	$(NO_GIT_IDENTITY) $(CARGO) test --locked --workspace
 
+## The host's Git settings must not change what the tests do, nor how long they
+## take: they make thousands of commits in throwaway repositories, and a slow
+## hook in a global `core.hooksPath` would run on each. simhub does the same.
+test: export GIT_CONFIG_GLOBAL = /dev/null
+
 ## The tests of amaru-runtime that need PostgreSQL: a server at AMARU_TEST_POSTGRES,
 ## whose user may create databases (it makes some named amaru_test_*).
 test-postgres:
