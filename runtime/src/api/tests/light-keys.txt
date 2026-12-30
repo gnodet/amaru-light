@@ -76,6 +76,7 @@ effort.agents                 project: effort.profiles
 
 policy.poll_interval          policy: pollInterval
 policy.max_parallel           policy: maxParallel
+policy.paused                 dropped: Runtime's contract has no pause of its scheduler yet
 policy.bot_login              policy: botLogin
 policy.timezone               other: the page that shows the times; the API of Runtime gives them in UTC
 policy.guard_enabled          policy: guard.enabled
