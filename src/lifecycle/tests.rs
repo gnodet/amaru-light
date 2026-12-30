@@ -1,7 +1,7 @@
 //! End-to-end lifecycle tests: a fake forge, a fake agent CLI and real git.
 
 use super::*;
-use crate::testing::{Fake, assert_indicative, opening};
+use crate::testing::{Fake, PATIENCE, assert_indicative, opening};
 use crate::{
     forge::{Feedback, FeedbackKind},
     ticket::{
@@ -7094,11 +7094,11 @@ async fn a_cancel_stands_when_the_ticket_is_saved_during_the_delete() {
     remote_hook(&fake, &wait);
     let svc = fake.svc.clone();
     let cancel = tokio::spawn(async move { crate::actions::cancel(&svc, third.id).await });
-    for _ in 0..200 {
+    for _ in 0..PATIENCE {
         if marker.exists() {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(marker.exists(), "the delete never reached the remote");
     // A job saves the ticket while the delete is in flight.

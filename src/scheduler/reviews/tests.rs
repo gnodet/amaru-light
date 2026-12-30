@@ -5,7 +5,7 @@ use crate::{
     forge::{Feedback, NewReview, Submitted, Verdict},
     lifecycle::BLOCKED_LABEL,
     notify::Kind as Told,
-    testing::Fake,
+    testing::{Fake, PATIENCE},
     ticket::{Goal, State, Ticket},
 };
 use std::sync::Arc;
@@ -930,7 +930,7 @@ async fn reviewing_and_cleaning() -> (Fake, Arc<Scheduler>) {
 /// Until the scheduler's own pass freeing build output, spawned by a tick,
 /// has ended.
 async fn freed(scheduler: &Scheduler) {
-    for _ in 0..200 {
+    for _ in 0..PATIENCE {
         if !scheduler.freeing.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }

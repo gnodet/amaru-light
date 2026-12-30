@@ -1503,6 +1503,11 @@ fn write_settings(root: &Path, check: &str, extra: &str, guard: &str) -> PathBuf
     root.join("daemon.yaml")
 }
 
+/// How often a test looks, every 50 ms, for what must happen before it gives
+/// up. Only a hang takes that long: a ticket starts more than a hundred
+/// processes, which takes many seconds on a busy machine that scans each one.
+pub const PATIENCE: usize = 1200;
+
 /// A pull request's description without the marker that opens Amaru's part
 /// of it, so that a test reads its first line as a person does.
 pub fn opening(body: &str) -> &str {

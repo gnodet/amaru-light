@@ -1,4 +1,5 @@
 use super::*;
+use nix::{sys::signal::kill, unistd::Pid};
 
 fn shell(script: &str) -> Command {
     program(
@@ -178,14 +179,31 @@ async fn the_end_of_a_command_shows_the_rest() {
     assert_eq!(found.1, "key [key hidden]bc");
 }
 
+/// Wait until the command, which says its process id first, has ended and
+/// `terminal` knows it: the process is there until then.
+async fn exited(terminal: &Terminal) {
+    let gone = async {
+        loop {
+            let id = terminal.view().output.trim().parse().ok();
+            if id.is_some_and(|id| kill(Pid::from_raw(id), None).is_err()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(10), gone).await;
+    assert!(gone.is_ok(), "it did not exit: {:?}", terminal.view());
+}
+
 /// The stop comes while the output is still open, which a process that the
 /// command left behind holds. Several times, as the order could be a chance.
 #[tokio::test]
 async fn a_late_stop_does_not_lose_work_that_is_done_at_once() {
     let run = async || {
         let then: Then = Box::new(|_| Box::pin(async { "recorded".to_owned() }));
-        let terminal = Terminal::start(&mut shell("sleep 1 & exit 0"), Some(then), None).unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let terminal =
+            Terminal::start(&mut shell("echo $$; sleep 1 & exit 0"), Some(then), None).unwrap();
+        exited(&terminal).await;
         assert_eq!(terminal.view().end, None);
         terminal.stop();
         ended(&terminal).await.end
