@@ -8,7 +8,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/
 import { Tooltip } from '@/components/ui/tooltip'
 import { NotificationBell } from '@/features/notifications/notification-bell'
 import { ClaimDialog } from '@/features/tickets/claim-dialog'
-import { spanLabel } from '@/lib/settings'
+import { capacityText, spanLabel } from '@/lib/settings'
 import { infoQuery, ticketCountsQuery } from '@/lib/api/queries'
 import { countsToGroups } from '@/lib/tickets'
 import { cn } from '@/lib/utils'
@@ -90,9 +90,12 @@ export const REPO_URL = 'https://github.com/amaru-oss/amaru-light'
 function DaemonFooter() {
   const { data: info } = useQuery(infoQuery)
   if (!info) return null
-  const poll = `Polls every ${spanLabel(info.daemon.poll_interval)} · up to ${info.max_parallel} ${
-    info.max_parallel === 1 ? 'ticket' : 'tickets'
-  } at once`
+  const d = info.daemon
+  const poll = `Polls every ${spanLabel(d.poll_interval)} · ${capacityText(
+    d.max_parallel,
+    d.finishing,
+    d.paused,
+  )}`
   return (
     <div className="flex items-center gap-1 pl-3 text-caption text-muted-foreground">
       <span className="min-w-0 flex-1 truncate">

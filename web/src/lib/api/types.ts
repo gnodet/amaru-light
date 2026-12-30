@@ -482,6 +482,11 @@ export interface DaemonSettings {
   state_dir: string
   poll_interval: string
   max_parallel: number
+  /** No step that takes a worker starts on any machine. */
+  paused: boolean
+  /** Unfinished tickets whose worktree is on the daemon's machine: at
+   *  `max_parallel: 0` it still finishes them, one at a time. */
+  finishing: number
   gh: string
   /** The GitHub instance: github.com, or a GitHub Enterprise host. */
   github_host: string
@@ -1042,6 +1047,7 @@ export interface RepoLookup {
 export interface Policy {
   poll_interval?: string
   max_parallel?: number
+  paused?: boolean
   bot_login?: string
   timezone?: string
   guard_enabled?: boolean
@@ -1058,6 +1064,7 @@ export interface PolicyView {
   effective: {
     poll_interval: string
     max_parallel: number
+    paused: boolean
     bot_login: string | null
     timezone: string | null
     guard_enabled: boolean
@@ -1066,8 +1073,10 @@ export interface PolicyView {
     guard_timeout: string
   }
   stored: Policy
-  /** Hosts are on, so the daemon may work on no ticket of its own. */
+  /** Hosts are on, so the daemon may take no new ticket of its own. */
   hosts_enabled: boolean
+  /** Unfinished tickets whose worktree is on the daemon's machine. */
+  finishing: number
 }
 
 export interface SecretInfo {

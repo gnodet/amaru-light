@@ -1,6 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { commandLine, importedText, spanLabel } from './settings'
+import { capacityText, commandLine, importedText, spanLabel } from './settings'
 import { canSkipChecks, roundsText } from './tickets'
+
+describe('capacityText', () => {
+  it('says how many tickets run at once', () => {
+    expect(capacityText(1, 0, false)).toBe('up to 1 ticket at once')
+    expect(capacityText(3, 2, false)).toBe('up to 3 tickets at once')
+  })
+
+  it('says why a machine at 0 still works', () => {
+    expect(capacityText(0, 3, false)).toBe('no new ticket · finishing 3 tickets')
+    expect(capacityText(0, 1, false)).toBe('no new ticket · finishing 1 ticket')
+    expect(capacityText(0, 0, false)).toBe('no new ticket')
+  })
+
+  it('says that nothing starts while paused', () => {
+    expect(capacityText(2, 0, true)).toBe('paused: no step starts')
+    expect(capacityText(0, 3, true)).toBe('paused: no step starts')
+  })
+})
 
 describe('settings values', () => {
   it('words durations as the files write them', () => {
