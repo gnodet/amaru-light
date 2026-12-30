@@ -31,6 +31,11 @@ pub(super) fn names(numbers: &[u64]) -> String {
 /// is pushed as it is and the conflict is left to the pull request.
 pub const MAX_REBASE_TURNS: u32 = 2;
 
+/// Times in a row the agent may give up rebasing the branch, each time on a
+/// base that moved since, before a round that only asks for a rebase stops
+/// the ticket (`Job::rebase_spent`).
+pub const MAX_REBASE_GIVE_UPS: usize = 3;
+
 /// The commit of its one parent that a stacked ticket's branch was put on.
 const PARENT_TIP: &str = "PARENT_TIP";
 
@@ -92,16 +97,51 @@ impl Job<'_> {
         Ok(true)
     }
 
-    /// The base the branch should sit on, when the last push gave up rebasing
-    /// onto it as it is now (`rebase_given_up_at` is its current commit): the
-    /// agent had its rebase turns on this very base. Fetches the base.
-    pub(super) async fn gave_up_on_base(&self) -> Result<Option<String>> {
-        let Some(at) = self.ticket.rebase_given_up_at.as_deref() else {
+    /// Whether the agent spent its tries at rebasing the branch, which the
+    /// last push gave up on: the base and why, when it did. It did when the
+    /// base is still at the commit it gave up on (`rebase_given_up_at`), or
+    /// when it gave up [`MAX_REBASE_GIVE_UPS`] times in a row on a base that
+    /// kept moving. Not when the branch holds the base already, as when a
+    /// person merged it in: there is nothing to rebase, and GitHub has not
+    /// yet told that the new head merges. Fetches the base.
+    pub(super) async fn rebase_spent(&self) -> Result<Option<(String, String)>> {
+        let Some(at) = self.ticket.rebase_given_up_at.clone() else {
             return Ok(None);
         };
         let base = self.freshen_base().await?;
-        let now = self.svc.workspace.resolve(&self.worktree()?, &base).await?;
-        Ok((now == at).then_some(base))
+        let worktree = self.worktree()?;
+        let ws = &self.svc.workspace;
+        let now = ws.resolve(&worktree, &base).await?;
+        if ws.contains(&worktree, &now).await? {
+            return Ok(None);
+        }
+        if now == at {
+            let why = format!(
+                "the agent gave up after {MAX_REBASE_TURNS} turns, and `{base}` has not moved since"
+            );
+            return Ok(Some((base, why)));
+        }
+        let give_ups = self.give_ups_in_a_row()?;
+        if give_ups < MAX_REBASE_GIVE_UPS {
+            return Ok(None);
+        }
+        let why = format!("the agent gave up {give_ups} times in a row while `{base}` moved");
+        Ok(Some((base, why)))
+    }
+
+    /// How many times in a row the agent gave up rebasing the branch: the
+    /// `REBASE_GIVEN_UP` events since the last clean rebase (`BRANCH_REBASED`)
+    /// or unblock (`UNBLOCKED`), after which it starts afresh.
+    fn give_ups_in_a_row(&self) -> Result<usize> {
+        let store = &self.svc.store;
+        let mut since = 0;
+        for kind in ["BRANCH_REBASED", "UNBLOCKED"] {
+            if let Some(event) = store.last_event(self.ticket.id, kind)? {
+                since = since.max(event.id);
+            }
+        }
+        let give_ups = store.events_of_kind(self.ticket.id, "REBASE_GIVEN_UP")?;
+        Ok(give_ups.iter().filter(|e| e.id > since).count())
     }
 
     /// Stop rebasing the branch onto `base`, whose conflicts the agent did not

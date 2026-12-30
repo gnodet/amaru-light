@@ -355,8 +355,8 @@ fn round_kinds(feedback: &[Feedback]) -> Vec<&'static str> {
 }
 
 /// What the last `rounds` rounds were spent on, from the payloads of their
-/// `REVIEW_ROUND_COUNTED` events, as the end of the block reason: `: 3
-/// rounds used, 2 with review comments, 1 with failing checks`. A round
+/// `REVIEW_ROUND_COUNTED` events, as the end of the block reason, which
+/// says how many rounds: `: 2 with review comments, 1 with failing checks`. A round
 /// carrying two kinds counts under each. Rounds counted before the events
 /// were kept are said to be unrecorded. Empty without rounds.
 fn spent_by_kind(rounds: u32, payloads: &[serde_json::Value]) -> String {
@@ -365,7 +365,7 @@ fn spent_by_kind(rounds: u32, payloads: &[serde_json::Value]) -> String {
     }
     let wanted = usize::try_from(rounds).unwrap_or(usize::MAX);
     let recent = &payloads[payloads.len().saturating_sub(wanted)..];
-    let mut parts = vec![format!("{rounds} rounds used")];
+    let mut parts = Vec::new();
     for (kind, label) in [
         ("review", "review comments"),
         ("check", "failing checks"),
@@ -379,6 +379,9 @@ fn spent_by_kind(rounds: u32, payloads: &[serde_json::Value]) -> String {
     let unrecorded = wanted.saturating_sub(recent.len());
     if unrecorded > 0 {
         parts.push(format!("{unrecorded} not recorded"));
+    }
+    if parts.is_empty() {
+        return String::new();
     }
     format!(": {}", parts.join(", "))
 }
@@ -1300,24 +1303,24 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Stop a round that only asks for a rebase when the last push already
-    /// gave up rebasing onto the base as it is now: the agent had its rebase
-    /// turns on this very base and the branch still conflicts, so another
-    /// round would only push it again, and conflict again, for ever. Such
-    /// rounds do not count against `max_rounds`; this is their stop. Once the
-    /// base moves, the agent gets another try.
+    /// Stop a round that only asks for a rebase when the agent spent its
+    /// tries at the rebase (`Job::rebase_spent`): it gave up on the base as it
+    /// is now, or gave up again and again while the base kept moving. Another
+    /// round would only push the branch again, and conflict again, for ever.
+    /// Such rounds do not count against `max_rounds`; this is their stop. The
+    /// ticket stays blocked until a person unblocks it, which gives the agent
+    /// fresh rebase turns.
     async fn require_rebase_left(&self, feedback: &[Feedback]) -> Result<()> {
         if !conflict_only(feedback) {
             return Ok(());
         }
-        let Some(base) = Box::pin(self.gave_up_on_base()).await? else {
+        let Some((base, why)) = Box::pin(self.rebase_spent()).await? else {
             return Ok(());
         };
-        let turns = super::history::MAX_REBASE_TURNS;
         Err(blocked(format!(
-            "the branch could not be rebased onto `{base}` after {turns} attempts of the \
-             agent: resolve the conflicts on the branch, or unblock the ticket to let the \
-             agent try again"
+            "the branch could not be rebased onto `{base}`: {why}. Resolve the conflicts \
+             on the branch and unblock the ticket, or unblock it as it is to give the \
+             agent fresh rebase turns"
         )))
     }
 
@@ -1795,15 +1798,12 @@ mod tests {
         // Only the last `rounds` events: an older one is from before an unblock.
         let old = json!({ "kinds": ["conflict"] });
         let said = spent_by_kind(2, &[old, review.clone(), both.clone()]);
-        assert_eq!(
-            said,
-            ": 2 rounds used, 2 with review comments, 1 with failing checks"
-        );
+        assert_eq!(said, ": 2 with review comments, 1 with failing checks");
         // Rounds counted before the events were kept.
         let said = spent_by_kind(3, &[both]);
         assert_eq!(
             said,
-            ": 3 rounds used, 1 with review comments, 1 with failing checks, 2 not recorded"
+            ": 1 with review comments, 1 with failing checks, 2 not recorded"
         );
         assert_eq!(spent_by_kind(0, &[review]), "");
     }

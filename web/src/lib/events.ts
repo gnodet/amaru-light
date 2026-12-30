@@ -34,6 +34,19 @@ export interface EventView {
   hidden?: boolean
 }
 
+/** What a review round counted against `review.max_rounds` was about. */
+const ROUND_KINDS: Record<string, string> = {
+  review: 'review comments',
+  check: 'failing checks',
+  conflict: 'a merge conflict',
+}
+
+function roundCounted(p: Record<string, unknown>): string {
+  const kinds = Array.isArray(p.kinds) ? p.kinds.map((k) => ROUND_KINDS[str(k)] ?? str(k)) : []
+  const about = kinds.length ? `: ${kinds.join(', ')}` : ''
+  return `Review round ${str(p.round)} counted${about}`
+}
+
 /** What a person decided about a note in an approval. */
 function followUp(p: Record<string, unknown>): string {
   const asked = `from the ${str(p.by)}`
@@ -491,6 +504,8 @@ export function describe(e: TicketEvent, zone: string): EventView {
         `${str(p.name)} ${VERDICT[str(p.verdict)] ?? 'reviewed'}: ${str(p.summary)}`,
         { detail: review(p) || undefined, markdownDetail: true, fold: true },
       )
+    case 'REVIEW_ROUND_COUNTED':
+      return v('quiet', roundCounted(p))
     case 'REVIEW_DIRECTED':
       return v('quiet', 'The directions are for every reviewer', { hidden: true })
     case 'ROUND_REQUESTED':

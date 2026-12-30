@@ -2428,6 +2428,84 @@ async fn a_branch_that_cannot_be_rebased_stops_on_the_rebase() {
     rebased_after_the_unblock(&fake, ticket, &branch).await;
 }
 
+/// #612: the base moves after each give-up, so the branch never sits on the
+/// commit the agent gave up on. Each round still costs a turn and the rebase
+/// turns, and `max_rounds` no longer bounds them: the ticket stops once the
+/// agent gave up `MAX_REBASE_GIVE_UPS` times in a row.
+#[tokio::test]
+async fn a_branch_that_cannot_be_rebased_onto_a_moving_base_stops_too() {
+    let fake = Fake::new("").await;
+    let mut ticket = drive(&fake, fake.claim(1).await).await;
+    std::fs::write(fake.dir.path().join("agent/half-rebase"), "").unwrap();
+    std::fs::write(fake.dir.path().join("agent/stubborn"), "").unwrap();
+    let rounds = crate::lifecycle::history::MAX_REBASE_GIVE_UPS;
+    for n in 1..=rounds {
+        // `main` moves, and the head pushed as it was conflicts with it.
+        conflict_again(&fake, &format!("sha-{n}")).await;
+        ticket = poll_review(&fake.svc, ticket).await.unwrap();
+        assert_eq!(ticket.state, State::AddressingReview);
+        ticket = drive(&fake, ticket).await;
+        assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    }
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    let give_ups = events.iter().filter(|e| e.kind == "REBASE_GIVEN_UP");
+    assert_eq!(give_ups.count(), rounds);
+    conflict_again(&fake, "sha-last").await;
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let prompts = fake.prompts().len();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::Blocked);
+    let reason = ticket.reason.unwrap();
+    assert!(
+        reason.contains(&format!("gave up {rounds} times in a row")),
+        "{reason}"
+    );
+    assert_eq!(fake.prompts().len(), prompts, "no turn ran");
+    assert_eq!(ticket.review_rounds, 0);
+}
+
+/// A person rebases `branch` onto `main` by hand, resolving the conflict with
+/// the branch's files, and force-pushes it.
+async fn rebase_by_hand(fake: &Fake, branch: &str) {
+    let tree = format!("{branch}^{{tree}}");
+    let tree = fake.upstream_git(&["rev-parse", &tree]).await.unwrap();
+    let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    let commit = ["commit-tree", tree.trim(), "-p", "main", "-m", "Resolve"];
+    let commit = fake.upstream_git(&[&id[..], &commit[..]].concat()).await;
+    let (reference, commit) = (format!("refs/heads/{branch}"), commit.unwrap());
+    let args = ["update-ref", &reference, commit.trim()];
+    fake.upstream_git(&args).await.unwrap();
+}
+
+/// A branch that holds its base already, as when a person rebased it by hand
+/// after the agent gave up, has nothing to rebase: a conflict that GitHub
+/// still reports for its new head, before it computed it again, does not stop
+/// the ticket on the rebase.
+#[tokio::test]
+async fn a_branch_that_holds_its_base_is_not_stopped_on_the_rebase() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let branch = ticket.branch.clone().unwrap();
+    std::fs::write(fake.dir.path().join("agent/half-rebase"), "").unwrap();
+    std::fs::write(fake.dir.path().join("agent/stubborn"), "").unwrap();
+    conflict_again(&fake, "sha-1").await;
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert!(has_event(&fake, &ticket, "REBASE_GIVEN_UP"));
+    rebase_by_hand(&fake, &branch).await;
+    fake.forge.set_head("sha-2");
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(pushed_onto_main(&fake, &branch).await);
+    let handled = &ticket.handled_feedback;
+    assert!(
+        handled.contains(&"conflict-sha-2".to_owned()),
+        "{handled:?}"
+    );
+}
+
 /// The agent rebases the branch once the ticket is unblocked, and handles the
 /// conflict it stopped on.
 async fn rebased_after_the_unblock(fake: &Fake, ticket: Ticket, branch: &str) {
@@ -2457,7 +2535,7 @@ async fn the_block_on_max_rounds_names_what_the_rounds_were_spent_on() {
     assert_eq!(
         ticket.reason.as_deref(),
         Some(
-            "review feedback is still open after 1 rounds: 1 rounds used, \
+            "review feedback is still open after 1 rounds: \
              1 with review comments, 1 with merge conflicts"
         )
     );

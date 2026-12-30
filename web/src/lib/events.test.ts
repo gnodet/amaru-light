@@ -42,6 +42,15 @@ it('shows tool name and folds input', () => {
   expect(v.detail).toBe('cargo test\n--workspace')
 })
 
+it('says what a counted review round was about', () => {
+  const v = describe(event('REVIEW_ROUND_COUNTED', { round: 2, kinds: ['review', 'conflict'] }))
+  expect(v).toMatchObject({
+    tone: 'quiet',
+    text: 'Review round 2 counted: review comments, a merge conflict',
+  })
+  expect(describe(event('REVIEW_ROUND_COUNTED', { round: 1 })).text).toBe('Review round 1 counted')
+})
+
 it('shows tool name without input', () => {
   const v = describe(event('AGENT_TOOL', { tool: 'Bash' }))
   expect(v).toMatchObject({ tone: 'tool', text: 'Bash', code: true })
