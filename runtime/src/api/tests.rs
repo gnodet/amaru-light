@@ -522,6 +522,21 @@ struct Started {
     folder: StateFolder,
 }
 
+/// Take the state folder, which the start before may have just let go of.
+/// The lock can outlive it for a moment: a child process that another test
+/// forks then holds a copy of the lock's file until it runs its program, and
+/// a machine that checks each program it starts makes that moment long.
+async fn take_folder(path: &FilePath) -> StateFolder {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let opened = StateFolder::open(path);
+        if opened.is_ok() || std::time::Instant::now() >= deadline {
+            return opened.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
@@ -544,7 +559,7 @@ impl Fixture {
     }
 
     async fn with(&self, operations: impl FnOnce(&Database) -> Vec<Operation>) -> Started {
-        let folder = StateFolder::open(&self.folder.path().join("state")).unwrap();
+        let folder = take_folder(&self.folder.path().join("state")).await;
         let database = Database::sqlite(&folder).await.unwrap();
         let code = SignInCode::new(folder.path());
         let access = Access::new(database.clone(), code.clone());
