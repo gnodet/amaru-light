@@ -517,6 +517,20 @@ it('says who holds the worker slots and where the ticket stands', () => {
   expect(v.detail).toBe('Held by me/app#1 (PUBLISHING), me/app#2 (IMPLEMENTING)')
 })
 
+it('says that a worker slot wait comes from the pause', () => {
+  const v = describe(
+    event('WAITING_FOR_SLOT', {
+      state: 'CHECKING',
+      holders: [],
+      position: 1,
+      waiting: 1,
+      paused: true,
+    }),
+  )
+  expect(v.text).toBe('Waiting for a worker slot: 1st of 1')
+  expect(v.detail).toBe('The daemon is paused: no step starts until it is resumed')
+})
+
 it('reads worker slot waits recorded before the queue', () => {
   const v = describe(event('WAITING_FOR_SLOT', { state: 'QUEUED', busy: ['me/app#1 (CHECKING)'] }))
   expect(v.text).toBe('Waiting for a worker slot, held by me/app#1 (CHECKING)')

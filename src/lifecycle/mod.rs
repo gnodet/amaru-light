@@ -611,10 +611,28 @@ pub fn blocked(reason: impl Into<String>) -> anyhow::Error {
     Blocked(reason.into()).into()
 }
 
-/// Whether a ticket, at the step it is at now, should give its worker slot to a
-/// waiting job that outranks it: asked at each state change of a job that
-/// holds a slot.
-pub type Outranked = Arc<dyn Fn(&Ticket) -> bool + Send + Sync>;
+/// Whether a ticket, at the step it is at now, should give its worker slot
+/// up, and why: asked at each state change of a job that holds a slot.
+pub type Outranked = Arc<dyn Fn(&Ticket) -> Option<Yield> + Send + Sync>;
+
+/// Why a job gives its worker slot up at a state change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Yield {
+    /// A waiting job outranks the ticket's new step.
+    Outranked,
+    /// The daemon is paused: no step starts until it is resumed.
+    Paused,
+}
+
+impl Yield {
+    /// What the job's log says when it stops.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Outranked => "gives its worker slot to a ticket nearer done",
+            Self::Paused => "gives its worker slot up: the daemon is paused",
+        }
+    }
+}
 
 /// The error of setting the git remotes. A host that went away says nothing
 /// about the ticket, so it passes through for the scheduler to wait on; so
@@ -730,14 +748,26 @@ impl<'a> Job<'a> {
         self
     }
 
-    /// Whether the job holds a slot that a waiting job nearer done should
-    /// have instead, now that the ticket is in its current state.
-    fn outranked(&self) -> bool {
-        self.worker == Some(true)
-            && self
-                .outranked
-                .as_ref()
-                .is_some_and(|outranked| outranked(&self.ticket))
+    /// Whether the job should give its slot up now that the ticket is in
+    /// its current state, and why: a waiting job nearer done should have it,
+    /// or the daemon is paused.
+    fn yields(&self) -> Option<Yield> {
+        if self.worker != Some(true) {
+            return None;
+        }
+        self.outranked
+            .as_ref()
+            .and_then(|outranked| outranked(&self.ticket))
+    }
+
+    /// Whether the job gives its slot up now (see [`Self::yields`]), with
+    /// why in its log.
+    fn gives_slot_up(&self) -> bool {
+        let why = self.yields();
+        if let Some(why) = why {
+            self.log(why.reason());
+        }
+        why.is_some()
     }
 
     pub fn into_ticket(self) -> Ticket {
@@ -995,14 +1025,14 @@ impl<'a> Job<'a> {
 
     /// Whether the job stops here and leaves the ticket to the scheduler:
     /// its need for a slot changed, or it entered a new step (`at` is the
-    /// last one seen) that a waiting ticket nearer done outranks.
+    /// last one seen) that a waiting ticket nearer done outranks, or the
+    /// daemon is paused.
     fn hands_back(&self, at: &mut State) -> bool {
         if !self.slot_fits() {
             return true;
         }
         if self.ticket.state != *at {
-            if self.outranked() {
-                self.log("gives its worker slot to a ticket nearer done");
+            if self.gives_slot_up() {
                 return true;
             }
             *at = self.ticket.state;
