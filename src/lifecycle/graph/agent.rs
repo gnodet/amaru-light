@@ -269,6 +269,7 @@ impl Job<'_> {
         Box::pin(self.prepare_agent_input()).await?;
         let prompt = self.step_prompt(t, spec).await?;
         let prompt = self.with_guidance(prompt)?;
+        let before = self.head().await?;
         let report = self.step_turn(&agent, &prompt, mode).await?;
         let (report, invalid) = Box::pin(self.challenge((t, spec), &agent, report)).await?;
         self.commit_leftovers("Complete the agent's changes")
@@ -291,6 +292,9 @@ impl Job<'_> {
             return Ok(Exec::Ended(Box::new(Outcome::failed(error))));
         }
         self.record_report(t.run.id, &report).await?;
+        // A step that changed the branch says what the change is now; one that
+        // only looked at it (a review, an analysis) does not.
+        self.describe_if_moved(&before).await?;
         Ok(Exec::Ended(Box::new(outcome(&report))))
     }
 

@@ -1697,6 +1697,7 @@ fn external_pr(number: u64) -> crate::forge::PullRequest {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     }
 }
 

@@ -205,11 +205,12 @@ impl Job<'_> {
         self.delivered = guidance.iter().map(|g| g.id).collect();
         self.ticket.fix_rounds = 0;
         let agent = self.phase_agent(Phase::Implement)?;
+        let before = self.head().await?;
         let report = self.turn(&agent, &prompt, Session::Ticket).await?;
         // An escalation of this turn gives this guidance back, with the new
         // level, for the stronger agent.
         self.guiding = guidance.iter().map(|g| g.id).collect();
-        let escalated = Box::pin(self.after_guidance(report)).await;
+        let escalated = Box::pin(self.after_guidance(report, &before)).await;
         self.guiding.clear();
         escalated
     }
@@ -221,22 +222,22 @@ impl Job<'_> {
         let mut vars = self.issue_vars();
         vars.push(("guidance".into(), directions(guidance)));
         vars.push(("situation".into(), self.situation(guidance)));
-        let prompt = self.svc.prompts.render("guide", &as_refs(&vars)) + notes;
+        let prompt =
+            self.svc.prompts.render("guide", &as_refs(&vars)) + self.description_note() + notes;
         self.fresh_prompt(prompt).await
     }
 
-    /// Settle and record the report of a guidance turn, and keep what it did;
-    /// true when the agent could not follow it and the ticket escalated.
-    async fn after_guidance(&mut self, report: Report) -> Result<bool> {
+    /// Settle and record the report of a guidance turn, and keep what it did,
+    /// with its summary as the summary of the change when it moved the branch
+    /// from `before`; true when the agent could not follow it and the ticket
+    /// escalated.
+    async fn after_guidance(&mut self, report: Report, before: &str) -> Result<bool> {
         self.forget_check_failure();
         let (report, challenges) = self.settle(report).await?;
-        if let Some(round) = self.ticket.review.as_mut() {
-            if !report.replies.is_empty() {
-                round.replies.clone_from(&report.replies);
-            }
-            round.assumptions.extend(report.assumptions.iter().cloned());
-        }
-        let escalated = self.conclude(report, challenges).await?.is_some();
+        let escalated = self
+            .conclude_round(report, challenges, false)
+            .await?
+            .is_some();
         self.commit_leftovers("Follow the operator's guidance")
             .await?;
         if escalated {
@@ -244,6 +245,7 @@ impl Job<'_> {
             // guidance next.
             return Ok(true);
         }
+        self.describe_if_moved(before).await?;
         self.require_commits().await?;
         Ok(false)
     }

@@ -6,7 +6,7 @@ use crate::{
     db::RunQuery,
     forge::{Submitted, Verdict},
     lifecycle::{BLOCKED_LABEL, Job, StepEnd, WORKING_LABEL, poll_review},
-    testing::{Fake, assert_indicative},
+    testing::{Fake, assert_indicative, opening},
     ticket::{Decided, Goal, Owed, Ticket},
     workflow::{
         builtin::{ANALYSIS_ID, DEFAULT_ID},
@@ -1367,6 +1367,7 @@ fn adoptable(fake: &Fake) {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     };
     fake.forge.add_external_pr(1, ext);
 }
@@ -2843,7 +2844,7 @@ async fn the_default_workflow_implements_an_issue_of_another_repository() {
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert!(fake.prompts()[0].contains("its change belongs in me/app"));
     let forge = fake.forge.state();
-    assert!(forge.prs[0].body.starts_with("Closes org/issues#1\n"));
+    assert!(opening(&forge.prs[0].body).starts_with("Closes org/issues#1\n"));
 }
 
 #[tokio::test]
@@ -2855,7 +2856,7 @@ async fn the_default_workflow_reports_partial_work() {
     let ticket = fake.drive(fake.claim(1).await).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     let forge = fake.forge.state();
-    assert!(forge.prs[0].body.starts_with("Part of #1"));
+    assert!(opening(&forge.prs[0].body).starts_with("Part of #1"));
 }
 
 /// The pull request of a workflow whose agent steps, one after another,
@@ -2884,9 +2885,9 @@ const FINISHED: &str = r#""complete":true,"#;
 #[tokio::test]
 async fn an_agent_step_that_leaves_part_out_does_not_close_the_issue() {
     let (_fake, body) = pull_request_after(&[LEFT_OUT]).await;
-    assert!(body.starts_with("Part of #1"), "{body}");
+    assert!(opening(&body).starts_with("Part of #1"), "{body}");
     let (_fake, body) = pull_request_after(&[""]).await;
-    assert!(body.starts_with("Closes #1"), "{body}");
+    assert!(opening(&body).starts_with("Closes #1"), "{body}");
 }
 
 /// A later step that says nothing about it, such as a review, does not make
@@ -2894,12 +2895,12 @@ async fn an_agent_step_that_leaves_part_out_does_not_close_the_issue() {
 #[tokio::test]
 async fn partial_work_stays_partial_until_a_step_finishes_it() {
     let (fake, body) = pull_request_after(&[LEFT_OUT, ""]).await;
-    assert!(body.starts_with("Part of #1"), "{body}");
+    assert!(opening(&body).starts_with("Part of #1"), "{body}");
     let prompts = fake.prompts();
     assert!(!prompts[0].contains(PART_LEFT_OUT), "{}", prompts[0]);
     assert!(prompts[1].contains(PART_LEFT_OUT), "{}", prompts[1]);
     let (_fake, body) = pull_request_after(&[LEFT_OUT, FINISHED, ""]).await;
-    assert!(body.starts_with("Closes #1"), "{body}");
+    assert!(opening(&body).starts_with("Closes #1"), "{body}");
 }
 
 /// A label or a project can map to the Analysis workflow: the ticket analyzes
@@ -3033,7 +3034,7 @@ fn assert_guided(fake: &Fake, answers: bool) {
     assert_eq!(prompts.len(), if answers { 3 } else { 4 }, "{prompts:#?}");
     assert_eq!(prompts[2].contains("stepped in on your work"), !answers);
     let body = fake.forge.state().prs[0].body.clone();
-    assert!(body.starts_with("Closes #1"), "{body}");
+    assert!(opening(&body).starts_with("Closes #1"), "{body}");
     let summary = if answers {
         "Added the feature"
     } else {
@@ -3083,7 +3084,7 @@ async fn an_agent_step_keeps_what_the_implement_step_left_out() {
     let ticket = run_flow(&fake, &graph).await;
     assert_eq!(ticket.state, State::Done, "{:?}", ticket.reason);
     let body = fake.forge.state().prs[0].body.clone();
-    assert!(body.starts_with("Part of #1"), "{body}");
+    assert!(opening(&body).starts_with("Part of #1"), "{body}");
 }
 
 /// Agent step `a` reporting `complete` as given, a check that the agent has to
@@ -3108,10 +3109,10 @@ async fn pull_request_after_a_fix(said: &str, fix: Option<&str>) -> (Fake, Strin
 #[tokio::test]
 async fn a_check_fix_does_not_make_the_work_partial_or_complete() {
     let (fake, body) = pull_request_after_a_fix("", None).await;
-    assert!(body.starts_with("Closes #1"), "{body}");
+    assert!(opening(&body).starts_with("Closes #1"), "{body}");
     assert!(fake.prompts().iter().all(|p| !p.contains(PART_LEFT_OUT)));
     let (_fake, body) = pull_request_after_a_fix(LEFT_OUT, None).await;
-    assert!(body.starts_with("Part of #1"), "{body}");
+    assert!(opening(&body).starts_with("Part of #1"), "{body}");
 }
 
 /// A turn outside the workflow's own agent steps is told what was left out,
@@ -3120,7 +3121,7 @@ async fn a_check_fix_does_not_make_the_work_partial_or_complete() {
 async fn a_check_fix_that_finishes_the_rest_makes_the_work_complete() {
     let fixed = r#"{"status":"done","summary":"Fixed, and the rest","complete":true}"#;
     let (fake, body) = pull_request_after_a_fix(LEFT_OUT, Some(fixed)).await;
-    assert!(body.starts_with("Closes #1"), "{body}");
+    assert!(opening(&body).starts_with("Closes #1"), "{body}");
     let prompts = fake.prompts();
     assert!(prompts[1].contains("project check"), "{}", prompts[1]);
     assert!(prompts[1].contains(PART_LEFT_OUT), "{}", prompts[1]);

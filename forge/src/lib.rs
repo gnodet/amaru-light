@@ -119,6 +119,9 @@ pub struct PullRequest {
     /// As in [`Pull::requested_reviewers`].
     #[serde(default)]
     pub requested_reviewers: Vec<String>,
+    /// Its description, as it reads now.
+    #[serde(default)]
+    pub body: String,
 }
 
 /// A pull request as the intake of reviews and a reviewer read it: what
@@ -791,6 +794,10 @@ pub trait Forge: Send + Sync {
     /// nothing, for forges with no review requests.
     async fn request_review(&self, _repo: &str, _pr: u64, _reviewers: &[String]) -> Result<()> {
         Ok(())
+    }
+    /// Replace the description of a pull request.
+    async fn edit_pr_body(&self, repo: &str, pr: u64, _body: &str) -> Result<()> {
+        anyhow::bail!("this forge cannot change the description of {repo}#{pr}")
     }
     /// Change the base branch of a pull request on the forge.
     async fn retarget_pr(&self, _repo: &str, _pr_number: u64, _new_base: &str) -> Result<()> {

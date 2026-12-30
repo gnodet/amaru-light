@@ -1082,8 +1082,8 @@ async fn implements_an_issue_of_another_repository() {
     assert_eq!(pulls.len(), 1, "{pulls:#?}");
     let pull = &pulls[0];
     assert_eq!(pull.pr.as_ref().unwrap().head_repo, "bot/app");
-    let closes = format!("Closes me/issues#{number}\n");
-    assert!(pull.body.starts_with(&closes), "{}", pull.body);
+    let closes = format!("Closes me/issues#{number}");
+    assert!(closing_line(&pull.body) == closes, "{}", pull.body);
 
     // A person merges it: the code lands in me/app, the issue in me/issues
     // closes, and the ticket ends. me/app's own #1 is untouched.
@@ -1888,6 +1888,8 @@ fn refuse_retargets(world: &World, pr: u64, times: u32) {
         status: 502,
         after: false,
         times,
+        // The retarget, not an edit of the description.
+        body_has: Some("\"base\"".into()),
     });
 }
 
@@ -2031,6 +2033,75 @@ async fn shows_what_kimi_did(world: &World, ticket: &Value) {
     assert_eq!((texts.len(), tools.len()), (4, 2), "{events:#?}");
     assert!(texts[0].contains("Let me look.") && texts[1].contains("Done."));
     assert!(tools[0].contains("Bash") && tools[0].contains("README.md"));
+}
+
+/// The pull request's description shows the change, not the last turn: a fix
+/// turn that changes nothing leaves the implement turn's summary, and a review
+/// round updates Amaru's part of the description while what a person wrote
+/// around it stays. The round's note links to it instead of repeating it.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn keeps_the_description_of_the_change_up_to_date() {
+    let setup = Setup {
+        // Fails twice, as a machine that is not ready does: the daemon runs a
+        // failed check once more before it asks the agent to fix it.
+        check: "n=$(($(cat {root}/runs 2>/dev/null || echo 0) + 1)); echo $n > {root}/runs; [ $n -ge 3 ]",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let implement = json!({ "when": "implement", "files": { "feature.txt": "done\n" },
+        "summary": "Adds the feature" });
+    let fix = json!({ "when": "fix_checks", "summary": "The machine was not ready" });
+    let answer = json!({ "when": "address_review", "files": { "README.md": "docs\n" },
+        "summary": "Adds the feature, with docs", "assumptions": ["Docs go in the README"] });
+    world.scenario(&json!({ "turns": [implement, fix, answer] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement", "fix_checks"]);
+    let body = world.hub.item("me/app", pr).unwrap().body;
+    assert!(body.contains("Adds the feature"), "{body}");
+    assert!(!body.contains("not ready"), "{body}");
+
+    let closing = closing_line(&body);
+    assert!(closing.starts_with(&format!("Closes #{number}")), "{body}");
+    let note = "A person's note, above Amaru's part.";
+    let edited = format!("{note}\n\n{body}");
+    world.hub.edit_body("me/app", pr, &edited).unwrap();
+    review(&world, pr);
+    world.answered(pr).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    described_after_the_round(&world, pr, note);
+    let body = world.hub.item("me/app", pr).unwrap().body;
+    assert_eq!(closing_line(&body), closing, "{body}");
+    check_invariants(&world);
+}
+
+/// The line that opens Amaru's part of a description: how the pull request
+/// refers to its issue.
+fn closing_line(body: &str) -> String {
+    let mut lines = body
+        .lines()
+        .skip_while(|l| !l.starts_with("<!-- amaru:description"));
+    lines.nth(1).unwrap_or_default().to_owned()
+}
+
+/// After the review round of `keeps_the_description_of_the_change_up_to_date`:
+/// the description has the round's summary, decision and commit once, below
+/// the person's `note`, and the round's note links to it.
+fn described_after_the_round(world: &World, pr: u64, note: &str) {
+    let item = world.hub.item("me/app", pr).unwrap();
+    let body = item.body.clone();
+    assert!(body.starts_with(note), "{body}");
+    assert!(body.contains("Adds the feature, with docs"), "{body}");
+    assert_eq!(body.matches("Docs go in the README").count(), 1, "{body}");
+    assert!(body.contains("simhub-agent: address_review"), "{body}");
+    assert_eq!(body.matches("## Summary").count(), 1, "{body}");
+    let said = bot_comments(&item)
+        .find(|c| c.starts_with("Amaru addressed"))
+        .unwrap();
+    assert!(said.contains("description"), "{said}");
+    assert!(!said.contains("Adds the feature"), "{said}");
+    assert!(said.contains("Docs go in the README"), "{said}");
 }
 
 /// A check that runs into its limit is not the agent's to fix: the ticket stops
@@ -4529,6 +4600,7 @@ async fn opens_one_pull_request_when_github_loses_the_answer() {
         status: 502,
         after: true,
         times: 1,
+        body_has: None,
     });
     let number = world
         .hub
@@ -4581,7 +4653,7 @@ fn jira_pull_request(world: &World) -> u64 {
     assert_eq!(pulls.len(), 1, "{pulls:#?}");
     assert_eq!(pulls[0].pr.as_ref().unwrap().head_repo, "bot/app");
     let body = &pulls[0].body;
-    assert!(body.starts_with("Fixes [APP-1]("), "{body}");
+    assert!(closing_line(body).starts_with("Fixes [APP-1]("), "{body}");
     pulls[0].number
 }
 
@@ -4687,6 +4759,7 @@ async fn a_jira_that_refuses_comments_does_not_stop_the_work() {
         status: 403,
         after: false,
         times: u32::MAX,
+        body_has: None,
     });
     let world = jira_start(world);
     world.wait_for(1, "AWAITING_REVIEW").await;
@@ -4802,7 +4875,7 @@ async fn a_jira_issue_is_not_derailed_by_a_github_pull_request() {
     let pulls = world.hub.pulls("me/app");
     let mine = pulls
         .iter()
-        .find(|p| p.body.starts_with("Fixes [APP-1]("))
+        .find(|p| closing_line(&p.body).starts_with("Fixes [APP-1]("))
         .expect("APP-1 opened its own pull request");
     assert_ne!(
         mine.number, other,
@@ -7044,7 +7117,10 @@ async fn an_agent_step_that_leaves_part_out_keeps_the_issue_open() {
     opened_from_the_fork(&world, number, &ticket).await;
     assert_eq!(step_turns(&world).len(), 2);
     let body = world.hub.pulls("me/app")[0].body.clone();
-    assert!(body.starts_with(&format!("Part of #{number}")), "{body}");
+    assert!(
+        closing_line(&body).starts_with(&format!("Part of #{number}")),
+        "{body}"
+    );
     check_invariants(&world);
 }
 
@@ -7359,8 +7435,9 @@ async fn redacted_in(world: &World, id: &Value) -> Vec<String> {
     .collect()
 }
 
-/// The note about a review round and the replies in its threads are screened
-/// like the pull request itself, and the ticket records each.
+/// The description a review round writes and the replies in its threads are
+/// screened like the pull request it opened, and the ticket records each. The
+/// round's note links to the description, which has the round's summary.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_secret_the_agent_writes_is_kept_out_of_notes_and_replies() {
@@ -7377,16 +7454,20 @@ async fn a_secret_the_agent_writes_is_kept_out_of_notes_and_replies() {
 
     let item = world.hub.item("me/app", pr).unwrap();
     let notes: Vec<&str> = bot_comments(&item).collect();
-    let note = |text: &str| notes.iter().any(|n| n.contains(text));
-    assert!(note("Summary [redacted secret]"), "{notes:#?}");
-    assert!(!note(BOT_TOKEN), "{notes:#?}");
+    assert!(!notes.iter().any(|n| n.contains(BOT_TOKEN)), "{notes:#?}");
+    assert!(
+        item.body.contains("Summary [redacted secret]"),
+        "{}",
+        item.body
+    );
+    assert!(!item.body.contains(BOT_TOKEN), "{}", item.body);
     let lines = &item.pr.as_ref().unwrap().line_comments;
     let mut replies = lines
         .iter()
         .filter(|c| c.user == "bot" && c.in_reply_to == Some(on_line));
     assert_eq!(replies.next().unwrap().body, "Reply [redacted secret]");
     let places = redacted_in(&world, &ticket["id"]).await;
-    for place in ["pull request comment", "pull request reply"] {
+    for place in ["pull request", "pull request reply"] {
         assert!(places.iter().any(|p| p == place), "{place}: {places:?}");
     }
     check_invariants(&world);

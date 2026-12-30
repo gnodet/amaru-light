@@ -236,7 +236,7 @@ case "$prompt" in
     if [ -f "$dir/rebase-stuck" ]; then rm "$dir/rebase-stuck"
       echo '{"status":"blocked","summary":"Stuck","blocker":{"kind":"access","detail":"Add the token"}}' > .amaru/result.json
     else echo '{"status":"done","summary":"Rebased"}' > .amaru/result.json; fi ;;
-  *"received this feedback"*) echo renamed > feature.txt; c commit -qam rename
+  *"received this feedback"*) if [ ! -f "$dir/no-change" ]; then echo renamed > feature.txt; c commit -qam rename; fi
     next=$(ls "$dir"/reply-* 2>/dev/null | sort | head -n 1)
     if [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
     else echo '{"status":"done","summary":"Renamed","replies":[{"thread_id":"line-7","body":"renamed"}]}' > .amaru/result.json; fi ;;
@@ -460,6 +460,10 @@ pub struct ForgeState {
     pub pr_labels_error: Option<String>,
     /// PRs retargeted to a new base, as `(pr_number, new_base)`.
     pub retargets: Vec<(u64, String)>,
+    /// Descriptions written over an open pull request's, as `(pr_number, body)`.
+    pub body_edits: Vec<(u64, String)>,
+    /// The error `edit_pr_body` fails with, as when GitHub answers 502.
+    pub body_edit_error: Option<String>,
     /// The error `retarget_pr` fails with, as when GitHub answers 502.
     pub retarget_error: Option<String>,
     /// When set, `retarget_pr` waits for a permit before the forge answers,
@@ -660,6 +664,7 @@ impl FakeForge {
             updated_at: String::new(),
             review_comments: 0,
             requested_reviewers: Vec::new(),
+            body: pr.body.clone(),
         }
     }
     /// One of `ForgeState::pulls`, as a pull request to follow.
@@ -681,6 +686,7 @@ impl FakeForge {
             updated_at: String::new(),
             review_comments: 0,
             requested_reviewers: pull.requested_reviewers,
+            body: pull.body,
         })
     }
     /// A pull request someone opened (`push_pull`), with the title its author
@@ -1214,6 +1220,22 @@ impl Forge for FakeForge {
         state.requested_reviewers.push((pr, reviewers.to_vec()));
         Ok(())
     }
+    async fn edit_pr_body(&self, _: &str, pr: u64, body: &str) -> Result<()> {
+        let mut state = self.state();
+        if let Some(error) = state.body_edit_error.clone() {
+            bail!(error);
+        }
+        state.body_edits.push((pr, body.to_owned()));
+        // Pull request `100 + i` is `prs[i]`, as in `retarget_pr`.
+        let index = pr.checked_sub(100).and_then(|i| usize::try_from(i).ok());
+        if let Some(found) = index.and_then(|i| state.prs.get_mut(i)) {
+            found.body = body.to_owned();
+        }
+        for pull in state.pulls.iter_mut().filter(|p| p.number == pr) {
+            pull.body = body.to_owned();
+        }
+        Ok(())
+    }
     async fn retarget_pr(&self, _: &str, pr_number: u64, new_base: &str) -> Result<()> {
         let gate = self.state().retarget_gate.clone();
         if let Some(gate) = gate {
@@ -1479,6 +1501,15 @@ fn write_settings(root: &Path, check: &str, extra: &str, guard: &str) -> PathBuf
     );
     std::fs::write(root.join("daemon.yaml"), daemon).unwrap();
     root.join("daemon.yaml")
+}
+
+/// A pull request's description without the marker that opens Amaru's part
+/// of it, so that a test reads its first line as a person does.
+pub fn opening(body: &str) -> &str {
+    match body.split_once('\n') {
+        Some((first, rest)) if first.starts_with("<!-- amaru:description") => rest,
+        _ => body,
+    }
 }
 
 /// Write the executable `script` to `path` from a process of its own. Written

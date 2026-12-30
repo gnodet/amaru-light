@@ -10,7 +10,8 @@
 //!
 //! Scenario: `{"turns": [{"when": "implement", "files": {"a.txt": "x\n"},
 //! "run": ["sh command"], "result": {...}, "stall": 40, "fail": "message",
-//! "exit": 2, "limit": 12, "cost": 0.25, "api_ms": 1500}]}`. The n-th turn of a kind takes the n-th scenario turn with
+//! "exit": 2, "limit": 12, "cost": 0.25, "api_ms": 1500}]}`. An `address_review`
+//! turn answers every item it is given, with the turn's `assumptions`. The n-th turn of a kind takes the n-th scenario turn with
 //! that `when`. A turn with `stall` hangs for that many seconds first; with
 //! `tool` too (Claude Code only), it runs a tool before that. A turn with `limit` is refused (Claude Code only): the account is out of
 //! usage for that many seconds. One with `stderr` prints that there and ends before it starts a session. One with
@@ -494,7 +495,8 @@ fn reviewed(turn: &Value, summary: Option<&str>) -> Value {
                          "comments": turn["comments"] } })
 }
 
-/// Every feedback item answered, with the turn's `reply` if it has one.
+/// Every feedback item answered, with the turn's `reply` if it has one, and
+/// the turn's `assumptions`.
 fn addressed(turn: &Value, prompt: &str, summary: Option<&str>) -> Value {
     let body = |id| match turn["reply"].as_str() {
         Some(reply) => reply.to_owned(),
@@ -503,7 +505,9 @@ fn addressed(turn: &Value, prompt: &str, summary: Option<&str>) -> Value {
     let replies: Vec<Value> = feedback_ids(prompt)
         .map(|id| json!({ "thread_id": id, "body": body(id) }))
         .collect();
-    json!({ "status": "done", "summary": summary.unwrap_or("Addressed the feedback"), "complete": true, "replies": replies })
+    let assumptions = turn["assumptions"].as_array().cloned().unwrap_or_default();
+    json!({ "status": "done", "summary": summary.unwrap_or("Addressed the feedback"),
+            "complete": true, "replies": replies, "assumptions": assumptions })
 }
 
 fn default_result(kind: &str, turn: &Value, prompt: &str) -> Value {

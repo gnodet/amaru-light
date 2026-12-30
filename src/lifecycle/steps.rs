@@ -1,8 +1,8 @@
 //! The steps from a laimed issue to an open pull request.
 
 use super::{
-    Blocked, Brief, Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, ended_pull,
-    escalate::Struggle, plan::LEVELS, risk, try_label, turn::Session, turn::as_refs,
+    Blocked, Brief, Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, description,
+    ended_pull, escalate::Struggle, plan::LEVELS, risk, try_label, turn::Session, turn::as_refs,
 };
 use crate::workflow::{
     builtin,
@@ -17,8 +17,8 @@ use crate::{
     lifecycle::risk::RiskAssessment,
     settings::{CheckSettings, GuardInput, Level, SelfReview, span_text},
     ticket::{
-        Effort, EffortSource, Goal, Kind, Origin, Owed, PrTarget, ReviewEffort, State, Subject,
-        slug,
+        Effort, EffortSource, Goal, Kind, Origin, Owed, PrRef, PrTarget, ReviewEffort, State,
+        Subject, slug,
     },
 };
 use anyhow::{Context, Result};
@@ -602,6 +602,11 @@ impl Job<'_> {
         // `accept` escalates a struggling level challenged to exhaustion; the
         // step then redoes the implementation with the stronger agent.
         let escalated = self.accept(report).await?.is_some();
+        if !escalated {
+            // An escalated turn did not finish the work: the stronger agent's
+            // describes the change.
+            self.describe_change()?;
+        }
         self.commit_leftovers("Complete the agent's changes")
             .await?;
         if escalated {
@@ -609,6 +614,36 @@ impl Job<'_> {
         }
         self.require_commits().await?;
         Ok(false)
+    }
+
+    /// Take the agent's latest summary as the summary of the whole change,
+    /// which the pull request's description shows. Only after a turn that
+    /// describes the change: a turn that fixed a check or a finding of the
+    /// self-review says what it fixed, which the commit list shows.
+    pub(super) fn describe_change(&mut self) -> Result<()> {
+        let summary = self.ticket.summary.clone();
+        // Only an implementation keeps it; another goal's pull request shows
+        // its latest summary.
+        if let Some(data) = self.ticket.impl_data_mut() {
+            data.described = summary;
+        }
+        self.save()
+    }
+
+    /// The commit the ticket's worktree is on.
+    pub(super) async fn head(&self) -> Result<String> {
+        self.svc.workspace.head(&self.worktree()?).await
+    }
+
+    /// Take the agent's latest summary as the summary of the change when the
+    /// turn moved the branch from `before`. A turn that changed nothing (it
+    /// answered a question, or skipped what it was asked) leaves the
+    /// description of the change as it was.
+    pub(super) async fn describe_if_moved(&mut self, before: &str) -> Result<()> {
+        if self.head().await? == before {
+            return Ok(());
+        }
+        self.describe_change()
     }
 
     /// Stop the ticket when its branch has nothing on top of the base, with
@@ -1281,9 +1316,9 @@ impl Job<'_> {
         }
         self.ticket.rebase_turns = 0;
         self.ticket.scope.turns = 0;
-        let is_babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
-            == Some(crate::ticket::AdoptMode::Babysit);
-        let (pr, known) = if is_babysit && let Some(adopted) = self.ticket.pr() {
+        let (pr, known) = if self.babysits()
+            && let Some(adopted) = self.ticket.pr()
+        {
             let pr = self.svc.forge.pr(&adopted.repo, adopted.number).await?;
             (pr, true)
         } else {
@@ -1309,7 +1344,8 @@ impl Job<'_> {
         )?;
         self.save()?;
         if known {
-            self.answer_review((&own, &pr)).await?;
+            let described = self.update_description((&own, &pr)).await?;
+            self.answer_review((&own, &pr), described).await?;
         }
         self.ticket.checks_skipped_by = None;
         self.ticket.flaky_checks.clear();
@@ -1330,9 +1366,7 @@ impl Job<'_> {
     /// same way, and only a person can give the access back or choose a
     /// takeover. None for any other failure.
     async fn lost_push_access(&self) -> Result<Option<anyhow::Error>> {
-        let babysit = self.ticket.impl_data().and_then(|d| d.adopt_mode)
-            == Some(crate::ticket::AdoptMode::Babysit);
-        let Some(adopted) = self.ticket.pr().filter(|_| babysit) else {
+        let Some(adopted) = self.ticket.pr().filter(|_| self.babysits()) else {
             return Ok(None);
         };
         let pr_number = adopted.number;
@@ -1351,6 +1385,79 @@ impl Job<'_> {
              the pull request is claimed with `--takeover`",
             repo = pr.head_repo,
         ))))
+    }
+
+    /// Whether the ticket looks after a pull request someone else opened,
+    /// whose description is its author's.
+    pub(super) fn babysits(&self) -> bool {
+        self.ticket.impl_data().and_then(|d| d.adopt_mode)
+            == Some(crate::ticket::AdoptMode::Babysit)
+    }
+
+    /// What the agent of a review round or of guidance is told about the pull
+    /// request's description, so that a reply does not claim an edit that
+    /// did not happen.
+    pub(super) fn description_note(&self) -> &'static str {
+        if self.babysits() {
+            KEPT_DESCRIPTION
+        } else {
+            DESCRIBED
+        }
+    }
+
+    /// Bring Amaru's part of the pull request's description up to date with
+    /// the branch that was just pushed: summary, decisions and commits. True
+    /// when the description shows the change as it is now. One call, and
+    /// none when nothing changed. The description of a pull request Amaru
+    /// looks after for its author, or one a person took Amaru's markers out
+    /// of, stays as it is. A failed edit is logged and recorded: the round is
+    /// pushed and its replies are due, and the next round tries again.
+    pub(super) async fn update_description(
+        &self,
+        (own, pr): (&PrRef, &PullRequest),
+    ) -> Result<bool> {
+        if self.babysits() {
+            return Ok(false);
+        }
+        let (log, _) = self
+            .svc
+            .workspace
+            .summary(&self.worktree()?, &self.base_ref()?)
+            .await?;
+        let text = self
+            .svc
+            .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log))?;
+        let Some(body) = description::replace(&pr.body, &text) else {
+            self.log("the pull request's description has no block of Amaru's; leaving it as it is");
+            return Ok(false);
+        };
+        if description::same(&body, &pr.body) {
+            return Ok(true);
+        }
+        Ok(self.edit_description(own, &body).await)
+    }
+
+    /// Write `body` over the description of the ticket's pull request `own`;
+    /// true when the forge took it. A failure is logged and recorded, not
+    /// returned.
+    async fn edit_description(&self, own: &PrRef, body: &str) -> bool {
+        let number = own.number;
+        let Err(e) = self.svc.forge.edit_pr_body(&own.repo, number, body).await else {
+            self.note_event(
+                "PR_DESCRIPTION_UPDATED",
+                &serde_json::json!({ "pr": number }),
+            );
+            return true;
+        };
+        let error = format!("{e:#}");
+        self.log(&format!(
+            "cannot update the pull request's description: {error}"
+        ));
+        self.note_event(
+            "PR_DESCRIPTION_SKIPPED",
+            &serde_json::json!({ "pr": number, "error": error }),
+        );
+        false
     }
 
     /// Queue the tickets stacked on this one for maintenance now, so they
@@ -1458,7 +1565,7 @@ impl Job<'_> {
             branch: branch.to_owned(),
             base: base.unwrap_or_else(|| self.project.base_branch.clone()),
             title: self.pr_title(),
-            body,
+            body: description::block(&body),
         })
     }
 
@@ -1498,7 +1605,9 @@ impl Job<'_> {
             .map(|n| format!("\n\nSupersedes #{n}."))
             .unwrap_or_default();
         let stacked = self.stacked_note();
-        let summary = t.summary.clone().unwrap_or_default();
+        let described = t.impl_data().and_then(|d| d.described.as_ref());
+        let summary = described.or(t.summary.as_ref());
+        let summary = summary.cloned().unwrap_or_default();
         let decisions = decisions(&t.assumptions);
         format!(
             "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
@@ -1673,6 +1782,13 @@ fn bullets(items: &[String]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// For the agent of a turn after which Amaru updates the pull request's
+/// description, and takes its summary when it changed the branch.
+const DESCRIBED: &str = "\nAmaru updates the pull request's description after the push with its decisions and commit list. When this turn changes the branch, your summary replaces the summary there, so write it for the whole change on the branch as it is now, not only for this turn, and correct whatever the description says that is no longer true; what this turn changed goes in your replies. Do not edit the description yourself. When a person took Amaru's markers out of the description, Amaru leaves it as it is.\n";
+
+/// For the agent of a pull request that Amaru looks after for its author.
+const KEPT_DESCRIPTION: &str = "\nThe pull request's description belongs to its author: Amaru does not change it, and posts your summary as a comment. Never say in a reply that the description was changed.\n";
 
 /// The choices the agent made where the issue was silent, as a section for
 /// the reviewer; empty when it made none.

@@ -42,10 +42,13 @@ impl Req {
     }
 
     fn field(&self, key: &str) -> String {
+        self.given(key).unwrap_or_default()
+    }
+
+    /// The field `key`, when the request has it.
+    fn given(&self, key: &str) -> Option<String> {
         let from_body = self.body[key].as_str().map(str::to_owned);
-        from_body
-            .or_else(|| self.query.get(key).cloned())
-            .unwrap_or_default()
+        from_body.or_else(|| self.query.get(key).cloned())
     }
 }
 
@@ -100,7 +103,7 @@ async fn respond_to(
         Ok(login) => login,
         Err(refused) => return json_response(refused),
     };
-    let fault = hub.lock().fault(method.as_str(), uri.path());
+    let fault = hub.lock().fault(method.as_str(), uri.path(), body);
     if let Some(fault) = fault.as_ref().filter(|f| !f.after) {
         return json_response(faulted(fault));
     }
@@ -403,7 +406,7 @@ async fn pulls(
     Ok(Some(match (rest, number) {
         ([], _) if get => list_pulls(hub, req, repo).await?,
         ([], _) if post => open_pull(hub, req, repo).await?,
-        ([_], Some(n)) if req.method == Method::PATCH => retarget(hub, req, repo, n).await?,
+        ([_], Some(n)) if req.method == Method::PATCH => edit_pull(hub, req, repo, n).await?,
         ([_], Some(n)) if get => shown_pull(hub, repo, n).await?,
         ([_, "commits"], Some(n)) if get => commits(hub, req, repo, n).await?,
         ([_, "reviews"], Some(n)) if get => reviews(hub, req, repo, n, |p| (&p.reviews, "PRR")),
@@ -980,33 +983,20 @@ async fn delete_branch(hub: &Hub, req: &Req, repo: &str, branch: &str) -> Result
     Ok((StatusCode::NO_CONTENT, Value::Null))
 }
 
-/// Change the base of an open pull request, as `PATCH /repos/{repo}/pulls/{n}`
-/// with `base`: like GitHub, only for someone who may push, and 422 for a
-/// base branch that does not exist.
-async fn retarget(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer> {
-    let base = req.field("base");
-    if git::head_sha(&hub.path(repo), &base).await?.is_empty() {
+/// Change the base or the description of an open pull request, as `PATCH
+/// /repos/{repo}/pulls/{n}` with `base` or `body`: like GitHub, only for its
+/// author or someone who may push, and 422 for a base branch that does not
+/// exist.
+async fn edit_pull(hub: &Hub, req: &Req, repo: &str, number: u64) -> Result<Answer> {
+    let base = req.given("base");
+    let body = req.given("body");
+    if let Some(base) = &base
+        && git::head_sha(&hub.path(repo), base).await?.is_empty()
+    {
         return Ok(invalid("Validation Failed: base"));
     }
-    {
-        let mut state = hub.lock();
-        let Some(r) = state.repo_mut(repo) else {
-            return Ok(not_found());
-        };
-        if !r.can_push(&req.login) {
-            return Ok(fail(
-                StatusCode::FORBIDDEN,
-                "Resource not accessible by integration",
-            ));
-        }
-        let Some(item) = r.item_mut(number).filter(|i| i.open) else {
-            return Ok(not_found());
-        };
-        let Some(pr) = item.pr.as_mut() else {
-            return Ok(not_found());
-        };
-        pr.base = base;
-        item.touch();
+    if let Some(refused) = apply_edit(hub, req, (repo, number), (base, body)) {
+        return Ok(refused);
     }
     Ok(match pull(hub, repo, number).await? {
         Some(value) => (StatusCode::OK, value),
@@ -1023,6 +1013,42 @@ fn close_empty(hub: &Hub, repo: &str, item: &mut Item) {
         stored.touch();
         item.clone_from(stored);
     }
+}
+
+/// Give the open pull request `number` of `repo` its new base and
+/// description, each when given. `None` once done; otherwise how GitHub
+/// refuses.
+fn apply_edit(
+    hub: &Hub,
+    req: &Req,
+    (repo, number): (&str, u64),
+    (base, body): (Option<String>, Option<String>),
+) -> Option<Answer> {
+    let mut state = hub.lock();
+    let Some(r) = state.repo_mut(repo) else {
+        return Some(not_found());
+    };
+    let pusher = r.can_push(&req.login);
+    let Some(item) = r.item_mut(number).filter(|i| i.open) else {
+        return Some(not_found());
+    };
+    if !pusher && !item.user.eq_ignore_ascii_case(&req.login) {
+        return Some(fail(
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration",
+        ));
+    }
+    let Some(pr) = item.pr.as_mut() else {
+        return Some(not_found());
+    };
+    if let Some(base) = base {
+        pr.base = base;
+    }
+    if let Some(body) = body {
+        item.body = body;
+    }
+    item.touch();
+    None
 }
 
 /// `head` is `owner:branch`, or a bare branch of the repository itself.

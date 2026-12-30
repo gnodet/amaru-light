@@ -142,6 +142,9 @@ pub struct Fault {
     pub after: bool,
     /// How many matching requests fail; the next ones get their route.
     pub times: u32,
+    /// Only a request whose body has this text matches: one `PATCH` of a pull
+    /// request retargets it, another edits its description.
+    pub body_has: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -251,11 +254,16 @@ impl State {
     }
 
     /// The fault for this request, if one is armed; it is used up.
-    pub fn fault(&mut self, method: &str, path: &str) -> Option<Fault> {
-        let fault = self
-            .faults
-            .iter_mut()
-            .find(|f| f.times > 0 && f.method == method && f.path == path)?;
+    pub fn fault(&mut self, method: &str, path: &str, body: &[u8]) -> Option<Fault> {
+        let body = String::from_utf8_lossy(body);
+        let fault = self.faults.iter_mut().find(|f| {
+            f.times > 0
+                && f.method == method
+                && f.path == path
+                && f.body_has
+                    .as_ref()
+                    .is_none_or(|t| body.contains(t.as_str()))
+        })?;
         fault.times -= 1;
         Some(fault.clone())
     }

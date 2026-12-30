@@ -1,7 +1,7 @@
 //! End-to-end lifecycle tests: a fake forge, a fake agent CLI and real git.
 
 use super::*;
-use crate::testing::{Fake, assert_indicative};
+use crate::testing::{Fake, assert_indicative, opening};
 use crate::{
     forge::{Feedback, FeedbackKind},
     ticket::{
@@ -32,7 +32,7 @@ async fn takes_an_issue_to_a_pull_request_in_one_session() {
     assert!(fake.upstream_has("amaru/1-add-a-feature").await);
     let forge = fake.forge.state();
     assert_eq!(forge.prs[0].base, "main");
-    assert!(forge.prs[0].body.starts_with("Closes #1"));
+    assert!(opening(&forge.prs[0].body).starts_with("Closes #1"));
     assert!(forge.labels.contains(&(1, WORKING_LABEL.to_owned())));
 }
 
@@ -202,8 +202,7 @@ async fn names_a_jira_ticket_by_its_key() {
     let forge = fake.forge.state();
     assert_eq!(forge.prs[0].title, "APP-1: Add a feature");
     assert!(
-        forge.prs[0]
-            .body
+        opening(&forge.prs[0].body)
             .starts_with("Fixes [APP-1](https://jira.example.com/browse/APP-1)")
     );
 }
@@ -267,6 +266,7 @@ pub(super) fn jira_pr(number: u64, head_repo: &str) -> crate::forge::PullRequest
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     }
 }
 
@@ -943,6 +943,7 @@ async fn a_dependency_with_an_external_pr_does_not_block() {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     };
     fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(2).await).await;
@@ -970,6 +971,7 @@ async fn a_fork_project_sees_an_external_pr_on_its_dependency() {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     };
     fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(2).await).await;
@@ -994,6 +996,7 @@ fn pr_50_for_issue_1(fake: &Fake) {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     };
     fake.forge.add_external_pr(1, ext);
 }
@@ -1050,7 +1053,7 @@ async fn existing_pr_blocks_without_mode_then_adopts_with_it() {
     assert_eq!(adopted.supersedes, Some(50));
     assert_ne!(ticket.pr_number(), Some(50), "takeover opens a new PR");
     let body = fake.forge.state().prs.last().unwrap().body.clone();
-    assert!(body.starts_with("Closes #1"), "{body}");
+    assert!(opening(&body).starts_with("Closes #1"), "{body}");
     assert!(body.contains("Supersedes #50."), "{body}");
 }
 
@@ -1093,7 +1096,7 @@ async fn a_takeover_closes_only_an_issue_its_pull_request_still_closes() {
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     assert_eq!(ticket.impl_data().unwrap().supersedes, Some(50));
     let body = fake.forge.state().prs.last().unwrap().body.clone();
-    assert!(body.starts_with("Part of #1"), "{body}");
+    assert!(opening(&body).starts_with("Part of #1"), "{body}");
 }
 
 /// GitHub hides the pull request of an account that it closed.
@@ -1182,6 +1185,7 @@ async fn existing_pr_from_fork_also_blocks_for_mode_choice() {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     };
     fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(1).await).await;
@@ -1272,6 +1276,7 @@ async fn existing_pr_with_failing_push_check_still_blocks_for_mode() {
         updated_at: String::new(),
         review_comments: 0,
         requested_reviewers: Vec::new(),
+        body: String::new(),
     };
     fake.forge.add_external_pr(1, ext);
     let ticket = drive(&fake, fake.claim(1).await).await;
@@ -2172,7 +2177,7 @@ async fn writes_tests_for_an_item_of_another_repository() {
     assert!(prompt.contains(".amaru/context/"));
     let forge = fake.forge.state();
     assert_eq!(forge.prs[0].title, "Tests for org/lib#1: Add a feature");
-    assert!(forge.prs[0].body.starts_with("Tests for org/lib#1\n"));
+    assert!(opening(&forge.prs[0].body).starts_with("Tests for org/lib#1\n"));
     let last = &forge.comments.last().unwrap().1;
     assert!(last.starts_with("Amaru opened"), "{last}");
 }
@@ -2199,7 +2204,7 @@ async fn implements_an_issue_of_another_repository() {
     let forge = fake.forge.state();
     assert_eq!(forge.prs[0].title, "Add a feature");
     assert!(
-        forge.prs[0].body.starts_with("Closes org/issues#1\n"),
+        opening(&forge.prs[0].body).starts_with("Closes org/issues#1\n"),
         "{}",
         forge.prs[0].body
     );
@@ -9517,4 +9522,190 @@ async fn a_ticket_on_one_parent_does_not_follow_its_dependencies() {
     let third = poll(&fake, third).await;
     assert_eq!(third.state, State::AwaitingReview);
     assert_eq!(third.stacked_on, [1]);
+}
+
+/// The description of pull request #100, as the fake forge holds it now.
+fn description_of_100(fake: &Fake) -> String {
+    fake.forge.state().prs[0].body.clone()
+}
+
+#[tokio::test]
+async fn a_review_round_updates_amarus_part_of_the_description() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let opened = description_of_100(&fake);
+    assert!(opened.contains("Added the feature"), "{opened}");
+    let note = "A person's note.";
+    fake.forge.state().prs[0].body = format!("{note}\n\n{opened}\n\nAnd after.");
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let body = description_of_100(&fake);
+    assert!(
+        body.starts_with(note) && body.ends_with("And after."),
+        "{body}"
+    );
+    assert!(body.contains("## Summary\nRenamed"), "{body}");
+    assert!(!body.contains("Added the feature"), "{body}");
+    // The review turn left `complete` out: the issue is still closed.
+    assert!(amarus_block(&body).starts_with("Closes #1\n"), "{body}");
+    assert_eq!(body.matches("Kept the old name").count(), 1, "{body}");
+    assert!(body.contains("- rename"), "the round's commit: {body}");
+    assert_eq!(fake.forge.state().body_edits.len(), 1);
+    assert!(has_event(&fake, &ticket, "PR_DESCRIPTION_UPDATED"));
+    the_round_points_to_the_description(&fake);
+}
+
+/// The prompt of the last review round.
+fn review_prompt(fake: &Fake) -> String {
+    let mut prompts = fake.prompts().into_iter();
+    prompts
+        .rfind(|p| p.contains("received this feedback"))
+        .unwrap()
+}
+
+/// The round's note links to the description instead of repeating its
+/// summary and decisions, and the agent was told its summary goes there.
+fn the_round_points_to_the_description(fake: &Fake) {
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
+    assert!(
+        last.starts_with("Amaru addressed the latest feedback"),
+        "{last}"
+    );
+    assert!(last.contains("](https://example.com/pr/100)"), "{last}");
+    assert!(
+        !last.contains("Renamed") && !last.contains("Kept the old name"),
+        "{last}"
+    );
+    assert!(review_prompt(fake).contains("your summary replaces the summary"));
+}
+
+/// Amaru's part of a description, from its first line on.
+fn amarus_block(body: &str) -> &str {
+    let start = body.find("<!-- amaru:description").unwrap();
+    opening(&body[start..])
+}
+
+#[tokio::test]
+async fn a_round_that_changes_nothing_keeps_the_summary_of_the_change() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    std::fs::write(fake.dir.path().join("agent/no-change"), "").unwrap();
+    let reply = r#"{"status":"done","summary":"Answered the question","replies":[{"thread_id":"line-7","body":"It is used by the parser"}]}"#;
+    std::fs::write(fake.dir.path().join("agent/reply-1"), reply).unwrap();
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let body = description_of_100(&fake);
+    assert!(body.contains("## Summary\nAdded the feature"), "{body}");
+    assert!(!body.contains("Answered the question"), "{body}");
+    let replies = fake.forge.state().replies.clone();
+    assert!(
+        replies
+            .iter()
+            .any(|(_, r)| r.contains("used by the parser"))
+    ); // The description does not say what the round did: its note does.
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
+    assert!(last.contains("Answered the question"), "{last}");
+}
+
+#[tokio::test]
+async fn a_failed_edit_of_the_description_still_answers_the_round() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.state().body_edit_error = Some("HTTP 502".into());
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert!(has_event(&fake, &ticket, "PR_DESCRIPTION_SKIPPED"));
+    assert!(!has_event(&fake, &ticket, "PR_DESCRIPTION_UPDATED"));
+    assert!(description_of_100(&fake).contains("## Summary\nAdded the feature"));
+    // The note carries the summary instead of a link to a stale description.
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
+    assert!(last.contains("Renamed"), "{last}");
+    assert!(!last.contains("](https://example.com/pr/100)"), "{last}");
+    let replies = fake.forge.state().replies.clone();
+    assert!(
+        replies
+            .iter()
+            .any(|(id, r)| id == "line-7" && r == "renamed")
+    );
+}
+
+#[tokio::test]
+async fn guidance_during_a_round_describes_the_change_and_keeps_the_round() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = review_turn_only(&fake, ticket).await;
+    let guided = r#"{"status":"done","summary":"Added the feature behind a flag","assumptions":["Off by default"]}"#;
+    std::fs::write(fake.dir.path().join("agent/guided-result"), guided).unwrap();
+    crate::actions::guide(&fake.svc, ticket.id, "Put it behind a flag", "web")
+        .await
+        .unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let body = description_of_100(&fake);
+    assert!(
+        body.contains("## Summary\nAdded the feature behind a flag"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Off by default") && body.contains("Kept the old name"),
+        "{body}"
+    );
+    assert!(amarus_block(&body).starts_with("Closes #1\n"), "{body}");
+    // The round keeps the review turn's reply, and the guidance's decision.
+    let replies = fake.forge.state().replies.clone();
+    assert!(
+        replies
+            .iter()
+            .any(|(id, r)| id == "line-7" && r == "renamed")
+    );
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
+    assert!(last.contains("Off by default"), "{last}");
+}
+
+#[tokio::test]
+async fn a_description_without_amarus_markers_stays_as_it_is() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.state().prs[0].body = "Written by hand.".into();
+    let ticket = Box::pin(review_round(&fake, ticket)).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(description_of_100(&fake), "Written by hand.");
+    assert!(fake.forge.state().body_edits.is_empty());
+    // Without an up-to-date description, the note carries the summary.
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
+    assert!(last.contains("Renamed"), "{last}");
+}
+
+#[tokio::test]
+async fn a_fix_turn_leaves_the_summary_of_the_change() {
+    let fake = Fake::new("test -f fixed.txt").await;
+    std::fs::write(
+        fake.dir.path().join("agent/fix-result"),
+        r#"{"status":"done","summary":"The machine was not ready"}"#,
+    )
+    .unwrap();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.summary.as_deref(), Some("The machine was not ready"));
+    let body = description_of_100(&fake);
+    assert!(body.contains("## Summary\nAdded the feature"), "{body}");
+    assert!(!body.contains("not ready"), "{body}");
+}
+
+#[tokio::test]
+async fn a_babysat_pull_request_keeps_its_authors_description() {
+    let fake = Fake::new("").await;
+    let ticket = drive(&fake, claim_babysit(&fake).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = drive(&fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(description_of_100(&fake), "Details");
+    assert!(fake.forge.state().body_edits.is_empty());
+    assert!(review_prompt(&fake).contains("belongs to its author"));
+    let last = fake.forge.state().pr_comments.last().unwrap().1.clone();
+    assert!(last.contains("Renamed"), "{last}");
 }

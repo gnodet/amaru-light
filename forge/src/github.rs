@@ -217,6 +217,7 @@ fn to_pr(raw: &Value) -> Result<PullRequest> {
         maintainer_can_modify: raw["maintainer_can_modify"] == true,
         mergeable: raw["mergeable"].as_bool(),
         requested_reviewers: requested_reviewers(raw),
+        body: text(&raw["body"]),
     })
 }
 
@@ -1136,6 +1137,12 @@ impl Forge for GitHub {
         let path = format!("repos/{repo}/pulls/{pr}/requested_reviewers");
         let request = Request::post(path).field("reviewers", reviewers.to_vec());
         self.send(request).await?;
+        Ok(())
+    }
+
+    async fn edit_pr_body(&self, repo: &str, pr: u64, body: &str) -> Result<()> {
+        let path = format!("repos/{repo}/pulls/{pr}");
+        self.send(Request::patch(path).field("body", body)).await?;
         Ok(())
     }
 
