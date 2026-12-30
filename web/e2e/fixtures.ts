@@ -241,6 +241,8 @@ export const info: Info = {
     state_dir: '/home/amaru/amaru',
     poll_interval: '60s',
     max_parallel: 2,
+    paused: false,
+    finishing: 0,
     gh: 'gh',
     github_host: 'github.com',
     bot_login: 'amaru-bot',
@@ -1937,6 +1939,7 @@ export const ANSWERS: Record<string, Answer> = {
     effective: {
       poll_interval: '1m',
       max_parallel: 2,
+      paused: false,
       bot_login: 'amaru-bot',
       timezone: null,
       guard_enabled: false,
@@ -1945,6 +1948,10 @@ export const ANSWERS: Record<string, Answer> = {
       guard_timeout: '30s',
     },
     stored: { max_parallel: 2, bot_login: 'amaru-bot' },
+    // Hosts are on, and three tickets have their worktree on this machine:
+    // the hint for 0 tickets at once says so.
+    hosts_enabled: true,
+    finishing: 3,
   },
   '/api/secrets': {
     secrets: [{ name: 'CONTEXT7_API_KEY', set_at: '2026-11-20T09:00:00Z', from_env: false }],
