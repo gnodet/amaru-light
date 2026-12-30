@@ -13,7 +13,7 @@
 //! 4. `cancel` lists every id in `running` that the hub no longer wants.
 
 use super::protocol::{Answer, Call, Done, Hello, Lines, Op, Poll, PollAnswer, Welcome};
-use crate::site::HostGone;
+use crate::{settings::slot_capacity, site::HostGone};
 use anyhow::Result;
 use serde::Serialize;
 use std::{
@@ -487,7 +487,9 @@ impl Hub {
     /// A slot on an online host that `usable` accepts, or only on `sticky`
     /// when given. A host has a free slot while it holds fewer tickets than
     /// `slots` says it runs at once: one whose number was lowered under what
-    /// it holds keeps its tickets and takes no new one. A host that already
+    /// it holds keeps its tickets and takes no new one. A host at 0 takes no
+    /// new ticket, but keeps one slot for its own (`sticky`), so that they
+    /// finish one at a time (`slot_capacity`). A host that already
     /// holds `ticket` is not given it twice. Of the hosts with a free slot,
     /// the one that holds the fewest tickets is taken, so that the work
     /// spreads over the hosts; the first by name on a tie.
@@ -502,7 +504,7 @@ impl Hub {
         let (name, rec) = (inner.hosts.iter_mut())
             .filter(|(name, rec)| {
                 sticky.is_none_or(|s| s == name.as_str())
-                    && rec.tickets.len() < slots(name)
+                    && rec.tickets.len() < slot_capacity(slots(name), sticky.is_some())
                     && !rec.tickets.contains(&ticket)
                     && Self::is_online(rec)
                     && usable(name)
@@ -907,6 +909,22 @@ mod tests {
         assert!(hub.reserve(4, None, &any, &one).is_none(), "still at one");
         drop(third);
         assert_eq!(hub.reserve(4, None, &any, &one).unwrap().host(), "a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_at_zero_takes_its_own_tickets_one_at_a_time_and_no_new_one() {
+        let hub = Hub::new();
+        hello(&hub, "a", "i");
+        let any = |_: &str| true;
+        let zero = |_: &str| 0;
+        assert!(hub.reserve(1, None, &any, &zero).is_none(), "no new ticket");
+        let own = hub.reserve(2, Some("a"), &any, &zero).unwrap();
+        assert!(
+            hub.reserve(3, Some("a"), &any, &zero).is_none(),
+            "one at a time"
+        );
+        drop(own);
+        assert_eq!(hub.reserve(3, Some("a"), &any, &zero).unwrap().host(), "a");
     }
 
     #[tokio::test(start_paused = true)]

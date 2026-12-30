@@ -253,8 +253,11 @@ impl Scheduler {
     /// the last check, in any place: the daemon's machine, or an online
     /// host, and has usage left. A host that is asleep or has no CLI does not
     /// stop an issue being claimed; the ticket waits in the queue and runs
-    /// where it can.
+    /// where it can. Nothing is claimed while the daemon is paused.
     pub(super) fn can_work(&self, project: &ProjectSettings) -> bool {
+        if self.svc().settings.daemon.paused {
+            return false;
+        }
         let agents = self.agents_of(project, None);
         self.ready_somewhere(&agents) && self.have_usage(&agents)
     }

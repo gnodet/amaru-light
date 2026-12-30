@@ -56,6 +56,7 @@ struct Keys {
     projects: Vec<PathBuf>,
     poll_interval: Option<Span>,
     max_parallel: Option<usize>,
+    paused: Option<bool>,
     bot_login: Option<String>,
     #[serde(default)]
     guard: GuardKeys,
@@ -80,6 +81,7 @@ impl Keys {
             policy: Policy {
                 poll_interval: self.poll_interval,
                 max_parallel: self.max_parallel,
+                paused: self.paused,
                 bot_login: self.bot_login,
                 // Never a key of the daemon file.
                 timezone: None,
@@ -92,11 +94,12 @@ impl Keys {
     }
 }
 
-const KEYS: [&str; 5] = [
+const KEYS: [&str; 6] = [
     "agents",
     "projects",
     "poll_interval",
     "max_parallel",
+    "paused",
     "bot_login",
 ];
 const GUARD_KEYS: [&str; 4] = ["enabled", "inputs", "on_error", "timeout"];

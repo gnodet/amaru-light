@@ -418,9 +418,17 @@ pub struct DaemonSettings {
     /// How often to look for work. Policy, kept in the database.
     #[serde(skip_deserializing, default = "default_poll")]
     pub poll_interval: Span,
-    /// Tickets in progress at once, up to [`MAX_PARALLEL`]. Policy.
+    /// Tickets in progress at once, up to [`MAX_PARALLEL`]. With hosts
+    /// on, 0 takes no new ticket on the daemon's machine: the tickets whose
+    /// worktree is already here finish, one at a time (see [`slot_capacity`]).
+    /// Policy.
     #[serde(skip_deserializing, default = "default_parallel")]
     pub max_parallel: usize,
+    /// Start no step that takes a worker, on the daemon's machine or on a
+    /// host: running steps end, and a job gives up its slot at its next
+    /// step. For a deploy, and kept across a restart. Policy.
+    #[serde(skip_deserializing)]
+    pub paused: bool,
     /// The GitHub CLI; it reads the bot token from `GH_TOKEN`.
     #[serde(default = "default_gh")]
     pub gh: String,
@@ -498,6 +506,7 @@ impl Default for DaemonSettings {
             state_dir: default_state_dir(),
             poll_interval: default_poll(),
             max_parallel: default_parallel(),
+            paused: false,
             gh: default_gh(),
             github_host: default_github_host(),
             bot_login: None,
@@ -555,7 +564,9 @@ pub struct HostSettings {
     /// usually the limit before cores or memory: a Rust worktree with its
     /// `target/` can take 10 to 20 GB. Lowered on a reload while tickets
     /// run, the host keeps them and takes no new one until it is under the
-    /// new number.
+    /// new number. 0 takes no new ticket: the tickets already tied to the
+    /// host finish there, one at a time (see [`slot_capacity`]), so a host
+    /// can be retired cleanly.
     #[serde(default = "default_host_slots")]
     pub slots: usize,
     /// What this host runs each agent with, by runtime name. A runtime the
@@ -579,6 +590,19 @@ const fn default_host_slots() -> usize {
 
 /// The most tickets one host may run at once.
 pub const MAX_HOST_SLOTS: usize = 16;
+
+/// How many tickets a machine set to `configured` slots (`max_parallel`, or
+/// a host's `slots`) runs at once for a ticket that is `resident`, tied to
+/// it by its worktree, or for a new one. 0 takes no new ticket, but keeps one
+/// slot for the tickets already there, so that they finish rather than wait
+/// for ever: a ticket never moves to another machine.
+pub const fn slot_capacity(configured: usize, resident: bool) -> usize {
+    if configured == 0 && resident {
+        1
+    } else {
+        configured
+    }
+}
 
 /// What one host changes about one runtime. Everything else — the driver,
 /// the login commands, the model — stays the runtime's.
@@ -1504,9 +1528,9 @@ pub struct Settings {
 /// The most tickets the daemon will work on at once.
 pub const MAX_PARALLEL: usize = 4;
 
-/// Refuse a `max_parallel` out of range. 0, a daemon that hands every
-/// ticket to a host, is only allowed with `hosts` on; without hosts the
-/// range is the one it always was.
+/// Refuse a `max_parallel` out of range. 0, a daemon that takes no new
+/// ticket and only finishes those whose worktree is on its machine, is only
+/// allowed with `hosts` on; without hosts the range is the one it always was.
 pub fn check_max_parallel(n: usize, hosts: bool) -> Result<()> {
     let low = usize::from(!hosts);
     if !(low..=MAX_PARALLEL).contains(&n) {
@@ -1746,8 +1770,8 @@ impl Settings {
         }
         check_max_parallel(self.daemon.max_parallel, self.daemon.hosts.enabled)?;
         for (name, host) in &self.daemon.hosts.hosts {
-            if !(1..=MAX_HOST_SLOTS).contains(&host.slots) {
-                bail!("hosts.hosts.{name}.slots must be between 1 and {MAX_HOST_SLOTS}");
+            if host.slots > MAX_HOST_SLOTS {
+                bail!("hosts.hosts.{name}.slots must be between 0 and {MAX_HOST_SLOTS}");
             }
         }
         if self
@@ -2207,7 +2231,7 @@ mod tests {
 
     #[test]
     fn a_daemon_that_works_on_no_ticket_needs_hosts() {
-        // 0 is the orchestrator: every ticket runs on a host. Without
+        // 0 takes no new ticket: every new one runs on a host. Without
         // hosts nothing would ever run it, so the file is refused.
         let err = load(&format!("{DAEMON}max_parallel: 0\n"), PROJECT).unwrap_err();
         assert!(
@@ -2459,11 +2483,21 @@ mod tests {
         let settings = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap();
         assert_eq!(settings.daemon.hosts.slots("m4"), 3);
         assert_eq!(settings.daemon.hosts.slots("other"), 1);
-        for bad in [0, MAX_HOST_SLOTS + 1] {
-            let hosts = format!("hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: {bad}\n");
-            let err = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap_err();
-            assert!(format!("{err:#}").contains("slots"), "{err:#}");
-        }
+        let retired = "hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: 0\n";
+        let settings = load(&format!("{DAEMON}{retired}"), PROJECT).unwrap();
+        assert_eq!(settings.daemon.hosts.slots("m4"), 0);
+        let bad = MAX_HOST_SLOTS + 1;
+        let hosts = format!("hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: {bad}\n");
+        let err = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap_err();
+        assert!(format!("{err:#}").contains("between 0 and"), "{err:#}");
+    }
+
+    #[test]
+    fn zero_slots_keep_one_for_the_tickets_already_there() {
+        assert_eq!(slot_capacity(0, true), 1);
+        assert_eq!(slot_capacity(0, false), 0);
+        assert_eq!(slot_capacity(3, true), 3);
+        assert_eq!(slot_capacity(3, false), 3);
     }
 }
 

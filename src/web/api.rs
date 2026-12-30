@@ -360,10 +360,10 @@ fn agent_ready(svc: &Services, agent: &str) -> bool {
     agent_places(svc, agent).iter().any(|p| p.ready)
 }
 
-/// Where `agent` stands in each place that can run a ticket, by the
+/// Where `agent` stands in each place that can take a new ticket, by the
 /// scheduler's rules (`Scheduler::ready_somewhere`): the daemon's machine
-/// first, unless it works on no ticket (`max_parallel: 0`), then every
-/// online host. The daemon's machine counts as ready until its first check;
+/// first, unless it takes no new ticket (`max_parallel: 0`), then every
+/// online host that takes new tickets (`slots` above 0). The daemon's machine counts as ready until its first check;
 /// a host does not, since it takes no work before that check. The page
 /// names the place a sign-in is missing in, which a single flag cannot say.
 fn agent_places(svc: &Services, agent: &str) -> Vec<AgentPlace> {
@@ -383,7 +383,8 @@ fn agent_places(svc: &Services, agent: &str) -> Vec<AgentPlace> {
         places.push(read(LOCAL_PLACE, agent, true));
     }
     if let Some(hub) = &svc.hub {
-        for host in hub.hosts().iter().filter(|h| h.online) {
+        let hosts = &svc.settings.daemon.hosts;
+        for host in (hub.hosts().iter()).filter(|h| h.online && hosts.slots(&h.name) > 0) {
             let key = crate::scheduler::sign_in_key(Some(&host.name), agent);
             places.push(read(&host.name, &key, false));
         }
@@ -418,8 +419,10 @@ fn agent_settings(a: &AgentSettings) -> Value {
     })
 }
 
-/// The daemon's settings, as far as the page shows them.
-fn daemon(d: &DaemonSettings) -> Value {
+/// The daemon's settings, as far as the page shows them, and the number of
+/// unfinished tickets tied to its machine (`finishing`), which it still
+/// finishes at `max_parallel: 0`.
+fn daemon(d: &DaemonSettings, finishing: usize) -> Value {
     let agents: serde_json::Map<String, Value> = d
         .agents
         .iter()
@@ -429,6 +432,8 @@ fn daemon(d: &DaemonSettings) -> Value {
         "state_dir": d.state_dir,
         "poll_interval": span_text(d.poll_interval.0),
         "max_parallel": d.max_parallel,
+        "paused": d.paused,
+        "finishing": finishing,
         "hosts_enabled": d.hosts.enabled,
         "gh": d.gh,
         "github_host": d.github_host,
@@ -451,6 +456,15 @@ fn states() -> Vec<Value> {
 
 async fn info(State(web): State<Web>) -> Json<Value> {
     let settings = &web.svc.settings;
+    // Only a count the page shows: a failed read shows none, and the next
+    // request reads it again.
+    let finishing = super::host::Finishing::read(&web.svc).map_or_else(
+        |e| {
+            crate::scheduler::log(&format!("cannot count the tickets here: {e:#}"));
+            0
+        },
+        |tied| tied.here,
+    );
     let projects: Vec<Value> = settings.projects.iter().map(|p| project(&web, p)).collect();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -464,7 +478,7 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "agent_names": settings.daemon.agents.keys().collect::<Vec<_>>(),
         "agent_options": super::profiles::options(&web.svc),
         "states": states(),
-        "daemon": daemon(&settings.daemon),
+        "daemon": daemon(&settings.daemon, finishing),
         "sources": settings.sources,
         "setup_needed": super::setup::needed(&web),
         // The link to the Admin UI, shown only while Wanaku is on.

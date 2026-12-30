@@ -293,9 +293,9 @@ fn hosted_with_slots(fake: &Fake, slots: usize) -> (Arc<Hub>, Arc<Scheduler>) {
     (hub, Arc::new(scheduler))
 }
 
-/// `max_parallel: 0` makes the daemon an orchestrator: it keeps claiming
-/// and looking after tickets, but every one of them runs on a host, and
-/// none falls back to its own machine however long the hosts are away.
+/// At `max_parallel: 0` the daemon takes no new ticket: it keeps claiming
+/// and looking after tickets, but every new one runs on a host, and none
+/// falls back to its own machine however long the hosts are away.
 #[tokio::test]
 async fn a_daemon_with_no_slots_leaves_every_ticket_to_the_hosts() {
     let fake = Fake::new("").await;
@@ -303,7 +303,7 @@ async fn a_daemon_with_no_slots_leaves_every_ticket_to_the_hosts() {
     let (hub, scheduler) = hosted_with_slots(&fake, 0);
     let project = fake.svc.settings.project("me/app").unwrap();
 
-    // Signed in here, but the daemon works on no ticket of its own, so
+    // Signed in here, but the daemon takes no new ticket of its own, so
     // only a host can answer for the project.
     assert!(
         !scheduler.can_work(project),
@@ -864,4 +864,287 @@ async fn a_host_over_its_lowered_slots_keeps_them_from_an_outranking_waiter() {
     let slot = third.await.unwrap();
     assert_eq!(hub.hosts()[0].tickets, [tickets[2].id]);
     drop(slot);
+}
+
+/// A scheduler that follows `live`'s settings, with a hub and hosts on, and
+/// the daemon's machine at `max_parallel`; its check (`check`) is the
+/// project's.
+async fn hosted_at(check: &str, max_parallel: usize) -> (Fake, Arc<Hub>, Arc<Scheduler>) {
+    let fake = Fake::with_daemon(check, "", "hosts: {enabled: true}\n").await;
+    let hub = Hub::new();
+    let mut svc = (*fake.svc).clone();
+    svc.hub = Some(Arc::clone(&hub));
+    let live = crate::live::Live::new(svc);
+    let mut scheduler = Scheduler::live(live, Intake::Autonomous);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    let scheduler = Arc::new(scheduler);
+    set_policy(
+        &scheduler,
+        serde_json::json!({ "max_parallel": max_parallel }),
+    );
+    (fake, hub, scheduler)
+}
+
+/// Change the stored policy as the settings page does, read the settings
+/// again, and let the scheduler follow them, as its next dispatch does.
+fn set_policy(scheduler: &Scheduler, changes: serde_json::Value) {
+    let serde_json::Value::Object(changes) = changes else {
+        unreachable!("the changes are an object");
+    };
+    crate::configure::save_policy(&scheduler.svc(), changes).unwrap();
+    scheduler.live.reload().unwrap();
+    scheduler.resize();
+}
+
+/// Wait, for up to two minutes, until `ready` holds.
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn state_of(fake: &Fake, id: i64) -> State {
+    fake.svc.store.get(id).unwrap().unwrap().state
+}
+
+/// A check that says it runs, then waits for the gate file; the marker and
+/// the gate.
+fn gated_check(dir: &std::path::Path) -> (String, std::path::PathBuf, std::path::PathBuf) {
+    let (marker, gate) = (dir.join("check-running"), dir.join("go"));
+    let check = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.1; done",
+        marker.display(),
+        gate.display()
+    );
+    (check, marker, gate)
+}
+
+/// With hosts on and no host online, a ticket that started on the daemon's
+/// machine has its worktree there. `max_parallel` lowered to 0 while it runs
+/// its checks takes no new ticket, but this one goes through its next steps
+/// to its pull request, and through a round of review feedback after that:
+/// a ticket never moves to another machine, so it would be stuck otherwise.
+#[tokio::test]
+async fn at_zero_a_ticket_with_its_worktree_here_finishes_and_addresses_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (check, marker, gate) = gated_check(dir.path());
+    let (fake, _hub, scheduler) = hosted_at(&check, 1).await;
+    fake.forge.update_issue(1, |_| {});
+    scheduler.tick().await.unwrap();
+    until("the check runs", || marker.exists()).await;
+    let ticket = fake.svc.store.recent(1).unwrap().remove(0);
+    assert!(ticket.worktree.is_some() && ticket.host().is_none());
+
+    set_policy(&scheduler, serde_json::json!({ "max_parallel": 0 }));
+    // A second issue is not claimed: nothing takes a new ticket.
+    fake.forge.update_issue(2, |_| {});
+    scheduler.tick().await.unwrap();
+    std::fs::write(&gate, "").unwrap();
+    until("the ticket is in review", || {
+        state_of(&fake, ticket.id) == State::AwaitingReview
+    })
+    .await;
+    assert_eq!(fake.svc.store.recent(10).unwrap().len(), 1, "#2 waits");
+
+    fake.forge
+        .add_feedback(super::tests::review_feedback("line-7"));
+    super::tests::settle(&scheduler).await;
+    until("the feedback is addressed", || {
+        let t = fake.svc.store.get(ticket.id).unwrap().unwrap();
+        t.state == State::AwaitingReview && t.handled_feedback.contains(&"line-7".to_owned())
+    })
+    .await;
+    // Only this ticket ever had a slot here.
+    let granted = scheduler.slots.granted();
+    assert!(granted.iter().all(|id| *id == ticket.id), "{granted:?}");
+}
+
+/// At `max_parallel: 0`, a ticket that has not started does not start on the
+/// daemon's machine, even with every host offline: it waits for a host.
+#[tokio::test]
+async fn at_zero_a_new_ticket_waits_for_a_host_with_every_host_offline() {
+    let (fake, _hub, scheduler) = hosted_at("", 0).await;
+    let ticket = claimed(&fake, 1).await.remove(0);
+    scheduler.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Nothing can take it: it is not started, and waits in the store.
+    assert!(!scheduler.is_running(ticket.id));
+    assert!(scheduler.slots.granted().is_empty(), "no local slot");
+    assert!(scheduler.slots.queue().is_empty());
+    assert_eq!(state_of(&fake, ticket.id), State::Queued);
+    assert_eq!(host_of(&fake, ticket.id), None);
+    let project = scheduler.svc().settings.project("me/app").unwrap().clone();
+    assert!(!scheduler.can_work(&project), "no machine takes new work");
+}
+
+/// A host at `slots: 0` takes no new ticket, but its own go on there, one at
+/// a time. A new ticket does not wait for it: the daemon's machine, which
+/// has slots of its own, takes it, and at `max_parallel: 0` it waits for
+/// another host.
+#[tokio::test]
+async fn a_host_at_zero_finishes_its_own_tickets_and_takes_no_new_one() {
+    let fake = Fake::new("").await;
+    let mut tickets = claimed(&fake, 3).await;
+    let (hub, _live, scheduler) = hosted_live(&fake, 0);
+    hello(&fake, &hub, "a");
+    tokio::time::pause();
+    for ticket in &mut tickets[..2] {
+        ticket.set_host(Some("a"));
+        fake.svc.store.save(ticket).unwrap();
+    }
+    let project = scheduler.svc().settings.project("me/app").unwrap().clone();
+    assert!(
+        scheduler.can_run(&project, &tickets[0]),
+        "its host is there"
+    );
+
+    let first = take_slot(&scheduler, &tickets[0]).await.unwrap();
+    assert_eq!(first.host(), Some("a"));
+    let mut second = pin!(take_slot(&scheduler, &tickets[1]));
+    assert!(waits(&mut second).await, "one at a time at 0");
+    assert_eq!(
+        scheduler.place(&tickets[2]),
+        Place::Local,
+        "the new ticket runs here, not on the host at 0"
+    );
+    drop(first);
+    let second = second.await.unwrap();
+    assert_eq!(second.host(), Some("a"));
+    assert_eq!(hub.hosts()[0].tickets, [tickets[1].id]);
+    drop(second);
+    assert!(hub.hosts()[0].tickets.is_empty());
+}
+
+/// The same host, with the daemon's machine at `max_parallel: 0` too: a new
+/// ticket waits for a host that takes new work, and nothing can claim.
+#[tokio::test]
+async fn a_new_ticket_does_not_go_to_a_host_at_zero() {
+    let fake = Fake::new("").await;
+    let tickets = claimed(&fake, 1).await;
+    let hub = Hub::new();
+    let mut svc = (*fake.svc).clone();
+    let mut settings = with_slots(&svc.settings, "a", 0);
+    settings.daemon.max_parallel = 0;
+    settings.daemon.hosts.enabled = true;
+    svc.settings = Arc::new(settings);
+    svc.hub = Some(Arc::clone(&hub));
+    let scheduler = Arc::new(Scheduler::new(Arc::new(svc), Intake::Manual));
+    hello(&fake, &hub, "a");
+    tokio::time::pause();
+    let project = scheduler.svc().settings.project("me/app").unwrap().clone();
+    assert!(!scheduler.can_work(&project), "the only host is at 0");
+    assert_eq!(scheduler.place(&tickets[0]), Place::Any);
+    let mut new = pin!(take_slot(&scheduler, &tickets[0]));
+    assert!(waits(&mut new).await, "the host at 0 does not take it");
+    assert!(hub.hosts()[0].tickets.is_empty());
+    assert!(
+        !scheduler.outranked_on("a", 0),
+        "it could not take the host"
+    );
+}
+
+/// `max_parallel` from 1 to 0 and back while one ticket runs here and a new
+/// one waits: the new one leaves the daemon's queue at 0 and waits for a
+/// host, and back at 1 with no host online it leaves the hosts' queue and
+/// runs here once the slot is free. No ticket is lost or left waiting.
+#[tokio::test]
+async fn going_to_zero_and_back_leaves_no_ticket_waiting() {
+    let (fake, _hub, scheduler) = hosted_at("", 1).await;
+    let mut tickets = claimed(&fake, 2).await;
+    tickets[0].worktree = Some(fake.dir.path().join("tree"));
+    fake.svc.store.save(&mut tickets[0]).unwrap();
+
+    let here = take_slot(&scheduler, &tickets[0]).await.unwrap();
+    let seat = scheduler.seat(&tickets[1]);
+    assert_eq!(scheduler.slots.queue(), [tickets[1].id]);
+    set_policy(&scheduler, serde_json::json!({ "max_parallel": 0 }));
+    let (_stop, stop) = watch::channel(false);
+    let let_go = scheduler.seated(&tickets[1], seat, stop).await.unwrap();
+    assert!(!let_go.held(), "the queue let go of the new ticket");
+    assert!(scheduler.slots.queue().is_empty());
+
+    // Dispatched again, it waits for a host.
+    let (sched, ticket) = (Arc::clone(&scheduler), tickets[1].clone());
+    let waiting = tokio::spawn(async move { take_slot(&sched, &ticket).await });
+    until("it waits for a host", || {
+        scheduler.host_queue.waiting() == [tickets[1].id]
+    })
+    .await;
+
+    set_policy(&scheduler, serde_json::json!({ "max_parallel": 1 }));
+    let moved = waiting.await.unwrap().unwrap();
+    assert!(!moved.held(), "it left the hosts' queue");
+    assert!(scheduler.host_queue.waiting().is_empty());
+
+    let seat = scheduler.seat(&tickets[1]);
+    assert_eq!(scheduler.slots.queue(), [tickets[1].id]);
+    drop(here);
+    let (_stop, stop) = watch::channel(false);
+    let local = scheduler.seated(&tickets[1], seat, stop).await.unwrap();
+    assert!(local.held() && local.host().is_none());
+    assert!(scheduler.slots.queue().is_empty());
+    assert!(scheduler.host_queue.waiting().is_empty());
+}
+
+/// While paused no step starts, on the daemon's machine or on a host, and
+/// nothing is claimed; a ticket at work gives up its slot at its next step.
+/// On resume the waiting tickets go on.
+#[tokio::test]
+async fn paused_starts_no_step_anywhere_and_resume_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (check, marker, gate) = gated_check(dir.path());
+    let (fake, _hub, scheduler) = hosted_at(&check, 1).await;
+    fake.forge.update_issue(1, |_| {});
+    scheduler.tick().await.unwrap();
+    until("the check runs", || marker.exists()).await;
+    let first = fake.svc.store.recent(1).unwrap().remove(0);
+
+    set_policy(&scheduler, serde_json::json!({ "paused": true }));
+    let project = scheduler.svc().settings.project("me/app").unwrap().clone();
+    assert!(!scheduler.can_work(&project), "nothing is claimed");
+    // The running check ends; the ticket stops at its next step, and waits
+    // for its slot again.
+    std::fs::write(&gate, "").unwrap();
+    until("the job gave up its slot", || {
+        !scheduler.slots.holds(first.id) && scheduler.slots.queue() == [first.id]
+    })
+    .await;
+    let stopped = state_of(&fake, first.id);
+    assert!(stopped.needs_slot(), "{stopped}: it has work left");
+    fake.forge.update_issue(2, |_| {});
+    scheduler.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state_of(&fake, first.id), stopped, "no step started");
+    assert!(!scheduler.slots.holds(first.id));
+    assert_eq!(fake.svc.store.recent(10).unwrap().len(), 1, "#2 waits");
+
+    set_policy(&scheduler, serde_json::json!({ "paused": false }));
+    until("the first ticket went on", || {
+        state_of(&fake, first.id) == State::AwaitingReview
+    })
+    .await;
+    super::tests::settle(&scheduler).await;
+    assert_eq!(fake.svc.store.recent(10).unwrap().len(), 2, "#2 is claimed");
+}
+
+/// While paused no host is handed out, not even a ticket's own; on resume
+/// the job waiting for it gets it at once.
+#[tokio::test]
+async fn paused_hands_out_no_host() {
+    let (fake, hub, scheduler) = hosted_at("", 1).await;
+    let mut ticket = claimed(&fake, 1).await.remove(0);
+    ticket.set_host(Some("a"));
+    fake.svc.store.save(&mut ticket).unwrap();
+    hello(&fake, &hub, "a");
+    set_policy(&scheduler, serde_json::json!({ "paused": true }));
+    let (sched, waiting) = (Arc::clone(&scheduler), ticket.clone());
+    let mut host_wait = tokio::spawn(async move { take_slot(&sched, &waiting).await });
+    assert!(waits(&mut host_wait).await, "no host is handed out");
+    assert!(hub.hosts()[0].tickets.is_empty());
+
+    set_policy(&scheduler, serde_json::json!({ "paused": false }));
+    let slot = host_wait.await.unwrap().unwrap();
+    assert_eq!(slot.host(), Some("a"));
 }
