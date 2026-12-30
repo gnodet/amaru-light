@@ -1104,15 +1104,7 @@ async fn paused_starts_no_step_anywhere_and_resume_goes_on() {
     set_policy(&scheduler, serde_json::json!({ "paused": true }));
     let project = scheduler.svc().settings.project("me/app").unwrap().clone();
     assert!(!scheduler.can_work(&project), "nothing is claimed");
-    // The running check ends; the ticket stops at its next step, and waits
-    // for its slot again.
-    std::fs::write(&gate, "").unwrap();
-    until("the job gave up its slot", || {
-        !scheduler.slots.holds(first.id) && scheduler.slots.queue() == [first.id]
-    })
-    .await;
-    let stopped = state_of(&fake, first.id);
-    assert!(stopped.needs_slot(), "{stopped}: it has work left");
+    let stopped = stops_at_its_next_step(&fake, &scheduler, &gate, first.id).await;
     fake.forge.update_issue(2, |_| {});
     scheduler.tick().await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1127,6 +1119,37 @@ async fn paused_starts_no_step_anywhere_and_resume_goes_on() {
     .await;
     super::tests::settle(&scheduler).await;
     assert_eq!(fake.svc.store.recent(10).unwrap().len(), 2, "#2 is claimed");
+}
+
+/// Open the gate of the paused ticket `id`'s running check: it stops at its
+/// next step, waits for its slot again, and its page says it waits for the
+/// pause. The state it stopped in.
+async fn stops_at_its_next_step(
+    fake: &Fake,
+    scheduler: &Arc<Scheduler>,
+    gate: &std::path::Path,
+    id: i64,
+) -> State {
+    std::fs::write(gate, "").unwrap();
+    until("the job gave up its slot", || {
+        !scheduler.slots.holds(id) && scheduler.slots.queue() == [id]
+    })
+    .await;
+    let stopped = state_of(fake, id);
+    assert!(stopped.needs_slot(), "{stopped}: it has work left");
+    until("its page says it waits for the pause", || {
+        waits_paused(fake, id)
+    })
+    .await;
+    stopped
+}
+
+/// Whether ticket `id` recorded that it waits for a slot because the daemon
+/// is paused.
+fn waits_paused(fake: &Fake, id: i64) -> bool {
+    let all = fake.svc.store.events(id, 0).unwrap();
+    all.iter()
+        .any(|e| e.kind == "WAITING_FOR_SLOT" && e.payload["paused"] == true)
 }
 
 /// While paused no host is handed out, not even a ticket's own; on resume
@@ -1147,4 +1170,23 @@ async fn paused_hands_out_no_host() {
     set_policy(&scheduler, serde_json::json!({ "paused": false }));
     let slot = host_wait.await.unwrap().unwrap();
     assert_eq!(slot.host(), Some("a"));
+}
+
+/// A job asks at each state change whether to give its slot up; the answer
+/// says why, so that its log does not call a pause a ticket nearer done.
+#[tokio::test]
+async fn a_job_learns_that_it_stops_for_the_pause() {
+    use crate::lifecycle::Yield;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (fake, _hub, scheduler) = hosted_at("", 1).await;
+    let ticket = claimed(&fake, 1).await.remove(0);
+    let yielded = Arc::new(AtomicBool::new(false));
+    let ask = scheduler.outranked(0, &yielded, None);
+    assert_eq!(ask(&ticket), None);
+    assert!(!yielded.load(Ordering::SeqCst));
+    set_policy(&scheduler, serde_json::json!({ "paused": true }));
+    assert_eq!(ask(&ticket), Some(Yield::Paused));
+    assert!(yielded.load(Ordering::SeqCst), "it starts again on resume");
+    set_policy(&scheduler, serde_json::json!({ "paused": false }));
+    assert_eq!(ask(&ticket), None);
 }

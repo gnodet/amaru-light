@@ -227,8 +227,9 @@ impl Pending {
         lock(&self.slots.inner).standing(self.seq)
     }
 
-    /// Wait until the slot is granted. None only if the queue let go of the
-    /// job without a slot, which it does not do while the job waits.
+    /// Wait until the slot is granted. None when the queue let go of the job
+    /// without a slot: [`Slots::set`] does so at 0 slots for a ticket that is
+    /// not resident, which then waits for a host instead.
     pub async fn granted(mut self) -> Option<SlotGuard> {
         let grant = self.grant.take()?;
         let granted = grant.await.is_ok();
@@ -340,7 +341,8 @@ impl Inner {
     }
 }
 
-/// No slot at all, until the scheduler sets how many there are.
+/// Set to 0, until the scheduler sets how many there are: no slot for a new
+/// ticket, one for a resident one (see [`slot_capacity`]).
 impl Default for Slots {
     fn default() -> Self {
         Self::new(0)
@@ -402,15 +404,15 @@ impl Slots {
     /// does not count here: it only orders the waiting jobs when a slot
     /// frees. Otherwise a backlog of new tickets, once old enough, would take
     /// the slot from each ticket right before its checks. At 0 slots only a
-    /// resident waiter counts: a new one could not take the slot. While
-    /// paused every holder gives its slot up at its next step.
+    /// resident waiter counts: a new one could not take the slot. A pause
+    /// is not asked here: the scheduler reads it from the settings of the
+    /// moment, and the job says which of the two made it stop.
     pub fn outranked(&self, rank: u32) -> bool {
         let inner = lock(&self.inner);
-        inner.paused
-            || inner
-                .waiting
-                .iter()
-                .any(|w| w.rank > rank && slot_capacity(inner.capacity, w.resident) > 0)
+        inner
+            .waiting
+            .iter()
+            .any(|w| w.rank > rank && slot_capacity(inner.capacity, w.resident) > 0)
     }
 
     /// Where ticket `id` stands in the queue; `None` when it does not wait, or
@@ -444,11 +446,9 @@ impl Slots {
     /// Holders above a smaller capacity keep their slot until they free it.
     /// At 0 the queue lets go of the jobs whose ticket is not resident: their
     /// [`Pending::granted`] ends without a slot, and the scheduler sends them
-    /// to a host instead, since this machine takes no new ticket. Returns
-    /// whether anything changed.
-    pub fn set(&self, capacity: usize, paused: bool) -> bool {
+    /// to a host instead, since this machine takes no new ticket.
+    pub fn set(&self, capacity: usize, paused: bool) {
         let mut inner = lock(&self.inner);
-        let changed = inner.capacity != capacity || inner.paused != paused;
         inner.capacity = capacity;
         inner.paused = paused;
         if capacity == 0 {
@@ -456,7 +456,6 @@ impl Slots {
             inner.waiting.retain(|w| w.resident);
         }
         inner.grant_next();
-        changed
     }
 
     /// The slots a new ticket finds free.
@@ -807,7 +806,7 @@ mod tests {
         let held = now(&slots, 99);
         let (_, new) = wait(&slots, 1, State::Queued, 1);
         let (_, here) = waits(&slots, resident(2, State::AddressingReview));
-        assert!(slots.set(0, false));
+        slots.set(0, false);
         assert!(
             new.granted().await.is_none(),
             "the new ticket goes to a host"
@@ -823,29 +822,18 @@ mod tests {
     #[tokio::test]
     async fn paused_grants_nothing_and_resume_serves_by_rank() {
         let slots = Arc::new(Slots::new(2));
-        assert!(slots.set(2, true));
+        slots.set(2, true);
         let (_, queued) = wait(&slots, 1, State::Queued, 1);
         let (_, here) = waits(&slots, resident(2, State::Publishing));
         settle().await;
         assert!(slots.granted().is_empty());
         assert_eq!(slots.free(), 0);
-        assert!(!slots.set(2, true), "nothing changed");
-        assert!(slots.set(1, false));
+        slots.set(2, true);
+        assert!(slots.granted().is_empty(), "still paused");
+        slots.set(1, false);
         drop(here.granted().await.unwrap());
         drop(queued.granted().await.unwrap());
         assert_eq!(slots.granted(), [2, 1]);
-    }
-
-    #[tokio::test]
-    async fn every_holder_is_outranked_while_paused() {
-        let slots = Arc::new(Slots::new(1));
-        let _held = now(&slots, 99);
-        let top = step_rank(State::Publishing);
-        assert!(!slots.outranked(top));
-        slots.set(1, true);
-        assert!(slots.outranked(top));
-        slots.set(1, false);
-        assert!(!slots.outranked(top));
     }
 
     #[tokio::test]
