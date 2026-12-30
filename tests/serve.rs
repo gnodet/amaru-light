@@ -3939,8 +3939,11 @@ async fn rebases_past_max_rounds_with_nobody_reviewing() {
     };
     let mut world = World::new(&ONE_ROUND).await;
     // The agent keeps its own side of each conflict.
-    let rebase = json!({ "when": "address_review", "run": ["git rebase -X theirs upstream/main"] });
-    world.scenario(&json!({ "turns": [rebase, rebase, rebase] }));
+    let rebase = |n: usize| {
+        json!({ "when": "address_review", "summary": format!("Rebased, time {n}"),
+            "run": ["git rebase -X theirs upstream/main"] })
+    };
+    world.scenario(&json!({ "turns": [rebase(1), rebase(2), rebase(3)] }));
     let (number, ticket) = world.issue_to_pull_request().await;
     let pr = opened_from_the_fork(&world, number, &ticket).await;
     let branch = ticket["branch"].as_str().unwrap();
