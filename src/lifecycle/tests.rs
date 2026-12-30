@@ -7250,13 +7250,22 @@ async fn a_fork_project_pushes_the_integration_branch_to_the_fork_and_targets_th
 }
 
 /// Install `script` as the test remote's `pre-receive` hook, which runs on
-/// every push to it, deletes included.
+/// every push to it, deletes included. The remote names its own hooks folder:
+/// a `core.hooksPath` in the global settings of whoever runs the tests would
+/// otherwise send Git to other hooks, and this one would never run.
 fn remote_hook(fake: &Fake, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let hook = fake.dir.path().join("remotes/me/app.git/hooks/pre-receive");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    let remote = fake.dir.path().join("remotes/me/app.git");
+    let hooks = remote.join("hooks");
+    let hook = hooks.join("pre-receive");
+    std::fs::create_dir_all(&hooks).unwrap();
     std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(remote.join("config"))
+        .unwrap();
+    writeln!(config, "[core]\n\thooksPath = {}", hooks.display()).unwrap();
 }
 
 #[tokio::test]
