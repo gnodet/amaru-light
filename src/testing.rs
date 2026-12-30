@@ -46,7 +46,7 @@ fi
 if [ -f "$dir/stall" ]; then
   rm "$dir/stall"
   echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
-  sleep 30
+  sleep 120
 fi
 # Runs a tool, and is signed out then.
 if [ -f "$dir/sign-out-midway" ]; then
@@ -60,7 +60,7 @@ if [ -f "$dir/hang-on" ] && printf '%s' "$prompt" | grep -qF -- "$(cat "$dir/han
   rm "$dir/hang-on"
   echo '{"type":"system","subtype":"init","session_id":"sess-hung"}'
   echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make"}}]}}'
-  sleep 30
+  sleep 120
 fi
 while [ -f "$dir/hold" ]; do sleep 0.1; done
 # As many turns as `crashes` has lines end before the agent does anything.

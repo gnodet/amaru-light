@@ -9,6 +9,15 @@ use crate::{
 };
 use std::time::Duration;
 
+/// How many times to look, 50 ms apart, for what a test waits for: a minute. It
+/// only ends a test that hangs. One ticket starts hundreds of processes, which
+/// takes over ten seconds on a loaded machine. What a test has to stop (`HELD`,
+/// the fake agent's `stall`) lasts longer, so that nothing passes by itself.
+const POLLS: usize = 1200;
+
+/// A check that runs until it is stopped.
+const HELD: &str = "sleep 120";
+
 pub(super) fn scheduler(fake: &Fake, intake: Intake) -> Arc<Scheduler> {
     let mut scheduler = Scheduler::new(Arc::clone(&fake.svc), intake);
     scheduler.retry_pauses = vec![Duration::ZERO; 4];
@@ -255,7 +264,7 @@ async fn a_milestone_drain_stops_when_nothing_is_left() {
     };
     let scheduler = scheduler(&fake, intake);
     let (_stop, stop_rx) = watch::channel(false);
-    let run = tokio::time::timeout(Duration::from_secs(30), Box::pin(scheduler.run(stop_rx)));
+    let run = tokio::time::timeout(Duration::from_secs(60), Box::pin(scheduler.run(stop_rx)));
     run.await.unwrap().unwrap();
     assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
 }
@@ -466,7 +475,7 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
     scheduler.tick().await.unwrap();
     // The agent takes the file as it stalls, a moment after its prompt is
     // there: stopped in between, it would leave it to the next turn.
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         if !stall.exists() {
             break;
         }
@@ -491,12 +500,12 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
 
 #[tokio::test]
 async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
-    let fake = Fake::new("sleep 30").await;
+    let fake = Fake::new(HELD).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
     let mut ticket = None;
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         ticket = open(&fake, 1);
         if ticket.as_ref().is_some_and(|t| t.state == State::Checking) {
             break;
@@ -948,7 +957,7 @@ async fn tests_for_an_item_that_stays_open_are_written_once() {
 async fn free_slots_while_checking(fake: &Fake, scheduler: &Arc<Scheduler>) -> usize {
     scheduler.tick().await.unwrap();
     let mut checking = false;
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         let ticket = open(fake, 1);
         if ticket.is_some_and(|t| t.state == State::Checking) {
             checking = true;
@@ -964,8 +973,8 @@ async fn free_slots_while_checking(fake: &Fake, scheduler: &Arc<Scheduler>) -> u
 
 #[tokio::test]
 async fn checks_that_run_elsewhere_free_the_worker_slot() {
-    let project = "checks:\n  - {name: ci, run: \"sleep 30\", remote: true}\n";
-    let fake = Fake::with_project("", project).await;
+    let project = format!("checks:\n  - {{name: ci, run: \"{HELD}\", remote: true}}\n");
+    let fake = Fake::with_project("", &project).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     let max = fake.svc.settings.daemon.max_parallel;
@@ -982,7 +991,7 @@ async fn checks_that_run_elsewhere_free_the_worker_slot() {
 
 #[tokio::test]
 async fn local_checks_hold_a_worker_slot() {
-    let fake = Fake::new("sleep 30").await;
+    let fake = Fake::new(HELD).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     let max = fake.svc.settings.daemon.max_parallel;
@@ -1101,7 +1110,7 @@ async fn an_agent_that_fails_during_an_outage_does_not_count() {
         std::fs::write(agent.join("hold"), "").unwrap();
         let turns = fake.prompts().len();
         scheduler.tick().await.unwrap();
-        for _ in 0..200 {
+        for _ in 0..POLLS {
             if fake.prompts().len() > turns {
                 break;
             }
@@ -1145,7 +1154,7 @@ async fn reaches_lines(file: &std::path::Path, count: usize) {
         let text = std::fs::read_to_string(file);
         text.unwrap_or_default().lines().count()
     };
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         if lines() == count {
             return;
         }
@@ -1256,7 +1265,7 @@ async fn an_outage_during_a_second_opinion_does_not_use_it_up() {
     std::fs::write(agent.join("hold"), "").unwrap();
     std::fs::write(agent.join("fail"), "").unwrap();
     std::fs::write(go, "").unwrap();
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         if opinions_asked(&fake) == 1 {
             break;
         }
@@ -2573,18 +2582,18 @@ async fn queue(fake: &Fake, scheduler: &Arc<Scheduler>, number: u64, state: Stat
     let before = scheduler.slots.waiting();
     let ticket = claim_in(fake, number, state).await;
     scheduler.dispatch().unwrap();
-    for _ in 0..100 {
+    for _ in 0..POLLS {
         if scheduler.slots.waiting() > before {
             return ticket.id;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     unreachable!("#{number} did not wait for the slot");
 }
 
-/// Wait up to ten seconds for `done` to hold.
+/// Wait up to a minute for `done` to hold.
 async fn eventually(done: impl Fn() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         if done() {
             return;
         }
@@ -2996,7 +3005,7 @@ fn map_approved_publish(fake: &Fake) {
 
 #[tokio::test]
 async fn a_workflow_frees_the_slot_for_remote_checks_after_a_fix() {
-    let run = "test -f fixed.txt || exit 1; touch ../rechecking; sleep 30";
+    let run = format!("test -f fixed.txt || exit 1; touch ../rechecking; {HELD}");
     let project = format!("checks:\n  - {{name: ci, run: \"{run}\", remote: true}}\n");
     let fake = Fake::with_project("", &project).await;
     map_workflow(&fake, crate::workflow::builtin::DEFAULT_ID);
@@ -3004,7 +3013,7 @@ async fn a_workflow_frees_the_slot_for_remote_checks_after_a_fix() {
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
     let mut rechecking = false;
-    for _ in 0..200 {
+    for _ in 0..POLLS {
         let worktree = open(&fake, 1).and_then(|t| t.worktree);
         rechecking = worktree.is_some_and(|w| w.join("../rechecking").exists());
         if rechecking {
