@@ -51,17 +51,32 @@ function Remedy({ project: p }: { project: Project }) {
   )
 }
 
+/** The daemon is paused: no step starts anywhere until it is resumed. */
+function DaemonPaused() {
+  return (
+    <Callout tone="warning" icon={PauseCircle} title="The daemon is paused">
+      No step starts on any machine, and no issue is claimed. Resume it in the{' '}
+      <Link to="/settings" className="text-primary underline">
+        Settings
+      </Link>
+      ; the waiting tickets then go on.
+    </Callout>
+  )
+}
+
 /** Projects whose agent is signed out everywhere: the daemon takes no work
  *  for them. An agent signed out on one host only is not listed — the work
- *  runs in the places that are left. */
+ *  runs in the places that are left. A paused daemon says so first. */
 export function PausedProjects({ info, repo }: { info: Info | undefined; repo?: string }) {
   const waiting =
     info?.projects.filter(
       (p) => p.waiting_for_sign_in.length && (!repo || p.repo.toLowerCase() === repo.toLowerCase()),
     ) ?? []
-  if (!waiting.length) return null
+  const paused = info?.daemon.paused ?? false
+  if (!waiting.length && !paused) return null
   return (
     <div className="flex flex-col gap-2">
+      {paused ? <DaemonPaused /> : null}
       {waiting.map((p) => {
         const names = p.waiting_for_sign_in.join(' and ')
         const verb = p.waiting_for_sign_in.length === 1 ? 'is' : 'are'
@@ -73,7 +88,7 @@ export function PausedProjects({ info, repo }: { info: Info | undefined; repo?: 
           ? [...new Set(p.waiting_for_sign_in.flatMap((a) => placesOut(p, a)).map((x) => x.name))]
           : []
         if (!places.length) {
-          // `max_parallel: 0` and no host online: nothing can run a ticket.
+          // `max_parallel: 0` and no host online that takes new tickets.
           return (
             <Callout
               key={p.repo}
@@ -81,8 +96,8 @@ export function PausedProjects({ info, repo }: { info: Info | undefined; repo?: 
               icon={PauseCircle}
               title={`Not taking work for ${p.repo}`}
             >
-              No host is online, and this machine works on no ticket of its own (max_parallel is 0).
-              Start a host; the daemon picks work up on its next poll.
+              No host that takes new tickets is online, and this machine takes no new ticket
+              (max_parallel is 0). Start a host; the daemon picks work up on its next poll.
             </Callout>
           )
         }

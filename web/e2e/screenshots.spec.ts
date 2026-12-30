@@ -107,6 +107,12 @@ const SCREENS: Screen[] = [
   { name: 'settings', path: '/#/settings' },
   // With remote hosts: one online, with a size it could not measure, and one offline.
   { name: 'disk-hosts', path: '/#/disk', answers: HOSTED_DISK },
+  // The policy card with the pause switched on, before it is saved.
+  {
+    name: 'settings-pause',
+    path: '/#/settings',
+    setup: (page) => page.getByRole('switch', { name: 'Pause' }).click(),
+  },
   { name: 'cron', path: '/#/cron' },
   { name: 'cron-job', path: '/#/cron/1' },
   { name: 'accounts', path: '/#/agents/accounts' },
