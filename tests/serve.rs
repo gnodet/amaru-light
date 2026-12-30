@@ -9036,16 +9036,7 @@ async fn set_policy(world: &World, changes: &Value) {
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn lowered_to_zero_a_ticket_under_way_still_reaches_its_pull_request() {
     let mut world = World::new(&ONE_HERE_SETUP).await;
-    let (running, go) = (world.root().join("running"), world.root().join("go"));
-    let gated = format!(
-        "touch {}; while [ ! -f {} ]; do sleep 0.2; done",
-        running.display(),
-        go.display()
-    );
-    let implement =
-        json!({ "when": "implement", "files": { "feature.txt": "done\n" }, "run": [gated] });
-    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
-    world.scenario(&json!({ "turns": [implement, docs] }));
+    let (running, go) = gated_implement_then_docs(&world);
     let first = world
         .hub
         .open_issue("me/app", issue("Feature one", &["amaru"]));
@@ -9066,17 +9057,38 @@ async fn lowered_to_zero_a_ticket_under_way_still_reaches_its_pull_request() {
     let ticket = world.wait_for(first, "AWAITING_REVIEW").await;
     assert!(ticket["host"].is_null(), "it stayed here: {ticket:#}");
     let pr = opened_from_the_fork(&world, first, &ticket).await;
+    ask_for_docs(&world, pr).await;
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    let tickets = world.tickets().await;
+    let taken = tickets.iter().any(|t| t["number"] == second);
+    assert!(!taken, "a new issue is not taken at 0: {tickets:#?}");
+    check_invariants(&world);
+}
+
+/// Script an implement turn that says it runs, then waits for the gate
+/// file, and an address-review turn; the marker and the gate.
+fn gated_implement_then_docs(world: &World) -> (PathBuf, PathBuf) {
+    let (running, go) = (world.root().join("running"), world.root().join("go"));
+    let gated = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.2; done",
+        running.display(),
+        go.display()
+    );
+    let implement =
+        json!({ "when": "implement", "files": { "feature.txt": "done\n" }, "run": [gated] });
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [implement, docs] }));
+    (running, go)
+}
+
+/// Request changes on `pr`, and wait until the bot answers.
+async fn ask_for_docs(world: &World, pr: u64) {
     let review = Comment {
         state: Some("CHANGES_REQUESTED".to_owned()),
         ..by("me", "Please add documentation")
     };
     world.hub.add_review("me/app", pr, review).unwrap();
     world.answered(pr).await;
-    world.wait_for(first, "AWAITING_REVIEW").await;
-    let tickets = world.tickets().await;
-    let taken = tickets.iter().any(|t| t["number"] == second);
-    assert!(!taken, "a new issue is not taken at 0: {tickets:#?}");
-    check_invariants(&world);
 }
 
 /// Scenario 2d: a daemon paused in its stored policy claims and starts
