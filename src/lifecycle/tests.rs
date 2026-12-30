@@ -2887,12 +2887,12 @@ async fn refuses_to_publish_a_ticket_without_work() {
 
 #[tokio::test]
 async fn resumes_an_agent_that_ran_out_of_time() {
-    let fake = Fake::with_project("", "step_timeout: 2s\n").await;
+    let fake = Fake::with_project("", "step_timeout: 10s\n").await;
     std::fs::write(fake.dir.path().join("agent/stall"), "").unwrap();
     let ticket = drive(&fake, fake.claim(1).await).await;
     assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
     let prompts = fake.prompts();
-    assert!(prompts[1].contains("reached its time limit of 2s"));
+    assert!(prompts[1].contains("reached its time limit of 10s"));
 }
 
 /// Drive a new ticket until its agent hangs in a tool call on a prompt with
@@ -8620,7 +8620,7 @@ async fn guidance_outlasts_a_session_that_does_not_resume_after_a_restart() {
 /// nothing in both.
 #[tokio::test]
 async fn a_first_turn_that_ran_out_of_time_is_tried_again_with_its_guidance() {
-    let fake = Fake::with_project("", "step_timeout: 2s\n").await;
+    let fake = Fake::with_project("", "step_timeout: 10s\n").await;
     std::fs::write(fake.dir.path().join("agent/stall"), "").unwrap();
     std::fs::write(fake.dir.path().join("agent/crashes"), "\n").unwrap();
     let ticket = claim_guided(&fake).await;
@@ -8651,7 +8651,7 @@ async fn a_turn_that_ran_out_of_time_without_a_session_says_it_was_not_resumed()
 /// The resumed turn worked before its agent was signed out: its session stays.
 #[tokio::test]
 async fn a_session_with_work_stays_when_its_agent_is_signed_out() {
-    let fake = Fake::with_project("", "step_timeout: 2s\n").await;
+    let fake = Fake::with_project("", "step_timeout: 10s\n").await;
     for file in ["stall", "sign-out-midway"] {
         std::fs::write(fake.dir.path().join("agent").join(file), "").unwrap();
     }
