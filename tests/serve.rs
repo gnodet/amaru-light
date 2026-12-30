@@ -8437,6 +8437,99 @@ async fn a_host_with_two_slots_works_two_issues_at_the_same_time() {
     check_invariants(&world);
 }
 
+/// Hosts on, and the daemon's machine at one ticket at once.
+const ONE_HERE_SETUP: Setup = Setup {
+    daemon: HOSTS_ON,
+    policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 1",
+    ..DEFAULT
+};
+
+/// Change the policy as the settings page does.
+async fn set_policy(world: &World, changes: &Value) {
+    let (status, body) = call(world, "PUT", "/api/settings/policy", changes).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Scenario 2c: with hosts on and no host online, an issue starts on the
+/// daemon's machine. `max_parallel` goes to 0 while it implements: the
+/// ticket, whose worktree is here, still reaches its pull request and
+/// addresses a review, but a second labelled issue is not taken, since no
+/// machine takes new work. The page says the daemon is finishing one ticket.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn lowered_to_zero_a_ticket_under_way_still_reaches_its_pull_request() {
+    let mut world = World::new(&ONE_HERE_SETUP).await;
+    let (running, go) = (world.root().join("running"), world.root().join("go"));
+    let gated = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.2; done",
+        running.display(),
+        go.display()
+    );
+    let implement =
+        json!({ "when": "implement", "files": { "feature.txt": "done\n" }, "run": [gated] });
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [implement, docs] }));
+    let first = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]));
+    let first = first.unwrap();
+    world.start();
+    world
+        .until("the implement turn runs", |_| running.exists())
+        .await;
+
+    set_policy(&world, &json!({ "max_parallel": 0 })).await;
+    let (_, policy) = api_json(&world, "GET", "/api/settings/policy").await;
+    assert_eq!(policy["finishing"], 1, "{policy:#}");
+    let second = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]));
+    let second = second.unwrap();
+    std::fs::write(&go, "").unwrap();
+    let ticket = world.wait_for(first, "AWAITING_REVIEW").await;
+    assert!(ticket["host"].is_null(), "it stayed here: {ticket:#}");
+    let pr = opened_from_the_fork(&world, first, &ticket).await;
+    let review = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please add documentation")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    let tickets = world.tickets().await;
+    let taken = tickets.iter().any(|t| t["number"] == second);
+    assert!(!taken, "a new issue is not taken at 0: {tickets:#?}");
+    check_invariants(&world);
+}
+
+/// Scenario 2d: a daemon paused in its stored policy claims and starts
+/// nothing, across its start; resumed from the settings API, the labelled
+/// issue goes on to its pull request.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_paused_daemon_starts_nothing_until_it_is_resumed() {
+    let setup = Setup {
+        policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, paused: true",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    let (_, info) = api_json(&world, "GET", "/api/info").await;
+    assert_eq!(info["daemon"]["paused"], true, "{:#}", info["daemon"]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(world.tickets().await.is_empty(), "nothing is claimed");
+    assert!(world.turns().is_empty(), "no turn ran");
+
+    set_policy(&world, &json!({ "paused": false })).await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
 fn assert_not_blocked(ticket: &Value) {
     let state = ticket["state"].as_str().unwrap_or("");
     assert_ne!(state, "BLOCKED", "ticket is blocked: {ticket:#?}");
