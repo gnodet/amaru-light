@@ -7,9 +7,17 @@
 //! [`AGEING`] it has waited, up to the rank of the checks: an old ticket goes
 //! before the younger ones, never before one at its checks or further. Ties go to
 //! the ticket nearer done, then by arrival.
+//!
+//! At 0 slots (`max_parallel: 0`) the daemon's machine takes no new ticket,
+//! but keeps one slot for the tickets whose worktree is already here
+//! ([`slot_capacity`]): they finish, one at a time. While paused, no slot is
+//! handed out at all.
 
 use super::lock;
-use crate::ticket::{State, Ticket};
+use crate::{
+    settings::slot_capacity,
+    ticket::{State, Ticket},
+};
 use serde::Serialize;
 use std::{
     cmp::Reverse,
@@ -68,7 +76,10 @@ pub(crate) struct Slots {
 
 #[derive(Debug)]
 struct Inner {
+    /// `max_parallel`: 0 keeps one slot for resident requests only.
     capacity: usize,
+    /// No slot is handed out while paused.
+    paused: bool,
     /// The holders by the sequence number of their request: ticket id, and
     /// the state it took the slot in.
     holders: HashMap<u64, (i64, State)>,
@@ -86,6 +97,8 @@ struct Inner {
 #[derive(Debug)]
 struct Waiter {
     id: i64,
+    /// Whether the ticket's worktree is on the daemon's machine already.
+    resident: bool,
     state: State,
     rank: u32,
     since: Instant,
@@ -123,6 +136,17 @@ pub(crate) struct Place {
     pub position: usize,
     /// How many tickets wait, this one included.
     pub waiting: usize,
+}
+
+/// A request for a slot: ticket `id`, dispatched in `state`, at `rank` (see
+/// [`ticket_rank`]). It is `resident` when the ticket's worktree is on the
+/// daemon's machine already, which a machine at 0 slots still serves.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Request {
+    pub id: i64,
+    pub state: State,
+    pub rank: u32,
+    pub resident: bool,
 }
 
 /// The answer to a request for a slot.
@@ -236,11 +260,14 @@ impl Inner {
             return;
         }
         let now = Instant::now();
-        while self.holders.len() < self.capacity {
+        loop {
+            // At 0 only resident waiters may take the one slot, so a new
+            // ticket never holds up one that is already here.
             let Some(best) = self
                 .waiting
                 .iter()
                 .enumerate()
+                .filter(|(_, w)| self.has_room(w.resident))
                 .max_by_key(|(_, w)| w.rank_at(now))
                 .map(|(i, _)| i)
             else {
@@ -256,11 +283,31 @@ impl Inner {
         }
     }
 
+    /// Whether a request, `resident` or not, may take a slot now.
+    fn has_room(&self, resident: bool) -> bool {
+        !self.paused && self.holders.len() < slot_capacity(self.capacity, resident)
+    }
+
+    /// How many slots a request, `resident` or not, finds free now.
+    fn free_for(&self, resident: bool) -> usize {
+        if self.paused {
+            return 0;
+        }
+        slot_capacity(self.capacity, resident).saturating_sub(self.holders.len())
+    }
+
     /// Put a job in the queue, and give back its grant to wait on.
-    fn enqueue(&mut self, id: i64, state: State, rank: u32, seq: u64) -> oneshot::Receiver<()> {
+    fn enqueue(&mut self, request: Request, seq: u64) -> oneshot::Receiver<()> {
         let (grant, granted) = oneshot::channel();
+        let Request {
+            id,
+            state,
+            rank,
+            resident,
+        } = request;
         self.waiting.push(Waiter {
             id,
+            resident,
             state,
             rank,
             since: Instant::now(),
@@ -305,6 +352,7 @@ impl Slots {
         Self {
             inner: Mutex::new(Inner {
                 capacity,
+                paused: false,
                 holders: HashMap::new(),
                 waiting: Vec::new(),
                 seq: 0,
@@ -316,24 +364,23 @@ impl Slots {
         }
     }
 
-    /// Ask for a slot for ticket `id`, dispatched in `state`, at `rank`
-    /// (see [`ticket_rank`]).
-    pub(super) fn acquire(self: &Arc<Self>, id: i64, state: State, rank: u32) -> Take {
+    /// Ask for a slot (see [`Request`]).
+    pub(super) fn acquire(self: &Arc<Self>, request: Request) -> Take {
         let mut inner = lock(&self.inner);
         inner.seq += 1;
         let seq = inner.seq;
         // Outside a batch, free slots are always handed out at once, so a
-        // free slot means that nobody waits.
-        if inner.batches == 0 && inner.holders.len() < inner.capacity {
-            inner.holders.insert(seq, (id, state));
+        // free slot means that nobody waits who could take it.
+        if inner.batches == 0 && inner.has_room(request.resident) {
+            inner.holders.insert(seq, (request.id, request.state));
             #[cfg(test)]
-            inner.granted.push(id);
+            inner.granted.push(request.id);
             return Take::Now(SlotGuard {
                 slots: Arc::clone(self),
                 seq,
             });
         }
-        let grant = inner.enqueue(id, state, rank, seq);
+        let grant = inner.enqueue(request, seq);
         Take::Wait(Pending {
             slots: Arc::clone(self),
             seq,
@@ -354,20 +401,28 @@ impl Slots {
     /// a step of that rank should give its slot to it. The time a job waited
     /// does not count here: it only orders the waiting jobs when a slot
     /// frees. Otherwise a backlog of new tickets, once old enough, would take
-    /// the slot from each ticket right before its checks.
+    /// the slot from each ticket right before its checks. At 0 slots only a
+    /// resident waiter counts: a new one could not take the slot. While
+    /// paused every holder gives its slot up at its next step.
     pub fn outranked(&self, rank: u32) -> bool {
-        lock(&self.inner).waiting.iter().any(|w| w.rank > rank)
+        let inner = lock(&self.inner);
+        inner.paused
+            || inner
+                .waiting
+                .iter()
+                .any(|w| w.rank > rank && slot_capacity(inner.capacity, w.resident) > 0)
     }
 
     /// Where ticket `id` stands in the queue; `None` when it does not wait, or
     /// gets a free slot as soon as the open batch closes.
     pub fn place(&self, id: i64) -> Option<Place> {
         let inner = lock(&self.inner);
-        let seq = inner.waiting.iter().find(|w| w.id == id)?.seq;
+        let me = inner.waiting.iter().find(|w| w.id == id)?;
+        let (seq, resident) = (me.seq, me.resident);
         let Waiting {
             position, waiting, ..
         } = inner.standing(seq)?;
-        let free = inner.capacity.saturating_sub(inner.holders.len());
+        let free = inner.free_for(resident);
         let position = position.checked_sub(free).filter(|p| *p > 0)?;
         Some(Place {
             position,
@@ -385,19 +440,29 @@ impl Slots {
         lock(&self.inner).holders.values().any(|(h, _)| *h == id)
     }
 
-    /// Follow a changed `max_parallel`. Holders above a smaller capacity
-    /// keep their slot until they free it.
-    pub fn resize(&self, capacity: usize) {
+    /// Follow a changed `max_parallel`, and whether the daemon is `paused`.
+    /// Holders above a smaller capacity keep their slot until they free it.
+    /// At 0 the queue lets go of the jobs whose ticket is not resident: their
+    /// [`Pending::granted`] ends without a slot, and the scheduler sends them
+    /// to a host instead, since this machine takes no new ticket. Returns
+    /// whether anything changed.
+    pub fn set(&self, capacity: usize, paused: bool) -> bool {
         let mut inner = lock(&self.inner);
+        let changed = inner.capacity != capacity || inner.paused != paused;
         inner.capacity = capacity;
+        inner.paused = paused;
+        if capacity == 0 {
+            // Dropping a waiter drops its grant, which lets its job go.
+            inner.waiting.retain(|w| w.resident);
+        }
         inner.grant_next();
+        changed
     }
 
-    /// The slots nobody holds.
+    /// The slots a new ticket finds free.
     #[cfg(test)]
     pub fn free(&self) -> usize {
-        let inner = lock(&self.inner);
-        inner.capacity.saturating_sub(inner.holders.len())
+        lock(&self.inner).free_for(false)
     }
 
     /// How many jobs wait for a slot.
@@ -425,15 +490,36 @@ impl Slots {
 mod tests {
     use super::*;
 
+    fn ask(id: i64, state: State, rank: u32) -> Request {
+        Request {
+            id,
+            state,
+            rank,
+            resident: false,
+        }
+    }
+
+    fn resident(id: i64, state: State) -> Request {
+        Request {
+            resident: true,
+            ..ask(id, state, step_rank(state))
+        }
+    }
+
     fn now(slots: &Arc<Slots>, id: i64) -> SlotGuard {
-        match slots.acquire(id, State::Implementing, 4) {
+        match slots.acquire(ask(id, State::Implementing, 4)) {
             Take::Now(guard) => guard,
             Take::Wait(..) => unreachable!("{id} had to wait"),
         }
     }
 
     fn wait(slots: &Arc<Slots>, id: i64, state: State, rank: u32) -> (Waiting, Pending) {
-        match slots.acquire(id, state, rank) {
+        waits(slots, ask(id, state, rank))
+    }
+
+    fn waits(slots: &Arc<Slots>, request: Request) -> (Waiting, Pending) {
+        let id = request.id;
+        match slots.acquire(request) {
             Take::Wait(pending) => (pending.position().unwrap(), pending),
             Take::Now(_) => unreachable!("{id} got a slot at once"),
         }
@@ -589,10 +675,10 @@ mod tests {
         let held = now(&slots, 99);
         let (_, a) = wait(&slots, 1, State::Implementing, 4);
         let (_, b) = wait(&slots, 2, State::Implementing, 4);
-        slots.resize(2);
+        slots.set(2, false);
         let a = a.granted().await.unwrap();
         assert_eq!(slots.waiting(), 1);
-        slots.resize(1);
+        slots.set(1, false);
         drop(held);
         settle().await;
         // Two held for one slot: the next waits for both.
@@ -674,5 +760,103 @@ mod tests {
         assert!(slots.outranked(step_rank(State::Checking)));
         assert!(!slots.outranked(step_rank(State::AddressingReview)));
         assert!(!slots.outranked(step_rank(State::Publishing)));
+    }
+
+    #[tokio::test]
+    async fn at_zero_a_resident_request_takes_the_one_slot() {
+        let slots = Arc::new(Slots::new(0));
+        let Take::Now(held) = slots.acquire(resident(1, State::AddressingReview)) else {
+            unreachable!("a resident ticket waited at 0 with nothing held");
+        };
+        assert!(slots.holds(1));
+        drop(held);
+        assert_eq!(slots.granted(), [1]);
+    }
+
+    #[tokio::test]
+    async fn at_zero_a_new_request_waits() {
+        let slots = Arc::new(Slots::new(0));
+        let (_, pending) = wait(&slots, 1, State::Queued, 1);
+        settle().await;
+        assert_eq!(slots.free(), 0);
+        assert!(slots.granted().is_empty());
+        assert!(pending.position().is_some());
+    }
+
+    #[tokio::test]
+    async fn at_zero_residents_go_one_at_a_time() {
+        let slots = Arc::new(Slots::new(0));
+        let batch = slots.batch();
+        let (_, second) = waits(&slots, resident(2, State::Implementing));
+        // A new ticket that ranks above them takes nothing, and holds up none.
+        let (_, _new) = wait(&slots, 9, State::Publishing, 8);
+        let (_, first) = waits(&slots, resident(1, State::Checking));
+        drop(batch);
+        let first = first.granted().await.unwrap();
+        settle().await;
+        assert_eq!(slots.granted(), [1]);
+        assert!(second.position().is_some(), "two at once at 0");
+        drop(first);
+        drop(second.granted().await.unwrap());
+        assert_eq!(slots.granted(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn going_to_zero_lets_go_of_new_waiters() {
+        let slots = Arc::new(Slots::new(1));
+        let held = now(&slots, 99);
+        let (_, new) = wait(&slots, 1, State::Queued, 1);
+        let (_, here) = waits(&slots, resident(2, State::AddressingReview));
+        assert!(slots.set(0, false));
+        assert!(
+            new.granted().await.is_none(),
+            "the new ticket goes to a host"
+        );
+        assert_eq!(slots.queue(), [2]);
+        // The holder above the new number keeps its slot until it frees it.
+        assert!(here.position().is_some());
+        drop(held);
+        drop(here.granted().await.unwrap());
+        assert_eq!(slots.granted(), [99, 2]);
+    }
+
+    #[tokio::test]
+    async fn paused_grants_nothing_and_resume_serves_by_rank() {
+        let slots = Arc::new(Slots::new(2));
+        assert!(slots.set(2, true));
+        let (_, queued) = wait(&slots, 1, State::Queued, 1);
+        let (_, here) = waits(&slots, resident(2, State::Publishing));
+        settle().await;
+        assert!(slots.granted().is_empty());
+        assert_eq!(slots.free(), 0);
+        assert!(!slots.set(2, true), "nothing changed");
+        assert!(slots.set(1, false));
+        drop(here.granted().await.unwrap());
+        drop(queued.granted().await.unwrap());
+        assert_eq!(slots.granted(), [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn every_holder_is_outranked_while_paused() {
+        let slots = Arc::new(Slots::new(1));
+        let _held = now(&slots, 99);
+        let top = step_rank(State::Publishing);
+        assert!(!slots.outranked(top));
+        slots.set(1, true);
+        assert!(slots.outranked(top));
+        slots.set(1, false);
+        assert!(!slots.outranked(top));
+    }
+
+    #[tokio::test]
+    async fn at_zero_only_a_resident_waiter_outranks() {
+        let slots = Arc::new(Slots::new(0));
+        let Take::Now(_held) = slots.acquire(resident(99, State::Implementing)) else {
+            unreachable!("the slot was free");
+        };
+        let (_, _new) = wait(&slots, 1, State::Publishing, 8);
+        assert!(!slots.outranked(4), "a new ticket cannot take the slot");
+        let (_, _review) = waits(&slots, resident(2, State::AddressingReview));
+        assert!(slots.outranked(4));
     }
 }

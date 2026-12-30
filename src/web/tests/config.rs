@@ -330,7 +330,7 @@ async fn edits_the_policy() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    // Hosts are off: a daemon that works on no ticket would run nothing.
+    // Hosts are off: a daemon that takes no new ticket would run nothing.
     let none = put("/api/settings/policy", r#"{"max_parallel":0}"#);
     let (status, body) = call(&app, none).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");

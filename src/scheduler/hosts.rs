@@ -32,11 +32,12 @@ pub(super) enum Place {
 
 impl Scheduler {
     /// No hub means local. A ticket with a host means that host. A ticket
-    /// with a worktree but no host started before hosts existed, and
-    /// finishes locally. A ticket that has not started yet takes any free
-    /// host; it runs on the daemon's machine only when that machine has
-    /// capacity of its own (`max_parallel`), so a daemon set to 0 stays an
-    /// orchestrator and the ticket waits for a host.
+    /// with a worktree but no host is tied to the daemon's machine
+    /// ([`tied_here`]) and finishes there. A ticket never moves: a machine at
+    /// 0 slots keeps running the tickets tied to it. A ticket that has not
+    /// started yet takes any free host; it runs on the daemon's machine only
+    /// when that machine takes new tickets (`max_parallel` above 0) and no
+    /// host could take it, so with 0 the ticket waits for a host.
     pub(super) fn place(&self, ticket: &Ticket) -> Place {
         if self.svc().hub.is_none() {
             return Place::Local;
@@ -44,32 +45,45 @@ impl Scheduler {
         if let Some(host) = ticket.host() {
             return Place::Host(host.to_owned());
         }
-        // A ticket with a worktree but no host started before hosts
-        // existed, and finishes where its worktree is.
-        if ticket.worktree.is_some() {
+        if self.tied_here(ticket) {
             return Place::Local;
         }
-        if self.hosted_somewhere(ticket) || !self.runs_here() {
+        if self.hosted_somewhere(ticket) || !self.takes_new_here() {
             return Place::Any;
         }
         Place::Local
     }
 
-    /// Whether the daemon's own machine works on tickets at all. A
-    /// `max_parallel` of 0 makes it an orchestrator: it still polls, talks
-    /// to the forge and serves the web page, but every ticket runs on a
-    /// host.
-    pub(super) fn runs_here(&self) -> bool {
+    /// Whether `ticket` is tied to the daemon's machine (see [`tied_here`]).
+    pub(super) fn tied_here(&self, ticket: &Ticket) -> bool {
+        tied_here(ticket, self.svc().hub.is_some())
+    }
+
+    /// Whether the daemon's own machine takes new tickets. At a
+    /// `max_parallel` of 0 it still polls, talks to the forge, serves the
+    /// web page and finishes the tickets tied to it, but every new ticket
+    /// runs on a host.
+    pub(super) fn takes_new_here(&self) -> bool {
         self.svc().settings.daemon.max_parallel > 0
     }
 
-    /// Whether an online host could run `ticket`: it is connected and the
-    /// ticket's agents are signed in there. A busy one counts, so a ticket
-    /// waits for a host that is working rather than starting here.
+    /// Whether an online host could take `ticket`: it is connected, takes
+    /// new tickets (its `slots` is above 0) and the ticket's agents are
+    /// signed in there. A busy one counts, so a ticket waits for a host that
+    /// is working rather than starting here.
     fn hosted_somewhere(&self, ticket: &Ticket) -> bool {
-        self.online_hosts()
+        self.open_hosts()
             .iter()
             .any(|host| self.usable_by(ticket, host))
+    }
+
+    /// The online hosts that take new tickets: their `slots` is above 0.
+    fn open_hosts(&self) -> Vec<String> {
+        let svc = self.svc();
+        let hosts = &svc.settings.daemon.hosts;
+        let mut open = self.online_hosts();
+        open.retain(|host| hosts.slots(host) > 0);
+        open
     }
 
     /// Whether the agents of `ticket` are signed in on `host`.
@@ -102,14 +116,14 @@ impl Scheduler {
         agents.iter().all(|a| sign_ins.ready(a))
     }
 
-    /// Whether any place could run work that needs `agents`: the daemon's
-    /// machine when it has capacity of its own (`max_parallel`), or an
-    /// online host. A daemon set to 0 is an orchestrator, so only the
-    /// hosts answer for it.
+    /// Whether any place could take new work that needs `agents`: the
+    /// daemon's machine when it takes new tickets (`max_parallel` above 0),
+    /// or an online host that does (`slots` above 0). A machine at 0 only
+    /// finishes the tickets tied to it, so it does not answer here.
     pub(super) fn ready_somewhere(&self, agents: &[String]) -> bool {
-        (self.runs_here() && self.ready_here(agents))
+        (self.takes_new_here() && self.ready_here(agents))
             || self
-                .online_hosts()
+                .open_hosts()
                 .iter()
                 .any(|host| self.ready_on(host, agents))
     }
@@ -215,6 +229,14 @@ impl Scheduler {
             }
         }
     }
+}
+
+/// Whether `ticket` is tied to the daemon's machine, with `hosts` on: it
+/// has a worktree there and no host. It finishes there, even when the
+/// machine takes no new ticket (`max_parallel: 0`). Without hosts every
+/// ticket runs there anyway.
+pub(crate) fn tied_here(ticket: &Ticket, hosts: bool) -> bool {
+    !hosts || (ticket.host().is_none() && ticket.worktree.is_some())
 }
 
 /// Sweep, and log each worktree removed or kept by an error.
