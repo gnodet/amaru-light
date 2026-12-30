@@ -107,6 +107,8 @@ pub struct Scheduler {
     /// Whether a pass freeing build output runs: it can take minutes, so it
     /// runs beside the loop, one at a time.
     freeing: Arc<AtomicBool>,
+    /// The settings `resize` last followed: a reload makes new ones.
+    followed: Mutex<Option<Arc<crate::settings::Settings>>>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -178,6 +180,7 @@ impl Scheduler {
             wake_ids: Mutex::default(),
             checking_access: Arc::default(),
             freeing: Arc::default(),
+            followed: Mutex::default(),
         }
     }
 
@@ -187,14 +190,22 @@ impl Scheduler {
     }
 
     /// Follow a changed `max_parallel`, `paused` or hosts' `slots`: hand out
-    /// new slots, take busy ones away as they come free, and let the jobs
-    /// that wait for a host look again, since a host's `slots` or a resume
-    /// may let one of them in.
+    /// new slots, take busy ones away as they come free, and after a reload
+    /// let the jobs that wait for a host look again, since a host's `slots`,
+    /// the daemon's or a resume may change where they go.
     fn resize(&self) {
         let svc = self.svc();
         let daemon = &svc.settings.daemon;
         self.slots.set(daemon.max_parallel, daemon.paused);
-        if let Some(hub) = &svc.hub {
+        let reloaded = {
+            let mut followed = lock(&self.followed);
+            let same = followed
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &svc.settings));
+            *followed = Some(Arc::clone(&svc.settings));
+            !same
+        };
+        if reloaded && let Some(hub) = &svc.hub {
             hub.changed().notify_waiters();
         }
     }

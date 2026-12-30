@@ -8514,6 +8514,77 @@ async fn ask_for_docs(world: &World, pr: u64) {
     world.answered(pr).await;
 }
 
+/// Change the daemon file, and send the daemon a hangup to read it again;
+/// wait until `/api/hosts` gives `host` the `slots` it now has.
+async fn reload_host_slots(world: &World, host: &str, slots: u64) {
+    let path = world.root().join("daemon.yaml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hosts = format!("hosts: {{enabled: true, hosts: {{{host}: {{slots: {slots}}}}}}}\n");
+    assert!(text.contains(HOSTS_ON), "{text}");
+    std::fs::write(&path, text.replace(HOSTS_ON, &hosts)).unwrap();
+    let pid = world
+        .daemon
+        .as_ref()
+        .unwrap()
+        .child
+        .id()
+        .unwrap()
+        .to_string();
+    let hup = Command::new("kill").args(["-HUP", &pid]).status().await;
+    assert!(hup.unwrap().success());
+    for _ in 0..60 {
+        let listed = hosts_api(world).await;
+        let entry = listed
+            .as_array()
+            .and_then(|l| l.iter().find(|h| h["name"] == host));
+        if entry.is_some_and(|h| h["slots"] == slots) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{host} never got {slots} slots\n{}", world.log());
+}
+
+/// Scenario 2e: a ticket runs on host `mac1`, which is retired to
+/// `slots: 0` while it implements. The ticket, tied to the host, still
+/// reaches its pull request there and addresses a review; `/api/hosts` says
+/// the host is finishing it, and a second labelled issue is not taken, since
+/// no machine takes new work.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_lowered_to_zero_finishes_its_ticket() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let (running, go) = gated_implement_then_docs(&world);
+    let first = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]));
+    let first = first.unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world
+        .until("the implement turn runs", |_| running.exists())
+        .await;
+
+    reload_host_slots(&world, "mac1", 0).await;
+    let hosts = hosts_api(&world).await;
+    assert_eq!(hosts[0]["finishing"], 1, "{hosts:#}");
+    let second = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]));
+    let second = second.unwrap();
+    std::fs::write(&go, "").unwrap();
+    let ticket = world.wait_for(first, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+    let pr = opened_from_the_fork(&world, first, &ticket).await;
+    ask_for_docs(&world, pr).await;
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    let tickets = world.tickets().await;
+    let taken = tickets.iter().any(|t| t["number"] == second);
+    assert!(!taken, "a host at 0 takes no new issue: {tickets:#?}");
+    check_invariants(&world);
+}
+
 /// Scenario 2d: a daemon paused in its stored policy claims and starts
 /// nothing, across its start; resumed from the settings API, the labelled
 /// issue goes on to its pull request.

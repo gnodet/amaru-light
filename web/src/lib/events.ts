@@ -173,8 +173,11 @@ export function describe(e: TicketEvent, zone: string): EventView {
     case 'WAITING_FOR_SLOT': {
       if (typeof p.position === 'number' && typeof p.waiting === 'number') {
         const holders = Array.isArray(p.holders) ? p.holders.map(str) : []
+        const held = holders.length ? `Held by ${holders.join(', ')}` : undefined
+        const paused =
+          p.paused === true ? 'The daemon is paused: no step starts until it is resumed' : undefined
         return v('quiet', `Waiting for a worker slot: ${ordinal(p.position)} of ${p.waiting}`, {
-          detail: holders.length ? `Held by ${holders.join(', ')}` : undefined,
+          detail: [paused, held].filter(Boolean).join('. ') || undefined,
         })
       }
       // Events recorded before the queue named every busy ticket instead.

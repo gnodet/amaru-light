@@ -344,10 +344,9 @@ impl Job<'_> {
         if state.needs_slot() && !self.slot_fits() {
             return Ok(Flow::Stop);
         }
-        // A waiting ticket nearer done gets the slot first; this one starts
-        // again at its new step.
-        if moved && state.needs_slot() && self.outranked() {
-            self.log("gives its worker slot to a ticket nearer done");
+        // A waiting ticket nearer done gets the slot first, or the daemon is
+        // paused; this one starts again at its new step.
+        if moved && state.needs_slot() && self.gives_slot_up() {
             return Ok(Flow::Stop);
         }
         if let Err(e) = self.ensure_worktree().await {

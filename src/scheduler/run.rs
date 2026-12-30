@@ -11,7 +11,7 @@ use crate::{
     changes::Notice,
     db::Conflict,
     host::hub::Permit,
-    lifecycle::{Job, Outranked, Services, UsageLimited},
+    lifecycle::{Job, Outranked, Services, UsageLimited, Yield},
     process::{is_out_of_time, is_unreachable},
     settings::slot_capacity,
     site::HostGone,
@@ -149,7 +149,7 @@ impl Scheduler {
     /// waiting job that outranks the new step. A yes is noted in `yielded`,
     /// so that the job is started again at once. While the daemon is
     /// paused every job gives up what it holds at its next step, and waits.
-    fn outranked(
+    pub(super) fn outranked(
         self: &Arc<Self>,
         bonus: u32,
         yielded: &Arc<AtomicBool>,
@@ -162,15 +162,19 @@ impl Scheduler {
             let rank = ticket_rank(ticket) + bonus;
             // From the settings of the moment: the slots learn of a pause
             // only at the next dispatch.
-            let outranked = me.svc().settings.daemon.paused
-                || match &host {
+            let why = if me.svc().settings.daemon.paused {
+                Some(Yield::Paused)
+            } else {
+                let outranked = match &host {
                     Some(host) => me.outranked_on(host, rank),
                     None => me.slots.outranked(rank),
                 };
-            if outranked {
+                outranked.then_some(Yield::Outranked)
+            };
+            if why.is_some() {
                 yielded.store(true, Ordering::SeqCst);
             }
-            outranked
+            why
         })
     }
 
@@ -343,7 +347,9 @@ impl Scheduler {
 
     /// Wait for the worker slot asked for in `dispatch`, and tell the
     /// ticket's page why it waits. None when the ticket is cancelled while it
-    /// waits: it leaves the queue.
+    /// waits, or when the queue lets go of it because the daemon's machine
+    /// went to 0 slots and the ticket is not resident there (`Slots::set`):
+    /// it leaves the queue, and `work` dispatches it again.
     async fn take_slot(
         &self,
         ticket: &Ticket,
@@ -413,27 +419,33 @@ impl Scheduler {
     }
 
     /// Log that the ticket waits for a slot, and record it on its page with
-    /// who holds the slots and where it stands.
+    /// who holds the slots, where it stands, and whether the daemon is
+    /// paused, which a wait with no holder means.
     fn note_wait(&self, ticket: &Ticket, waiting: &Waiting) {
         let reference = ticket.reference();
         let holders = self.slot_holders(&waiting.holders);
+        let paused = self.svc().settings.daemon.paused;
         log(&format!(
-            "{reference}: waiting for a worker slot ({} of {}; held by {})",
+            "{reference}: waiting for a worker slot ({} of {}; held by {}){}",
             waiting.position,
             waiting.waiting,
-            holders.join(", ")
+            holders.join(", "),
+            paused_note(paused)
         ));
         // The event log is best effort.
         log_err(
             self.svc().store.event(
                 ticket.id,
                 "WAITING_FOR_SLOT",
-                &json!({
-                    "state": ticket.state,
-                    "holders": holders,
-                    "position": waiting.position,
-                    "waiting": waiting.waiting,
-                }),
+                &with_paused(
+                    json!({
+                        "state": ticket.state,
+                        "holders": holders,
+                        "position": waiting.position,
+                        "waiting": waiting.waiting,
+                    }),
+                    paused,
+                ),
             ),
             &format!("{reference}: cannot record WAITING_FOR_SLOT"),
         );
@@ -549,22 +561,27 @@ impl Scheduler {
         let which = host.map_or_else(|| "a host".to_owned(), |h| format!("host {h}"));
         let holders = self.host_holders(hub);
         let (position, waiting) = asked.standing().unwrap_or((1, 1));
+        let paused = self.svc().settings.daemon.paused;
         log(&format!(
-            "{reference}: waiting for {which} ({position} of {waiting}; held by {})",
-            holders.join(", ")
+            "{reference}: waiting for {which} ({position} of {waiting}; held by {}){}",
+            holders.join(", "),
+            paused_note(paused)
         ));
         // The event log is best effort.
         log_err(
             self.svc().store.event(
                 ticket.id,
                 "WAITING_FOR_SLOT",
-                &json!({
-                    "state": ticket.state,
-                    "host": host,
-                    "holders": holders,
-                    "position": position,
-                    "waiting": waiting,
-                }),
+                &with_paused(
+                    json!({
+                        "state": ticket.state,
+                        "host": host,
+                        "holders": holders,
+                        "position": position,
+                        "waiting": waiting,
+                    }),
+                    paused,
+                ),
             ),
             &format!("{reference}: cannot record WAITING_FOR_SLOT"),
         );
@@ -852,6 +869,20 @@ impl Slot {
     pub(super) fn host(&self) -> Option<&str> {
         self.host.as_ref().map(Permit::host)
     }
+}
+
+/// What the log of a wait adds while the daemon is `paused`.
+const fn paused_note(paused: bool) -> &'static str {
+    if paused { "; the daemon is paused" } else { "" }
+}
+
+/// A wait's event, with `paused: true` when the daemon is paused: the
+/// ticket's page then says why nothing holds the slot it waits for.
+fn with_paused(mut payload: serde_json::Value, paused: bool) -> serde_json::Value {
+    if paused {
+        payload["paused"] = json!(true);
+    }
+    payload
 }
 
 /// Whether a job that waits for a host should go on waiting: not when the
