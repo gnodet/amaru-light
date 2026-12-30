@@ -8,6 +8,7 @@
 use crate::{forge::Target, process};
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -321,15 +322,15 @@ impl Workspace {
             git(&mirror, &["fetch", "--quiet", "--prune", UPSTREAM_REMOTE]).await?;
         }
         for dir in std::iter::once(mirror.as_path()).chain(worktree) {
+            let urls = RemoteUrls::read(dir).await?;
             for (name, url) in self.remotes(target) {
-                let fetch = remote_url(dir, name, false).await;
-                let push = remote_url(dir, name, true).await;
-                if fetch.as_deref() != Some(url.as_str()) || push.as_deref() != Some(url.as_str()) {
+                let (fetch, push) = (urls.fetch(name), urls.push(name));
+                if fetch != Some(url.as_str()) || push != Some(url.as_str()) {
                     bail!(
                         "{}: remote {name} is {} (push {}), not {url}",
                         dir.display(),
-                        fetch.as_deref().unwrap_or("missing"),
-                        push.as_deref().unwrap_or("missing"),
+                        fetch.unwrap_or("missing"),
+                        push.unwrap_or("missing"),
                     );
                 }
             }
@@ -340,8 +341,9 @@ impl Workspace {
     /// Set `origin` and `upstream` on the clone; true when anything changed.
     async fn set_remotes(&self, mirror: &Path, target: &Target) -> Result<bool> {
         let mut changed = migrate_remotes(mirror).await?;
+        let urls = RemoteUrls::read(mirror).await?;
         for (name, url) in self.remotes(target) {
-            match remote_url(mirror, name, false).await {
+            match urls.fetch(name) {
                 Some(current) if current == url => {}
                 Some(_) => {
                     git(mirror, &["remote", "set-url", name, &url]).await?;
@@ -352,7 +354,7 @@ impl Workspace {
                     changed = true;
                 }
             }
-            if remote_url(mirror, name, true).await.as_deref() != Some(url.as_str()) {
+            if urls.own_push(name).is_some_and(|own| own != url) {
                 // A push URL of its own would send pushes elsewhere.
                 let key = format!("remote.{name}.pushurl");
                 let _ = git(mirror, &["config", "--unset-all", &key]).await;
@@ -1137,22 +1139,60 @@ async fn add_worktree(mirror: &Path, path: &Path, branch: &str, base_ref: &str) 
     Ok(())
 }
 
-/// The fetch or push URL of a remote, or `None` when there is no such remote.
-async fn remote_url(dir: &Path, name: &str, push: bool) -> Option<String> {
-    // Read the stored config value, not `git remote get-url`, which applies
-    // `url.<base>.insteadOf` rewrites and can return a different scheme than
-    // what was written by `git remote set-url`.
-    if push {
-        let key = format!("remote.{name}.pushurl");
-        if let Ok(url) = git(dir, &["config", "--get", &key]).await {
-            return Some(url.trim().to_owned());
+/// The URLs of the remotes of a clone or worktree, read with one `git`: they
+/// are checked around every turn, rebase and push.
+struct RemoteUrls(HashMap<String, String>);
+
+impl RemoteUrls {
+    async fn read(dir: &Path) -> Result<Self> {
+        // Read the stored config values, not `git remote get-url`, which
+        // applies `url.<base>.insteadOf` rewrites and can return a different
+        // scheme than what was written by `git remote set-url`.
+        let args = ["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"];
+        let spec = process::Spec {
+            program: "git".into(),
+            args: args.map(str::to_owned).to_vec(),
+            cwd: dir.to_path_buf(),
+            timeout: GIT_TIMEOUT,
+            ..process::Spec::default()
+        };
+        let mut urls = HashMap::new();
+        let output = process::run(&spec, None, &mut |line| {
+            // A later value wins, as it does for Git.
+            if let Some((key, url)) = line.split_once(' ') {
+                urls.insert(key.to_owned(), url.trim().to_owned());
+            }
+        })
+        .await?;
+        // Git exits with 1 when nothing matches: there is no remote.
+        if !matches!(output.exit, process::Exit::Code(0 | 1)) {
+            bail!(
+                "git {} failed ({:?}): {}",
+                args.join(" "),
+                output.exit,
+                output.stderr.trim()
+            );
         }
+        Ok(Self(urls))
     }
-    let key = format!("remote.{name}.url");
-    git(dir, &["config", "--get", &key])
-        .await
-        .ok()
-        .map(|url| url.trim().to_owned())
+
+    /// Where the remote is fetched from, or `None` when there is no such one.
+    fn fetch(&self, name: &str) -> Option<&str> {
+        self.0
+            .get(&format!("remote.{name}.url"))
+            .map(String::as_str)
+    }
+
+    /// The push URL the remote has besides its fetch URL, if any.
+    fn own_push(&self, name: &str) -> Option<&str> {
+        let key = format!("remote.{name}.pushurl");
+        self.0.get(&key).map(String::as_str)
+    }
+
+    /// Where the remote is pushed to.
+    fn push(&self, name: &str) -> Option<&str> {
+        self.own_push(name).or_else(|| self.fetch(name))
+    }
 }
 
 /// Rename the remotes of a clone made when `origin` was the upstream

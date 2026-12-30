@@ -276,6 +276,18 @@ async fn puts_back_remotes_the_agent_changed() {
     );
 }
 
+/// A clone without remotes has none, but one whose settings Git cannot read is
+/// a failure: taken for a missing remote, it would be added again.
+#[tokio::test]
+async fn tells_no_remotes_from_settings_git_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path(), &["init", "--quiet"]).await;
+    let urls = RemoteUrls::read(dir.path()).await.unwrap();
+    assert_eq!((urls.fetch("origin"), urls.push("origin")), (None, None));
+    std::fs::write(dir.path().join(".git/config"), "[remote\n").unwrap();
+    assert!(RemoteUrls::read(dir.path()).await.is_err());
+}
+
 #[tokio::test]
 async fn keeps_remotes_a_url_rewrite_points_elsewhere() {
     let Fixture { dir, ws, target } = fixture().await;
