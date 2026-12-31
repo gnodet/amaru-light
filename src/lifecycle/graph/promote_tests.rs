@@ -143,7 +143,7 @@ fn assert_promoted_upstream(fake: &Fake) {
     let opened = "Amaru opened me/app#101 for this issue.".to_owned();
     assert!(forge.comments.contains(&(1, opened)));
     let closed = "Promoted to me/app#101.".to_owned();
-    assert!(forge.comments.contains(&(100, closed)));
+    assert!(forge.pr_comments.contains(&(100, closed)));
 }
 
 #[tokio::test]
@@ -241,7 +241,7 @@ async fn promotes_once_when(fault: &'static str) {
     assert_eq!(forge.prs.len(), 2, "{fault}: one upstream pull request");
     assert_eq!(forge.pr_states[0].ending, Ending::Closed, "{fault}");
     let closes = forge
-        .comments
+        .pr_comments
         .iter()
         .filter(|c| c.1.starts_with("Promoted to"))
         .count();

@@ -411,10 +411,9 @@ impl Job<'_> {
     }
 }
 
-/// Whether the ticket's issue has a comment that says `note` already,
-/// whoever wrote it: the bot may post from an ordinary account, which GitHub
-/// does not mark as a bot. One more GitHub call, made only when a promotion
-/// is attempted again.
+/// Whether `item` has a comment that says `note` already, whoever wrote it:
+/// the bot may post from an ordinary account, which GitHub does not mark as
+/// a bot. One more GitHub call.
 async fn said_before(svc: &Services, item: Option<&ForgeItem>, note: &str) -> Result<bool> {
     let Some(item) = item else {
         return Ok(false);
@@ -481,12 +480,7 @@ pub async fn close_fork_pr(
     let fork_pr = closing.fork_pr;
     let closed = match svc.forge.pr(&fork, fork_pr).await {
         Ok(pr) if !pr.open => Ok(()),
-        // Say where the work went, then close: as GitHub's own close with a
-        // comment does.
-        Ok(_) => match svc.forge.comment_on_pr(&fork, fork_pr, &note).await {
-            Ok(()) => svc.forge.close_pr(&fork, fork_pr).await,
-            Err(e) => Err(e),
-        },
+        Ok(_) => note_and_close(svc, &fork, fork_pr, &note).await,
         Err(e) => Err(e),
     };
     let d = ticket.impl_data_mut_or_err()?;
@@ -504,6 +498,22 @@ pub async fn close_fork_pr(
         }
     }
     svc.store.save(ticket)
+}
+
+/// Say where the work went, then close the fork pull request `pr`, as
+/// GitHub's own close with a comment does. The note goes only once: an
+/// attempt after a failed close finds it on the pull request already, which
+/// costs one more GitHub call.
+async fn note_and_close(svc: &Services, fork: &str, pr: u64, note: &str) -> Result<()> {
+    let item = ForgeItem {
+        repo: fork.to_owned(),
+        number: pr,
+        pull: true,
+    };
+    if !said_before(svc, Some(&item), note).await? {
+        svc.forge.comment_on_pr(fork, pr, note).await?;
+    }
+    svc.forge.close_pr(fork, pr).await
 }
 
 /// Say once that the fork pull request `pr` could not be closed.

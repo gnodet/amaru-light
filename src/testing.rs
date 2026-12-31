@@ -1022,7 +1022,9 @@ impl TicketSource for FakeForge {
         }
         let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
         let mut all: Vec<IssueComment> = on.map(|(_, c)| c.clone()).collect();
-        let posted = state.comments.iter().filter(|(n, _)| *n == number);
+        // A pull request's comments are those of the issue with its number.
+        let posted = state.comments.iter().chain(&state.pr_comments);
+        let posted = posted.filter(|(n, _)| *n == number);
         all.extend(posted.enumerate().map(|(i, (_, body))| IssueComment {
             id: format!("posted-{i}"),
             author: "amaru-bot".into(),
