@@ -357,6 +357,58 @@ async fn free_everywhere(
     dry_run: bool,
     targets: Option<Vec<Target>>,
 ) -> anyhow::Result<Report> {
+    let mut set = passes(svc, dry_run, targets);
+    // Every machine finishes before the request answers, an error included:
+    // dropping the set would abort the passes still running, and a pass
+    // aborted in its clean lets go of its claim on the ticket while the
+    // command goes on.
+    let mut report = Report::default();
+    let mut first_error = None;
+    while let Some(joined) = set.join_next().await {
+        let (host, only, done) = match joined {
+            Ok(done) => done,
+            Err(e) => {
+                first_error.get_or_insert(anyhow::Error::from(e));
+                continue;
+            }
+        };
+        match (host, done) {
+            (_, Ok(all)) => report.add(all, dry_run),
+            (None, Err(e)) => _ = first_error.get_or_insert(e),
+            (Some(host), Err(e)) => report.offline.push(unreached(host, &e, only)),
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(e);
+    }
+    report.offline.sort_by(|a, b| a.host.cmp(&b.host));
+    Ok(report)
+}
+
+impl Report {
+    /// One machine's pass, logged.
+    fn add(&mut self, all: Vec<cleanup::Freed>, dry_run: bool) {
+        let (failed, freed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
+        log_freed(&freed, &failed, dry_run);
+        self.freed.extend(freed);
+        self.failed.extend(failed);
+    }
+}
+
+/// What each machine's pass gives: its host, the worktrees the request
+/// named there, and what was freed.
+type Pass = (
+    Option<String>,
+    Option<HashSet<PathBuf>>,
+    anyhow::Result<Vec<cleanup::Freed>>,
+);
+
+/// The passes of a request, one for each machine, started at once.
+fn passes(
+    svc: &Arc<Services>,
+    dry_run: bool,
+    targets: Option<Vec<Target>>,
+) -> tokio::task::JoinSet<Pass> {
     let mut set = tokio::task::JoinSet::new();
     for (host, only) in machines(svc, targets) {
         let svc = Arc::clone(svc);
@@ -365,23 +417,7 @@ async fn free_everywhere(
             (host, only, done)
         });
     }
-    let mut report = Report::default();
-    while let Some(joined) = set.join_next().await {
-        let (host, only, done) = joined?;
-        match (host, done) {
-            (_, Ok(all)) => {
-                let (failed, freed): (Vec<_>, Vec<_>) =
-                    all.into_iter().partition(|r| r.error.is_some());
-                log_freed(&freed, &failed, dry_run);
-                report.freed.extend(freed);
-                report.failed.extend(failed);
-            }
-            (None, Err(e)) => return Err(e),
-            (Some(host), Err(e)) => report.offline.push(unreached(host, &e, only)),
-        }
-    }
-    report.offline.sort_by(|a, b| a.host.cmp(&b.host));
-    Ok(report)
+    set
 }
 
 /// Free what a request names on one machine: `host`, or the daemon's for

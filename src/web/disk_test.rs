@@ -426,3 +426,54 @@ async fn an_offline_host_is_reported_and_the_server_is_still_freed() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["offline"], serde_json::json!([]), "{body}");
 }
+
+/// A ticket waiting for review on host `mac`, in a project whose clean
+/// command waits while the worktree holds a `gate` file, which it does: the
+/// services, the ticket and its worktree.
+async fn gated_on_mac(hub: &Arc<Hub>) -> (Fake, Ticket, PathBuf) {
+    let run = "while [ -e gate ]; do sleep 0.05; done; rm -rf target";
+    let extra = format!("workspace:\n  clean: {{run: \"{run}\", after: 1h}}\n");
+    let fake = Fake::with_project("", &extra).await;
+    let path = worktree_in(&hub.root("mac").unwrap(), "amaru-1-fix", 16);
+    let ticket = reviewed_on(&fake, 1, "mac", &path).await;
+    std::fs::write(path.join("gate"), "").unwrap();
+    (fake, ticket, path)
+}
+
+/// A request whose pass fails on the daemon's machine still waits for the
+/// hosts' passes: answering at once would drop them, and a pass aborted in
+/// its clean lets go of the ticket while the command goes on. Fails if the
+/// request answers before the host's clean is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_on_the_server_waits_for_the_hosts_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, client) = connected(dir.path()).await;
+    let (fake, ticket, path) = gated_on_mac(&hub).await;
+    // The server cannot list its worktrees: its pass fails.
+    let here = fake.svc.workspace.root().to_path_buf();
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::set_permissions(&here, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let app = router(Arc::new(hosted(&fake, &hub)), None);
+
+    let all = serde_json::json!({ "build": true });
+    let request = tokio::spawn(async move { post(&app, "/api/worktrees/clean", &all).await });
+    let claimed = || crate::scheduler::lock(&fake.svc.cleaning).contains(&ticket.id);
+    while !claimed() && !request.is_finished() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let early = request.is_finished();
+    std::fs::remove_file(path.join("gate")).unwrap();
+    let (status, body) = request.await.unwrap();
+    std::fs::set_permissions(&here, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !early,
+        "the request answered during the host's clean: {body}"
+    );
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(!claimed());
+    assert!(!path.join("target").exists() && path.join(".amaru/build-cleaned").exists());
+    assert!(kinds(&fake, &ticket).contains(&cleanup::BUILD_CLEANED.to_owned()));
+    client.abort();
+}

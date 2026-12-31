@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use std::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// A person's request: any worktree that is due, now.
@@ -32,6 +32,8 @@ struct Elsewhere {
     disk: PathBuf,
     /// Lose the host once the clean command ran, before it says so.
     lose: AtomicBool,
+    /// The files read, which on a real host are calls.
+    reads: AtomicUsize,
 }
 
 impl Elsewhere {
@@ -70,6 +72,7 @@ impl Site for Elsewhere {
     }
 
     async fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         LocalSite.read(&self.at(path)).await
     }
 
@@ -127,8 +130,13 @@ fn on_site(fake: &Fake, site: &Arc<Elsewhere>) -> Arc<Services> {
 
 impl OnHost {
     async fn new() -> Self {
-        let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 0s}\n";
-        let fake = Fake::with_project("", extra).await;
+        Self::idle_after("0s").await
+    }
+
+    /// The same, with `workspace.clean.after` set to `after`.
+    async fn idle_after(after: &str) -> Self {
+        let extra = format!("workspace:\n  clean: {{run: \"rm -rf target\", after: {after}}}\n");
+        let fake = Fake::with_project("", &extra).await;
         let mut ticket = fake.drive(fake.claim(1).await).await;
         assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
         ticket.set_host(Some("mac"));
@@ -138,6 +146,7 @@ impl OnHost {
         let site = Arc::new(Elsewhere {
             disk: disk.path().to_path_buf(),
             lose: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
         });
         for at in [path.clone(), site.at(&path)] {
             std::fs::create_dir_all(at.join("target/debug")).unwrap();
@@ -263,4 +272,62 @@ async fn a_request_frees_only_the_worktrees_it_lists() {
     };
     assert_eq!(free_build(&on.host, &listed).await.unwrap().len(), 1);
     assert!(!there.join("target").exists());
+}
+
+/// How many files the host was asked to read.
+fn reads(on: &OnHost) -> usize {
+    on.site.reads.load(Ordering::SeqCst)
+}
+
+/// The daemon's pass asks the store before the host: a worktree that is not
+/// idle yet costs no call to read its marker, while a person's request,
+/// which does not wait, reads it. Fails if every poll reads every kept
+/// worktree's marker.
+#[tokio::test]
+async fn the_daemons_pass_reads_no_marker_of_a_worktree_not_idle_yet() {
+    let busy = OnHost::idle_after("1h").await;
+    assert!(
+        free_build(&busy.host, &Free::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reads(&busy),
+        0,
+        "read the marker of a worktree not idle yet"
+    );
+    assert_eq!(free_build(&busy.host, &NOW).await.unwrap().len(), 1);
+    assert_eq!(reads(&busy), 1);
+}
+
+/// Nor for a worktree freed since its ticket last changed, until a review
+/// round makes it due again.
+#[tokio::test]
+async fn the_daemons_pass_reads_no_marker_of_a_worktree_freed_since_its_last_change() {
+    let on = OnHost::new().await;
+    assert_eq!(
+        free_build(&on.host, &Free::default()).await.unwrap().len(),
+        1
+    );
+    let after_freeing = reads(&on);
+    assert!(
+        free_build(&on.host, &Free::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reads(&on),
+        after_freeing,
+        "read the marker of a freed worktree"
+    );
+    let review = serde_json::json!({});
+    (on.fake.svc.store)
+        .event(on.ticket.id, "REVIEW_RECEIVED", &review)
+        .unwrap();
+    assert_eq!(
+        free_build(&on.host, &Free::default()).await.unwrap().len(),
+        1
+    );
 }

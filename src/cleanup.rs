@@ -318,6 +318,8 @@ struct BuildState {
     active_at: Option<DateTime<Utc>>,
     /// When its clean command last failed.
     failed_at: Option<DateTime<Utc>>,
+    /// When the ticket last recorded its build output freed.
+    freed_at: Option<DateTime<Utc>>,
 }
 
 impl BuildState {
@@ -348,6 +350,18 @@ impl BuildState {
             || failed > now
     }
 
+    /// Whether the daemon's own pass may find the worktree due, from what the
+    /// store says: idle for long enough, not waiting after a failure, and not
+    /// recorded freed since the ticket last changed. The marker decides.
+    fn may_be_due(&self, now: DateTime<Utc>) -> bool {
+        let freed = match (self.freed_at, self.active_at) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(freed), Some(active)) => active <= freed,
+        };
+        !freed && self.is_idle(now) && !self.waits_after_failure(now)
+    }
+
     /// The ticket was untouched for `workspace.clean.after`.
     fn is_idle(&self, now: DateTime<Utc>) -> bool {
         self.active_at.is_none_or(|active| {
@@ -366,31 +380,48 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
 
 /// The build output of `owner`'s worktree at `path`; `None` when its project
 /// does not say how to free it. A small read on the worktree's machine and
-/// two store queries.
+/// three store queries.
 async fn build_state(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<BuildState>> {
+    let Some(mut state) = recorded(svc, owner)? else {
+        return Ok(None);
+    };
+    state.cleaned_at = marker(svc, path).await?;
+    Ok(Some(state))
+}
+
+/// What the store knows of `owner`'s build output, without the marker:
+/// `cleaned_at` is not read yet. `None` when its project does not say how
+/// to free it.
+fn recorded(svc: &Services, owner: &Ticket) -> Result<Option<BuildState>> {
     let Some(project) = svc.settings.project(&owner.repo) else {
         return Ok(None);
     };
     let Some(clean) = project.workspace.clean.clone() else {
         return Ok(None);
     };
-    let marker = svc.workspace.site().read(&path.join(MARKER)).await;
-    let cleaned_at = marker
-        .with_context(|| format!("reading {MARKER} in {}", path.display()))?
-        // A marker that does not parse counts as none: the clean runs again.
-        .and_then(|text| parse_time(&String::from_utf8_lossy(&text)));
+    let at = |event: Option<crate::db::Event>| event.and_then(|e| parse_time(&e.at));
     let active_at = svc
         .store
         .last_event_at(owner.id, &OWN_EVENTS)?
         .as_deref()
         .and_then(parse_time);
-    let failed = svc.store.last_event(owner.id, BUILD_CLEAN_FAILED)?;
     Ok(Some(BuildState {
         clean,
-        cleaned_at,
+        cleaned_at: None,
         active_at,
-        failed_at: failed.and_then(|e| parse_time(&e.at)),
+        failed_at: at(svc.store.last_event(owner.id, BUILD_CLEAN_FAILED)?),
+        freed_at: at(svc.store.last_event(owner.id, BUILD_CLEANED)?),
     }))
+}
+
+/// When the worktree at `path` was last freed, from its marker on its
+/// machine.
+async fn marker(svc: &Services, path: &Path) -> Result<Option<DateTime<Utc>>> {
+    let marker = svc.workspace.site().read(&path.join(MARKER)).await;
+    Ok(marker
+        .with_context(|| format!("reading {MARKER} in {}", path.display()))?
+        // A marker that does not parse counts as none: the clean runs again.
+        .and_then(|text| parse_time(&String::from_utf8_lossy(&text))))
 }
 
 /// A ticket id held in `Services::cleaning` while its build output is freed;
@@ -491,6 +522,10 @@ async fn free_due(
 }
 
 /// The clean command to run in `owner`'s worktree at `path` now, if any.
+/// The daemon's own pass asks the store first, and reads the marker on the
+/// worktree's machine (a call to a host) only for a worktree that is idle,
+/// not waiting after a failure, and not recorded freed since its ticket
+/// last changed: not for every kept worktree at every poll.
 async fn due(
     svc: &Services,
     owner: &Ticket,
@@ -501,11 +536,14 @@ async fn due(
     if !kept(owner) || options.running.contains(&owner.id) {
         return Ok(None);
     }
-    Ok(build_state(svc, owner, path)
-        .await?
-        .filter(|b| !b.is_clean())
-        .filter(|b| options.idle == Idle::Ignore || (b.is_idle(now) && !b.waits_after_failure(now)))
-        .map(|b| b.clean))
+    let Some(mut state) = recorded(svc, owner)? else {
+        return Ok(None);
+    };
+    if options.idle == Idle::Respect && !state.may_be_due(now) {
+        return Ok(None);
+    }
+    state.cleaned_at = marker(svc, path).await?;
+    Ok((!state.is_clean()).then_some(state.clean))
 }
 
 /// Free one worktree's build output: the bytes freed (all of them for a dry

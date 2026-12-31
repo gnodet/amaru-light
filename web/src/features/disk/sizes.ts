@@ -112,11 +112,6 @@ export function cleanable(ws: readonly Worktree[]): Worktree[] {
 }
 
 /**
- * At most how much freeing the build output of these worktrees gives: their
- * whole size, since only the project's command knows what it removes.
- * `null` while some are not measured: no bound is known yet.
- */
-/**
  * What freeing build output gave, in words: "Freed 2.0 KB.", or "at least"
  * when some sizes could not be measured, which never count as 0 B.
  */
@@ -126,6 +121,11 @@ export function freedText(r: Pick<BuildFreed, 'freed_bytes' | 'unknown_sizes'>):
     : `Freed ${size(r.freed_bytes)}.`
 }
 
+/**
+ * At most how much freeing the build output of these worktrees gives: their
+ * whole size, since only the project's command knows what it removes.
+ * `null` while some are not measured: no bound is known yet.
+ */
 export function upTo(ws: readonly Worktree[], sizes: Sizes): number | null {
   const t = total(ws, sizes)
   return t.partial ? null : t.bytes

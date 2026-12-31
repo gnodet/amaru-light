@@ -159,29 +159,43 @@ impl Drop for Freeing {
 }
 
 /// One machine's pass of [`Scheduler::free_build`]: `host`, or the daemon's
-/// machine for `None`. A host that is offline or lost is logged and left
-/// for a later round.
+/// machine for `None`, logged. A host that is offline or lost is logged as
+/// skipped and left for a later round.
 async fn free_on(svc: Arc<Services>, host: Option<String>, running: Vec<i64>) {
+    let done = pass_on(svc, host.as_deref(), running).await;
+    for line in pass_lines(host.as_deref(), &done) {
+        log(&line);
+    }
+}
+
+/// One machine's pass, run.
+async fn pass_on(
+    svc: Arc<Services>,
+    host: Option<&str>,
+    running: Vec<i64>,
+) -> Result<Vec<crate::cleanup::Freed>> {
     let options = crate::cleanup::Free {
         running,
         ..Default::default()
     };
-    let on = machine(host.as_deref());
-    let done = async {
-        let svc = match &host {
-            Some(host) => svc.on_host(host, crate::cleanup::CLEAN_WAIT)?,
-            None => svc,
-        };
-        crate::cleanup::free_build(&svc, &options).await
+    let svc = match host {
+        Some(host) => svc.on_host(host, crate::cleanup::CLEAN_WAIT)?,
+        None => svc,
     };
-    match done.await {
-        Ok(all) => log_freed(&all),
+    crate::cleanup::free_build(&svc, &options).await
+}
+
+/// What the log says of one machine's pass.
+fn pass_lines(host: Option<&str>, done: &Result<Vec<crate::cleanup::Freed>>) -> Vec<String> {
+    let on = machine(host);
+    match done {
+        Ok(all) => all.iter().map(freed_line).collect(),
         Err(e) if e.is::<crate::site::HostGone>() => {
-            log(&format!(
+            vec![format!(
                 "freeing build output skipped {on}: offline ({e:#})"
-            ));
+            )]
         }
-        Err(e) => log(&format!("freeing build output on {on} failed: {e:#}")),
+        Err(e) => vec![format!("freeing build output on {on} failed: {e:#}")],
     }
 }
 
@@ -190,19 +204,16 @@ fn machine(host: Option<&str>) -> String {
     host.map_or_else(|| "this machine".to_owned(), |h| format!("host {h}"))
 }
 
-fn log_freed(all: &[crate::cleanup::Freed]) {
-    for freed in all {
-        let path = freed.path.display();
-        let on = machine(freed.host.as_deref());
-        match &freed.error {
-            Some(e) => log(&format!(
-                "cannot free the build output of {path} on {on}: {e}"
-            )),
-            None => log(&format!(
-                "freed the build output of {path} on {on} ({})",
-                crate::cleanup::human_opt(freed.bytes)
-            )),
-        }
+/// What the log says of one worktree a pass freed, or could not.
+fn freed_line(freed: &crate::cleanup::Freed) -> String {
+    let path = freed.path.display();
+    let on = machine(freed.host.as_deref());
+    match &freed.error {
+        Some(e) => format!("cannot free the build output of {path} on {on}: {e}"),
+        None => format!(
+            "freed the build output of {path} on {on} ({})",
+            crate::cleanup::human_opt(freed.bytes)
+        ),
     }
 }
 

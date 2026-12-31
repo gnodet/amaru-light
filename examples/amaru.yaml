@@ -30,10 +30,10 @@ web:
 # ticket has its own worktree on the host, build output and all, so disk
 # is usually the limit before cores or memory: a Rust worktree with its
 # target/ can take 10 to 20 GB; a project's workspace.clean frees the build
-# output of the worktrees kept for review there too. Lowered while tickets run, the host keeps
-# them and takes no new one until it is under the new number. 0 (from 0 to
-# 16) retires a host: the tickets already on it finish there, one at a time,
-# and it takes no new one.
+# output of the worktrees kept for review there too. Lowered while tickets
+# run, the host keeps them and takes no new one until it is under the new
+# number. 0 (from 0 to 16) retires a host: the tickets already on it finish
+# there, one at a time, and it takes no new one.
 # hosts:
 #   enabled: true
 #   hosts:
