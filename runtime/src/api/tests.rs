@@ -522,6 +522,20 @@ struct Started {
     folder: StateFolder,
 }
 
+/// Take the state folder at `path`, which a start before may have held. Its
+/// lock goes with the last copy of the file: a program another test starts
+/// with `fork` holds a copy until it runs, so the lock can outlive the start
+/// that dropped it by a moment on a busy machine.
+async fn take_folder(path: &std::path::Path) -> StateFolder {
+    for _ in 0..200 {
+        if let Ok(folder) = StateFolder::open(path) {
+            return folder;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    StateFolder::open(path).unwrap()
+}
+
 impl Fixture {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
@@ -544,7 +558,7 @@ impl Fixture {
     }
 
     async fn with(&self, operations: impl FnOnce(&Database) -> Vec<Operation>) -> Started {
-        let folder = StateFolder::open(&self.folder.path().join("state")).unwrap();
+        let folder = take_folder(&self.folder.path().join("state")).await;
         let database = Database::sqlite(&folder).await.unwrap();
         let code = SignInCode::new(folder.path());
         let access = Access::new(database.clone(), code.clone());
