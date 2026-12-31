@@ -1747,7 +1747,11 @@ pub(super) fn checks_passed_note(
     }
     let names = checks
         .iter()
-        .map(|c| format!("- {} (`{}`)", c.name, c.run.trim()))
+        .map(|c| match c.run.trim() {
+            // A command of several lines does not fit between backticks.
+            run if run.is_empty() || run.contains('\n') => format!("- {}", c.name),
+            run => format!("- {} (`{run}`)", c.name),
+        })
         .collect::<Vec<_>>()
         .join("\n");
     format!(

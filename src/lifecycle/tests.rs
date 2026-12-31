@@ -9991,6 +9991,17 @@ fn the_review_prompt_names_the_checks_that_passed_on_its_commit() {
 }
 
 #[test]
+fn the_review_prompt_names_a_check_of_several_lines_alone() {
+    let checks: Vec<crate::settings::CheckSettings> =
+        serde_yaml::from_str("- name: build\n  run: |\n    make\n    make test\n").unwrap();
+    let mut progress = crate::checks::Progress::new("abc123");
+    progress.pass(&checks[0]);
+    let note = super::steps::checks_passed_note(&progress, &checks, "abc123");
+    assert!(note.contains("\n- build\n"), "{note}");
+    assert!(!note.contains("make"), "{note}");
+}
+
+#[test]
 fn the_review_prompt_says_nothing_of_checks_that_did_not_all_pass_on_its_commit() {
     use super::steps::checks_passed_note;
     let (checks, progress) = two_passed_checks();
