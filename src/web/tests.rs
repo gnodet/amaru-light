@@ -383,6 +383,30 @@ async fn a_swept_worktree_reads_as_no_plan() {
     );
 }
 
+/// The plan of a ticket on a host is in the host's worktree, read through
+/// the ticket's site, never at the same path on the daemon's machine. A host
+/// that is not there has no plan to show: null, not an error.
+#[tokio::test]
+async fn a_plan_on_an_absent_host_reads_as_no_plan() {
+    let fake = Fake::new("").await;
+    let mut svc = (*fake.svc).clone();
+    svc.hub = Some(crate::host::Hub::new());
+    let app = router(Arc::new(svc), None);
+    let (_, body) = call(&app, post("/api/tickets", r#"{"issue":"me/app#4"}"#)).await;
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    // A plan at the same path here, which the endpoint must not show.
+    let dir = plan_worktree();
+    let mut ticket = fake.svc.store.get(id).unwrap().unwrap();
+    ticket.worktree = Some(dir.path().to_path_buf());
+    ticket.set_host(Some("mac"));
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (status, body) = call(&app, get(&format!("/api/tickets/{id}/plan"))).await;
+    assert_eq!(
+        (status, body["plan"].clone()),
+        (StatusCode::OK, Value::Null)
+    );
+}
+
 #[tokio::test]
 async fn shows_the_settings_files_without_secrets() {
     let fake = Fake::new("").await;
