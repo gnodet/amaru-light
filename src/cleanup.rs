@@ -2,10 +2,13 @@
 //! unfinished ticket uses, with the build output in them. [`free_build`]
 //! runs the project's `workspace.clean` command in the worktrees that stay
 //! for a review, or blocked, so their build output goes and their checkout,
-//! branch and uncommitted work remain. The daemon does both on every poll;
-//! `amaru clean` and the Disk page do them by hand. On a remote host the
-//! sizes and the free space come from `du` and `df` run there through
-//! `Op::Run`: the daemon cannot walk another machine's files.
+//! branch and uncommitted work remain. The daemon does both on every poll,
+//! on its own machine and on each connected host; `amaru clean` and the Disk
+//! page do them by hand. On a remote host the sizes and the free space come
+//! from `du` and `df` run there through `Op::Run`, and the marker, the clean
+//! command and the check that the worktree is still there go through its
+//! [`Site`] too: the daemon cannot walk another machine's files, and two
+//! machines can have the same path.
 
 use crate::{
     changes::Notice,
@@ -13,7 +16,7 @@ use crate::{
     lifecycle::Services,
     scheduler::lock,
     settings::CleanSettings,
-    site::{self, Site},
+    site::{self, HostGone, Site},
     ticket::{Goal, State, Ticket},
     worktree::{disk_usage, measure_usage},
 };
@@ -35,6 +38,13 @@ pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(120);
 /// The same for `sweep`, which runs in the main loop: past it the size of a
 /// worktree it deletes on a host is unknown.
 const SWEEP_MEASURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a host's file calls may take while its build output is freed.
+/// Longer than the main loop's wait, so that the clean command itself runs
+/// as a long call, bounded by `workspace.clean.timeout`.
+pub const CLEAN_WAIT: Duration = Duration::from_secs(60);
+/// The markers read at once on a host for [`survey`], which the Disk page
+/// waits for.
+const MARKER_READS: usize = 8;
 
 /// What to delete besides the worktrees of finished tickets.
 #[derive(Clone, Debug, Default)]
@@ -265,6 +275,9 @@ pub struct Free {
     /// Report what would be freed, and run nothing.
     pub dry_run: bool,
     pub idle: Idle,
+    /// Only these worktrees of the machine, when a person listed them;
+    /// `None` for every one that is due.
+    pub only: Option<HashSet<PathBuf>>,
 }
 
 /// One worktree whose build output was freed, or that a dry run would
@@ -277,22 +290,12 @@ pub struct Freed {
     pub reference: String,
     /// What the command freed. In a dry run, the whole worktree: only the
     /// project's command knows what it removes, so it is an upper bound.
-    pub bytes: u64,
+    /// `None` when it could not be measured: never passed off as 0.
+    pub bytes: Option<u64>,
     /// Why it could not be freed.
     pub error: Option<String>,
-}
-
-impl Freed {
-    fn of(repo: String, path: PathBuf, owner: &Ticket, bytes: u64, error: Option<String>) -> Self {
-        Self {
-            repo,
-            path,
-            ticket: owner.id,
-            reference: owner.reference(),
-            bytes,
-            error,
-        }
-    }
+    /// The host the worktree is on; `None` for the daemon's machine.
+    pub host: Option<String>,
 }
 
 /// Whether the ticket's worktree is kept with build output to free: no job
@@ -362,24 +365,20 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
 }
 
 /// The build output of `owner`'s worktree at `path`; `None` when its project
-/// does not say how to free it. A stat, a small read and one store query.
-fn build_state(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<BuildState>> {
+/// does not say how to free it. A small read on the worktree's machine and
+/// two store queries.
+async fn build_state(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<BuildState>> {
     let Some(project) = svc.settings.project(&owner.repo) else {
         return Ok(None);
     };
     let Some(clean) = project.workspace.clean.clone() else {
         return Ok(None);
     };
-    let cleaned_at = match std::fs::read_to_string(path.join(MARKER)) {
+    let marker = svc.workspace.site().read(&path.join(MARKER)).await;
+    let cleaned_at = marker
+        .with_context(|| format!("reading {MARKER} in {}", path.display()))?
         // A marker that does not parse counts as none: the clean runs again.
-        Ok(text) => parse_time(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(
-                anyhow::Error::new(e).context(format!("reading {MARKER} in {}", path.display()))
-            );
-        }
-    };
+        .and_then(|text| parse_time(&String::from_utf8_lossy(&text)));
     let active_at = svc
         .store
         .last_event_at(owner.id, &OWN_EVENTS)?
@@ -433,8 +432,10 @@ impl Drop for Cleaning<'_> {
 /// tries at once.
 ///
 /// Only the worktrees of `svc.workspace` are freed: on the daemon's own
-/// services, those on its machine. The command and the sizes run on local
-/// paths, so a remote host's worktrees keep their build output.
+/// services those on its machine, on `Services::on_host` those of that host,
+/// where the marker, the sizes and the command all run. A host that goes
+/// away during the pass ends it with [`HostGone`]: the worktree being freed
+/// gets no marker and no event, so a later pass runs its command again.
 pub async fn free_build(svc: &Services, options: &Free) -> Result<Vec<Freed>> {
     let found = svc.workspace.worktrees().await?;
     // Only unfinished tickets are ever freed: the others need not be read.
@@ -445,17 +446,10 @@ pub async fn free_build(svc: &Services, options: &Free) -> Result<Vec<Freed>> {
         let Some(owner) = owners.get(&key(&path)) else {
             continue;
         };
-        let done = match due(svc, owner, &path, options, now) {
-            Ok(Some(clean)) => free_one(svc, owner, &path, &clean, options.dry_run).await,
-            Ok(None) => continue,
-            Err(e) => Err(e),
-        };
-        let (bytes, error) = match done {
-            Ok(Some(bytes)) => (bytes, None),
-            Ok(None) => continue,
-            Err(e) => (0, Some(format!("{e:#}"))),
-        };
-        freed.push(Freed::of(repo, path, owner, bytes, error));
+        let listed = (options.only.as_ref()).is_none_or(|only| only.contains(&path));
+        if listed && let Some(done) = free_due(svc, owner, (repo, path), options, now).await? {
+            freed.push(done);
+        }
     }
     // The Disk page shows the worktrees' sizes, and an event does not reload them.
     if !options.dry_run && freed.iter().any(|f| f.error.is_none()) {
@@ -464,8 +458,40 @@ pub async fn free_build(svc: &Services, options: &Free) -> Result<Vec<Freed>> {
     Ok(freed)
 }
 
+/// Free `owner`'s worktree at `path` if it is due: what was freed, or why
+/// not; `None` when it is not due or was left alone. Only [`HostGone`] is
+/// an error, which ends the machine's pass.
+async fn free_due(
+    svc: &Services,
+    owner: &Ticket,
+    (repo, path): (String, PathBuf),
+    options: &Free,
+    now: DateTime<Utc>,
+) -> Result<Option<Freed>> {
+    let done = match due(svc, owner, &path, options, now).await {
+        Ok(Some(clean)) => free_one(svc, owner, &path, &clean, options.dry_run).await,
+        Ok(None) => return Ok(None),
+        Err(e) => Err(e),
+    };
+    let (bytes, error) = match done {
+        Ok(Some(bytes)) => (bytes, None),
+        Ok(None) => return Ok(None),
+        Err(e) if e.is::<HostGone>() => return Err(e),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    Ok(Some(Freed {
+        repo,
+        path,
+        ticket: owner.id,
+        reference: owner.reference(),
+        bytes,
+        error,
+        host: svc.workspace.site().host().map(str::to_owned),
+    }))
+}
+
 /// The clean command to run in `owner`'s worktree at `path` now, if any.
-fn due(
+async fn due(
     svc: &Services,
     owner: &Ticket,
     path: &Path,
@@ -475,48 +501,57 @@ fn due(
     if !kept(owner) || options.running.contains(&owner.id) {
         return Ok(None);
     }
-    Ok(build_state(svc, owner, path)?
+    Ok(build_state(svc, owner, path)
+        .await?
         .filter(|b| !b.is_clean())
         .filter(|b| options.idle == Idle::Ignore || (b.is_idle(now) && !b.waits_after_failure(now)))
         .map(|b| b.clean))
 }
 
 /// Free one worktree's build output: the bytes freed (all of them for a dry
-/// run), or `None` when the ticket started moving, is being freed by
-/// someone else, or lost its worktree while the command ran.
+/// run; `None` inside when they could not be measured), or `None` when the
+/// ticket started moving, is being freed by someone else, or lost its
+/// worktree while the command ran.
 async fn free_one(
     svc: &Services,
     owner: &Ticket,
     path: &Path,
     clean: &CleanSettings,
     dry_run: bool,
-) -> Result<Option<u64>> {
-    let before = usage(path).await?;
+) -> Result<Option<Option<u64>>> {
     if dry_run {
-        return Ok(Some(before));
+        return Ok(Some(bytes_of(svc, path).await?));
     }
     let Some(_cleaning) = Cleaning::claim(svc, owner.id) else {
         return Ok(None);
     };
     // Read again once claimed: from here the scheduler starts no job on the
     // ticket, and one that started before shows in its state.
-    if !still_kept(svc, owner, path)? {
+    if !still_kept(svc, owner, path).await? {
         return Ok(None);
     }
-    let ran = run_clean(path, clean).await;
+    let before = bytes_of(svc, path).await?;
+    let ran = run_clean(svc.workspace.site(), path, clean).await;
+    // The host went away: the command may or may not have finished. Nothing
+    // is written or recorded, so that a later pass runs it again; a failure
+    // recorded here would hold that pass back for `RETRY_FAILED`.
+    if ran.as_ref().is_err_and(anyhow::Error::is::<HostGone>) {
+        return ran.map(|()| None);
+    }
     // The pull request may have merged, the blocked retention run out or a
     // sweep run meanwhile, removing the worktree: then nothing is written
     // into it and nothing is recorded on the ticket.
-    if !still_kept(svc, owner, path)? {
+    if !still_kept(svc, owner, path).await? {
         return Ok(None);
     }
     finish(svc, owner, path, before, ran).await
 }
 
-/// The ticket is still in a kept state and its worktree still on disk.
-fn still_kept(svc: &Services, owner: &Ticket, path: &Path) -> Result<bool> {
+/// The ticket is still in a kept state and its worktree still on its
+/// machine's disk.
+async fn still_kept(svc: &Services, owner: &Ticket, path: &Path) -> Result<bool> {
     let kept_now = svc.store.get(owner.id)?.is_some_and(|t| kept(&t));
-    Ok(kept_now && path.is_dir())
+    Ok(kept_now && svc.workspace.site().exists(path).await?)
 }
 
 /// Record how the command went; once it succeeded, mark the worktree freed.
@@ -524,48 +559,85 @@ async fn finish(
     svc: &Services,
     owner: &Ticket,
     path: &Path,
-    before: u64,
+    before: Option<u64>,
     ran: Result<()>,
-) -> Result<Option<u64>> {
+) -> Result<Option<Option<u64>>> {
+    let host = svc.workspace.site().host();
     if let Err(e) = ran {
-        let payload = json!({ "path": path, "error": format!("{e:#}") });
+        let payload = json!({ "path": path, "host": host, "error": format!("{e:#}") });
         record(svc, owner, BUILD_CLEAN_FAILED, &payload);
         return Err(e);
     }
-    let bytes = before.saturating_sub(usage(path).await?);
-    if !mark(path).await? {
+    let after = bytes_of(svc, path).await?;
+    let bytes = before.zip(after).map(|(b, a)| b.saturating_sub(a));
+    if !mark(svc.workspace.site(), path).await? {
         return Ok(None);
     }
-    let payload = json!({ "path": path, "bytes": bytes });
+    let payload = json!({ "path": path, "host": host, "bytes": bytes });
     record(svc, owner, BUILD_CLEANED, &payload);
     Ok(Some(bytes))
 }
 
-/// Write the marker; false when the worktree is gone. Only `.amaru/` is
-/// created, never the worktree itself: a directory left where a worktree
-/// was would make `git worktree add` refuse to recreate it.
-async fn mark(path: &Path) -> Result<bool> {
-    match tokio::fs::create_dir(path.join(".amaru")).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
+/// Write the marker on the worktree's machine; false when the worktree is
+/// gone. Only `.amaru/` is created, never the worktree itself: a directory
+/// left where a worktree was would make `git worktree add` refuse to
+/// recreate it. So the shell runs in the worktree, which a missing one
+/// refuses, rather than `Site::write`, which creates the parents.
+async fn mark(site: &dyn Site, path: &Path) -> Result<bool> {
+    let spec = crate::process::Spec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("mkdir -p .amaru && printf %s \"$1\" > {MARKER}"),
+            "sh".into(),
+            crate::db::now(),
+        ],
+        cwd: path.to_path_buf(),
+        timeout: Duration::from_secs(30),
+        ..crate::process::Spec::default()
+    };
+    match site::capture_spec(site, &spec).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.is::<HostGone>() => Err(e),
+        Err(e) if site.exists(path).await? => {
+            Err(e.context(format!("writing {MARKER} in {}", path.display())))
+        }
+        // The worktree is gone: nothing is written.
+        Err(_) => Ok(false),
     }
-    tokio::fs::write(path.join(MARKER), crate::db::now()).await?;
-    Ok(true)
 }
 
-/// The bytes under `path`, counted off the async threads.
-async fn usage(path: &Path) -> Result<u64> {
-    let measured = path.to_path_buf();
-    Ok(tokio::task::spawn_blocking(move || disk_usage(&measured)).await?)
+/// The bytes under the worktree at `path`, on its machine: a walk off the
+/// async threads on the daemon's, `du` on a host. `None` when it cannot be
+/// measured, which is logged; a host that went away is [`HostGone`].
+async fn bytes_of(svc: &Services, path: &Path) -> Result<Option<u64>> {
+    let site = svc.workspace.site();
+    let measured = match site.host() {
+        Some(_) => du(site, path, MEASURE_TIMEOUT).await,
+        None => {
+            let walked = path.to_path_buf();
+            tokio::task::spawn_blocking(move || measure_usage(&walked))
+                .await?
+                .map_err(anyhow::Error::from)
+        }
+    };
+    match measured {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.is::<HostGone>() => Err(e),
+        Err(e) => {
+            let at = site.host().unwrap_or("this machine");
+            let path = path.display();
+            crate::scheduler::log(&format!("size of {path} on {at} unknown: {e:#}"));
+            Ok(None)
+        }
+    }
 }
 
-/// Run the project's clean command in the worktree; a failure comes back
-/// with the end of the command's output.
-async fn run_clean(path: &Path, clean: &CleanSettings) -> Result<()> {
+/// Run the project's clean command in the worktree, on its machine; a
+/// failure comes back with the end of the command's output.
+async fn run_clean(site: &dyn Site, path: &Path, clean: &CleanSettings) -> Result<()> {
     let (exit, output) =
-        crate::process::shell(&clean.run, path.to_path_buf(), clean.timeout.0, None).await?;
+        site::shell(site, &clean.run, path.to_path_buf(), clean.timeout.0, None).await?;
     if exit == crate::process::Exit::Code(0) {
         return Ok(());
     }
@@ -609,8 +681,7 @@ pub struct Worktree {
     pub reference: Option<String>,
     pub state: Option<State>,
     pub usage: Usage,
-    /// Its build output, when its project says how to free it and the
-    /// worktree stays on the daemon's machine.
+    /// Its build output, when its project says how to free it.
     pub build: Option<Build>,
     /// The host it is on; `None` for the daemon's machine.
     pub host: Option<String>,
@@ -672,21 +743,16 @@ fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
 /// [`build_of`] for the Disk page. A worktree whose marker or events cannot
 /// be read shows no build state rather than failing the whole page; the
 /// error goes to the log, and `free_build` reports it for that worktree.
-fn build_or_log(svc: &Services, owner: &Ticket, path: &Path) -> Option<Build> {
-    // The build-output pass runs on the daemon's machine only, and the
-    // marker is read there: a host's worktree has no build state.
-    if svc.workspace.site().host().is_some() {
-        return None;
-    }
-    build_of(svc, owner, path).unwrap_or_else(|e| {
+async fn build_or_log(svc: &Services, owner: &Ticket, path: &Path) -> Option<Build> {
+    build_of(svc, owner, path).await.unwrap_or_else(|e| {
         crate::scheduler::log(&format!("{}: {e:#}", path.display()));
         None
     })
 }
 
 /// What the Disk page shows of a kept worktree's build output.
-fn build_of(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<Build>> {
-    Ok(build_state(svc, owner, path)?.map(|b| Build {
+async fn build_of(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<Build>> {
+    Ok(build_state(svc, owner, path).await?.map(|b| Build {
         cleanable: kept(owner) && !b.is_clean() && !lock(&svc.cleaning).contains(&owner.id),
         cleaned_at: b.cleaned_at.map(|t| t.to_rfc3339()),
     }))
@@ -694,38 +760,42 @@ fn build_of(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<Build>
 
 /// Every worktree on disk with its ticket, whether a cleanup would delete
 /// it, and whether its build output can be freed. Quick: it reads
-/// directories, the store and a marker file, not the files in the
-/// worktrees; [`measure`] sizes them one by one. It lists the machine of
-/// `svc`'s workspace; on a remote host it gives no build state, since the
-/// build-output pass runs on the daemon's machine only.
+/// directories, the store and a marker file in each kept worktree (a few at
+/// once, on a host), not the files in the worktrees; [`measure`] sizes them
+/// one by one. It lists the machine of `svc`'s workspace.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
+    use futures_util::stream::{self, StreamExt};
     let found = svc.workspace.worktrees().await?;
     let owners = owners(svc)?;
-    let host = svc.workspace.site().host().map(str::to_owned);
-    let mut all = Vec::new();
-    for (repo, path) in found {
-        let owner = owners.get(&key(&path));
-        let usage = match owner.map(|t| t.state) {
-            Some(State::Blocked) => Usage::Blocked,
-            Some(s) if !s.is_terminal() => Usage::Active,
-            _ => Usage::Leftover,
-        };
-        let build = match owner {
-            Some(owner) if usage != Usage::Leftover => build_or_log(svc, owner, &path),
-            _ => None,
-        };
-        all.push(Worktree {
-            repo,
-            path,
-            ticket: owner.map(|t| t.id),
-            reference: owner.map(Ticket::reference),
-            state: owner.map(|t| t.state),
-            usage,
-            build,
-            host: host.clone(),
-        });
-    }
+    let all = stream::iter(found)
+        .map(|(repo, path)| surveyed(svc, owners.get(&key(&path)), repo, path))
+        .buffered(MARKER_READS)
+        .collect()
+        .await;
     Ok(all)
+}
+
+/// One worktree of [`survey`], whose ticket is `owner`.
+async fn surveyed(svc: &Services, owner: Option<&Ticket>, repo: String, path: PathBuf) -> Worktree {
+    let usage = match owner.map(|t| t.state) {
+        Some(State::Blocked) => Usage::Blocked,
+        Some(s) if !s.is_terminal() => Usage::Active,
+        _ => Usage::Leftover,
+    };
+    let build = match owner {
+        Some(owner) if usage != Usage::Leftover => build_or_log(svc, owner, &path).await,
+        _ => None,
+    };
+    Worktree {
+        repo,
+        path,
+        ticket: owner.map(|t| t.id),
+        reference: owner.map(Ticket::reference),
+        state: owner.map(|t| t.state),
+        usage,
+        build,
+        host: svc.workspace.site().host().map(str::to_owned),
+    }
 }
 
 /// Walks over worktree files at once for [`measure`]: more only make the
@@ -834,6 +904,21 @@ pub fn known_total(removed: &[Removed]) -> (u64, usize) {
     (bytes, unknown)
 }
 
+/// The bytes freed in `freed` whose size is known, and how many have none.
+pub fn known_freed(freed: &[Freed]) -> (u64, usize) {
+    let bytes = freed.iter().filter_map(|f| f.bytes).sum();
+    let unknown = freed.iter().filter(|f| f.bytes.is_none()).count();
+    (bytes, unknown)
+}
+
+/// [`known_freed`] in words: "1.5 KB", or "1.5 KB, 2 of unknown size".
+pub fn human_freed(freed: &[Freed]) -> String {
+    match known_freed(freed) {
+        (bytes, 0) => disk::human(bytes),
+        (bytes, unknown) => format!("{}, {unknown} of unknown size", disk::human(bytes)),
+    }
+}
+
 /// [`known_total`] in words: "1.5 KB", or "1.5 KB, 2 of unknown size".
 pub fn human_total(removed: &[Removed]) -> String {
     match known_total(removed) {
@@ -841,6 +926,9 @@ pub fn human_total(removed: &[Removed]) -> String {
         (bytes, unknown) => format!("{}, {unknown} of unknown size", disk::human(bytes)),
     }
 }
+
+#[cfg(test)]
+mod host_test;
 
 #[cfg(test)]
 mod tests {
@@ -955,6 +1043,7 @@ mod tests {
         running: Vec::new(),
         dry_run: false,
         idle: Idle::Ignore,
+        only: None,
     };
 
     /// How many worktrees a pass frees.
@@ -983,7 +1072,7 @@ mod tests {
             (freed[0].ticket, freed[0].error.as_deref()),
             (reviewed.id, None)
         );
-        assert!(freed[0].bytes >= 8192, "{freed:?}");
+        assert!(freed[0].bytes.is_some_and(|b| b >= 8192), "{freed:?}");
         assert!(!path.join("target").exists());
         let notes = std::fs::read_to_string(path.join("notes.txt")).unwrap();
         assert_eq!(notes, "not committed");
@@ -1194,7 +1283,7 @@ mod tests {
         let listed = free_build(&fake.svc, &dry).await.unwrap();
         assert_eq!(listed.len(), 1);
         // The whole worktree: an upper bound.
-        assert!(listed[0].bytes >= 8192 && listed[0].error.is_none());
+        assert!(listed[0].bytes.is_some_and(|b| b >= 8192) && listed[0].error.is_none());
         assert!(path.join("target/debug/big").exists() && !path.join(MARKER).exists());
         assert!(lock(&fake.svc.cleaning).is_empty());
     }
