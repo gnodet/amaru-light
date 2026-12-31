@@ -1012,8 +1012,9 @@ impl TicketSource for FakeForge {
             url: format!("https://github.com/{repo}/issues/{number}"),
         })
     }
-    /// Like GitHub, also the comments Amaru posted, by the bot, after the
-    /// ones a test added.
+    /// Like GitHub, also the comments Amaru posted, after the ones a test
+    /// added. It posts from an ordinary account, whose comments GitHub does
+    /// not mark as a bot's.
     async fn all_comments(&self, _: &str, number: u64) -> Result<Vec<IssueComment>> {
         let state = self.state();
         if state.missing.contains(&number) {
@@ -1027,7 +1028,7 @@ impl TicketSource for FakeForge {
             author: "amaru-bot".into(),
             body: body.clone(),
             created_at: String::new(),
-            author_is_bot: true,
+            author_is_bot: false,
         }));
         Ok(all)
     }

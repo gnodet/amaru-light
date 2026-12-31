@@ -411,8 +411,10 @@ impl Job<'_> {
     }
 }
 
-/// Whether the ticket's issue has a comment that says `note` already. One
-/// more GitHub call, made only when a promotion is attempted again.
+/// Whether the ticket's issue has a comment that says `note` already,
+/// whoever wrote it: the bot may post from an ordinary account, which GitHub
+/// does not mark as a bot. One more GitHub call, made only when a promotion
+/// is attempted again.
 async fn said_before(svc: &Services, item: Option<&ForgeItem>, note: &str) -> Result<bool> {
     let Some(item) = item else {
         return Ok(false);
@@ -421,7 +423,7 @@ async fn said_before(svc: &Services, item: Option<&ForgeItem>, note: &str) -> Re
         .items(item)
         .all_comments(&item.repo, item.number)
         .await?;
-    Ok(all.iter().any(|c| c.author_is_bot && c.body.trim() == note))
+    Ok(all.iter().any(|c| c.body.trim() == note))
 }
 
 /// Comment on the upstream issue, which need not be the ticket's own item

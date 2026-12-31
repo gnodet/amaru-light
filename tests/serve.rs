@@ -8699,6 +8699,31 @@ async fn promotes_once_after_a_crash_during_promote() {
     merged_upstream(&world, number, upstream).await;
 }
 
+/// GitHub posts the comment that links the upstream pull request, but its
+/// answer is lost: the next attempt finds the comment, though the bot is an
+/// ordinary account, and does not post it again.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn links_the_upstream_pull_request_once_when_the_answer_is_lost() {
+    let mut world = World::new(&PROMOTE).await;
+    let body = "Adds the feature the issue asks for.";
+    world.scenario(&contributor_turns(&[draft(body)]));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    let approval = promote(&world, number, &ticket).await;
+    world.hub.fail(Fault {
+        method: "POST".into(),
+        path: format!("/repos/me/app/issues/{number}/comments"),
+        status: 502,
+        after: true,
+        times: 1,
+        body_has: None,
+    });
+    answer_approval(&world, &approval, &json!({"approved": true})).await;
+    let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    merged_upstream(&world, number, upstream).await;
+}
+
 const FORK_ISSUES: Setup = Setup {
     intake: ", fork_issues: true",
     ..DEFAULT
@@ -9006,6 +9031,20 @@ async fn promote_refused(world: &World, ticket: &Value) {
     assert!(said.contains("promote it once that one is done"), "{said}");
 }
 
+/// Wait until `ticket` sits on the project's base, its parent merged.
+async fn moved_to_main(world: &World, ticket: &Value) {
+    let path = format!("/api/tickets/{}/events?after=0", ticket["id"]);
+    for _ in 0..240 {
+        let (_, log) = call(world, "GET", &path, &Value::Null).await;
+        let events = log["events"].as_array().unwrap();
+        if events.iter().any(|e| e["kind"] == "RETARGETED") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("never moved to main\n{}", world.log());
+}
+
 /// Fork issue #2 depends on fork issue #1: its pull request inside the fork
 /// targets #1's branch, and it cannot be promoted before #1 is done. Once #1
 /// merged upstream, it goes upstream on `main` with only its own commit.
@@ -9028,7 +9067,9 @@ async fn a_stacked_fork_ticket_promotes_after_its_parent_merges() {
     let upstream = upstream_pull_of(&world, branch, "Adds the feature.", 1).await;
     let issue = upstream_issue_of(&world, parent, "Add the feature");
     merged_fork_issue(&world, parent, issue, upstream).await;
-    // Then the child, onto `main` with its own commit only.
+    // Then the child, onto `main` with its own commit only. It awaits review
+    // already, and leaves that state to move there: wait for the move.
+    moved_to_main(&world, &second).await;
     promote_and_approve(&world, child).await;
     let branch = second["branch"].as_str().unwrap();
     let upstream = upstream_pull_of(&world, branch, "Extends it.", upstream + 1).await;
