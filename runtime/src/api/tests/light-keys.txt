@@ -51,6 +51,7 @@ review.resolve_threads        project: review.resolveThreads
 review.reaction               project: review.reaction
 review.rerequest              project: review.requestReviewAgain
 review.comments               dropped: Runtime has no comment-author trust setting yet
+review.quiet_period           dropped: Runtime has no wait for reviewers to finish commenting yet
 pr_review.enabled             project: pullRequestReview.enabled
 pr_review.labels              project: pullRequestReview.labels
 pr_review.requested_from      project: pullRequestReview.requestedFrom
