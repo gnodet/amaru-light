@@ -27,6 +27,7 @@ import {
   isDiscussion,
   isHeld,
   restText,
+  reviewersText,
   slotText,
   stateLabel,
 } from '@/lib/tickets'
@@ -171,6 +172,15 @@ export function TicketPage({ id }: { id: number }) {
           <pre className="mt-1 max-h-72 overflow-auto font-mono text-label whitespace-pre-wrap">
             {t.waits_after_error.error}
           </pre>
+        </Callout>
+      ) : null}
+      {t.waits_for_reviewers ? (
+        <Callout tone="info" icon={Hourglass} title={reviewersText(t.waits_for_reviewers, zone)}>
+          <p>
+            The review round starts once no reviewer wrote anything new for the quiet period, an
+            hour after the first comment at the latest. A review that approves or asks for changes,
+            a failed check or guidance for the agent starts it now.
+          </p>
         </Callout>
       ) : null}
       {t.state === 'WAITING' && t.reason ? (

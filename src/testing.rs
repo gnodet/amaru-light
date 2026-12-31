@@ -1502,6 +1502,24 @@ fn write_guard(path: &Path) {
     std::fs::set_permissions(path, mode).unwrap();
 }
 
+/// The store and settings of the files [`write_settings`] writes, with review
+/// rounds that start at the first comment, as the tests that do not wait for
+/// reviewers expect, unless `extra`, the project file's own settings, sets
+/// `review.quiet_period`.
+fn without_quiet_period(
+    root: &Path,
+    (check, extra): (&str, &str),
+    guard: &str,
+) -> (Store, Settings) {
+    let (store, mut settings) = adopted(&write_settings(root, check, extra, guard));
+    if !extra.contains("quiet_period") {
+        for project in &mut settings.projects {
+            project.review.quiet_period = crate::settings::Span::secs(0);
+        }
+    }
+    (store, settings)
+}
+
 /// Worktrees of the repositories in `remotes` under `root`.
 fn workspace(root: &Path, settings: &Settings) -> Workspace {
     let url_base = format!("file://{}/remotes/", root.display());
@@ -1576,7 +1594,7 @@ impl Fake {
         upstream(dir.path()).await;
         write_guard(&dir.path().join("guard"));
         let guard = guard.replace("{root}", &dir.path().display().to_string());
-        let (store, settings) = adopted(&write_settings(dir.path(), check, extra, &guard));
+        let (store, settings) = without_quiet_period(dir.path(), (check, extra), &guard);
         let forge = Arc::new(FakeForge::default());
         forge.state().remotes = Some(dir.path().join("remotes"));
         let svc = Arc::new(Services {

@@ -456,6 +456,56 @@ async fn guidance_for_a_ticket_in_review_runs_a_turn_and_pushes() {
     assert_eq!(forge.comments.len(), comments);
 }
 
+/// Guidance does not wait for reviewers to finish commenting: its round
+/// takes the comment that waited, and the wait ends.
+#[tokio::test]
+async fn guidance_takes_the_comments_that_wait_for_reviewers() {
+    let fake = Fake::with_project("", "review: {reviewers: [me], quiet_period: 10m}\n").await;
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    let ticket = open(&fake, 1).unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    fake.forge.add_feedback(line_comment("line-7"));
+    settle(&scheduler).await;
+    let ticket = open(&fake, 1).unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert!(ticket.review_wait.is_some());
+    crate::actions::guide(&fake.svc, ticket.id, "Also add guided.txt", "web")
+        .await
+        .unwrap();
+    settle(&scheduler).await;
+    let ticket = open(&fake, 1).unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.review_wait, None);
+    assert_eq!(ticket.handled_feedback, ["line-7"]);
+    let prompts = fake.prompts();
+    assert!(prompts.iter().any(|p| p.contains("Also add guided.txt")));
+    assert!(prompts.last().unwrap().contains("line-7"), "{prompts:?}");
+}
+
+/// A line comment of `me` on `feature.txt`.
+fn line_comment(id: &str) -> Feedback {
+    Feedback {
+        id: id.into(),
+        kind: FeedbackKind::LineComment,
+        author: "me".into(),
+        body: "please rename".into(),
+        path: Some("feature.txt".into()),
+        line: Some(1),
+        author_is_bot: false,
+        node_id: None,
+        thread_node_id: None,
+        outdated: None,
+        thread_root: None,
+        thread_resolved: false,
+        on_pr: None,
+        ci_run: None,
+        review: None,
+        url: None,
+    }
+}
+
 #[tokio::test]
 async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
     let fake = Fake::new("").await;

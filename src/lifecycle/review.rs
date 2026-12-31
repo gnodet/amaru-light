@@ -3,11 +3,14 @@
 use super::{Job, Phase, ReviewEnd, Services, StepEnd, approval, blocked, turn::Session};
 use crate::{
     db::{FollowUpStatus, Note},
-    forge::{Feedback, FeedbackKind, PullRequest, Received, Target},
+    forge::{
+        Feedback, FeedbackKind, PullRequest, Received, ReviewState, Submitted, Target, Verdict,
+    },
     settings::{GuardInput, ProjectSettings},
-    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, State, Ticket},
+    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, ReviewWait, State, Ticket},
 };
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -35,6 +38,9 @@ pub(super) struct Pending {
     notices: Vec<(Feedback, &'static str)>,
     /// What the reviewers decided.
     decision: ReviewDecision,
+    /// How many reviews of reviewers approve or ask for changes, and are not
+    /// dismissed: one more ends a wait for them to finish commenting.
+    verdicts: usize,
 }
 
 /// Sort the feedback into what the agent should act on, from an allowed
@@ -344,6 +350,7 @@ pub(super) async fn pending(
     pending.actionable.extend(known.asked);
     pending.follow_ups = known.others;
     pending.decision = approval::decided(&project.review.reviewers, &reviews, &pr.head_sha);
+    pending.verdicts = verdicts(project, &reviews);
     if bot.is_none() {
         // Without `bot_login`, the daemon's own replies are only known by the
         // account that opened the pull request.
@@ -351,6 +358,17 @@ pub(super) async fn pending(
         pending.ignored.retain(|f| !own(f));
     }
     Ok(pending)
+}
+
+/// How many reviews of the project's reviewers approve or ask for changes, and
+/// are not dismissed.
+fn verdicts(project: &ProjectSettings, reviews: &[Submitted]) -> usize {
+    let reviewers = &project.review.reviewers;
+    reviews
+        .iter()
+        .filter(|r| !r.dismissed && r.verdict != Verdict::Comment)
+        .filter(|r| reviewers.iter().any(|l| l.eq_ignore_ascii_case(&r.author)))
+        .count()
 }
 
 /// The review a takeover's original pull request still waits on: what
@@ -380,8 +398,9 @@ async fn carried_over(svc: &Services, ticket: &Ticket, pr: &PullRequest) -> Resu
         .collect())
 }
 
-/// React to feedback the agent will act on, so the reviewer sees it is being
-/// addressed. Best-effort: a token that may not react must not stop the
+/// React to feedback the agent will act on as soon as a poll sees it, even
+/// while its round waits for more (`review.quiet_period`), so the reviewer
+/// knows it was read. Best-effort: a token that may not react must not stop the
 /// ticket. Each review or comment gets one attempt, whatever the outcome.
 async fn acknowledge(
     svc: &Services,
@@ -813,7 +832,9 @@ pub(super) async fn reply(
 
 /// Keep what the reviewers decided and the notes in their approvals. Then start
 /// a review round when new, actionable feedback is waiting, except for
-/// failed CI jobs that get a second try first (`rerun`); block the
+/// failed CI jobs that get a second try first (`rerun`) and single comments
+/// that wait for their authors to finish (`hold`): both are reacted to at
+/// once, the round starts later; block the
 /// ticket when the same feedback is still open and the last round made no
 /// headway; otherwise leave it awaiting review.
 async fn handle_feedback(
@@ -828,6 +849,7 @@ async fn handle_feedback(
         ignored,
         notices,
         decision,
+        verdicts,
         ..
     } = pending(svc, project, &ticket, (own, pr)).await?;
     skip_notices(svc, &mut ticket, notices)?;
@@ -838,12 +860,8 @@ async fn handle_feedback(
         return Ok(ticket);
     }
     if has_new_feedback(&ticket, &feedback) {
-        if Box::pin(super::rerun::awaited(svc, &ticket, &pr.head_sha, &feedback)).await? {
-            return Ok(ticket);
-        }
-        acknowledge(svc, project, &mut ticket, &feedback).await;
-        ticket.addressing_feedback = feedback.iter().map(|f| f.id.clone()).collect();
-        start_addressing(svc, &mut ticket)?;
+        let new = (feedback.as_slice(), verdicts);
+        Box::pin(take_new(svc, project, &mut ticket, &pr.head_sha, new)).await?;
     } else {
         // The same feedback is still open and the agent made no headway on the
         // last round: a human has to step in. `unblock` clears the guard and
@@ -851,6 +869,29 @@ async fn handle_feedback(
         stall(svc, project, &mut ticket, &feedback).await?;
     }
     Ok(ticket)
+}
+
+/// Start a round on `feedback`, which is new, unless its failed CI jobs get a
+/// second try first or it waits for reviewers to finish commenting. `verdicts`
+/// is how many reviews of reviewers decide something now.
+async fn take_new(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+    head: &str,
+    (feedback, verdicts): (&[Feedback], usize),
+) -> Result<()> {
+    if Box::pin(super::rerun::awaited(svc, ticket, head, feedback)).await? {
+        return Ok(());
+    }
+    acknowledge(svc, project, ticket, feedback).await;
+    let period = chrono::Duration::from_std(project.review.quiet_period.0)
+        .unwrap_or(super::quiet::QUIET_LIMIT);
+    if let Hold::Wait { until, new } = hold(ticket, feedback, verdicts, period, Utc::now()) {
+        return wait_for_reviewers(svc, ticket, until, &new);
+    }
+    ticket.addressing_feedback = feedback.iter().map(|f| f.id.clone()).collect();
+    start_addressing(svc, ticket)
 }
 
 /// Whether a stacked ticket's base moved since its branch last sat on it: a
@@ -988,7 +1029,130 @@ async fn fetched_tip(
     }
 }
 
+/// When the review round of `ticket`, which waits for reviewers to finish
+/// commenting, starts at the latest: none once its state is not
+/// `AwaitingReview` any more.
+pub fn waits_for_reviewers(project: &ProjectSettings, ticket: &Ticket) -> Option<DateTime<Utc>> {
+    let wait = ticket
+        .review_wait
+        .as_ref()
+        .filter(|_| ticket.state == State::AwaitingReview)?;
+    let period = chrono::Duration::from_std(project.review.quiet_period.0).ok()?;
+    Some(super::quiet::until(wait.since, wait.last, period))
+}
+
+/// What a poll does with new feedback.
+#[derive(Debug, PartialEq, Eq)]
+enum Hold {
+    /// Start the round.
+    Start,
+    /// Wait for reviewers to finish commenting, until then; `new` are the ids
+    /// seen for the first time, which moved it.
+    Wait {
+        until: DateTime<Utc>,
+        new: Vec<String>,
+    },
+}
+
+/// Whether the round on `feedback`, which is new, waits for its reviewers to
+/// finish commenting, as `ticket.review_wait` records. It waits while the new
+/// feedback is only comments, a review that decides nothing included, until
+/// none came for `period`, and an hour after the first one at the latest. A
+/// failed check or a conflict does not wait, and neither does a review that
+/// approves or asks for changes, in `feedback` or as one more of the reviewers'
+/// `verdicts`: its author is done. Feedback that only shrank does not start a
+/// wait. Guidance takes its round before the poll (`maintain_states`), with the
+/// waiting comments.
+fn hold(
+    ticket: &mut Ticket,
+    feedback: &[Feedback],
+    verdicts: usize,
+    period: chrono::Duration,
+    now: DateTime<Utc>,
+) -> Hold {
+    if period <= chrono::Duration::zero() || feedback.iter().any(ends_a_wait) {
+        return Hold::Start;
+    }
+    let mut wait = match ticket.review_wait.take() {
+        Some(wait) if verdicts > wait.verdicts => return Hold::Start,
+        Some(wait) => wait,
+        None => Box::new(ReviewWait {
+            since: now,
+            last: now,
+            seen: Vec::new(),
+            verdicts,
+        }),
+    };
+    let new = see(&mut wait, feedback, &ticket.addressing_feedback, now);
+    if wait.seen.is_empty() {
+        return Hold::Start;
+    }
+    let limit = super::quiet::QUIET_LIMIT;
+    match super::quiet::quiet(wait.since, wait.last, period, limit, now) {
+        super::quiet::Quiet::Now => Hold::Start,
+        super::quiet::Quiet::Until(until) => {
+            ticket.review_wait = Some(wait);
+            Hold::Wait { until, new }
+        }
+    }
+}
+
+/// Add to `wait` the ids in `feedback` it did not see yet, and that the last
+/// round did not try (`addressing`), as seen `now`; return them.
+fn see(
+    wait: &mut ReviewWait,
+    feedback: &[Feedback],
+    addressing: &[String],
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let new: Vec<String> = feedback
+        .iter()
+        .map(|f| f.id.clone())
+        .filter(|id| !wait.seen.contains(id) && !addressing.contains(id))
+        .collect();
+    if !new.is_empty() {
+        wait.last = now;
+        wait.seen.extend(new.iter().cloned());
+    }
+    new
+}
+
+/// Whether `item` starts a round at once: a failed check, a conflict, or a
+/// review that approves or asks for changes.
+const fn ends_a_wait(item: &Feedback) -> bool {
+    matches!(
+        item.kind,
+        FeedbackKind::FailedCheck | FeedbackKind::Conflict
+    ) || matches!(
+        item.review,
+        Some(ReviewState::Approved | ReviewState::ChangesRequested)
+    )
+}
+
+/// Keep the wait for reviewers on the ticket, so that a restart keeps it, with
+/// a `ROUND_WAITS` event when new feedback moved it.
+fn wait_for_reviewers(
+    svc: &Services,
+    ticket: &mut Ticket,
+    until: DateTime<Utc>,
+    new: &[String],
+) -> Result<()> {
+    if new.is_empty() {
+        // Nothing new since the last poll: the reactions and the wait are
+        // saved already.
+        return Ok(());
+    }
+    crate::scheduler::log(&format!(
+        "{}: the review round waits for reviewers to finish commenting, until {until}",
+        ticket.reference()
+    ));
+    let payload = json!({ "feedback": new, "until": until });
+    svc.store
+        .save_with_event(ticket, None, "ROUND_WAITS", &payload)
+}
+
 fn start_addressing(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+    ticket.review_wait = None;
     ticket.state = State::AddressingReview;
     super::go_on(svc, ticket, ("STATE", json!({})), |t| {
         super::end_review(svc, t, ReviewEnd::Changes)
@@ -1010,6 +1174,7 @@ impl Job<'_> {
             // The feedback disappeared between the poll and here: clear the
             // guard so the next poll starts fresh instead of skipping it.
             self.ticket.addressing_feedback.clear();
+            self.ticket.review_wait = None;
             self.save()?;
             return Ok(StepEnd::NoFeedback);
         }
@@ -1516,6 +1681,167 @@ fn reply_target(ticket: &Ticket, own: &PrRef, item: &Feedback) -> Result<PrRef> 
 mod tests {
     use super::*;
     use crate::contract::Reply;
+
+    fn at(minutes: i64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + chrono::Duration::minutes(minutes)
+    }
+
+    const PERIOD: chrono::Duration = chrono::Duration::minutes(10);
+
+    fn waiting() -> Ticket {
+        let mut ticket = Ticket::new(
+            1,
+            "me/app".into(),
+            7,
+            "t".into(),
+            crate::ticket::Origin::Manual,
+        );
+        ticket.state = State::AwaitingReview;
+        ticket
+    }
+
+    fn comments(ids: &[&str]) -> Vec<Feedback> {
+        let line = |id: &&str| item(id, FeedbackKind::LineComment, "me", false);
+        ids.iter().map(line).collect()
+    }
+
+    fn waits(until: i64, new: &[&str]) -> Hold {
+        Hold::Wait {
+            until: at(until),
+            new: new.iter().map(|&n| n.to_owned()).collect(),
+        }
+    }
+
+    /// Each comment restarts the wait; one more poll with nothing new keeps it,
+    /// and the round starts once none came for the quiet period.
+    #[test]
+    fn each_comment_restarts_the_wait() {
+        let mut ticket = waiting();
+        let one = comments(&["line-1"]);
+        assert_eq!(
+            hold(&mut ticket, &one, 0, PERIOD, at(0)),
+            waits(10, &["line-1"])
+        );
+        assert_eq!(hold(&mut ticket, &one, 0, PERIOD, at(5)), waits(10, &[]));
+        let two = comments(&["line-1", "line-2"]);
+        assert_eq!(
+            hold(&mut ticket, &two, 0, PERIOD, at(6)),
+            waits(16, &["line-2"])
+        );
+        let wait = ticket.review_wait.clone().unwrap();
+        assert_eq!((wait.since, wait.last), (at(0), at(6)));
+        assert_eq!(wait.seen, ["line-1", "line-2"]);
+        assert_eq!(hold(&mut ticket, &two, 0, PERIOD, at(16)), Hold::Start);
+    }
+
+    /// A reviewer who never stops gets the round an hour after the first comment.
+    #[test]
+    fn the_upper_limit_ends_the_wait() {
+        let mut ticket = waiting();
+        let mut ids = Vec::new();
+        for minute in (0..60).step_by(9) {
+            ids.push(format!("line-{minute}"));
+            let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let hold = hold(&mut ticket, &comments(&all), 0, PERIOD, at(minute));
+            assert!(matches!(hold, Hold::Wait { .. }), "{minute}: {hold:?}");
+        }
+        ids.push("line-60".into());
+        let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            hold(&mut ticket, &comments(&all), 0, PERIOD, at(60)),
+            Hold::Start
+        );
+    }
+
+    /// A review that approves or asks for changes, as feedback or as one more
+    /// verdict on the pull request (an approval with no text), starts the round.
+    #[test]
+    fn a_submitted_verdict_does_not_wait() {
+        let mut ticket = waiting();
+        let mut review = item("review-1", FeedbackKind::Review, "me", false);
+        review.review = Some(ReviewState::ChangesRequested);
+        assert_eq!(hold(&mut ticket, &[review], 0, PERIOD, at(0)), Hold::Start);
+
+        let mut ticket = waiting();
+        let one = comments(&["line-1"]);
+        assert!(matches!(
+            hold(&mut ticket, &one, 1, PERIOD, at(0)),
+            Hold::Wait { .. }
+        ));
+        assert!(matches!(
+            hold(&mut ticket, &one, 1, PERIOD, at(1)),
+            Hold::Wait { .. }
+        ));
+        assert_eq!(hold(&mut ticket, &one, 2, PERIOD, at(2)), Hold::Start);
+    }
+
+    /// A review that only comments waits like a single comment.
+    #[test]
+    fn a_review_that_decides_nothing_waits() {
+        let mut ticket = waiting();
+        let mut review = item("review-1", FeedbackKind::Review, "me", false);
+        review.review = Some(ReviewState::Commented);
+        assert_eq!(
+            hold(&mut ticket, &[review], 0, PERIOD, at(0)),
+            waits(10, &["review-1"])
+        );
+    }
+
+    /// A failed check or a conflict starts the round at once, with the comments
+    /// that waited.
+    #[test]
+    fn a_failed_check_does_not_wait() {
+        let check = item("check-1", FeedbackKind::FailedCheck, "ci", false);
+        let mut ticket = waiting();
+        assert_eq!(
+            hold(&mut ticket, std::slice::from_ref(&check), 0, PERIOD, at(0)),
+            Hold::Start
+        );
+        let mut ticket = waiting();
+        let mut all = comments(&["line-1"]);
+        assert!(matches!(
+            hold(&mut ticket, &all, 0, PERIOD, at(0)),
+            Hold::Wait { .. }
+        ));
+        all.push(check);
+        assert_eq!(hold(&mut ticket, &all, 0, PERIOD, at(1)), Hold::Start);
+        let conflict = item("conflict-abc", FeedbackKind::Conflict, "amaru", false);
+        let mut ticket = waiting();
+        assert_eq!(
+            hold(&mut ticket, &[conflict], 0, PERIOD, at(0)),
+            Hold::Start
+        );
+    }
+
+    /// `quiet_period: 0` starts at the first comment, and feedback that only
+    /// shrank since the last attempt starts at once, as before.
+    #[test]
+    fn no_period_and_shrunk_feedback_do_not_wait() {
+        let mut ticket = waiting();
+        let one = comments(&["line-1"]);
+        assert_eq!(
+            hold(&mut ticket, &one, 0, chrono::Duration::zero(), at(0)),
+            Hold::Start
+        );
+        ticket.addressing_feedback = vec!["line-1".into(), "line-2".into()];
+        assert_eq!(hold(&mut ticket, &one, 0, PERIOD, at(0)), Hold::Start);
+        assert_eq!(ticket.review_wait, None);
+    }
+
+    /// The page names when the round starts, only while the ticket waits for
+    /// review.
+    #[test]
+    fn the_page_says_until_when_the_round_waits() {
+        let mut project: ProjectSettings =
+            serde_yaml::from_str("repo: me/app\nagent: claude\n").unwrap();
+        project.review.quiet_period = crate::settings::Span::secs(600);
+        let mut ticket = waiting();
+        assert_eq!(waits_for_reviewers(&project, &ticket), None);
+        hold(&mut ticket, &comments(&["line-1"]), 0, PERIOD, at(0));
+        assert_eq!(waits_for_reviewers(&project, &ticket), Some(at(10)));
+        ticket.state = State::Blocked;
+        assert_eq!(waits_for_reviewers(&project, &ticket), None);
+    }
 
     fn item(id: &str, kind: FeedbackKind, author: &str, is_bot: bool) -> Feedback {
         Feedback {

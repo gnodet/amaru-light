@@ -391,6 +391,20 @@ it('names the feedback a stalled review is stuck on', () => {
   expect(v.code).toBeUndefined()
 })
 
+it('says until when a review round waits for reviewers', () => {
+  const v = events.describe(
+    {
+      ...event('ROUND_WAITS', { feedback: ['line-7', 'line-8'], until: '2026-01-01T20:50:00Z' }),
+      at: '2026-01-01T20:40:00Z',
+    },
+    'America/Sao_Paulo',
+  )
+  expect(v).toMatchObject({ tone: 'quiet', kind: 'round waits', detail: 'line-7, line-8' })
+  expect(v.text).toBe(
+    'The review round waits for reviewers to finish commenting, until 17:50 (America/Sao_Paulo)',
+  )
+})
+
 it('names the reviewers a re-request went to', () => {
   const v = describe(event('REVIEW_REREQUESTED', { reviewers: ['me', 'you'] }))
   expect(v).toMatchObject({ tone: 'quiet', kind: 'review rerequested' })

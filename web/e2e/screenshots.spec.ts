@@ -36,6 +36,7 @@ const SCREENS: Screen[] = [
   { name: 'ticket-waiting-for-slot', path: '/#/tickets/8' },
   { name: 'ticket-resting-after-errors', path: '/#/tickets/10' },
   { name: 'ticket-held-review', path: '/#/tickets/11' },
+  { name: 'ticket-waiting-for-reviewers', path: '/#/tickets/13' },
   { name: 'discussions', path: '/#/discussions' },
   { name: 'discussion', path: '/#/tickets/12' },
   { name: 'new-discussion', path: '/', setup: openDiscussionDialog },

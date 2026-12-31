@@ -3,7 +3,7 @@
 
 import type { EffortSource, TicketEvent } from './api/types'
 import { effortSourceLabel } from './effort'
-import { size } from './format'
+import { size, zonedTime } from './format'
 import { DECISION, limitMessage, limitText, stateLabel } from './tickets'
 
 export type EventTone =
@@ -225,6 +225,17 @@ export function describe(e: TicketEvent, zone: string): EventView {
       return v(
         'bad',
         `The same review feedback is still open after the last round${ids.length ? `: ${ids.join(', ')}` : ''}`,
+      )
+    }
+    case 'ROUND_WAITS': {
+      const ids = Array.isArray(p.feedback) ? p.feedback.map(str) : []
+      const until = zonedTime(str(p.until), zone, Date.parse(e.at))
+      return v(
+        'quiet',
+        `The review round waits for reviewers to finish commenting, until ${until}`,
+        {
+          detail: ids.join(', '),
+        },
       )
     }
     case 'FEEDBACK_LEFT_OPEN': {

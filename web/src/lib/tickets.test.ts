@@ -14,6 +14,7 @@ import {
   limitMessage,
   limitText,
   restText,
+  reviewersText,
   canSkipChecks,
   countsToGroups,
   groupOf,
@@ -71,6 +72,7 @@ function ticket(over: Partial<Ticket> = {}): Ticket {
     answer_on_page: false,
     waits_for_limit: null,
     waits_after_error: null,
+    waits_for_reviewers: null,
     waits_for_slot: null,
     review_decision: null,
     ...over,
@@ -120,6 +122,14 @@ it('says when a ticket is tried again after errors', () => {
   )
   expect(restText({ ...rest, errors: 0, offline: true }, zone, now)).toBe(
     'Waiting for a connection, next try at 15:34 (America/Sao_Paulo)',
+  )
+})
+
+it('says until when a review round waits for reviewers', () => {
+  const zone = 'America/Sao_Paulo'
+  const now = Date.parse('2026-12-15T17:34:00Z')
+  expect(reviewersText('2026-12-15T17:44:00Z', zone, now)).toBe(
+    'Waiting for reviewers to finish commenting, until 14:44 (America/Sao_Paulo)',
   )
 })
 

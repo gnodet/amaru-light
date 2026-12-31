@@ -870,6 +870,20 @@ export function ReviewFields({
           </Pair>
           <Pair>
             <Field
+              id="settings-quiet-period"
+              label="Wait for more comments"
+              hint="A round on single comments starts once a reviewer wrote nothing new for this long, an hour after the first at the latest. A review that approves or asks for changes, a failed check and guidance start it at once. 0 never waits."
+            >
+              <Input
+                id="settings-quiet-period"
+                value={r.quiet_period}
+                disabled={disabled}
+                onChange={(e) => set({ quiet_period: e.target.value })}
+              />
+            </Field>
+          </Pair>
+          <Pair>
+            <Field
               id="settings-comments"
               label="Whose comments the agent reads"
               hint="Trusted: the reporter, assignees, reviewers (on Jira, its trusted users) and Amaru on an issue, only reviewers on the pull request. Anyone: everyone on an issue, and on the pull request when the agent follows guidance. Only reviewers start a review round. When Amaru reviews somebody's pull request, it reads all comments on it. The guard screens them all."

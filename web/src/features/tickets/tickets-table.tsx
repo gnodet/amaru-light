@@ -28,6 +28,7 @@ import {
   isHeld,
   limitText,
   restText,
+  reviewersText,
   slotText,
   type SortKey,
 } from '@/lib/tickets'
@@ -49,7 +50,7 @@ const COLUMN_OF = Object.fromEntries(Object.entries(SORT_OF).map(([c, k]) => [k,
 
 const column = createColumnHelper<typeof features, Ticket>()
 
-/** Until when a ticket waits for usage, or rests after an error. */
+/** Until when a ticket waits for usage or for reviewers, or rests after an error. */
 function WaitsUntil({ ticket: t }: { ticket: Ticket }) {
   const zone = useTimeZone()
   return (
@@ -62,6 +63,11 @@ function WaitsUntil({ ticket: t }: { ticket: Ticket }) {
       {t.waits_after_error ? (
         <span className="line-clamp-1 text-label font-normal text-muted-foreground">
           {restText(t.waits_after_error, zone)}
+        </span>
+      ) : null}
+      {t.waits_for_reviewers ? (
+        <span className="line-clamp-1 text-label font-normal text-muted-foreground">
+          {reviewersText(t.waits_for_reviewers, zone)}
         </span>
       ) : null}
     </>

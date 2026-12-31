@@ -765,6 +765,10 @@ pub struct Ticket {
     /// ADDRESSING_REVIEW.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addressing_feedback: Vec<String>,
+    /// The review round that waits for reviewers to finish commenting
+    /// (`review.quiet_period`), while the ticket waits for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_wait: Option<Box<ReviewWait>>,
     /// Line comments the agent left unanswered in a round while
     /// `review.resolve_threads` is on: offered once more, then handled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -938,6 +942,22 @@ impl Decided {
             Self::ChangesRequested => "changes_requested",
         }
     }
+}
+
+/// A review round that waits for reviewers to finish commenting: it starts
+/// once none wrote anything new for `review.quiet_period`, and an hour after
+/// `since` at the latest. The times are when the daemon first saw the items.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReviewWait {
+    /// When the first item it waits on was seen.
+    pub since: chrono::DateTime<chrono::Utc>,
+    /// When the newest one was seen.
+    pub last: chrono::DateTime<chrono::Utc>,
+    /// The ids of the items seen, so that each moves `last` once.
+    pub seen: Vec<String>,
+    /// The verdicts of reviewers on the pull request when it began: one more
+    /// is a reviewer who is done, even an approval with no text.
+    pub verdicts: usize,
 }
 
 /// The decision of the reviewers, for people: it changes nothing in what the

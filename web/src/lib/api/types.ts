@@ -222,6 +222,9 @@ export interface Ticket {
   waits_after_error: ErrorRest | null
   /** Its place in the queue for a worker slot; `null` when it does not wait. */
   waits_for_slot: SlotPlace | null
+  /** When its review round starts at the latest, while it waits for reviewers to
+   *  finish commenting (`review.quiet_period`); `null` when it does not wait. */
+  waits_for_reviewers: string | null
   /** `null` unless the ticket works on a pull request that is open. */
   review_decision: ReviewDecision | null
 }
@@ -448,6 +451,8 @@ export interface ProjectSettings {
     resolve_threads: boolean
     reaction: Reaction
     rerequest: boolean
+    /** How long single comments wait for more before a round starts: `10m`; `0` never. */
+    quiet_period: string
   }
   workspace: { keep_blocked: string; clean?: CleanSettings | null }
   plan?: PlanMode

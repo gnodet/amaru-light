@@ -71,6 +71,8 @@ struct Setup {
     /// `review.self`: the self-review mode (off | same_agent | other_agent |
     /// on | adaptive).
     review_self: &'static str,
+    /// `review.quiet_period`: how long single comments wait for more.
+    quiet_period: &'static str,
     /// More of the daemon file; `{wanaku}` stands for simhub's Wanaku URL.
     daemon: &'static str,
     /// Extra runtime entries, after the main one; `{bin}` stands for the
@@ -92,6 +94,7 @@ const DEFAULT: Setup = Setup {
     runtime: "",
     resolve_threads: false,
     review_self: "off",
+    quiet_period: "0",
     daemon: "",
     extra_agents: "",
     fork: "bot/app",
@@ -496,10 +499,11 @@ fn write_files(root: &Path, setup: &Setup, hub: &Simhub) {
     };
     let project = format!(
         "repo: me/app\n{fork}agent: {driver}\nintake: {{labels: [amaru]{}}}\n\
-         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
+         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
         setup.intake,
         setup.resolve_threads,
         setup.review_self,
+        setup.quiet_period,
         setup.check.replace("{root}", &root.display().to_string()),
         setup.check_timeout,
         setup.project.replace("{jira}", jira)
@@ -3191,6 +3195,75 @@ async fn a_reviewers_comment_ends_the_rest_after_an_error() {
     assert!(prompt.contains("The service is back"), "{prompt}");
     let started = |n: usize| turns[n]["at"].as_i64().unwrap();
     assert!(started(3) < started(2) + 45, "it rested to the end");
+    check_invariants(&world);
+}
+
+const SINGLE_COMMENTS: [&str; 3] = ["Rename this", "Add a test", "Explain why"];
+
+/// `me` writes each of `bodies` as a line comment on `pr` with no review, a
+/// second apart; gives their ids.
+async fn single_comments(world: &World, pr: u64, bodies: &[&str]) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for body in bodies {
+        let comment = Comment {
+            path: Some("feature.txt".to_owned()),
+            line: Some(1),
+            ..by("me", body)
+        };
+        ids.push(world.hub.add_line_comment("me/app", pr, comment).unwrap());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    ids
+}
+
+/// The ticket's round waits for the reviewer, and each of the comments `ids`
+/// has a reaction, with no round yet.
+async fn waits_for_the_reviewer(world: &World, number: u64, ids: &[u64]) {
+    let waiting = |t: &Value| !t["waits_for_reviewers"].is_null();
+    let ticket = world
+        .ticket_where(number, "the round waits for the reviewer", waiting)
+        .await;
+    assert_eq!(ticket["state"], "AWAITING_REVIEW");
+    let expected: Vec<String> = ids.iter().map(|id| format!("PRRC_{id}")).collect();
+    world
+        .until("each comment gets a reaction", |w| {
+            let reacted: Vec<String> = w.hub.reactions().into_iter().map(|(id, _)| id).collect();
+            expected.iter().all(|id| reacted.contains(id))
+        })
+        .await;
+    let turns = world.turns().len();
+    assert_eq!(turns, 1, "no round before the reviewer is done");
+}
+
+/// A reviewer writes three single line comments, one after the other. Each
+/// gets a reaction when the daemon sees it, the page says that the round
+/// waits for the reviewer, and one round, with one push, addresses all three
+/// once none came for the quiet period.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_reviewer_s_single_comments_make_one_round() {
+    let setup = Setup {
+        quiet_period: "5s",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    let ids = single_comments(&world, pr, &SINGLE_COMMENTS).await;
+    waits_for_the_reviewer(&world, number, &ids).await;
+
+    world.answered(pr).await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let turns = world.turns();
+    assert_eq!(turns.len(), 2, "one round");
+    let prompt = turns[1]["prompt"].as_str().unwrap();
+    for body in SINGLE_COMMENTS {
+        assert!(prompt.contains(body), "{body}: {prompt}");
+    }
+    assert_eq!(ticket["review_rounds"], 1);
+    assert!(ticket["waits_for_reviewers"].is_null());
     check_invariants(&world);
 }
 

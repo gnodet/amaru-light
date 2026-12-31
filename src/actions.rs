@@ -859,6 +859,7 @@ fn reopen_terminal(svc: &Services, ticket: &mut Ticket, by: &str) -> Result<()> 
     // A fresh review round must not be suppressed by a stale guard from
     // before the ticket reached its terminal state.
     ticket.addressing_feedback.clear();
+    ticket.review_wait = None;
     ticket.checks = None;
     let reopened = serde_json::json!({ "to": next, "by": by });
     svc.store
@@ -1345,6 +1346,7 @@ async fn revive(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.forget_rejected();
     // What the cancelled round did not get to is offered again.
     ticket.addressing_feedback.clear();
+    ticket.review_wait = None;
     // A person asks for another try: the checks run afresh.
     ticket.checks = None;
     let retried = serde_json::json!({ "from": "CANCELLED", "to": ticket.state });

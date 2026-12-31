@@ -96,6 +96,12 @@ export function restText(
   return `Waiting ${why}, next try at ${zonedTime(until, zone, now)}`
 }
 
+/** What a ticket whose review round waits for reviewers to finish commenting
+ *  says next to its state. */
+export function reviewersText(until: string, zone: string, now: number = Date.now()): string {
+  return `Waiting for reviewers to finish commenting, until ${zonedTime(until, zone, now)}`
+}
+
 /** What a ticket that waits for a worker slot says next to its state. */
 export function slotText({ position, waiting }: SlotPlace): string {
   return `Waiting for a slot (${position} of ${waiting})`

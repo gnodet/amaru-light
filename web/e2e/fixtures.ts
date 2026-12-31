@@ -134,6 +134,7 @@ const project: Project = {
       resolve_threads: true,
       reaction: 'eyes',
       rerequest: true,
+      quiet_period: '10m',
     },
     workspace: {
       keep_blocked: '7d',
@@ -337,6 +338,7 @@ function ticket(
     waits_for_limit: null,
     waits_after_error: null,
     waits_for_slot: null,
+    waits_for_reviewers: null,
     // Not the daemon's whole rule, but what it gives for these tickets.
     review_decision: extra.pr_number && state !== 'DONE' ? waitingForReview : null,
     ...extra,
@@ -519,6 +521,12 @@ const tickets: Ticket[] = [
     labels: [],
     summary: 'Compared the two plugin-API shapes.',
   }),
+  // A reviewer writes single comments: the round waits for them to finish.
+  ticket(13, 'AWAITING_REVIEW', 'Trim the export headers', 6, {
+    pr_number: 216,
+    pr_url: `https://github.com/${REPO}/pull/216`,
+    waits_for_reviewers: at(-4),
+  }),
 ]
 
 const counts: TicketCounts = {
@@ -526,7 +534,7 @@ const counts: TicketCounts = {
     PREPARING: 1,
     IMPLEMENTING: 1,
     ADDRESSING_REVIEW: 2,
-    AWAITING_REVIEW: 2,
+    AWAITING_REVIEW: 3,
     BLOCKED: 4,
     QUEUED: 1,
     DONE: 1,

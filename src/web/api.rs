@@ -138,6 +138,9 @@ pub(super) struct TicketView {
     /// Its place in the queue for a worker slot: its state says what it does
     /// once it has one.
     waits_for_slot: Option<Place>,
+    /// When its review round starts at the latest, while it waits for
+    /// reviewers to finish commenting (`review.quiet_period`).
+    waits_for_reviewers: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The page of what the ticket works on; for a Jira issue without the
@@ -161,7 +164,12 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         .project(&t.repo)
         .and_then(|p| svc.ticket_agent(p, t).ok());
     let waits_for_limit = waits_for_limit(svc, t);
+    let waits_for_reviewers = svc
+        .settings
+        .project(&t.repo)
+        .and_then(|p| crate::lifecycle::waits_for_reviewers(p, t));
     TicketView {
+        waits_for_reviewers,
         goal: t.goal(),
         review_decision: t.review_decision(),
         reference: listed.ticket.reference(),

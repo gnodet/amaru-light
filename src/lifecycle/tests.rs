@@ -9913,3 +9913,139 @@ async fn a_ticket_on_one_parent_does_not_follow_its_dependencies() {
     assert_eq!(third.state, State::AwaitingReview);
     assert_eq!(third.stacked_on, [1]);
 }
+
+/// A project whose reviewers' single comments wait ten minutes for more.
+const QUIET: &str = "review: {reviewers: [me], quiet_period: 10m}\n";
+
+/// The payloads of the ticket's `ROUND_WAITS` events.
+fn round_waits(fake: &Fake, ticket: &Ticket) -> Vec<serde_json::Value> {
+    let events = fake.svc.store.events_of_kind(ticket.id, "ROUND_WAITS");
+    events.unwrap().into_iter().map(|e| e.payload).collect()
+}
+
+/// Move the ticket's wait for reviewers `minutes` back in time, as if that
+/// long passed since its comments were seen.
+fn age_wait(fake: &Fake, mut ticket: Ticket, minutes: i64) -> Ticket {
+    let wait = ticket.review_wait.as_mut().unwrap();
+    wait.since -= chrono::Duration::minutes(minutes);
+    wait.last -= chrono::Duration::minutes(minutes);
+    fake.svc.store.save(&mut ticket).unwrap();
+    ticket
+}
+
+/// Two single comments, one after the other, wait for the reviewer to finish:
+/// each is reacted to when seen, and one round addresses both once none came
+/// for the quiet period.
+#[tokio::test]
+async fn a_reviewers_single_comments_wait_for_one_round() {
+    let fake = Fake::with_project("", QUIET).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(fake.forge.state().reactions, ["line-7"]);
+    let first = round_waits(&fake, &ticket);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["feedback"], serde_json::json!(["line-7"]));
+    let until = first[0]["until"].as_str().unwrap().to_owned();
+
+    fake.forge.add_feedback(feedback("line-8", "me"));
+    let ticket = age_wait(&fake, ticket, 5);
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(fake.forge.state().reactions, ["line-7", "line-8"]);
+    let waits = round_waits(&fake, &ticket);
+    assert_eq!(waits.len(), 2);
+    assert_eq!(waits[1]["feedback"], serde_json::json!(["line-8"]));
+    assert!(
+        waits[1]["until"].as_str().unwrap() > until.as_str(),
+        "{waits:?}"
+    );
+
+    let ticket = age_wait(&fake, ticket, 11);
+    one_round_on_both(&fake, ticket).await;
+}
+
+/// The poll after the quiet period starts one round on `line-7` and `line-8`.
+async fn one_round_on_both(fake: &Fake, ticket: Ticket) {
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    assert_eq!(ticket.addressing_feedback, ["line-7", "line-8"]);
+    assert_eq!(ticket.review_wait, None);
+    let ticket = drive(fake, ticket).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.review_rounds, 1);
+    let prompt = fake.prompts().last().unwrap().clone();
+    assert!(
+        prompt.contains("line-7") && prompt.contains("line-8"),
+        "{prompt}"
+    );
+    assert_eq!(fake.forge.state().reactions, ["line-7", "line-8"]);
+}
+
+/// The wait is on the ticket: after a restart, the poll keeps when it began
+/// and writes no second event for the same comment.
+#[tokio::test]
+async fn a_restart_keeps_the_wait_for_reviewers() {
+    let fake = Fake::with_project("", QUIET).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let wait = ticket.review_wait.clone().unwrap();
+    let reloaded = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(reloaded.review_wait.as_ref(), Some(&wait));
+    let ticket = poll_review(&fake.svc, reloaded).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(ticket.review_wait, Some(wait));
+    assert_eq!(round_waits(&fake, &ticket).len(), 1);
+    assert_eq!(fake.forge.state().reactions, ["line-7"]);
+}
+
+/// A review that asks for changes ends the wait of the comments before it,
+/// and so does an approval with no text, which is no feedback at all.
+#[tokio::test]
+async fn a_submitted_verdict_ends_the_wait_for_reviewers() {
+    use crate::forge::{ReviewState, Submitted, Verdict};
+    let fake = Fake::with_project("", QUIET).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    fake.forge.add_feedback(Feedback {
+        kind: FeedbackKind::Review,
+        review: Some(ReviewState::ChangesRequested),
+        ..feedback("review-1", "me")
+    });
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    assert_eq!(ticket.addressing_feedback, ["line-7", "review-1"]);
+
+    let fake = Fake::with_project("", QUIET).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    fake.forge.state().submitted.push(Submitted {
+        author: "me".into(),
+        body: String::new(),
+        verdict: Verdict::Approve,
+        dismissed: false,
+        commit: "abc".into(),
+    });
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    assert_eq!(ticket.addressing_feedback, ["line-7"]);
+}
+
+/// A failed check does not wait for reviewers.
+#[tokio::test]
+async fn a_failed_check_does_not_wait_for_reviewers() {
+    let fake = Fake::with_project("", QUIET).await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    let mut check = feedback("check-1", "ci");
+    check.kind = FeedbackKind::FailedCheck;
+    fake.forge.add_feedback(check);
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AddressingReview);
+    assert!(round_waits(&fake, &ticket).is_empty());
+}

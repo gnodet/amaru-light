@@ -21,6 +21,7 @@ mod plan;
 mod pr_base;
 mod pr_review;
 mod profile;
+mod quiet;
 mod read_only;
 mod rerun;
 mod resolve;
@@ -75,7 +76,10 @@ pub use plan::PLAN_FILE;
 pub use pr_review::asked_again;
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
-pub use review::{end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with};
+pub use review::{
+    end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with,
+    waits_for_reviewers,
+};
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, parent_ticket,
     stack_conflict_holds,
@@ -1342,6 +1346,7 @@ pub fn unblock(ticket: &mut Ticket) {
         ticket.guard_allowed.push(fingerprint);
     }
     ticket.addressing_feedback.clear();
+    ticket.review_wait = None;
     // A person who unblocks the ticket starts from a clean slate: the
     // comments offered again are no longer tracked as skipped.
     ticket.unanswered_feedback.clear();

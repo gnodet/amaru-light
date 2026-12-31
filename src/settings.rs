@@ -920,6 +920,12 @@ pub struct ReviewSettings {
     /// comment to a review request.
     #[serde(default = "yes")]
     pub rerequest: bool,
+    /// How long a reviewer's single comments wait for more before a round
+    /// starts: each new one restarts the wait, which lasts an hour at most. A
+    /// review that approves or asks for changes, a failed check and guidance
+    /// do not wait. `0` starts the round at the first comment.
+    #[serde(default = "default_quiet_period")]
+    pub quiet_period: Span,
 }
 
 impl Default for ReviewSettings {
@@ -935,8 +941,13 @@ impl Default for ReviewSettings {
             resolve_threads: false,
             reaction: Reaction::default(),
             rerequest: true,
+            quiet_period: default_quiet_period(),
         }
     }
+}
+
+const fn default_quiet_period() -> Span {
+    Span::secs(10 * 60)
 }
 
 const fn yes() -> bool {
@@ -1769,6 +1780,7 @@ mod tests {
         assert_eq!(project.review.self_review, SelfReview::Off);
         assert!(project.review.respond);
         assert!(project.review.rerequest);
+        assert_eq!(project.review.quiet_period, Span::secs(600));
         assert_eq!(project.review.reaction, Reaction::ThumbsUp);
         assert_eq!(
             project.workspace.keep_blocked,
