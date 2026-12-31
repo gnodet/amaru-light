@@ -857,6 +857,11 @@ async fn handle_feedback(
     approval::keep_notes(svc, &ticket, pr.number, &notes)?;
     approval::note_decision(svc, &mut ticket, decision)?;
     if feedback.is_empty() {
+        // The comments it waited on are gone: deleted, or no longer from a
+        // reviewer. The next ones start a wait of their own.
+        if ticket.review_wait.take().is_some() {
+            svc.store.save(&mut ticket)?;
+        }
         return Ok(ticket);
     }
     if has_new_feedback(&ticket, &feedback) {
@@ -866,6 +871,7 @@ async fn handle_feedback(
         // The same feedback is still open and the agent made no headway on the
         // last round: a human has to step in. `unblock` clears the guard and
         // resets the round count, so it is the way back.
+        ticket.review_wait = None;
         stall(svc, project, &mut ticket, &feedback).await?;
     }
     Ok(ticket)
@@ -885,8 +891,7 @@ async fn take_new(
         return Ok(());
     }
     acknowledge(svc, project, ticket, feedback).await;
-    let period = chrono::Duration::from_std(project.review.quiet_period.0)
-        .unwrap_or(super::quiet::QUIET_LIMIT);
+    let period = quiet_period(project);
     if let Hold::Wait { until, new } = hold(ticket, feedback, verdicts, period, Utc::now()) {
         return wait_for_reviewers(svc, ticket, until, &new);
     }
@@ -1037,8 +1042,15 @@ pub fn waits_for_reviewers(project: &ProjectSettings, ticket: &Ticket) -> Option
         .review_wait
         .as_ref()
         .filter(|_| ticket.state == State::AwaitingReview)?;
-    let period = chrono::Duration::from_std(project.review.quiet_period.0).ok()?;
+    let period = quiet_period(project);
     Some(super::quiet::until(wait.since, wait.last, period))
+}
+
+/// `review.quiet_period`, at most [`super::quiet::QUIET_LIMIT`]: the settings
+/// refuse a longer one.
+fn quiet_period(project: &ProjectSettings) -> chrono::Duration {
+    let limit = super::quiet::QUIET_LIMIT;
+    chrono::Duration::from_std(project.review.quiet_period.0).map_or(limit, |p| p.min(limit))
 }
 
 /// What a poll does with new feedback.
@@ -1073,10 +1085,16 @@ fn hold(
     if period <= chrono::Duration::zero() || feedback.iter().any(ends_a_wait) {
         return Hold::Start;
     }
+    let pending = |id: &String| feedback.iter().any(|f| &f.id == id);
     let mut wait = match ticket.review_wait.take() {
         Some(wait) if verdicts > wait.verdicts => return Hold::Start,
-        Some(wait) => wait,
-        None => Box::new(ReviewWait {
+        // Only the comments still pending keep the wait: one whose comments
+        // are all gone ends, and the new ones start their own.
+        Some(mut wait) if wait.seen.iter().any(pending) => {
+            wait.seen.retain(pending);
+            wait
+        }
+        _ => Box::new(ReviewWait {
             since: now,
             last: now,
             seen: Vec::new(),
@@ -1826,6 +1844,32 @@ mod tests {
         ticket.addressing_feedback = vec!["line-1".into(), "line-2".into()];
         assert_eq!(hold(&mut ticket, &one, 0, PERIOD, at(0)), Hold::Start);
         assert_eq!(ticket.review_wait, None);
+    }
+
+    /// A wait whose comments are all gone ends: the next comment starts a
+    /// wait of its own, from when it is seen. One comment still pending keeps
+    /// the wait, and only it.
+    #[test]
+    fn a_wait_whose_comments_are_gone_starts_again() {
+        let mut ticket = waiting();
+        let two = comments(&["line-1", "line-2"]);
+        hold(&mut ticket, &two, 0, PERIOD, at(0));
+        let one = comments(&["line-2", "line-3"]);
+        assert_eq!(
+            hold(&mut ticket, &one, 0, PERIOD, at(5)),
+            waits(15, &["line-3"])
+        );
+        assert_eq!(
+            ticket.review_wait.as_ref().unwrap().seen,
+            ["line-2", "line-3"]
+        );
+        let later = comments(&["line-9"]);
+        assert_eq!(
+            hold(&mut ticket, &later, 0, PERIOD, at(90)),
+            waits(100, &["line-9"])
+        );
+        let wait = ticket.review_wait.clone().unwrap();
+        assert_eq!((wait.since, wait.last), (at(90), at(90)));
     }
 
     /// The page names when the round starts, only while the ticket waits for

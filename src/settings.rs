@@ -1680,6 +1680,10 @@ fn validate_project_itself(project: &ProjectSettings) -> Result<()> {
     {
         bail!("review.reviewer_agent is required for other_agent");
     }
+    if project.review.quiet_period.0 > std::time::Duration::from_secs(3_600) {
+        // A wait for reviewers lasts an hour at most (`lifecycle::quiet`).
+        bail!("{repo}: review.quiet_period is at most 1h");
+    }
     validate_effort(project)?;
     validate_workspace(project)?;
     if let Some(jira) = &project.jira {
@@ -1907,6 +1911,15 @@ mod tests {
         let low = format!("{PROJECT}effort:\n  default: max\n  max: lite\n");
         let err = load(DAEMON, &low).unwrap_err().to_string();
         assert!(err.contains("effort.max"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_quiet_period_over_an_hour() {
+        let long = format!("{PROJECT}review: {{quiet_period: 61m}}\n");
+        let err = load(DAEMON, &long).unwrap_err().to_string();
+        assert!(err.contains("review.quiet_period"), "{err}");
+        let hour = format!("{PROJECT}review: {{quiet_period: 1h}}\n");
+        assert!(load(DAEMON, &hour).is_ok());
     }
 
     #[test]

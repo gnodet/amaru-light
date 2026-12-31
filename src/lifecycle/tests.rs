@@ -10049,3 +10049,33 @@ async fn a_failed_check_does_not_wait_for_reviewers() {
     assert_eq!(ticket.state, State::AddressingReview);
     assert!(round_waits(&fake, &ticket).is_empty());
 }
+
+/// A wait whose comment the reviewer deleted ends, and shows on the page no
+/// more: a comment written over an hour later waits the quiet period again,
+/// instead of starting the round at once.
+#[tokio::test]
+async fn a_deleted_comment_ends_the_wait_for_reviewers() {
+    let fake = Fake::with_project("", QUIET).await;
+    let project = fake.svc.settings.project("me/app").unwrap().clone();
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    fake.forge.add_feedback(feedback("line-7", "me"));
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    let ticket = age_wait(&fake, ticket, 61);
+    assert!(crate::lifecycle::waits_for_reviewers(&project, &ticket).is_some());
+
+    fake.forge.state().feedback.clear();
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.review_wait, None);
+    let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
+    assert_eq!(
+        crate::lifecycle::waits_for_reviewers(&project, &stored),
+        None
+    );
+
+    fake.forge.add_feedback(feedback("line-8", "me"));
+    let ticket = poll_review(&fake.svc, stored).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let wait = ticket.review_wait.clone().unwrap();
+    assert_eq!(wait.seen, ["line-8"]);
+    assert!(chrono::Utc::now() - wait.since < chrono::Duration::minutes(1));
+}
