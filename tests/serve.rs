@@ -1579,6 +1579,36 @@ async fn reviews_by_risk() {
 
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_self_review_after_passing_checks_is_told_not_to_run_them_again() {
+    // The checks passed on the commit the self review looks at (#121): its
+    // prompt names them and the commit, so the reviewer does not spend its
+    // time running the suite again.
+    let setup = Setup {
+        review_self: "same_agent",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.scenario(&json!({ "turns": [{ "when": "implement" }] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement", "self_review"]);
+    let commit = head(&world, "bot/app", ticket["branch"].as_str().unwrap()).await;
+    let turns = world.turns();
+    let prompt = turns[1]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains(&format!("passed on the commit under review, `{commit}`")),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- check (`test -f feature.txt`)"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Do not run them again"), "{prompt}");
+    check_invariants(&world);
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn keeps_a_merged_branch_until_its_stacked_ticket_retargets() {
     let mut world = World::new(&DEFAULT).await;
     let second_turn = json!({ "when": "implement", "files": { "second.txt": "two\n" } });

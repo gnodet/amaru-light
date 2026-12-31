@@ -9913,3 +9913,94 @@ async fn a_ticket_on_one_parent_does_not_follow_its_dependencies() {
     assert_eq!(third.state, State::AwaitingReview);
     assert_eq!(third.stacked_on, [1]);
 }
+
+// --- The self review is told of the checks that passed on its commit (#121). ---
+
+/// The prompt of the self review, the only turn that has one.
+fn review_prompt(fake: &Fake) -> String {
+    let prompts = fake.prompts();
+    let mut reviews = prompts
+        .iter()
+        .filter(|p| p.contains("Review the changes on branch"));
+    let review = reviews.next().expect("a review turn").clone();
+    assert!(reviews.next().is_none(), "one review turn");
+    review
+}
+
+#[tokio::test]
+async fn a_self_review_is_told_that_the_checks_passed_on_its_commit() {
+    let fake = Fake::with_project("true", "review: {self: same_agent}\n").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let commit = &ticket.checks.as_ref().unwrap().commit;
+    let prompt = review_prompt(&fake);
+    assert!(
+        prompt.contains(&format!("passed on the commit under review, `{commit}`")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("- check (`true`)"), "{prompt}");
+    assert!(prompt.contains("Do not run them again"), "{prompt}");
+    assert!(prompt.contains("as soon as you have a finding"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_self_review_with_no_checks_is_told_nothing_of_them() {
+    let fake = Fake::with_project("", "review: {self: same_agent}\n").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let prompt = review_prompt(&fake);
+    assert!(!prompt.contains("Do not run them again"), "{prompt}");
+    assert!(prompt.contains("as soon as you have a finding"), "{prompt}");
+}
+
+/// Two checks, both passed on `abc123`.
+fn two_passed_checks() -> (Vec<crate::settings::CheckSettings>, crate::checks::Progress) {
+    let checks: Vec<crate::settings::CheckSettings> = serde_yaml::from_str(
+        "- {name: fmt, run: cargo fmt --check}\n- {name: test, run: cargo test}\n",
+    )
+    .unwrap();
+    let mut progress = crate::checks::Progress::new("abc123");
+    for check in &checks {
+        progress.pass(check);
+    }
+    (checks, progress)
+}
+
+/// The self-review prompt with `note` for its checks.
+fn review_with(note: &str) -> String {
+    crate::prompts::Prompts::default().render(
+        "self_review",
+        &[("branch", "amaru/x"), ("base", "main"), ("checks", note)],
+    )
+}
+
+#[test]
+fn the_review_prompt_names_the_checks_that_passed_on_its_commit() {
+    let (checks, progress) = two_passed_checks();
+    let passed = review_with(&super::steps::checks_passed_note(
+        &progress, &checks, "abc123",
+    ));
+    assert!(
+        passed.contains("passed on the commit under review, `abc123`"),
+        "{passed}"
+    );
+    assert!(passed.contains("- fmt (`cargo fmt --check`)\n- test (`cargo test`)"));
+    assert!(passed.contains("Do not run them again"), "{passed}");
+    assert!(passed.contains("to confirm a finding"), "{passed}");
+    assert!(!passed.contains("{{checks}}"), "{passed}");
+}
+
+#[test]
+fn the_review_prompt_says_nothing_of_checks_that_did_not_all_pass_on_its_commit() {
+    use super::steps::checks_passed_note;
+    let (checks, progress) = two_passed_checks();
+    // A commit made since, one check that did not pass, or no checks at all.
+    assert_eq!(checks_passed_note(&progress, &checks, "def456"), "");
+    let mut partial = crate::checks::Progress::new("abc123");
+    partial.pass(&checks[0]);
+    assert_eq!(checks_passed_note(&partial, &checks, "abc123"), "");
+    assert_eq!(checks_passed_note(&progress, &[], "abc123"), "");
+    let not = review_with("");
+    assert!(!not.contains("Do not run them again"), "{not}");
+    assert!(!not.contains("{{checks}}"), "{not}");
+}

@@ -4513,3 +4513,24 @@ async fn a_workflow_driven_ticket_drops_a_cancelled_parent_when_it_publishes() {
     let events = fake.svc.store.events(third.id, 0).unwrap();
     assert!(events.iter().any(|e| e.kind == "PARENTS_CHANGED"));
 }
+
+/// The Default workflow's review step is told of the checks its checks step
+/// just passed on the same commit (#121).
+#[tokio::test]
+async fn the_review_step_is_told_that_the_checks_passed_on_its_commit() {
+    let fake = Fake::with_project("true", "review: {self: same_agent}\n").await;
+    map(&fake, "", DEFAULT_ID);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let commit = &ticket.checks.as_ref().unwrap().commit;
+    let prompts = fake.prompts();
+    let review = prompts
+        .iter()
+        .find(|p| p.contains("Review the changes on branch"))
+        .unwrap();
+    assert!(
+        review.contains(&format!("passed on the commit under review, `{commit}`")),
+        "{review}"
+    );
+    assert!(review.contains("- check (`true`)"), "{review}");
+}
