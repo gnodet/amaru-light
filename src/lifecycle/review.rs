@@ -8,7 +8,7 @@ use crate::{
         Feedback, FeedbackKind, PullRequest, Received, ReviewState, Submitted, Target, Verdict,
     },
     settings::{GuardInput, ProjectSettings},
-    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, ReviewWait, State, Ticket},
+    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -737,16 +737,7 @@ pub async fn poll_review_with(
     if !pr.open {
         Box::pin(end_with_pull(svc, &mut ticket, &pr)).await?;
     } else if ticket.goal() == Goal::Review {
-        let asked = &pr.requested_reviewers;
-        let round = super::pr_review::next_round(svc, &ticket, &pr.head_sha, asked).await?;
-        if let Some(round) = round {
-            // A person who declines the round is not asked about it again.
-            svc.store.together(|| {
-                svc.store
-                    .event(ticket.id, super::pr_review::ROUND, &round)?;
-                start_addressing(svc, &mut ticket)
-            })?;
-        }
+        Box::pin(poll_pull_review(svc, project, &mut ticket, &pr)).await?;
     } else if dependencies_changed(svc, project, &mut ticket, blocked_by)?
         || Box::pin(base_changed(svc, project, &mut ticket, &pr)).await
         || (ticket.is_stacked() && Box::pin(stacked_base_moved(svc, project, &ticket)).await?)
@@ -762,6 +753,29 @@ pub async fn poll_review_with(
         return Box::pin(handle_feedback(svc, project, ticket, (&own, &pr))).await;
     }
     Ok(ticket)
+}
+
+/// Start the next round of `ticket`, a review of someone's pull request `pr`,
+/// when something is new and the author is done.
+async fn poll_pull_review(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+    pr: &PullRequest,
+) -> Result<()> {
+    let before = ticket.review_quiet.clone();
+    let round = super::pr_review::next_round(svc, project, ticket, pr, Utc::now());
+    match Box::pin(round).await? {
+        // A person who declines the round is not asked about it again.
+        Some(round) => svc.store.together(|| {
+            svc.store
+                .event(ticket.id, super::pr_review::ROUND, &round)?;
+            start_addressing(svc, ticket)
+        }),
+        // The wait for the author goes on after a restart.
+        None if ticket.review_quiet != before => svc.store.save(ticket),
+        None => Ok(()),
+    }
 }
 
 /// Whether the branch has to be rebased because the base of the adopted pull
@@ -1174,8 +1188,14 @@ async fn fetched_tip(
 
 /// When the review round of `ticket`, which waits for reviewers to finish
 /// commenting, starts at the latest: none once its state is not
-/// `AwaitingReview` any more.
+/// `AwaitingReview` any more. Of a review of someone's pull request, when its
+/// next round, which waits for the author to stop answering and pushing
+/// (`pr_review.quiet_period`), starts.
 pub fn waits_for_reviewers(project: &ProjectSettings, ticket: &Ticket) -> Option<DateTime<Utc>> {
+    if ticket.goal() == Goal::Review {
+        return super::pr_review::waits_for_author(project, ticket)
+            .filter(|_| ticket.state == State::AwaitingReview);
+    }
     let wait = ticket
         .review_quiet
         .wait
@@ -1223,62 +1243,30 @@ fn hold(
     now: DateTime<Utc>,
 ) -> Hold {
     let decided = last.is_some_and(|last| verdicts > last);
-    if decided || period <= chrono::Duration::zero() || feedback.iter().any(ends_a_wait) {
+    if decided || feedback.iter().any(ends_a_wait) {
         ticket.review_quiet.wait = None;
         return Hold::Start;
     }
-    let pending = |id: &String| feedback.iter().any(|f| &f.id == id);
-    let mut wait = match ticket.review_quiet.wait.take() {
-        // Only the comments still pending keep the wait: one whose comments
-        // are all gone ends, and the new ones start their own.
-        Some(mut wait) if wait.seen.iter().any(pending) => {
-            wait.seen.retain(pending);
-            wait
-        }
-        _ => ReviewWait {
-            since: now,
-            last: now,
-            seen: Vec::new(),
-        },
-    };
-    let new = see(&mut wait, feedback, ticket, now);
-    if wait.seen.is_empty() {
-        return Hold::Start;
-    }
-    let limit = super::quiet::QUIET_LIMIT;
-    match super::quiet::quiet(wait.since, wait.last, period, limit, now) {
-        super::quiet::Quiet::Now => Hold::Start,
-        super::quiet::Quiet::Until(until) => {
-            ticket.review_quiet.wait = Some(wait);
-            Hold::Wait { until, new }
-        }
-    }
-}
-
-/// Add to `wait` the ids in `feedback` it did not see yet and that are new to
-/// `ticket`: no round had them (`review_quiet.offered`, `addressing_feedback`), and
-/// none left them unanswered to offer them again. Seen `now`; return them.
-fn see(
-    wait: &mut ReviewWait,
-    feedback: &[Feedback],
-    ticket: &Ticket,
-    now: DateTime<Utc>,
-) -> Vec<String> {
+    // New to the ticket: no round had it (`review_quiet.offered`,
+    // `addressing_feedback`), and none left it unanswered to offer it again.
     let had = |id: &String| {
         ticket.review_quiet.offered.contains(id)
             || ticket.addressing_feedback.contains(id)
             || ticket.unanswered_feedback.contains(id)
     };
-    let new: Vec<String> = feedback
+    let pending: Vec<String> = feedback
         .iter()
         .map(|f| f.id.clone())
-        .filter(|id| !wait.seen.contains(id) && !had(id))
+        .filter(|id| !had(id))
         .collect();
-    if !new.is_empty() {
-        wait.last = now;
-        wait.seen.extend(new.iter().cloned());
+    let wait = ticket.review_quiet.wait.take();
+    match super::quiet::hold(wait, &pending, period, now) {
+        super::quiet::Held::Now => Hold::Start,
+        super::quiet::Held::Wait { wait, until, new } => {
+            ticket.review_quiet.wait = Some(wait);
+            Hold::Wait { until, new }
+        }
     }
-    new
 }
 
 /// Whether `item` starts a round at once: a failed check, a conflict, a review

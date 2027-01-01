@@ -414,6 +414,18 @@ it('says until when a review round waits for reviewers', () => {
   )
 })
 
+it('says when a review round waits for the author instead', () => {
+  const at = '2026-01-01T20:40:00Z'
+  const payload = { feedback: ['commits'], until: '2026-01-01T20:50:00Z', author: true }
+  const v = events.describe({ ...event('ROUND_WAITS', payload), at }, 'America/Sao_Paulo')
+  expect(v.text).toBe(
+    'The review round waits for the author to finish answering and pushing, until 17:50 (America/Sao_Paulo)',
+  )
+  expect(describe(event('ROUND_REQUESTED', { because: 'replies' })).text).toBe(
+    'The author answered the review',
+  )
+})
+
 it('names the reviewers a re-request went to', () => {
   const v = describe(event('REVIEW_REREQUESTED', { reviewers: ['me', 'you'] }))
   expect(v).toMatchObject({ tone: 'quiet', kind: 'review rerequested' })

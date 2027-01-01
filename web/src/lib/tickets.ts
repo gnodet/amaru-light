@@ -97,9 +97,16 @@ export function restText(
 }
 
 /** What a ticket whose review round waits for reviewers to finish commenting
- *  says next to its state. */
-export function reviewersText(until: string, zone: string, now: number = Date.now()): string {
-  return `Waiting for reviewers to finish commenting, until ${zonedTime(until, zone, now)}`
+ *  says next to its state. A review of someone's pull request waits for its
+ *  author instead, to stop answering and pushing. */
+export function reviewersText(
+  t: Pick<Ticket, 'goal'> & { waits_for_reviewers: string },
+  zone: string,
+  now: number = Date.now(),
+): string {
+  const who =
+    t.goal === 'review' ? 'the author to finish answering' : 'reviewers to finish commenting'
+  return `Waiting for ${who}, until ${zonedTime(t.waits_for_reviewers, zone, now)}`
 }
 
 /** What a ticket that waits for a worker slot says next to its state. */

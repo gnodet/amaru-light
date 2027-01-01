@@ -7651,7 +7651,7 @@ fn reviews_by_the_bot(world: &World, pr: u64) -> Vec<Comment> {
 }
 
 const REVIEWING: Setup = Setup {
-    project: "pr_review:\n  enabled: true\n  labels: [needs-review]\n  agents: [claude, second]\n  max_rounds: 2\n  verdict: true\n  footers: {approve: 'Approved, @{{author}}', request_changes: 'Your turn, @{{author}}'}\n",
+    project: "pr_review:\n  enabled: true\n  labels: [needs-review]\n  agents: [claude, second]\n  max_rounds: 2\n  quiet_period: 0\n  verdict: true\n  footers: {approve: 'Approved, @{{author}}', request_changes: 'Your turn, @{{author}}'}\n",
     extra_agents: "  second: {driver: codex, command: \"{bin}\"}\n",
     ..DEFAULT
 };
@@ -8153,7 +8153,7 @@ async fn a_push_during_a_review_gets_a_round_of_its_own() {
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_pull_request_is_reviewed_or_worked_on_but_never_both() {
     let setup = Setup {
-        project: "pr_review: {max_rounds: unlimited}\n",
+        project: "pr_review: {max_rounds: unlimited, quiet_period: 0}\n",
         ..DEFAULT
     };
     let mut world = World::new(&setup).await;
@@ -8227,7 +8227,7 @@ async fn reviews_a_labelled_pull_request_in_two_rounds() {
 /// it, then approves; what it could read the second time goes to the file.
 async fn comments_on_lines() -> (World, u64, PathBuf) {
     let setup = Setup {
-        project: "pr_review: {enabled: true, labels: [needs-review], max_rounds: 2, verdict: true}\n",
+        project: "pr_review: {enabled: true, labels: [needs-review], max_rounds: 2, verdict: true, quiet_period: 0}\n",
         ..DEFAULT
     };
     let world = World::new(&setup).await;
@@ -8294,6 +8294,109 @@ async fn a_reviewer_comments_on_the_lines_it_means() {
     assert!(read.contains("It is now"), "{read}");
     assert_eq!(reviews_by_the_bot(&world, pr).len(), 2);
     only_reviewed(&world, pr);
+    check_invariants(&world);
+}
+
+/// A review of alice's pull request over `rounds` rounds, whose next round waits
+/// `quiet` for her to finish: the first reviewer asks for changes with a
+/// comment on each of `lines` of `feature.txt`, the second approves, and copies
+/// what it read of the pull request's reviews to the file it gives back.
+async fn alice_is_reviewed(rounds: u32, quiet: &str, lines: &[&str]) -> (World, u64, PathBuf) {
+    let project = format!(
+        "pr_review: {{enabled: true, labels: [needs-review], max_rounds: {rounds}, verdict: true, quiet_period: \"{quiet}\"}}\n"
+    );
+    let setup = Setup {
+        project: Box::leak(project.into_boxed_str()),
+        ..DEFAULT
+    };
+    let world = World::new(&setup).await;
+    let read = world.root().join("read");
+    let mut first = reviewer("request_changes", "Problems.");
+    let comments: Vec<Value> = lines
+        .iter()
+        .map(|body| json!({ "path": "feature.txt", "line": 1, "body": body }))
+        .collect();
+    first["comments"] = json!(comments);
+    let mut second = reviewer("approve", "Settled.");
+    second["run"] = json!([format!(
+        "cp .amaru/context/pr-reviews.md {}",
+        read.display()
+    )]);
+    world.scenario(&json!({ "turns": [first, second] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    (world, pr, read)
+}
+
+/// The bot's comments on lines of `pr`, as it posted them.
+fn bots_line_comments(world: &World, pr: u64) -> Vec<Comment> {
+    let pull = world.hub.item("me/app", pr).unwrap().pr.unwrap();
+    let mut comments = pull.line_comments;
+    comments.retain(|c| c.user == "bot");
+    comments
+}
+
+/// alice answers `comment` of the review in its thread.
+fn alice_answers(world: &World, pr: u64, comment: &Comment, body: &str) {
+    let answer = Comment {
+        user: "alice".into(),
+        body: body.into(),
+        in_reply_to: Some(comment.id),
+        ..comment.clone()
+    };
+    world.hub.add_line_comment("me/app", pr, answer).unwrap();
+}
+
+/// alice answers a finding without pushing: round 2, about the same commit,
+/// reads her answer.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn an_answer_without_a_push_gets_a_round_that_reads_it() {
+    let (mut world, pr, read) = alice_is_reviewed(2, "0", &["@done is not a word"]).await;
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comment = bots_line_comments(&world, pr).remove(0);
+    alice_answers(&world, pr, &comment, "It is one in this project");
+    world.wait_for(pr, "DONE").await;
+    let read = std::fs::read_to_string(read).unwrap();
+    assert!(read.contains("It is one in this project"), "{read}");
+    let reviews = reviews_by_the_bot(&world, pr);
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[1].commit, reviews[0].commit, "nothing was pushed");
+    assert_eq!(reviews[1].state.as_deref(), Some("APPROVED"));
+    check_invariants(&world);
+}
+
+/// alice answers two findings one after the other and pushes, each within the
+/// quiet period of the one before: one round reads all of it.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_and_a_push_in_a_row_get_one_round() {
+    let lines = ["@done is not a word", "Say what is done"];
+    let (mut world, pr, read) = alice_is_reviewed(3, "5s", &lines).await;
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comments = bots_line_comments(&world, pr);
+    assert_eq!(comments.len(), 2, "{comments:#?}");
+    alice_answers(&world, pr, &comments[0], "It is one here");
+    alice_answers(&world, pr, &comments[1], "Done now");
+    let files = [("feature.txt", "the parser is done\n")];
+    let head = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &files)
+        .await
+        .unwrap();
+    let two = |w: &World| reviews_by_the_bot(w, pr).len() == 2;
+    world.until("round 2 is posted", two).await;
+    wait_for_two_polls(&world).await;
+    let reviews = reviews_by_the_bot(&world, pr);
+    assert_eq!(reviews.len(), 2, "one round for all of it");
+    assert_eq!(reviews[1].commit.as_deref(), Some(head.as_str()));
+    let read = std::fs::read_to_string(read).unwrap();
+    for answer in ["It is one here", "Done now"] {
+        assert!(read.contains(answer), "{answer}: {read}");
+    }
+    world.wait_for(pr, "AWAITING_REVIEW").await;
     check_invariants(&world);
 }
 

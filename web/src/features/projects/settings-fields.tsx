@@ -1102,7 +1102,7 @@ export function PrReviewFields({
       <Field
         id="settings-pr-rounds"
         label="Rounds"
-        hint="Each push after a review starts the next one. Asking the bot for a review again always does."
+        hint="Each push after a review, or answer of the author in its threads, starts the next one. Asking the bot for a review again always does."
       >
         <Select
           value={rounds}
@@ -1121,6 +1121,20 @@ export function PrReviewFields({
           </SelectContent>
         </Select>
       </Field>
+      <Pair>
+        <Field
+          id="settings-pr-quiet-period"
+          label="Wait for the author"
+          hint="The next round starts once the author neither answered nor pushed for this long, an hour after the first answer or push at the latest. A review requested from the bot starts it at once. 0 never waits."
+        >
+          <Input
+            id="settings-pr-quiet-period"
+            value={r.quiet_period}
+            disabled={disabled}
+            onChange={(e) => set({ quiet_period: e.target.value })}
+          />
+        </Field>
+      </Pair>
       <ReviewerList
         value={p}
         reviewers={r.agents}

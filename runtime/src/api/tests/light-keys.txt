@@ -57,6 +57,7 @@ pr_review.labels              project: pullRequestReview.labels
 pr_review.requested_from      project: pullRequestReview.requestedFrom
 pr_review.agents              project: pullRequestReview.reviewerProfileIds
 pr_review.max_rounds          project: pullRequestReview.maxRounds
+pr_review.quiet_period        dropped: Runtime has no wait for the author to finish answering yet
 pr_review.verdict             project: pullRequestReview.verdict
 pr_review.access              project: pullRequestReview.access
 pr_review.footers.approve     project: pullRequestReview.footers.approve

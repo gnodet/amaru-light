@@ -382,6 +382,9 @@ export interface PrReviewSettings {
   /** Runtimes and profiles, in order; empty is the project's review agent. */
   agents: string[]
   max_rounds: number | 'unlimited'
+  /** How long the next round waits for the author to stop answering and
+   *  pushing: `10m`; `0` never. */
+  quiet_period: string
   verdict: boolean
   /** What the reviewers may do while they read the pull request. */
   access: 'read_only' | 'full'

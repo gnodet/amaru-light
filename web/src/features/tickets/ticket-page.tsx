@@ -175,12 +175,24 @@ export function TicketPage({ id }: { id: number }) {
         </Callout>
       ) : null}
       {t.waits_for_reviewers ? (
-        <Callout tone="info" icon={Hourglass} title={reviewersText(t.waits_for_reviewers, zone)}>
-          <p>
-            The review round starts once no reviewer wrote anything new for the quiet period, an
-            hour after the first comment at the latest. A review that approves or asks for changes,
-            a failed check or guidance for the agent starts it now.
-          </p>
+        <Callout
+          tone="info"
+          icon={Hourglass}
+          title={reviewersText({ ...t, waits_for_reviewers: t.waits_for_reviewers }, zone)}
+        >
+          {t.goal === 'review' ? (
+            <p>
+              The next round starts once the author of the pull request neither answered the review
+              nor pushed for the quiet period, an hour after the first answer or push at the latest.
+              A review requested from the bot starts it now.
+            </p>
+          ) : (
+            <p>
+              The review round starts once no reviewer wrote anything new for the quiet period, an
+              hour after the first comment at the latest. A review that approves or asks for
+              changes, a failed check or guidance for the agent starts it now.
+            </p>
+          )}
         </Callout>
       ) : null}
       {t.state === 'WAITING' && t.reason ? (

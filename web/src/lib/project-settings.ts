@@ -92,6 +92,7 @@ export const noPrReview: PrReviewSettings = {
   requested_from: [],
   agents: [],
   max_rounds: 1,
+  quiet_period: '10m',
   verdict: false,
   access: 'read_only',
   footers: { approve: '', request_changes: '', comment: '' },

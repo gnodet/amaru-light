@@ -67,7 +67,7 @@ function WaitsUntil({ ticket: t }: { ticket: Ticket }) {
       ) : null}
       {t.waits_for_reviewers ? (
         <span className="line-clamp-1 text-label font-normal text-muted-foreground">
-          {reviewersText(t.waits_for_reviewers, zone)}
+          {reviewersText({ ...t, waits_for_reviewers: t.waits_for_reviewers }, zone)}
         </span>
       ) : null}
     </>

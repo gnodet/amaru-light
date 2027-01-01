@@ -1,11 +1,12 @@
 //! The review of the pull requests people open (`pr_review` in a project).
 
+use super::Span;
 use crate::forge::Verdict;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// How Amaru reviews the pull requests that others open on the project.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrReviewSettings {
     /// Take the pull requests people open. Off, a review starts only when
@@ -27,9 +28,15 @@ pub struct PrReviewSettings {
     /// Empty is the project's review agent.
     pub agents: Vec<String>,
     /// How many times one pull request is reviewed: each new push after a
-    /// review starts the next round. A review requested from the bot's account
-    /// starts one too, also when none is left.
+    /// review, and each answer of its author in the threads of the review,
+    /// starts the next round. A review requested from the bot's account starts
+    /// one too, also when none is left.
     pub max_rounds: Rounds,
+    /// How long the next round waits for the author to stop answering and
+    /// pushing: each answer or push starts the wait again, which lasts an hour
+    /// at most. A review requested from the bot's account does not wait. `0`
+    /// starts the round at the first answer or push.
+    pub quiet_period: Span,
     /// Let the review approve the pull request or request changes. Off, it
     /// only comments.
     pub verdict: bool,
@@ -69,6 +76,22 @@ const AUTHOR: &str = "{{author}}";
 /// The longest footer, in characters: a review has little room besides the
 /// reviewers' texts.
 const MAX_FOOTER: usize = 500;
+
+impl Default for PrReviewSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            labels: Vec::new(),
+            requested_from: Vec::new(),
+            agents: Vec::new(),
+            max_rounds: Rounds::default(),
+            quiet_period: Span::secs(10 * 60),
+            verdict: false,
+            access: ReviewAccess::default(),
+            footers: ReviewFooters::default(),
+        }
+    }
+}
 
 impl ReviewFooters {
     /// The footer of a review with this verdict on a pull request that `author`
@@ -115,6 +138,10 @@ impl PrReviewSettings {
         }
         if self.requested_from.iter().any(|l| l.trim().is_empty()) {
             bail!("pr_review.requested_from must not hold an empty login");
+        }
+        if self.quiet_period.0 > std::time::Duration::from_secs(3_600) {
+            // A wait for the author lasts an hour at most (`lifecycle::quiet`).
+            bail!("pr_review.quiet_period is at most 1h");
         }
         for (i, agent) in self.agents.iter().enumerate() {
             if self.agents.iter().take(i).any(|a| a == agent) {
@@ -217,6 +244,14 @@ mod tests {
             "no label asks for every pull request"
         );
         assert_eq!(settings.access, ReviewAccess::ReadOnly);
+        assert_eq!(settings.quiet_period, Span::secs(600));
+    }
+
+    #[test]
+    fn a_wait_is_an_hour_at_most() {
+        assert_eq!(read("quiet_period: 0").unwrap().quiet_period, Span::secs(0));
+        assert!(read("quiet_period: 1h").is_ok());
+        assert!(read("quiet_period: 61m").is_err());
     }
 
     #[test]

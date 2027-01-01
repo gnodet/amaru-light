@@ -243,13 +243,13 @@ export function describe(e: TicketEvent, zone: string): EventView {
     case 'ROUND_WAITS': {
       const ids = Array.isArray(p.feedback) ? p.feedback.map(str) : []
       const until = zonedTime(str(p.until), zone, Date.parse(e.at))
-      return v(
-        'quiet',
-        `The review round waits for reviewers to finish commenting, until ${until}`,
-        {
-          detail: ids.join(', '),
-        },
-      )
+      const who =
+        p.author === true
+          ? 'the author to finish answering and pushing'
+          : 'reviewers to finish commenting'
+      return v('quiet', `The review round waits for ${who}, until ${until}`, {
+        detail: ids.join(', '),
+      })
     }
     case 'FEEDBACK_LEFT_OPEN': {
       const ids = Array.isArray(p.feedback) ? p.feedback.map(str) : []
@@ -539,7 +539,11 @@ export function describe(e: TicketEvent, zone: string): EventView {
         return v('quiet', 'A review round starts', { hidden: true })
       return v(
         'state',
-        p.because === 'request' ? 'Asked for another review' : 'New commits to review',
+        p.because === 'request'
+          ? 'Asked for another review'
+          : p.because === 'replies'
+            ? 'The author answered the review'
+            : 'New commits to review',
       )
     case 'REVIEW_STARTED':
       return v('quiet', 'Reading the pull request', { hidden: true })

@@ -971,7 +971,10 @@ pub struct ReviewWait {
 }
 
 /// What a wait for reviewers to finish commenting (`review.quiet_period`)
-/// keeps on the ticket, so that a restart keeps it.
+/// keeps on the ticket, so that a restart keeps it. A ticket that reviews
+/// someone's pull request keeps here its wait for the author to stop answering
+/// and pushing (`pr_review.quiet_period`), and in `offered` the author's
+/// answers that a round was for or read.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReviewQuiet {
     /// The review round that waits, while the ticket waits for review.
