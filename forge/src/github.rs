@@ -1279,7 +1279,12 @@ impl Forge for GitHub {
         to_pull(&self.get(Request::get(path)).await?)
     }
 
-    async fn submit_review(&self, repo: &str, pr: u64, review: &NewReview) -> Result<()> {
+    async fn submit_review(
+        &self,
+        repo: &str,
+        pr: u64,
+        review: &NewReview,
+    ) -> Result<Option<String>> {
         let event = match review.verdict {
             Verdict::Comment => "COMMENT",
             Verdict::Approve => "APPROVE",
@@ -1293,8 +1298,8 @@ impl Forge for GitHub {
             let comments: Vec<Value> = review.comments.iter().map(line_comment).collect();
             request = request.field("comments", comments);
         }
-        self.send(request).await?;
-        Ok(())
+        let sent = self.send(request).await?;
+        Ok(sent["html_url"].as_str().map(str::to_owned))
     }
 
     async fn submitted_reviews(&self, repo: &str, pr: u64) -> Result<Vec<Submitted>> {

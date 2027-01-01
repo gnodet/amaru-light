@@ -141,6 +141,63 @@ pub(super) struct TicketView {
     /// When its review round starts at the latest, while it waits for
     /// reviewers to finish commenting (`review.quiet_period`).
     waits_for_reviewers: Option<chrono::DateTime<chrono::Utc>>,
+    /// For a review ticket, who opened the pull request and the rounds posted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_review: Option<ReviewView>,
+    /// The other unfinished tickets of its pull request, on the page of one
+    /// ticket: the one that opened it beside its review. None in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pull_owners: Option<Vec<PullOwner>>,
+}
+
+/// What the page shows of a review ticket.
+#[derive(Debug, Serialize)]
+pub(super) struct ReviewView {
+    author: Option<String>,
+    rounds: Vec<crate::lifecycle::PostedRound>,
+}
+
+/// Another unfinished ticket of the same pull request.
+#[derive(Debug, Serialize)]
+pub(super) struct PullOwner {
+    id: i64,
+    goal: crate::ticket::Goal,
+    state: crate::ticket::State,
+}
+
+/// The review part of `t`, when it reviews. Its rounds are left out, with a log
+/// line, when their events cannot be read: the rest of the page still shows.
+fn review_view(svc: &Services, t: &crate::ticket::Ticket) -> Option<ReviewView> {
+    let crate::ticket::TicketData::Review(data) = &t.data else {
+        return None;
+    };
+    let rounds = crate::lifecycle::posted_rounds(svc, t).unwrap_or_else(|e| {
+        crate::scheduler::log(&format!("{}: cannot read its rounds: {e:#}", t.reference()));
+        Vec::new()
+    });
+    Some(ReviewView {
+        author: data.author.clone(),
+        rounds,
+    })
+}
+
+/// The other unfinished tickets of the pull request of `t`.
+pub(super) fn pull_owners(
+    svc: &Services,
+    t: &crate::ticket::Ticket,
+) -> anyhow::Result<Vec<PullOwner>> {
+    let Some(pr) = t.pr() else {
+        return Ok(Vec::new());
+    };
+    let owners = svc.store.pull_owners(&pr.repo, pr.number, t.id)?;
+    Ok(owners
+        .into_iter()
+        .map(|o| PullOwner {
+            id: o.id,
+            goal: o.goal(),
+            state: o.state,
+        })
+        .collect())
 }
 
 /// The page of what the ticket works on; for a Jira issue without the
@@ -169,6 +226,8 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         .project(&t.repo)
         .and_then(|p| crate::lifecycle::waits_for_reviewers(p, t));
     TicketView {
+        pr_review: review_view(svc, t),
+        pull_owners: None,
         waits_for_reviewers,
         goal: t.goal(),
         review_decision: t.review_decision(),
@@ -427,7 +486,9 @@ pub(super) fn load(web: &Web, id: i64) -> Result<TicketView, ApiError> {
 }
 
 async fn ticket(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
-    Ok(Json(load(&web, id)?))
+    let mut view = load(&web, id)?;
+    view.pull_owners = Some(pull_owners(&web.svc, &view.listed.ticket)?);
+    Ok(Json(view))
 }
 
 #[derive(Debug, Deserialize)]

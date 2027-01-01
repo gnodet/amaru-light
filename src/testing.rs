@@ -1165,7 +1165,7 @@ impl Forge for FakeForge {
         let found = state.pulls.iter().find(|p| p.number == number);
         found.cloned().ok_or_else(not_found)
     }
-    async fn submit_review(&self, _: &str, pr: u64, review: &NewReview) -> Result<()> {
+    async fn submit_review(&self, _: &str, pr: u64, review: &NewReview) -> Result<Option<String>> {
         let mut state = self.state();
         let me = self.me(&state);
         let message = state
@@ -1181,7 +1181,10 @@ impl Forge for FakeForge {
         for pull in state.pulls.iter_mut().filter(|p| p.number == pr) {
             pull.requested_reviewers.retain(|r| Some(r) != me.as_ref());
         }
-        Ok(())
+        let n = state.reviews.len();
+        Ok(Some(format!(
+            "https://example.com/pr/{pr}#pullrequestreview-{n}"
+        )))
     }
     async fn submitted_reviews(&self, _: &str, _: u64) -> Result<Vec<Submitted>> {
         Ok(self.state().submitted.clone())

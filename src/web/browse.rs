@@ -45,6 +45,8 @@ pub(super) struct ListQuery {
     state: Option<String>,
     origin: Option<String>,
     goal: Option<String>,
+    /// Leave out the tickets with this goal.
+    not_goal: Option<String>,
     kind: Option<String>,
     agent: Option<String>,
     q: Option<String>,
@@ -57,6 +59,9 @@ pub(super) struct ListQuery {
     /// `waiting`, `approved` or `changes_requested`.
     decision: Option<String>,
 }
+
+/// The goals a ticket can have.
+const GOALS: [&str; 4] = ["implement", "analyze", "review", "backport"];
 
 const fn bad(message: String) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
@@ -122,11 +127,8 @@ fn ticket_query(q: &ListQuery) -> Result<TicketQuery, ApiError> {
             q.origin.as_ref(),
             &["manual", "milestone", "autonomous"],
         )?,
-        goal: one_of(
-            "goal",
-            q.goal.as_ref(),
-            &["implement", "analyze", "review", "backport"],
-        )?,
+        goal: one_of("goal", q.goal.as_ref(), &GOALS)?,
+        not_goal: one_of("not_goal", q.not_goal.as_ref(), &GOALS)?,
         kind: one_of("kind", q.kind.as_ref(), &["discussion"])?,
         q: given(q.q.as_ref()),
         waiting: q.waiting,
@@ -190,6 +192,8 @@ struct CountQuery {
     /// Count only the tickets of this kind as waiting, as the Discussions
     /// page lists them.
     kind: Option<String>,
+    /// Leave out the tickets with this goal.
+    not_goal: Option<String>,
 }
 
 /// Tickets by state, all of them, the unfinished ones by agent and those
@@ -197,11 +201,16 @@ struct CountQuery {
 async fn counts(State(web): State<Web>, Query(q): Query<CountQuery>) -> ApiResult<Value> {
     let repo = given(q.repo.as_ref());
     let kind = one_of("kind", q.kind.as_ref(), &["discussion"])?;
-    let by_state = web.svc.store.state_counts(repo.as_deref())?;
+    let not_goal = one_of("not_goal", q.not_goal.as_ref(), &GOALS)?;
+    let by_state = web
+        .svc
+        .store
+        .state_counts(repo.as_deref(), not_goal.as_deref())?;
     let total: i64 = by_state.values().sum();
     let waiting = web.svc.store.count_tickets(&TicketQuery {
         repo: repo.clone(),
         kind,
+        not_goal: not_goal.clone(),
         waiting: true,
         ..TicketQuery::default()
     })?;
@@ -209,7 +218,8 @@ async fn counts(State(web): State<Web>, Query(q): Query<CountQuery>) -> ApiResul
     for ticket in web.svc.store.unfinished()? {
         let other = repo
             .as_ref()
-            .is_some_and(|r| !ticket.repo.eq_ignore_ascii_case(r));
+            .is_some_and(|r| !ticket.repo.eq_ignore_ascii_case(r))
+            || not_goal.as_deref() == Some(ticket.goal().as_str());
         if let (false, Some(agent)) = (other, agent_of(&web.svc, &ticket)) {
             *by_agent.entry(agent).or_default() += 1;
         }

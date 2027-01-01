@@ -71,6 +71,64 @@ struct Posted {
     /// The commit the reviewers read.
     head: String,
     verdict: Verdict,
+    /// The review's web page, when the forge said. None before it was kept,
+    /// and for a review that went out as a comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// How many of its comments are next to their lines. None before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<usize>,
+}
+
+/// A round a review ticket posted, as the web page shows it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct PostedRound {
+    pub round: u32,
+    /// The commit the reviewers read.
+    pub head: String,
+    pub verdict: Verdict,
+    /// The review's web page, when it is known.
+    pub url: Option<String>,
+    /// How many of its comments are next to their lines; None before it was kept.
+    pub lines: Option<usize>,
+    pub at: String,
+}
+
+/// The rounds `ticket` posted, oldest first.
+pub fn posted_rounds(svc: &Services, ticket: &Ticket) -> Result<Vec<PostedRound>> {
+    let mut rounds = Vec::new();
+    for event in svc.store.events_of_kind(ticket.id, POSTED)? {
+        let posted: Posted =
+            serde_json::from_value(event.payload).context("cannot read REVIEW_POSTED")?;
+        rounds.push(PostedRound {
+            round: posted.round,
+            head: posted.head,
+            verdict: posted.verdict,
+            url: posted.url,
+            lines: posted.lines,
+            at: event.at,
+        });
+    }
+    Ok(rounds)
+}
+
+/// What went out for a round: its verdict, the review's web page and how many
+/// comments are next to their lines.
+struct Sent {
+    verdict: Verdict,
+    url: Option<String>,
+    lines: usize,
+}
+
+impl Sent {
+    /// A review that went out without a page the daemon knows, or as a comment.
+    const fn only(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            url: None,
+            lines: 0,
+        }
+    }
 }
 
 /// How the post step ended.
@@ -997,11 +1055,13 @@ impl Job<'_> {
                 "there is no review to post: no step before this one reviewed the pull request",
             ));
         };
-        let verdict = self.post_round(&pull, &written, round, &head).await?;
+        let sent = self.post_round(&pull, &written, round, &head).await?;
         self.end_round(&Posted {
             round,
             head,
-            verdict,
+            verdict: sent.verdict,
+            url: sent.url,
+            lines: Some(sent.lines),
         })
     }
 
@@ -1037,7 +1097,7 @@ impl Job<'_> {
         written: &[Written],
         round: u32,
         head: &str,
-    ) -> Result<Verdict> {
+    ) -> Result<Sent> {
         let moved = pull.head_sha != head;
         let own = self.svc.reviews_own(pull).await?;
         let verdict = self.round_verdict(written, moved, own);
@@ -1053,14 +1113,14 @@ impl Job<'_> {
             author: &pull.author,
         };
         if let Some(there) = self.posted_before(head, &marker).await? {
-            return Ok(there);
+            return Ok(Sent::only(there));
         }
         match self.submit(&draft, verdict).await {
             Err(e) if moved && refuses_request(&e) => {
                 self.log(&format!("the review was refused, commenting: {e:#}"));
                 let review = draft.review(verdict, false);
                 self.comment_instead(&review.body, &marker).await?;
-                Ok(Verdict::Comment)
+                Ok(Sent::only(Verdict::Comment))
             }
             sent => sent,
         }
@@ -1114,7 +1174,7 @@ impl Job<'_> {
 
     /// Submit the review, or the same one as a comment when the forge refuses
     /// its verdict. The verdict it was taken with.
-    async fn submit(&self, draft: &Draft<'_>, verdict: Verdict) -> Result<Verdict> {
+    async fn submit(&self, draft: &Draft<'_>, verdict: Verdict) -> Result<Sent> {
         self.event(POSTING, &json!({ "marker": draft.marker }))?;
         match self.submit_as(draft, verdict).await {
             Err(e) if verdict != Verdict::Comment && refuses_verdict(&e) => {
@@ -1122,17 +1182,30 @@ impl Job<'_> {
                 self.log(&format!("the verdict was refused, commenting: {error}"));
                 let payload = json!({ "verdict": verdict, "error": error });
                 self.event("REVIEW_VERDICT_REFUSED", &payload)?;
-                self.submit_as(draft, Verdict::Comment).await?;
-                Ok(Verdict::Comment)
+                let (url, lines) = self.submit_as(draft, Verdict::Comment).await?;
+                Ok(Sent {
+                    verdict: Verdict::Comment,
+                    url,
+                    lines,
+                })
             }
-            sent => sent.map(|()| verdict),
+            sent => sent.map(|(url, lines)| Sent {
+                verdict,
+                url,
+                lines,
+            }),
         }
     }
 
     /// Submit the review with its comments next to their lines. The forge
     /// refuses all of it for one line it does not show, and does not say
     /// which: then the comments go in the text.
-    async fn submit_as(&self, draft: &Draft<'_>, verdict: Verdict) -> Result<()> {
+    /// Its web page, and how many comments are next to their lines.
+    async fn submit_as(
+        &self,
+        draft: &Draft<'_>,
+        verdict: Verdict,
+    ) -> Result<(Option<String>, usize)> {
         let PrRef { repo, number } = self.reviewed()?;
         let repo = repo.as_str();
         let forge = self.svc.review_forge();
@@ -1143,9 +1216,9 @@ impl Job<'_> {
                     "the review was refused, trying without comments on lines: {e:#}"
                 ));
                 let review = draft.review(verdict, false);
-                forge.submit_review(repo, number, &review).await
+                Ok((forge.submit_review(repo, number, &review).await?, 0))
             }
-            sent => sent,
+            sent => Ok((sent?, review.comments.len())),
         }
     }
 }

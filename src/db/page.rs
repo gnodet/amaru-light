@@ -26,6 +26,9 @@ pub struct TicketQuery {
     pub origin: Option<String>,
     /// `implement`, `analyze`, `review` or `backport`.
     pub goal: Option<String>,
+    /// Leave out the tickets with this goal, as the Tickets list leaves out the
+    /// reviews, which have a tab of their own.
+    pub not_goal: Option<String>,
     /// The ticket kind column, e.g. `discussion` for the Discussions page.
     pub kind: Option<String>,
     /// Text found in the reference, title, branch or reason; a number
@@ -117,12 +120,8 @@ const OPEN_REQUESTS: &str = "SELECT 1 FROM interventions i
     JOIN workflow_runs r ON r.id = i.run_id
     WHERE r.ticket_id = tickets.id AND i.status = 'open'";
 
-/// The clauses of the origin, goal and decision filters, on the ticket's JSON.
-fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
-    if let Some(origin) = &query.origin {
-        let p = bind(args, Sql::Text(origin.clone()));
-        clauses.push(format!("json_extract(data, '$.origin') = {p}"));
-    }
+/// The clauses of the goal filters: the goal a ticket has, or the one it has not.
+fn goals(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
     if let Some(goal) = &query.goal {
         // The goal is the tag of the ticket's payload; a ticket without one
         // implements its issue, as `TicketData::default` does.
@@ -134,6 +133,21 @@ fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
              AND coalesce(kind, '') <> 'discussion'"
         ));
     }
+    if let Some(goal) = &query.not_goal {
+        let p = bind(args, Sql::Text(goal.clone()));
+        clauses.push(format!(
+            "coalesce(json_extract(data, '$.data.goal'), 'implement') <> {p}"
+        ));
+    }
+}
+
+/// The clauses of the origin, goal and decision filters, on the ticket's JSON.
+fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
+    if let Some(origin) = &query.origin {
+        let p = bind(args, Sql::Text(origin.clone()));
+        clauses.push(format!("json_extract(data, '$.origin') = {p}"));
+    }
+    goals(query, clauses, args);
     if let Some(decision) = query.decision {
         // As in `Ticket::review_decision`; one that waits is not stored.
         let p = bind(args, Sql::Text(decision.as_str().into()));
@@ -232,12 +246,18 @@ impl Store {
     }
 
     /// Tickets by state, of one project or of all.
-    pub fn state_counts(&self, repo: Option<&str>) -> Result<BTreeMap<String, i64>> {
+    pub fn state_counts(
+        &self,
+        repo: Option<&str>,
+        not_goal: Option<&str>,
+    ) -> Result<BTreeMap<String, i64>> {
         let sql = "SELECT state, COUNT(*) FROM tickets
-                   WHERE ?1 IS NULL OR repo = ?1 COLLATE NOCASE GROUP BY state";
+                   WHERE (?1 IS NULL OR repo = ?1 COLLATE NOCASE)
+                   AND (?2 IS NULL OR coalesce(json_extract(data, '$.data.goal'), 'implement') <> ?2)
+                   GROUP BY state";
         self.with(|c| {
             let mut stmt = c.prepare(sql)?;
-            let rows = stmt.query_map([repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map([repo, not_goal], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }

@@ -853,8 +853,13 @@ pub trait Forge: Send + Sync {
     /// Submit a review on a pull request. A forge refuses a verdict other than
     /// a comment from the account that opened it.
     /// It also refuses the whole review when one of its comments is on a line
-    /// that the diff does not show.
-    async fn submit_review(&self, repo: &str, pr: u64, _review: &NewReview) -> Result<()> {
+    /// that the diff does not show. The review's web page, when the forge says.
+    async fn submit_review(
+        &self,
+        repo: &str,
+        pr: u64,
+        _review: &NewReview,
+    ) -> Result<Option<String>> {
         anyhow::bail!("this forge cannot review {repo}#{pr}")
     }
     /// Every review on a pull request, oldest first.

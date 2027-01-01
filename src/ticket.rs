@@ -525,6 +525,9 @@ pub struct ImplementationData {
 /// Fields that only a `Goal::Review` ticket uses.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReviewData {
+    /// Who opened the pull request, as it was claimed. None before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// The ticket that adopted the pull request; the review ended then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_in: Option<i64>,
