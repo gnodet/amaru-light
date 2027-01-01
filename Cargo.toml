@@ -33,7 +33,7 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 # The name of this machine's time zone. Already in the tree through chrono.
 iana-time-zone = "0.1"
-nix = { version = "0.32.0", features = ["signal", "process"] }
+nix = { version = "0.32.0", features = ["signal", "process", "hostname"] }
 # A lock its holder can take again, for store calls inside a transaction
 # (`Store::together`). Already in the tree through cel.
 parking_lot = "0.12"

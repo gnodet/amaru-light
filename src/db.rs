@@ -1198,6 +1198,16 @@ impl Store {
         self.query(&sql, i64::MAX)
     }
 
+    /// The finished tickets that still hold a claim (`Ticket::claim`).
+    pub fn claims_to_release(&self) -> Result<Vec<Ticket>> {
+        let sql = format!(
+            "SELECT data, version FROM tickets WHERE state IN ({})
+             AND json_extract(data, '$.claim') IS NOT NULL ORDER BY id LIMIT ?1",
+            terminal_states()
+        );
+        self.query(&sql, i64::MAX)
+    }
+
     /// Ended tickets whose integration branch could not be deleted, for a
     /// later poll to try again (`Integration::failures`).
     pub fn integrations_to_delete(&self) -> Result<Vec<Ticket>> {

@@ -3756,3 +3756,51 @@ async fn projects_take_the_freed_slots_in_turn() {
     repos.sort();
     assert_eq!(repos, ["me/app", "me/web"]);
 }
+
+const SHARED: &str = "intake: {labels: [amaru], shared_claims: true}\n";
+
+/// Another installation holds issue 1: the intake passes over it, and lists
+/// the claims once for the whole poll.
+#[tokio::test]
+async fn the_intake_passes_over_the_issues_another_installation_holds() {
+    let fake = Fake::with_project("", SHARED).await;
+    for number in 1..=3 {
+        fake.forge.update_issue(number, |_| {});
+    }
+    let theirs = crate::forge::claim::Claim {
+        name: "github-1".into(),
+        installation: "another-installation".into(),
+        holder: "amaru-bot@elsewhere".into(),
+        since: "2027-01-01T09:00:00Z".into(),
+    };
+    let key = ("me/app".to_owned(), "github-1".to_owned());
+    fake.forge.state().claims.insert(key, theirs);
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(claimed(&fake), [2, 3]);
+    assert_eq!(fake.forge.state().claim_calls, ["list me/app"]);
+}
+
+/// The claims cost a call only when an issue could start.
+#[tokio::test]
+async fn the_intake_lists_the_claims_only_when_an_issue_can_start() {
+    let fake = Fake::with_project("", SHARED).await;
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    fake.forge
+        .update_issue(1, |i| i.labels.push("needs-human".into()));
+    scheduler.claim_new().await.unwrap();
+    assert!(claimed(&fake).is_empty());
+    assert!(fake.forge.state().claim_calls.is_empty());
+}
+
+/// Without the setting, the intake never asks about claims.
+#[tokio::test]
+async fn the_intake_asks_nothing_of_claims_without_the_setting() {
+    let fake = Fake::new("").await;
+    fake.forge.update_issue(1, |_| {});
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    settle(&scheduler).await;
+    assert_eq!(claimed(&fake), [1]);
+    assert!(fake.forge.state().claim_calls.is_empty());
+}

@@ -7,6 +7,7 @@ mod attribution;
 mod backport;
 mod branch;
 mod build;
+pub(crate) mod claim;
 pub(crate) mod context;
 mod description;
 mod escalate;
@@ -61,6 +62,7 @@ use tokio::sync::Notify;
 pub use approval::{keep_last_notes, refresh_decision};
 pub use branch::delete_owed;
 pub(crate) use build::{describe as describe_build, poll as poll_build};
+pub use claim::release_claims;
 #[cfg(test)]
 pub use graph::disagreement;
 pub use graph::{
@@ -899,6 +901,9 @@ impl<'a> Job<'a> {
             return Box::pin(self.end_with(&pr)).await;
         }
         self.regain_guidance()?;
+        if !Box::pin(self.claim_first()).await? {
+            return Ok(());
+        }
         let mut at = self.ticket.state;
         while self.ticket.state.needs_slot() {
             if self.hands_back(&mut at) {

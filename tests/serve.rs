@@ -15,6 +15,7 @@ use simhub::{Comment, Fault, Item, JiraIssue, Simhub};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -135,7 +136,8 @@ impl Daemon {
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
 struct World {
     dir: tempfile::TempDir,
-    hub: Simhub,
+    /// Shared by the daemons of several installations ([`World::beside`]).
+    hub: Arc<Simhub>,
     daemon: Option<Daemon>,
     /// The servers the daemon reaches without the proxy to simhub.
     direct: &'static str,
@@ -156,7 +158,20 @@ impl World {
         write_files(dir.path(), setup, &hub);
         Self {
             dir,
-            hub,
+            hub: Arc::new(hub),
+            daemon: None,
+            direct: "",
+        }
+    }
+
+    /// Another installation, with files, a store and an agent of its own, on
+    /// the simhub of `other`.
+    fn beside(other: &Self, setup: &Setup) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(dir.path(), setup, &other.hub);
+        Self {
+            dir,
+            hub: Arc::clone(&other.hub),
             daemon: None,
             direct: "",
         }
@@ -8498,5 +8513,116 @@ async fn a_project_reviews_with_a_workflow_of_its_own() {
     }
     // The first step's reviewer took no second turn.
     assert_eq!(kinds(&world), ["review_pr"; 3]);
+    check_invariants(&world);
+}
+
+/// Two installations that share `me/app` and its bot account.
+const SHARED: Setup = Setup {
+    intake: ", shared_claims: true",
+    fork: "",
+    ..DEFAULT
+};
+
+/// The claims in `me/app`, as `git for-each-ref` names them.
+async fn claim_refs(world: &World) -> Vec<String> {
+    let repo = world.hub.remotes().join("me/app.git");
+    let refs = git(
+        &repo,
+        &["for-each-ref", "--format=%(refname)", "refs/amaru/claims/"],
+    )
+    .await;
+    refs.lines().map(str::to_owned).collect()
+}
+
+/// Claim issue `number` by hand on both installations at once.
+async fn claim_on_both(one: &World, two: &World, number: u64) {
+    let claim = json!({ "issue": format!("me/app#{number}") });
+    let (first, second) = tokio::join!(
+        call(one, "POST", "/api/tickets", &claim),
+        call(two, "POST", "/api/tickets", &claim)
+    );
+    assert_eq!((first.0, second.0), (201, 201), "{first:?} {second:?}");
+}
+
+/// Which of the two installations works on issue `number`, and the ticket of
+/// the other, which stopped.
+async fn winner_and_loser<'a>(
+    one: &'a World,
+    two: &'a World,
+    number: u64,
+) -> (&'a World, &'a World, Value) {
+    let ended = |t: &Value| t["state"] == "AWAITING_REVIEW" || t["state"] == "CANCELLED";
+    let a = one.ticket_where(number, "it works or stops", ended).await;
+    let b = two.ticket_where(number, "it works or stops", ended).await;
+    if a["state"] == "AWAITING_REVIEW" {
+        (one, two, b)
+    } else {
+        (two, one, a)
+    }
+}
+
+/// Wait until `me/app` holds no claim.
+async fn claims_released(world: &World) {
+    for _ in 0..120 {
+        if claim_refs(world).await.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "the claims stay: {:?}\n{}",
+        claim_refs(world).await,
+        world.log()
+    );
+}
+
+/// Both installations start the same issue at the same time: one works on
+/// it, the other stops before any agent turn; once the pull request merges,
+/// the claim goes.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn two_installations_never_work_on_the_same_issue() {
+    let mut one = World::new(&SHARED).await;
+    one.hub.grant("me/app", "bot").unwrap();
+    let mut two = World::beside(&one, &SHARED);
+    one.start();
+    two.start();
+    // Not labelled: only the two hand claims start it, at once.
+    let number = one
+        .hub
+        .open_issue("me/app", issue("Add a feature", &[]))
+        .unwrap();
+    claim_on_both(&one, &two, number).await;
+    let (winner, loser, lost) = winner_and_loser(&one, &two, number).await;
+    assert_eq!(lost["state"], "CANCELLED", "{lost:#?}");
+    let reason = lost["reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("claimed by bot@"), "{reason}");
+    assert!(loser.turns().is_empty(), "{:#?}", loser.turns());
+    assert!(!winner.turns().is_empty());
+    assert_eq!(one.hub.pulls("me/app").len(), 1);
+    let held = format!("refs/amaru/claims/github-{number}");
+    assert_eq!(claim_refs(&one).await, [held]);
+    let ticket = winner.wait_for(number, "AWAITING_REVIEW").await;
+    merge(winner, &ticket, number).await;
+    claims_released(&one).await;
+    check_invariants(&one);
+    check_invariants(&two);
+}
+
+/// With the setting off, the daemon makes no claim call to GitHub.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn without_shared_claims_no_claim_reaches_github() {
+    let mut world = World::new(&DEFAULT).await;
+    let (_, ticket) = world.issue_to_pull_request().await;
+    assert_eq!(ticket["state"], "AWAITING_REVIEW");
+    let requests = world.hub.requests();
+    let claims = requests
+        .iter()
+        .filter(|r| {
+            r.contains("amaru/claims") || r.contains("/git/refs") || r.contains("/git/commits")
+        })
+        .collect::<Vec<_>>();
+    assert!(claims.is_empty(), "{claims:?}");
     check_invariants(&world);
 }

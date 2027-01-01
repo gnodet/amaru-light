@@ -279,8 +279,10 @@ impl Scheduler {
         let kind = project.provider().kind();
         let mut left = budget;
         let mut issues = issues.into_iter();
+        let mut claims = Claims::default();
         for issue in issues.by_ref() {
-            if self.claim_if_ready(project, &kind, origin, &issue).await? {
+            let ready = (project, &kind, origin, &mut claims);
+            if self.claim_if_ready(ready, &issue).await? {
                 left -= 1;
                 if left == 0 {
                     break;
@@ -296,12 +298,10 @@ impl Scheduler {
     /// and projects of this poll.
     async fn claim_if_ready(
         &self,
-        project: &ProjectSettings,
-        kind: &Kind,
-        origin: Origin,
+        (project, kind, origin, claims): (&ProjectSettings, &Kind, Origin, &mut Claims),
         issue: &Issue,
     ) -> Result<bool> {
-        let start = match self.can_start(project, issue).await {
+        let start = match self.can_start(project, issue, claims).await {
             Ok(start) => start,
             Err(e) => {
                 log(&format!(
@@ -333,7 +333,12 @@ impl Scheduler {
     /// person whether to babysit or take over that pull request
     /// (`Job::try_adopt_existing`), instead of the issue being passed over
     /// without a word.
-    async fn can_start(&self, project: &ProjectSettings, issue: &Issue) -> Result<bool> {
+    async fn can_start(
+        &self,
+        project: &ProjectSettings,
+        issue: &Issue,
+        claims: &mut Claims,
+    ) -> Result<bool> {
         let svc = self.svc();
         if !issue.open
             || svc
@@ -353,6 +358,49 @@ impl Scheduler {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(!claims.held(&svc, project, issue).await?)
+    }
+}
+
+/// The claims in a project's repository (`intake.shared_claims`), listed once
+/// per poll, and only when an issue passed every other check: one GitHub call
+/// per project and poll at most, none when nothing can start.
+#[derive(Default)]
+pub(super) enum Claims {
+    #[default]
+    Unread,
+    Listed(Vec<String>),
+    /// The list could not be read: no issue starts this poll, since its
+    /// claim would likely fail as well.
+    Failed,
+}
+
+impl Claims {
+    /// Whether some installation holds `issue`. This installation's own
+    /// claims are those of its unfinished tickets, which the intake skips
+    /// before it asks, and of finished ones it keeps skipping.
+    async fn held(
+        &mut self,
+        svc: &Services,
+        project: &ProjectSettings,
+        issue: &Issue,
+    ) -> Result<bool> {
+        if !project.intake.shared_claims {
+            return Ok(false);
+        }
+        if matches!(self, Self::Unread) {
+            *self = match svc.forge.claims(&project.repo).await {
+                Ok(names) => Self::Listed(names),
+                Err(e) => {
+                    *self = Self::Failed;
+                    return Err(e.context("cannot list the claims"));
+                }
+            };
+        }
+        let name = crate::forge::claim::name(&project.provider().issue(issue.number));
+        match self {
+            Self::Listed(names) => Ok(names.contains(&name)),
+            Self::Unread | Self::Failed => anyhow::bail!("the claims could not be listed"),
+        }
     }
 }

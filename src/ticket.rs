@@ -837,6 +837,12 @@ pub struct Ticket {
     /// `origin` is still there.
     #[serde(default)]
     pub lease: Option<String>,
+    /// The claim the ticket holds in the project's repository
+    /// (`intake.shared_claims`), by name, such as `github-12`: set once the
+    /// ref is made, and cleared when the scheduler deletes it, or keeps it
+    /// for an issue that stays open (`lifecycle::claim`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
     /// The commit `origin` had on the branch when the daemon last pushed or
     /// took it in: commits on `origin` past it were pushed by someone else —
     /// the pull request's author, or the owner pushing to the branch. The
@@ -1334,6 +1340,20 @@ impl Ticket {
             run: self.number,
             url: build.url.clone(),
         })
+    }
+
+    /// The name of the claim that keeps other installations off the ticket's
+    /// issue or adopted pull request (`forge::claim`). `None` for the kinds
+    /// that only this installation finds: a backport, a failed build and a
+    /// discussion, and for a Jira ticket without its key.
+    pub fn claim_name(&self) -> Option<String> {
+        match &self.kind {
+            Kind::GitHub | Kind::Jira | Kind::External(_) => {
+                self.issue().map(|issue| crate::forge::claim::name(&issue))
+            }
+            Kind::PullRequest => Some(crate::forge::claim::pull_request(self.number)),
+            Kind::Backport(_) | Kind::Build | Kind::Discussion => None,
+        }
     }
 
     /// The issue the ticket works on. `None` for a pull request or its backport,
