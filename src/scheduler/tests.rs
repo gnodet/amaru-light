@@ -510,6 +510,7 @@ fn line_comment(id: &str) -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 
@@ -2016,6 +2017,7 @@ pub(super) fn review_feedback(id: &str) -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 

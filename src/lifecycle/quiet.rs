@@ -60,40 +60,61 @@ pub(super) enum Held {
     },
 }
 
-/// Whether to act on `pending`, the ids of what is new and still there, or to
-/// go on with `wait`, what the last poll kept. A wait keeps only the items
-/// still pending, and one whose items are all gone starts again with the new
-/// ones. Each item moves the end of the wait once, when it is first seen
-/// (`now`). A zero `period` never waits, and nothing pending never waits.
+/// `kept`, with only the items still pending, or a new wait that starts when
+/// the first of `new` was written; its end moved to the latest of `new`. A
+/// clock of the forge ahead of the daemon's does not wait longer.
+fn kept_or_new(
+    kept: Option<ReviewWait>,
+    new: &[&Item],
+    is_pending: &dyn Fn(&String) -> bool,
+    now: DateTime<Utc>,
+) -> ReviewWait {
+    let times = || new.iter().map(|(_, at)| (*at).min(now));
+    let mut wait = kept.map_or_else(
+        || {
+            let first = times().min().unwrap_or(now);
+            ReviewWait {
+                since: first,
+                last: first,
+                seen: Vec::new(),
+            }
+        },
+        |mut wait| {
+            wait.seen.retain(|id| is_pending(id));
+            wait
+        },
+    );
+    wait.last = times().fold(wait.last, DateTime::max);
+    wait
+}
+
+/// Something to wait on: its id, and when it was written.
+pub(super) type Item = (String, DateTime<Utc>);
+
+/// Whether to act on `pending`, the ids of what is new and still there, each
+/// with when it was written, or to go on with `wait`, what the last poll kept.
+/// A wait keeps only the items still pending, and one whose items are all
+/// gone starts again with the new ones. Each item moves the end of the wait
+/// once, when it is first seen, to when it was written: `now` when the caller
+/// cannot tell. A zero `period` never waits, and nothing pending never waits.
 pub(super) fn hold(
     wait: Option<ReviewWait>,
-    pending: &[String],
+    pending: &[Item],
     period: Duration,
     now: DateTime<Utc>,
 ) -> Held {
     if period <= Duration::zero() {
         return Held::Now;
     }
-    let mut wait = match wait {
-        Some(mut wait) if wait.seen.iter().any(|id| pending.contains(id)) => {
-            wait.seen.retain(|id| pending.contains(id));
-            wait
-        }
-        _ => ReviewWait {
-            since: now,
-            last: now,
-            seen: Vec::new(),
-        },
-    };
-    let new: Vec<String> = pending
+    let is_pending = |id: &String| pending.iter().any(|(p, _)| p == id);
+    let kept = wait.filter(|w| w.seen.iter().any(is_pending));
+    let new: Vec<&Item> = pending
         .iter()
-        .filter(|id| !wait.seen.contains(id))
-        .cloned()
+        .filter(|(id, _)| !kept.as_ref().is_some_and(|w| w.seen.contains(id)))
         .collect();
-    if !new.is_empty() {
-        wait.last = now;
-        wait.seen.extend(new.iter().cloned());
-    }
+    let mut wait = kept_or_new(kept, &new, &is_pending, now);
+    let new: Vec<String> = new.into_iter().map(|(id, _)| id.clone()).collect();
+    wait.seen.extend(new.iter().cloned());
     if wait.seen.is_empty() {
         return Held::Now;
     }
@@ -151,9 +172,14 @@ mod tests {
         ids.iter().map(|&id| id.to_owned()).collect()
     }
 
+    /// `ids`, each written at `minute`.
+    fn written(ids: &[&str], minute: i64) -> Vec<(String, DateTime<Utc>)> {
+        ids.iter().map(|&id| (id.to_owned(), at(minute))).collect()
+    }
+
     /// Hold `pending` at `minute`, with what the last poll kept in `wait`.
     fn hold_at(wait: &mut Option<ReviewWait>, pending: &[&str], minute: i64) -> Option<i64> {
-        match hold(wait.take(), &ids(pending), PERIOD, at(minute)) {
+        match hold(wait.take(), &written(pending, minute), PERIOD, at(minute)) {
             Held::Now => None,
             Held::Wait {
                 wait: kept, until, ..
@@ -183,8 +209,29 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_counts_from_when_each_item_was_written() {
+        // Written at minute 2 and 4, first seen at minute 5.
+        let pending = [("a".to_owned(), at(2)), ("b".to_owned(), at(4))];
+        let held = hold(None, &pending, PERIOD, at(5));
+        let Held::Wait { wait, until, .. } = held else {
+            unreachable!("waits: {held:?}");
+        };
+        assert_eq!((wait.since, wait.last, until), (at(2), at(4), at(14)));
+        // Written long before it was seen: no wait left.
+        let late = [("c".to_owned(), at(0))];
+        assert_eq!(hold(None, &late, PERIOD, at(30)), Held::Now);
+        // A time in the future counts as now.
+        let ahead = [("d".to_owned(), at(50))];
+        let held = hold(None, &ahead, PERIOD, at(40));
+        assert!(
+            matches!(held, Held::Wait { until, .. } if until == at(50)),
+            "{held:?}"
+        );
+    }
+
+    #[test]
     fn no_period_and_nothing_pending_act_now() {
-        let now = hold(None, &ids(&["a"]), Duration::zero(), at(0));
+        let now = hold(None, &written(&["a"], 0), Duration::zero(), at(0));
         assert_eq!(now, Held::Now);
         assert_eq!(hold(None, &[], PERIOD, at(0)), Held::Now);
     }

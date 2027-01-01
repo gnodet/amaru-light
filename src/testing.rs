@@ -731,6 +731,12 @@ impl FakeForge {
     fn their_pr(&self, number: u64) -> Option<PullRequest> {
         let state = self.state();
         let pull = state.pulls.iter().find(|p| p.number == number)?.clone();
+        // As GitHub counts them; the feedback is of every pull request here.
+        let lines = state
+            .feedback
+            .iter()
+            .filter(|f| f.kind == crate::forge::FeedbackKind::LineComment);
+        let review_comments = lines.count() as u64;
         Some(PullRequest {
             number,
             open: pull.open,
@@ -744,7 +750,7 @@ impl FakeForge {
             maintainer_can_modify: false,
             mergeable: Some(true),
             updated_at: String::new(),
-            review_comments: 0,
+            review_comments,
             requested_reviewers: pull.requested_reviewers,
             body: pull.body,
         })
@@ -1173,6 +1179,12 @@ impl Forge for FakeForge {
             feedback: state.feedback.clone(),
             reviews: state.submitted.clone(),
         })
+    }
+    async fn line_threads(&self, _: &str, _: &PullRequest) -> Result<Vec<Feedback>> {
+        let state = self.state();
+        let mut lines = state.feedback.clone();
+        lines.retain(|f| f.kind == crate::forge::FeedbackKind::LineComment);
+        Ok(lines)
     }
     async fn ci_run(&self, _: &str, run: u64) -> Result<CiRun> {
         let state = self.state();

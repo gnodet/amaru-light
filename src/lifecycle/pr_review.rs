@@ -11,7 +11,7 @@ use super::{
     Job, Services, blocked,
     context::{SINCE_FILE, ensure_dir},
     guide::{BETWEEN, directed, directions},
-    quiet::Held,
+    quiet::{Held, Item},
     turn::as_refs,
 };
 use crate::{
@@ -26,7 +26,10 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 mod lines;
 mod round;
@@ -78,19 +81,32 @@ pub(super) struct PostEnd {
     pub more: bool,
 }
 
-/// Why the ticket waiting for a review of `pr` starts another round, as the
-/// payload of `ROUND_REQUESTED`: a request, commits that no round was for yet,
-/// or answers of the pull request's author in the threads of the review that
-/// no round read (`replies`). None when nothing is new, and while the round
-/// waits for the author to finish (`pr_review.quiet_period`), which
-/// `ticket.review_quiet.wait` keeps: the caller saves the ticket.
+/// What a poll of a review that waits for the author of its pull request does.
+#[derive(Debug, PartialEq)]
+pub(super) enum Next {
+    /// Nothing new, or a wait that nothing moved.
+    Nothing,
+    /// Start a round, with this payload of `ROUND_REQUESTED`.
+    Round(Value),
+    /// Something new moved the wait for the author, which
+    /// `ticket.review_quiet.wait` keeps: save it with this payload of
+    /// `ROUND_WAITS`.
+    Waits(Value),
+}
+
+/// Why the ticket waiting for a review of `pr` starts another round: a
+/// request, commits that no round was for yet, or answers of the pull
+/// request's author in the threads of the review that no round read
+/// (`replies`). Nothing while the round waits for the author to finish
+/// (`pr_review.quiet_period`), which `ticket.review_quiet.wait` keeps: the
+/// caller saves the ticket.
 pub(super) async fn next_round(
     svc: &Services,
     project: &ProjectSettings,
     ticket: &mut Ticket,
     pr: &PullRequest,
     now: DateTime<Utc>,
-) -> Result<Option<Value>> {
+) -> Result<Next> {
     let head = pr.head_sha.as_str();
     let (at, again) = request(svc, ticket, &pr.requested_reviewers).await?;
     let last = last_round(svc, ticket)?;
@@ -102,57 +118,53 @@ pub(super) async fn next_round(
         (false, false, false) => "replies",
         (false, false, true) => {
             ticket.review_quiet.wait = None;
-            return Ok(None);
+            return Ok(Next::Nothing);
         }
     };
     // A review requested from the bot is how the author says they are done.
-    let new = (replies.as_slice(), commits.then_some(head));
-    if !again && waits_for_more(svc, project, ticket, new, now)? {
-        return Ok(None);
+    if !again {
+        let new = (replies.as_slice(), commits.then_some(head));
+        if let Some(waits) = waits_for_more(project, ticket, new, now) {
+            return Ok(waits.map_or(Next::Nothing, Next::Waits));
+        }
     }
     ticket.review_quiet.wait = None;
+    let ids: Vec<String> = replies.into_iter().map(|(id, _)| id).collect();
     // What the round is for does not start another one after a restart, or
     // when a person declines it.
-    offer_replies(ticket, &replies);
+    offer_replies(ticket, &ids);
     // The request is part of it also when the commits are why: one answer is
     // then for both.
-    Ok(Some(json!({
-        "head": head,
-        "requested": at,
-        "because": because,
-        "replies": replies,
-    })))
+    let round = json!({ "head": head, "requested": at, "because": because, "replies": ids });
+    Ok(Next::Round(round))
 }
 
-/// Whether the round on `replies` and the commits up to `head`, if new, waits
-/// for the author to finish, as `ticket.review_quiet.wait` keeps, with a
-/// `ROUND_WAITS` event when something new moved the wait.
+/// Whether the round on `replies`, each with when it was written, and the
+/// commits up to `head`, if new, waits for the author to finish, as
+/// `ticket.review_quiet.wait` keeps: `None` when it starts now, else the
+/// payload of `ROUND_WAITS` when something new moved the wait.
 fn waits_for_more(
-    svc: &Services,
     project: &ProjectSettings,
     ticket: &mut Ticket,
-    (replies, head): (&[String], Option<&str>),
+    (replies, head): (&[Item], Option<&str>),
     now: DateTime<Utc>,
-) -> Result<bool> {
+) -> Option<Option<Value>> {
     let mut pending = replies.to_vec();
     if let Some(head) = head {
         // New commits keep the wait they started, whatever the head is now,
         // and each new head moves its end when the daemon first sees it: the
         // date of a commit says nothing about when it was pushed.
-        pending.push("commits".to_owned());
-        pending.push(format!("head:{head}"));
+        pending.push(("commits".to_owned(), now));
+        pending.push((format!("head:{head}"), now));
     }
     let period = author_quiet_period(project);
     let wait = ticket.review_quiet.wait.take();
     let Held::Wait { wait, until, new } = super::quiet::hold(wait, &pending, period, now) else {
-        return Ok(false);
+        return None;
     };
     ticket.review_quiet.wait = Some(wait);
-    if !new.is_empty() {
-        let payload = json!({ "feedback": new, "until": until, "author": true });
-        svc.store.event(ticket.id, "ROUND_WAITS", &payload)?;
-    }
-    Ok(true)
+    let moved = !new.is_empty();
+    Some(moved.then(|| json!({ "feedback": new, "until": until, "author": true })))
 }
 
 /// `pr_review.quiet_period`, at most [`super::quiet::QUIET_LIMIT`]: the
@@ -183,23 +195,36 @@ fn offer_replies(ticket: &mut Ticket, replies: &[String]) {
 }
 
 /// The answers of the author of `pr` in the threads of the review of `ticket`
-/// that no round read yet. Two calls that GitHub answers from its cache while
-/// nothing changed, and one for the checks.
-async fn unread_replies(svc: &Services, ticket: &Ticket, pr: &PullRequest) -> Result<Vec<String>> {
-    let repo = &ticket.pr().context("the review has no pull request")?.repo;
-    let feedback = svc.forge.feedback(repo, pr).await?.feedback;
+/// that no round read yet, each with when it was written. No call while the
+/// pull request has no comment on a line; else one GraphQL query, none while
+/// the pull request did not change, and one call for the login when
+/// `bot_login` is not set.
+async fn unread_replies(svc: &Services, ticket: &Ticket, pr: &PullRequest) -> Result<Vec<Item>> {
+    if pr.review_comments == 0 {
+        return Ok(Vec::new());
+    }
     let Some(me) = known_login(svc, ticket).await else {
         return Ok(Vec::new());
     };
-    let mut replies = replies_of(&feedback, &pr.author, &me);
-    replies.retain(|id| !ticket.review_quiet.offered.contains(id));
-    Ok(replies)
+    let repo = &ticket.pr().context("the review has no pull request")?.repo;
+    let lines = svc.forge.line_threads(repo, pr).await?;
+    let now = Utc::now();
+    let unread = replies_of(&lines, &pr.author, &me).into_iter();
+    let unread = unread.filter(|f| !ticket.review_quiet.offered.contains(&f.id));
+    Ok(unread.map(|f| (f.id.clone(), written_at(f, now))).collect())
 }
 
-/// The ids of what `author` wrote in the threads that `me` started on lines
-/// of the diff: answers to the review. A comment on the conversation, a reply
-/// of someone else, a failed check and what `me` wrote do not count.
-fn replies_of(feedback: &[Feedback], author: &str, me: &str) -> Vec<String> {
+/// When `reply` was written, as GitHub says; `now` when it does not say.
+fn written_at(reply: &Feedback, now: DateTime<Utc>) -> DateTime<Utc> {
+    let at = reply.written_at.as_deref();
+    let at = at.and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+    at.map_or(now, |at| at.with_timezone(&Utc))
+}
+
+/// What `author` wrote in the threads that `me` started on lines of the diff:
+/// answers to the review. A comment on the conversation, a reply of someone
+/// else, a failed check and what `me` wrote do not count.
+fn replies_of<'a>(feedback: &'a [Feedback], author: &str, me: &str) -> Vec<&'a Feedback> {
     if me.is_empty() {
         // Nobody known posted the review, so no thread is its.
         return Vec::new();
@@ -216,14 +241,17 @@ fn replies_of(feedback: &[Feedback], author: &str, me: &str) -> Vec<String> {
             f.thread_root
                 .is_some_and(|root| f.id != format!("line-{root}") && ours(root))
         })
-        .map(|f| f.id.clone())
         .collect()
 }
+
+/// Whether the daemon said already that it cannot tell the answers to reviews.
+static NO_LOGIN_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// The login the reviews are posted with, as `bot_login` names it, which
 /// saves a call on each poll, else as the forge says; `None` when it is
 /// unknown: without it no answer can be told from another comment, which
-/// starts no round, and the reviews go on with the pushes and requests.
+/// starts no round, and the reviews go on with the pushes and requests. That
+/// is logged once, not on each poll of each review.
 async fn known_login(svc: &Services, ticket: &Ticket) -> Option<String> {
     if let Some(login) = &svc.settings.daemon.bot_login {
         return Some(login.clone());
@@ -231,8 +259,10 @@ async fn known_login(svc: &Services, ticket: &Ticket) -> Option<String> {
     match svc.forge.login().await {
         Ok(login) => Some(login),
         Err(e) => {
-            let what = "cannot tell the answers to the review: set bot_login";
-            crate::scheduler::log(&format!("{}: {what}: {e:#}", ticket.reference()));
+            if !NO_LOGIN_TOLD.swap(true, Ordering::Relaxed) {
+                let what = "cannot tell the answers to reviews: set bot_login";
+                crate::scheduler::log(&format!("{}: {what}: {e:#}", ticket.reference()));
+            }
             None
         }
     }
@@ -758,13 +788,16 @@ impl Job<'_> {
     }
 
     /// What a later round has to know about the one before; empty in the first.
-    /// A round on the same commit is about what the author answered.
+    /// A round that only the author's answers started, on the same commit, is
+    /// about them; one a person asked for reviews the whole change again.
     fn earlier_round(&self, head: &str) -> Result<String> {
         let Some((last, _)) = self.last_posted()? else {
             return Ok(String::new());
         };
         let before = &last.head;
-        if before == head {
+        let round = self.svc.store.last_event(self.ticket.id, ROUND)?;
+        let answered = round.is_some_and(|r| r.payload["because"] == "replies");
+        if answered && before == head {
             return Ok(format!(
                 "\nThis is round {}. The review of round {}, about this same commit `{head}`, is in `.amaru/context/pr-reviews.md` with what its author answered in its threads: no commit is new since. For each finding the author answered, say whether the answer settles it, and why not when it does not. Do not repeat a finding that its author gave a good reason to leave, and do not review the rest of the change again.\n",
                 last.round + 1,
@@ -817,6 +850,7 @@ impl Job<'_> {
             .await
             .unwrap_or_default();
         let read = replies_of(feedback, author, &me);
+        let read: Vec<String> = read.into_iter().map(|f| f.id.clone()).collect();
         if read
             .iter()
             .all(|id| self.ticket.review_quiet.offered.contains(id))

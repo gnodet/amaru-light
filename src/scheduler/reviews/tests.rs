@@ -286,6 +286,10 @@ async fn a_requested_review_starts_a_round_without_a_push() {
     let posted = reviews(&fake);
     assert_eq!(posted.len(), 2);
     assert!(posted[1].body.contains("round 2"), "{}", posted[1].body);
+    // A person asked: the whole change, not only answers nobody wrote.
+    let prompt = fake.prompts().pop().unwrap();
+    assert!(!prompt.contains("no commit is new since"), "{prompt}");
+    assert!(prompt.contains("Then review what is new"), "{prompt}");
 }
 
 /// The same when only a request brings a pull request in, on a commit that was

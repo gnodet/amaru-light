@@ -354,6 +354,7 @@ fn conflict_with_base(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> 
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     })
 }
 
@@ -763,18 +764,22 @@ async fn poll_pull_review(
     ticket: &mut Ticket,
     pr: &PullRequest,
 ) -> Result<()> {
+    use super::pr_review::Next;
     let before = ticket.review_quiet.clone();
     let round = super::pr_review::next_round(svc, project, ticket, pr, Utc::now());
     match Box::pin(round).await? {
         // A person who declines the round is not asked about it again.
-        Some(round) => svc.store.together(|| {
+        Next::Round(round) => svc.store.together(|| {
             svc.store
                 .event(ticket.id, super::pr_review::ROUND, &round)?;
             start_addressing(svc, ticket)
         }),
         // The wait for the author goes on after a restart.
-        None if ticket.review_quiet != before => svc.store.save(ticket),
-        None => Ok(()),
+        Next::Waits(payload) => svc
+            .store
+            .save_with_event(ticket, None, "ROUND_WAITS", &payload),
+        Next::Nothing if ticket.review_quiet != before => svc.store.save(ticket),
+        Next::Nothing => Ok(()),
     }
 }
 
@@ -1254,10 +1259,12 @@ fn hold(
             || ticket.addressing_feedback.contains(id)
             || ticket.unanswered_feedback.contains(id)
     };
-    let pending: Vec<String> = feedback
+    // The first time the daemon sees a comment counts, as before it had times.
+    let pending: Vec<super::quiet::Item> = feedback
         .iter()
         .map(|f| f.id.clone())
         .filter(|id| !had(id))
+        .map(|id| (id, now))
         .collect();
     let wait = ticket.review_quiet.wait.take();
     match super::quiet::hold(wait, &pending, period, now) {
@@ -2225,6 +2232,7 @@ mod tests {
             ci_run: None,
             review: None,
             url: None,
+            written_at: None,
         }
     }
 

@@ -179,6 +179,7 @@ mod tests {
             ci_run: None,
             review: Some(crate::forge::ReviewState::Approved),
             url: None,
+            written_at: None,
         }
     }
 

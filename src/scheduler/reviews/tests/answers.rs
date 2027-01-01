@@ -225,3 +225,36 @@ async fn a_requested_review_does_not_wait_for_the_author() {
 fn restarted(fake: &Fake) -> Arc<Scheduler> {
     scheduler(fake, Intake::Autonomous)
 }
+
+/// alice's answer `id` in the review's thread, written `minutes` ago as
+/// GitHub says.
+fn answer_written(id: u64, minutes: i64) -> Feedback {
+    let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+    Feedback {
+        written_at: Some(at.to_rfc3339()),
+        ..in_thread(id, 1, "contributor")
+    }
+}
+
+/// The wait counts from when GitHub says an answer was written, not from when
+/// the daemon first saw it: one written before the quiet period starts the
+/// round at once, a recent one waits for the rest of it.
+#[tokio::test]
+async fn an_answer_waits_from_when_it_was_written() {
+    let (fake, scheduler) = reviewing_as_the_bot(", max_rounds: 3, quiet_period: 10m").await;
+    fake.push_pull(300, "parser.txt", "one").await;
+    settle(&scheduler).await;
+    add(&fake, vec![the_reviews_thread(), answer_written(2, 4)]);
+    settle(&scheduler).await;
+    assert_eq!(reviews(&fake).len(), 1, "six minutes are left");
+    let wait = latest(&fake).review_quiet.wait.unwrap();
+    let left = waits_until(&fake).unwrap() - chrono::Utc::now();
+    assert!(left <= chrono::Duration::minutes(6), "{left} {wait:?}");
+    assert!(left > chrono::Duration::minutes(5), "{left} {wait:?}");
+    // That one is gone, and another one was written long ago.
+    fake.forge.state().feedback.clear();
+    add(&fake, vec![the_reviews_thread(), answer_written(3, 20)]);
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_eq!(reviews(&fake).len(), 2, "written long enough ago");
+}

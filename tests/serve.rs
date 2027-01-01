@@ -8367,19 +8367,24 @@ async fn an_answer_without_a_push_gets_a_round_that_reads_it() {
     check_invariants(&world);
 }
 
-/// alice answers two findings one after the other and pushes, each within the
-/// quiet period of the one before: one round reads all of it.
+/// alice answers two findings one after the other and pushes, with polls of
+/// the daemon in between, each within the quiet period of the one before: one
+/// round reads all of it. Without the wait the first answer would have a round
+/// of its own, about the commit before the push.
 #[tokio::test]
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn answers_and_a_push_in_a_row_get_one_round() {
     let lines = ["@done is not a word", "Say what is done"];
-    let (mut world, pr, read) = alice_is_reviewed(3, "5s", &lines).await;
+    let (mut world, pr, read) = alice_is_reviewed(3, "8s", &lines).await;
     world.start();
     world.wait_for(pr, "AWAITING_REVIEW").await;
     let comments = bots_line_comments(&world, pr);
     assert_eq!(comments.len(), 2, "{comments:#?}");
     alice_answers(&world, pr, &comments[0], "It is one here");
+    wait_for_two_polls(&world).await;
     alice_answers(&world, pr, &comments[1], "Done now");
+    wait_for_two_polls(&world).await;
+    assert_eq!(reviews_by_the_bot(&world, pr).len(), 1, "waits for alice");
     let files = [("feature.txt", "the parser is done\n")];
     let head = world
         .hub

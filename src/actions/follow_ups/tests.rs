@@ -23,6 +23,7 @@ fn note(body: &str) -> Feedback {
         ci_run: None,
         review: Some(ReviewState::Approved),
         url: Some("https://github.com/me/app/pull/9#discussion_r7".into()),
+        written_at: None,
     }
 }
 
