@@ -1523,9 +1523,10 @@ impl Job<'_> {
             .workspace
             .summary(&self.worktree()?, &self.base_ref()?)
             .await?;
-        let text = self
-            .svc
-            .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log))?;
+        let plan = self.read_plan().await?;
+        let text =
+            self.svc
+                .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log, &plan))?;
         let Some(body) = description::replace(&pr.body, &text) else {
             self.log("the pull request's description has no block of Amaru's; leaving it as it is");
             return Ok(false);
