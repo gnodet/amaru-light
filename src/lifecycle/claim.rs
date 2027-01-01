@@ -172,9 +172,11 @@ pub async fn release_by_hand(svc: &Services, repo: &str, name: &str) -> Result<b
     svc.forge.release_claim(repo, name).await
 }
 
-/// Let go of the claims of finished tickets: delete the ref, or keep it for an
+/// Let go of the claims of finished tickets: delete the ref when this
+/// installation holds it and no other ticket here uses it, or keep it for an
 /// issue that nothing closes. Run on every poll; it reads the store only, and
-/// calls GitHub once per claim to delete. Tickets with a job running are left
+/// calls GitHub three times per claim to delete (read the ref and its commit,
+/// then delete). Tickets with a job running are left
 /// to it.
 pub async fn release_claims(svc: &Services, running: &[i64]) -> Result<()> {
     for mut ticket in svc.store.claims_to_release()? {
@@ -203,6 +205,8 @@ async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     };
     let (kind, payload) = if keeps_claim(ticket) {
         ("CLAIM_KEPT", json!({ "claim": name }))
+    } else if let Some(why) = not_to_delete(svc, ticket, &name).await? {
+        ("CLAIM_LEFT", json!({ "claim": name, "why": why }))
     } else {
         let deleted = svc.forge.release_claim(&ticket.repo, &name).await?;
         crate::scheduler::log(&format!("{}: released {name}", ticket.reference()));
@@ -214,6 +218,30 @@ async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.claim = None;
     svc.store.save(ticket)?;
     svc.store.event(ticket.id, kind, &payload)
+}
+
+/// Why the finished `ticket` must leave the claim `name` on GitHub, if it
+/// must: another unfinished ticket here is for the same issue (claimed again
+/// after a cancel, it works under this claim, or soon will), or the claim is
+/// not this installation's any more (a person released it, and someone else
+/// claimed the issue since). Two GitHub calls to read the claim, none when
+/// another ticket here has the issue.
+async fn not_to_delete(svc: &Services, ticket: &Ticket, name: &str) -> Result<Option<String>> {
+    let here = svc.store.unfinished()?.into_iter().find(|t| {
+        t.id != ticket.id
+            && t.repo.eq_ignore_ascii_case(&ticket.repo)
+            && (t.claim.as_deref() == Some(name) || t.claim_name().as_deref() == Some(name))
+    });
+    if let Some(other) = here {
+        return Ok(Some(format!("ticket {} works on the issue", other.id)));
+    }
+    let me = svc.store.installation_id()?;
+    Ok(match svc.forge.claim(&ticket.repo, name).await? {
+        Some(held) if held.installation == me => None,
+        Some(held) if held.holder.is_empty() => Some("someone else holds it".into()),
+        Some(held) => Some(format!("{} holds it", held.holder)),
+        None => Some("it is gone already".into()),
+    })
 }
 
 #[cfg(test)]

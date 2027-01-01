@@ -191,3 +191,42 @@ async fn a_done_ticket_whose_issue_stays_open_keeps_its_claim() {
     assert_eq!(stored.claim, None);
     assert!(events(&fake, &stored).contains(&"CLAIM_KEPT".to_owned()));
 }
+
+/// The ticket was cancelled and its issue claimed again before the poll: the
+/// new ticket works under the same claim, which the old one must not delete.
+#[tokio::test]
+async fn a_claim_another_ticket_here_works_under_stays() {
+    let fake = shared().await;
+    let old = ended(&fake, State::Cancelled).await;
+    let new = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(new.state, State::AwaitingReview, "{:?}", new.reason);
+    assert_eq!(new.claim.as_deref(), Some("github-1"));
+    release_claims(&fake.svc, &[]).await.unwrap();
+    let forge = fake.forge.state();
+    assert!(forge.claims.contains_key(&key("github-1")));
+    assert!(!forge.claim_calls.iter().any(|c| c.starts_with("release")));
+    drop(forge);
+    let stored = fake.svc.store.get(old.id).unwrap().unwrap();
+    assert_eq!(stored.claim, None);
+    assert!(events(&fake, &stored).contains(&"CLAIM_LEFT".to_owned()));
+}
+
+/// A person released the claim, and another installation claimed the issue
+/// since: the old ticket's end leaves that installation's claim alone.
+#[tokio::test]
+async fn a_finished_ticket_leaves_the_claim_another_installation_made_since() {
+    let fake = shared().await;
+    let old = ended(&fake, State::Cancelled).await;
+    fake.forge
+        .state()
+        .claims
+        .insert(key("github-1"), theirs("github-1"));
+    release_claims(&fake.svc, &[]).await.unwrap();
+    let forge = fake.forge.state();
+    assert_eq!(forge.claims[&key("github-1")], theirs("github-1"));
+    assert!(!forge.claim_calls.iter().any(|c| c.starts_with("release")));
+    drop(forge);
+    let stored = fake.svc.store.get(old.id).unwrap().unwrap();
+    assert_eq!(stored.claim, None);
+    assert!(events(&fake, &stored).contains(&"CLAIM_LEFT".to_owned()));
+}
