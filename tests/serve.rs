@@ -23,6 +23,9 @@ use tokio::{
 };
 
 const BOT_TOKEN: &str = "bot-token-of-simhub";
+/// The token of `amaru-review`, the daemon's reviewing account when a scenario
+/// sets `review_token_env: AMARU_REVIEW_TOKEN`.
+const REVIEW_TOKEN: &str = "review-token-of-simhub";
 const JIRA_TOKEN: &str = "jira-token";
 
 /// What the host may set that must not reach the daemon.
@@ -153,6 +156,7 @@ impl World {
         let hub = Simhub::start(dir.path()).await.unwrap();
         hub.add_user("me", "me-token");
         hub.add_user("bot", BOT_TOKEN);
+        hub.add_user("amaru-review", REVIEW_TOKEN);
         hub.add_user("jira-bot", JIRA_TOKEN);
         hub.create_repo("me/app", &[("README", "hi\n")])
             .await
@@ -444,6 +448,7 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
         // No machine that tests is there: the daemon's times must follow it.
         ("TZ", ":Asia/Kolkata"),
         ("GH_TOKEN", BOT_TOKEN),
+        ("AMARU_REVIEW_TOKEN", REVIEW_TOKEN),
         ("JIRA_TOKEN", JIRA_TOKEN),
         // A password, not a token simhub knows: Basic auth takes it.
         ("JIRA_PASSWORD", "jira-password"),
@@ -504,7 +509,7 @@ fn write_files(root: &Path, setup: &Setup, hub: &Simhub) {
     };
     let project = format!(
         "repo: me/app\n{fork}agent: {driver}\nintake: {{labels: [amaru]{}}}\n\
-         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
+         review: {{reviewers: [me, amaru-review, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
         setup.intake,
         setup.resolve_threads,
         setup.review_self,
@@ -8773,5 +8778,89 @@ async fn a_project_reviews_with_a_workflow_of_its_own() {
     }
     // The first step's reviewer took no second turn.
     assert_eq!(kinds(&world), ["review_pr"; 3]);
+    check_invariants(&world);
+}
+
+/// A project that reviews Amaru's own pull requests from the second account
+/// `amaru-review`, in at most `rounds` rounds, with verdicts.
+fn amaru_reviews_amaru(rounds: u32) -> Setup {
+    let project = format!(
+        "pr_review: {{enabled: true, labels: [needs-review], own: true, verdict: true, max_rounds: {rounds}, quiet_period: 0}}\n"
+    );
+    Setup {
+        project: Box::leak(project.into_boxed_str()),
+        daemon: "review_token_env: AMARU_REVIEW_TOKEN\n",
+        ..DEFAULT
+    }
+}
+
+/// The reviews `login` posted on `pr`.
+fn reviews_by(world: &World, pr: u64, login: &str) -> Vec<Comment> {
+    let pull = world.hub.item("me/app", pr).unwrap().pr.unwrap();
+    let mut reviews = pull.reviews;
+    reviews.retain(|r| r.user == login);
+    reviews
+}
+
+/// Amaru opens a pull request for an issue, the second account requests
+/// changes, the ticket addresses them, round 2 approves, a person merges, and
+/// both tickets are DONE.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn amaru_reviews_its_own_pull_request_from_a_second_account() {
+    let mut world = World::new(&amaru_reviews_amaru(2)).await;
+    let mut first = reviewer("request_changes", "Add docs.");
+    first["comments"] = json!([{ "path": "feature.txt", "line": 1, "body": "Say more here" }]);
+    let second = reviewer("approve", "Good now.");
+    world.scenario(&json!({ "turns": [first, docs_turn(), second] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    let approved = |w: &World| reviews_by(w, pr, "amaru-review").len() == 2;
+    world.until("round 2 approves", approved).await;
+    let reviews = reviews_by(&world, pr, "amaru-review");
+    assert_eq!(reviews[0].state.as_deref(), Some("CHANGES_REQUESTED"));
+    assert_eq!(reviews[1].state.as_deref(), Some("APPROVED"));
+    assert!(
+        reviews_by(&world, pr, "bot").is_empty(),
+        "the bot posts none"
+    );
+    let fork = world.hub.repo_path("bot/app");
+    let branch = world.hub.item("me/app", pr).unwrap().pr.unwrap().head_ref;
+    assert_eq!(
+        git(&fork, &["show", &format!("{branch}:docs.txt")]).await,
+        "docs"
+    );
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    let done = |t: &Value| t["data"]["goal"] == "review" && t["state"] == "DONE";
+    world.ticket_where(pr, "the review ends", done).await;
+    check_invariants(&world);
+}
+
+/// At the review's round limit, the loop stops: the ticket addresses the one
+/// review, and no other review is posted or pushed for.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn amaru_reviewing_amaru_stops_at_the_round_limit() {
+    let mut world = World::new(&amaru_reviews_amaru(1)).await;
+    let first = reviewer("request_changes", "Add docs.");
+    world.scenario(&json!({ "turns": [first, docs_turn()] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    let addressed = |w: &World| kinds(w).iter().any(|k| k == "address_review");
+    world.until("the review is addressed", addressed).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    let branch = world.hub.item("me/app", pr).unwrap().pr.unwrap().head_ref;
+    let pushed = head(&world, "bot/app", &branch).await;
+    for _ in 0..2 {
+        wait_for_two_polls(&world).await;
+    }
+    assert_eq!(reviews_by(&world, pr, "amaru-review").len(), 1);
+    let now = head(&world, "bot/app", &branch).await;
+    assert_eq!(now, pushed, "nothing more is pushed");
+    assert_eq!(kinds(&world), ["implement", "review_pr", "address_review"]);
     check_invariants(&world);
 }
