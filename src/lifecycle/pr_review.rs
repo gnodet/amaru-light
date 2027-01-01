@@ -220,11 +220,15 @@ fn replies_of(feedback: &[Feedback], author: &str, me: &str) -> Vec<String> {
         .collect()
 }
 
-/// [`reviewing_login`], or `None` when it is unknown: without it no answer
-/// can be told from another comment, which starts no round, and the reviews go
-/// on with the pushes and requests.
+/// The login the reviews are posted with, as `bot_login` names it, which
+/// saves a call on each poll, else as the forge says; `None` when it is
+/// unknown: without it no answer can be told from another comment, which
+/// starts no round, and the reviews go on with the pushes and requests.
 async fn known_login(svc: &Services, ticket: &Ticket) -> Option<String> {
-    match reviewing_login(svc).await {
+    if let Some(login) = &svc.settings.daemon.bot_login {
+        return Some(login.clone());
+    }
+    match svc.forge.login().await {
         Ok(login) => Some(login),
         Err(e) => {
             let what = "cannot tell the answers to the review: set bot_login";
