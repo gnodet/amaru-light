@@ -17,6 +17,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+mod gitdata;
+
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new().fallback(handle).with_state(hub)
 }
@@ -351,14 +353,7 @@ async fn repos(hub: &Hub, req: &Req, repo: &str, rest: &[&str]) -> Result<Option
         (["issues", ..], _) => return Ok(issues(hub, req, repo, &rest[1..], number)),
         (["pulls", ..], _) => return pulls(hub, req, repo, &rest[1..], number).await,
         (["contents", ..] | ["git", "blobs", _], _) if get => file(hub, repo, rest),
-        (["git", "ref", "heads", branch @ ..], _) if get && !branch.is_empty() => {
-            branch_ref(hub, repo, &branch.join("/")).await?
-        }
-        (["git", "refs", "heads", branch @ ..], _)
-            if req.method == Method::DELETE && !branch.is_empty() =>
-        {
-            delete_branch(hub, req, repo, &branch.join("/")).await?
-        }
+        (["commits" | "git", ..], _) => return gitdata::routes(hub, req, repo, rest).await,
         _ => return Ok(None),
     };
     Ok(Some(answer))
@@ -1095,22 +1090,15 @@ fn in_lines(file: &[u8]) -> String {
     out
 }
 
-/// A branch's reference, as `GET /repos/{repo}/git/ref/heads/{branch}`, or 404
-/// when there is no such branch.
-async fn branch_ref(hub: &Hub, repo: &str, branch: &str) -> Result<Answer> {
-    let sha = git::head_sha(&hub.path(repo), branch).await?;
-    if sha.is_empty() {
-        return Ok(fail(StatusCode::NOT_FOUND, "Not Found"));
-    }
-    let name = format!("refs/heads/{branch}");
-    let object = json!({ "sha": sha, "type": "commit" });
-    Ok((StatusCode::OK, json!({ "ref": name, "object": object })))
-}
-
 /// Delete a branch, as `DELETE /repos/{repo}/git/refs/heads/{branch}`:
 /// like GitHub, only for someone who may push, and 422 "Reference does not
 /// exist" when there is no such branch.
-async fn delete_branch(hub: &Hub, req: &Req, repo: &str, branch: &str) -> Result<Answer> {
+pub(super) async fn delete_branch(
+    hub: &Hub,
+    req: &Req,
+    repo: &str,
+    branch: &str,
+) -> Result<Answer> {
     let allowed = hub
         .lock()
         .repo(repo)
@@ -1949,6 +1937,60 @@ mod tests {
             user: user.into(),
             ..Item::default()
         }
+    }
+
+    /// A commit for a claim on `main`'s tree, made by `login`.
+    async fn claim_commit(sim: &Simhub, login: &str) -> Answer {
+        let (status, head) = get(sim, "/repos/bot/app/commits/main").await;
+        assert_eq!(status, StatusCode::OK);
+        let tree = head["commit"]["tree"]["sha"].as_str().unwrap().to_owned();
+        let commit = json!({ "message": "amaru claim github-1\n", "tree": tree });
+        post(sim, login, "/repos/bot/app/git/commits", commit).await
+    }
+
+    #[tokio::test]
+    async fn creates_a_ref_only_when_it_is_not_there() {
+        let (_dir, sim) = hub().await;
+        assert_eq!(claim_commit(&sim, "ann").await.0, StatusCode::FORBIDDEN);
+        let (status, made) = claim_commit(&sim, "bot").await;
+        assert_eq!(status, StatusCode::CREATED);
+        let sha = made["sha"].as_str().unwrap().to_owned();
+        let claim = json!({ "ref": "refs/amaru/claims/github-1", "sha": sha });
+        let (status, _) = post(&sim, "bot", "/repos/bot/app/git/refs", claim.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, again) = post(&sim, "bot", "/repos/bot/app/git/refs", claim).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(again["message"], "Reference already exists");
+        let (_, found) = get(&sim, "/repos/bot/app/git/ref/amaru/claims/github-1").await;
+        assert_eq!(found["object"]["sha"].as_str(), Some(sha.as_str()));
+        let (_, read) = get(&sim, &format!("/repos/bot/app/git/commits/{sha}")).await;
+        assert_eq!(read["message"], "amaru claim github-1\n");
+    }
+
+    #[tokio::test]
+    async fn lists_and_deletes_refs_that_are_not_branches() {
+        let (_dir, sim) = hub().await;
+        let (_, made) = claim_commit(&sim, "bot").await;
+        let claim = json!({ "ref": "refs/amaru/claims/github-1", "sha": made["sha"] });
+        post(&sim, "bot", "/repos/bot/app/git/refs", claim).await;
+        let (_, listed) = get(&sim, "/repos/bot/app/git/matching-refs/amaru/claims").await;
+        let names: Vec<_> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["ref"].clone())
+            .collect();
+        assert_eq!(names, [json!("refs/amaru/claims/github-1")]);
+        let gone = "/repos/bot/app/git/refs/amaru/claims/github-1";
+        let (status, _) = ask(&sim, "ann", Method::DELETE, gone, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = ask(&sim, "bot", Method::DELETE, gone, Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, again) = ask(&sim, "bot", Method::DELETE, gone, Value::Null).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(again["message"], "Reference does not exist");
+        let (status, _) = get(&sim, "/repos/bot/app/git/ref/amaru/claims/github-1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

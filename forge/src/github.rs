@@ -8,6 +8,7 @@ use super::{
     body_closes, body_dependencies, pr_addresses,
 };
 use crate::IssueRef;
+use crate::claim::{Claim, Claimed};
 use amaru_support::lock;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod api;
+mod claims;
 use api::is_missing_ref;
 pub use api::{Answer, GhCli, GitHubApi, Method, Refused, Request, is_not_found};
 
@@ -1189,6 +1191,22 @@ impl Forge for GitHub {
             Err(e) if is_missing_ref(&e) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    async fn create_claim(&self, repo: &str, base: &str, claim: &Claim) -> Result<Claimed> {
+        claims::create(self, repo, base, claim).await
+    }
+
+    async fn claims(&self, repo: &str) -> Result<Vec<String>> {
+        claims::list(self, repo).await
+    }
+
+    async fn claim(&self, repo: &str, name: &str) -> Result<Option<Claim>> {
+        claims::read(self, repo, name).await
+    }
+
+    async fn release_claim(&self, repo: &str, name: &str) -> Result<bool> {
+        claims::release(self, repo, name).await
     }
 
     async fn prs_for_issue(&self, repo: &str, issue: &IssueRef) -> Result<Vec<PullRequest>> {

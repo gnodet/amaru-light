@@ -117,6 +117,7 @@ const project: Project = {
       priority_labels: [],
       analyze_label: null,
       broken_builds: true,
+      shared_claims: false,
     },
     agent: 'claude',
     step_timeout: '45m',

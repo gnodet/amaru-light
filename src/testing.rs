@@ -9,7 +9,9 @@ use crate::{
         Issue, IssueComment, Merged as MergedAs, NewPullRequest, NewReview, NotAnIssue,
         OpenedIssue, Pull, PullCommit, PullRequest, Reaction, Received, RefKind, Refused,
         Repository, ResolvedRef, Rights, Selector, Submitted, Target, TicketSource, Verdict,
-        body_closes, pr_addresses,
+        body_closes,
+        claim::{Claim, Claimed},
+        pr_addresses,
     },
     lifecycle::Services,
     process,
@@ -468,6 +470,11 @@ pub struct ForgeState {
     pub body_edit_error: Option<String>,
     /// The error `retarget_pr` fails with, as when GitHub answers 502.
     pub retarget_error: Option<String>,
+    /// The claims in each repository, by lowercase repository and name.
+    pub claims: std::collections::BTreeMap<(String, String), Claim>,
+    /// The claim calls made, as `create <repo> <name>`, `list <repo>`,
+    /// `read <repo> <name>` and `release <repo> <name>`.
+    pub claim_calls: Vec<String>,
     /// When set, `retarget_pr` waits for a permit before the forge answers,
     /// so a test can act while the call is in flight.
     pub retarget_gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -1351,6 +1358,46 @@ impl Forge for FakeForge {
         let args = ["rev-parse", "--verify", "-q", &rev];
         let out = process::capture("git", &args, &bare, Duration::from_secs(60)).await;
         Ok(out.ok().map(|sha| sha.trim().to_owned()))
+    }
+    async fn create_claim(&self, repo: &str, _base: &str, claim: &Claim) -> Result<Claimed> {
+        let mut state = self.state();
+        state.connected()?;
+        state
+            .claim_calls
+            .push(format!("create {repo} {}", claim.name));
+        // Like GitHub: only an account that may write creates refs.
+        let pushable = &state.pushable_repos;
+        if !pushable.is_empty() && !pushable.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
+            return Ok(Claimed::NoAccess);
+        }
+        let key = (repo.to_lowercase(), claim.name.clone());
+        if state.claims.contains_key(&key) {
+            return Ok(Claimed::Taken);
+        }
+        state.claims.insert(key, claim.clone());
+        Ok(Claimed::Made)
+    }
+    async fn claims(&self, repo: &str) -> Result<Vec<String>> {
+        let mut state = self.state();
+        state.connected()?;
+        state.claim_calls.push(format!("list {repo}"));
+        let repo = repo.to_lowercase();
+        let held = state.claims.keys().filter(|(r, _)| *r == repo);
+        Ok(held.map(|(_, name)| name.clone()).collect())
+    }
+    async fn claim(&self, repo: &str, name: &str) -> Result<Option<Claim>> {
+        let mut state = self.state();
+        state.connected()?;
+        state.claim_calls.push(format!("read {repo} {name}"));
+        let key = (repo.to_lowercase(), name.to_owned());
+        Ok(state.claims.get(&key).cloned())
+    }
+    async fn release_claim(&self, repo: &str, name: &str) -> Result<bool> {
+        let mut state = self.state();
+        state.connected()?;
+        state.claim_calls.push(format!("release {repo} {name}"));
+        let key = (repo.to_lowercase(), name.to_owned());
+        Ok(state.claims.remove(&key).is_some())
     }
     async fn delete_branch(&self, repo: &str, branch: &str) -> Result<bool> {
         let remotes = {

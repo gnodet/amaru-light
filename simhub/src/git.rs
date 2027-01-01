@@ -4,10 +4,10 @@ use anyhow::{Context, Result, bail};
 use std::{path::Path, time::Duration};
 
 /// What a Git command ended with.
-struct Output {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// These win over the `user.name` and `user.email` a command is given.
@@ -18,7 +18,7 @@ const IDENTITY: [&str; 4] = [
     "GIT_COMMITTER_EMAIL",
 ];
 
-async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
+pub async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
     let mut command = tokio::process::Command::new("git");
     command.args(args).current_dir(dir).kill_on_drop(true);
     // The host's settings must not change what the repositories hold.

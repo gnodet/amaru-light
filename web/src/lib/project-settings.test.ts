@@ -64,6 +64,13 @@ describe('project settings', () => {
     expect(cleaned(jira).intake.broken_builds).toBe(false)
   })
 
+  it('keeps the shared claims of any source', () => {
+    const p = { ...base(), intake: { ...base().intake, shared_claims: true } }
+    expect(changedSections(base(), p)).toEqual(['intake'])
+    const jira = withSource(p, 'jira', { jira: null, tickets_from: null })
+    expect(cleaned(jira).intake.shared_claims).toBe(true)
+  })
+
   it('refuses what the daemon refuses', () => {
     const p = base()
     expect(settingsProblem({ ...p, repo: 'nope' })).toMatch(/owner\/name/)

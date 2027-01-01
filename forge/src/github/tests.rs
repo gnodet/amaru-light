@@ -1563,3 +1563,106 @@ async fn reads_whether_a_repository_has_issues() {
     let error = gh.issues_enabled("bot/gone").await.unwrap_err();
     assert!(error.to_string().contains("bot/gone"), "{error:#}");
 }
+
+const CLAIMS: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls.log"
+fail() { echo "gh: $1" >&2; exit 1; }
+case "$*" in
+  *"commits/main") printf '%s\n' '{"sha":"h1","commit":{"tree":{"sha":"t1"}}}' ;;
+  *"POST repos/ro/app/git/commits"*) fail 'Not Found (HTTP 404)' ;;
+  *"ref=refs/amaru/claims/github-2"*) fail 'Reference already exists (HTTP 422)' ;;
+  *"ref=refs/amaru/claims/github-3"*) fail 'Resource not accessible by integration (HTTP 403)' ;;
+  *"POST repos/me/app/git/commits"*) printf '%s\n' '{"sha":"c1"}' ;;
+  *"POST repos/me/app/git/refs"*) printf '%s\n' '{"ref":"refs/amaru/claims/github-1","object":{"sha":"c1"}}' ;;
+  *"matching-refs/amaru/claims"*) printf 'HTTP/2.0 200 OK\r\nETag: "e"\r\n\r\n%s\n' '[{"ref":"refs/amaru/claims/github-1","object":{"sha":"c1"}},{"ref":"refs/amaru/claims/jira-APP-1","object":{"sha":"c2"}}]' ;;
+  *"DELETE repos/me/app/git/refs/amaru/claims/github-1") ;;
+  *"DELETE"*"github-9") fail 'Reference does not exist (HTTP 422)' ;;
+  *"git/ref/amaru/claims/github-1") printf '%s\n' '{"ref":"refs/amaru/claims/github-1","object":{"sha":"c1"}}' ;;
+  *"git/ref/amaru/claims/github-8") printf '%s\n' '{"ref":"refs/amaru/claims/github-8","object":{"sha":"c8"}}' ;;
+  *"git/ref/amaru/claims/github-9") fail 'Not Found (HTTP 404)' ;;
+  *"git/commits/c1") printf '%s\n' '{"sha":"c1","message":"amaru claim github-1\n\ninstallation: abc\nholder: bot@h\nsince: 2027-01-01T00:00:00Z\n"}' ;;
+  *"git/commits/c8") printf '%s\n' '{"sha":"c8","message":"made by hand"}' ;;
+  *) fail 'Bad Gateway (HTTP 502)' ;;
+esac
+"#;
+
+fn claim_of(name: &str) -> crate::claim::Claim {
+    crate::claim::Claim {
+        name: name.into(),
+        installation: "abc".into(),
+        holder: "bot@h".into(),
+        since: "2027-01-01T00:00:00Z".into(),
+    }
+}
+
+#[tokio::test]
+async fn claims_an_issue_with_a_ref_that_only_one_can_create() {
+    use crate::claim::Claimed;
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), CLAIMS);
+    let claim = claim_of("github-1");
+    let made = gh.create_claim("me/app", "main", &claim);
+    assert_eq!(made.await.unwrap(), Claimed::Made);
+    let claim = claim_of("github-2");
+    let taken = gh.create_claim("me/app", "main", &claim);
+    assert_eq!(taken.await.unwrap(), Claimed::Taken);
+    let claim = claim_of("github-3");
+    let refused = gh.create_claim("me/app", "main", &claim);
+    assert_eq!(refused.await.unwrap(), Claimed::NoAccess);
+    let claim = claim_of("github-1");
+    let read_only = gh.create_claim("ro/app", "main", &claim);
+    assert_eq!(read_only.await.unwrap(), Claimed::NoAccess);
+    let claim = claim_of("github-1");
+    let other = gh.create_claim("me/app", "dev", &claim);
+    assert!(format!("{:#}", other.await.unwrap_err()).contains("HTTP 502"));
+}
+
+#[tokio::test]
+async fn a_claim_is_a_commit_without_parent_and_a_ref() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), CLAIMS);
+    let claim = claim_of("github-1");
+    gh.create_claim("me/app", "main", &claim).await.unwrap();
+    let log = calls(dir.path());
+    assert!(log.contains("api repos/me/app/commits/main"), "{log}");
+    assert!(
+        log.contains("api -X POST repos/me/app/git/commits -f message=amaru claim github-1"),
+        "{log}"
+    );
+    assert!(log.contains("-f tree=t1"), "{log}");
+    // A commit with no parent: it holds the claim and nothing else.
+    assert!(!log.contains("parents"), "{log}");
+    assert!(
+        log.contains(
+            "api -X POST repos/me/app/git/refs -f ref=refs/amaru/claims/github-1 -f sha=c1"
+        ),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn lists_reads_and_releases_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), CLAIMS);
+    assert_eq!(
+        gh.claims("me/app").await.unwrap(),
+        ["github-1", "jira-APP-1"]
+    );
+    let held = gh.claim("me/app", "github-1").await.unwrap();
+    assert_eq!(held, Some(claim_of("github-1")));
+    assert_eq!(gh.claim("me/app", "github-9").await.unwrap(), None);
+    // A ref a person made reads as a claim nobody holds.
+    let by_hand = gh.claim("me/app", "github-8").await.unwrap().unwrap();
+    assert!(by_hand.installation.is_empty());
+    assert!(gh.release_claim("me/app", "github-1").await.unwrap());
+    assert!(!gh.release_claim("me/app", "github-9").await.unwrap());
+    let log = calls(dir.path());
+    assert!(
+        log.contains("api --include repos/me/app/git/matching-refs/amaru/claims"),
+        "{log}"
+    );
+    assert!(
+        log.contains("api -X DELETE repos/me/app/git/refs/amaru/claims/github-1"),
+        "{log}"
+    );
+}

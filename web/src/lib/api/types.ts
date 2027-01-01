@@ -429,6 +429,8 @@ export interface ProjectSettings {
     analyze_label: string | null
     /** Watch the builds of the base branch; the workflow for broken builds says what comes of one that fails. */
     broken_builds: boolean
+    /** Other installations share the repository: each issue is claimed with a ref before work starts. */
+    shared_claims: boolean
   }
   agent: string
   step_timeout: string

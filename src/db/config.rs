@@ -224,6 +224,9 @@ fn broken_builds_key(repo: &str) -> String {
     format!("broken_builds:{}", repo.to_lowercase())
 }
 
+/// Where the id of the installation is kept.
+const INSTALLATION: &str = "installation";
+
 /// Where the usage limit of a login is kept.
 const USAGE_LIMIT: &str = "usage_limit:";
 
@@ -675,6 +678,31 @@ impl Store {
 
     pub fn save_broken_builds(&self, repo: &str, builds: &BrokenBuilds) -> Result<()> {
         self.set_setting(&broken_builds_key(repo), builds)
+    }
+
+    /// The id of this installation, which tells its claims from those of
+    /// other installations that share a repository (`intake.shared_claims`):
+    /// made the first time it is asked for, then kept.
+    pub fn installation_id(&self) -> Result<String> {
+        if let Some(id) = self.setting::<Option<String>>(INSTALLATION)? {
+            return Ok(id);
+        }
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("no randomness for the installation id: {e}"))?;
+        let made: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let text = serde_json::to_string(&made)?;
+        // Two callers at once keep the first id.
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (key) DO NOTHING",
+                params![INSTALLATION, text, now()],
+            )?;
+            Ok(())
+        })?;
+        self.setting::<Option<String>>(INSTALLATION)?
+            .context("the installation id was not kept")
     }
 
     /// The usage limit recorded for `login`, also when it is over.

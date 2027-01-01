@@ -35,6 +35,7 @@ export function newProject(agent: string): ProjectSettings {
       priority_labels: [],
       analyze_label: null,
       broken_builds: false,
+      shared_claims: false,
     },
     agent,
     step_timeout: '45m',

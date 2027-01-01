@@ -182,3 +182,15 @@ fn the_database_is_private() {
         .mode();
     assert_eq!(mode & 0o077, 0);
 }
+
+#[test]
+fn the_installation_keeps_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state/amaru.db");
+    let id = Store::open(&path).unwrap().installation_id().unwrap();
+    assert_eq!(id.len(), 32);
+    // The same after a restart, and another for another installation.
+    assert_eq!(Store::open(&path).unwrap().installation_id().unwrap(), id);
+    let (_other, store) = store();
+    assert_ne!(store.installation_id().unwrap(), id);
+}

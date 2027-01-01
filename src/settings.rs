@@ -779,6 +779,13 @@ pub struct IntakeSettings {
     /// project that works on its own repository's issues.
     #[serde(default)]
     pub broken_builds: bool,
+    /// Share the repository with other Amaru installations: before its first
+    /// agent turn a ticket claims its issue with a ref in the project's
+    /// repository (`refs/amaru/claims/...`), and stops when another
+    /// installation holds it; the intake skips the issues others hold. The
+    /// account needs the Write role on the repository.
+    #[serde(default)]
+    pub shared_claims: bool,
 }
 
 impl Default for IntakeSettings {
@@ -790,6 +797,7 @@ impl Default for IntakeSettings {
             priority_labels: Vec::new(),
             analyze_label: None,
             broken_builds: false,
+            shared_claims: false,
         }
     }
 }
@@ -2143,6 +2151,22 @@ mod tests {
         assert!(load(DAEMON, own).is_err());
         assert!(load(DAEMON, &format!("{tests}tickets_work: review\n")).is_err());
         assert!(load(DAEMON, &tests.replace("org/lib\n", "org/lib-tests\n")).is_err());
+    }
+
+    #[test]
+    fn shares_claims_only_when_asked() {
+        let plain = "repo: me/app\nagent: claude\nintake: {labels: [a]}\n";
+        assert!(
+            !load(DAEMON, plain).unwrap().projects[0]
+                .intake
+                .shared_claims
+        );
+        let shared = plain.replace("[a]}", "[a], shared_claims: true}");
+        assert!(
+            load(DAEMON, &shared).unwrap().projects[0]
+                .intake
+                .shared_claims
+        );
     }
 
     #[test]

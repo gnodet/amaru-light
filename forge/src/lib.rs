@@ -8,6 +8,7 @@
 //! example Jira) can still end as a pull request on another (GitHub).
 
 pub mod access;
+pub mod claim;
 pub mod github;
 mod issue;
 pub mod jira;
@@ -810,6 +811,33 @@ pub trait Forge: Send + Sync {
     /// was gone already (GitHub answers 422 "Reference does not exist"),
     /// which counts as done.
     async fn delete_branch(&self, repo: &str, branch: &str) -> Result<bool>;
+    /// Claim an issue in `repo` for the installation that `claim` names: a
+    /// ref whose commit has no parent and the tree of `base`'s head. GitHub
+    /// creates a ref only when it is not there, so one installation wins.
+    async fn create_claim(
+        &self,
+        repo: &str,
+        base: &str,
+        claim: &claim::Claim,
+    ) -> Result<claim::Claimed> {
+        let _ = (base, claim);
+        anyhow::bail!("this forge cannot claim issues in {repo}")
+    }
+    /// The names of the claims in `repo`, such as `github-12`.
+    async fn claims(&self, repo: &str) -> Result<Vec<String>> {
+        anyhow::bail!("this forge cannot list the claims of {repo}")
+    }
+    /// The claim `name` in `repo`, read from its commit; `None` when there is
+    /// none. A ref whose commit says nothing of a claim reads as one that no
+    /// installation holds (an empty `installation`).
+    async fn claim(&self, repo: &str, name: &str) -> Result<Option<claim::Claim>> {
+        anyhow::bail!("this forge cannot read the claim {name} of {repo}")
+    }
+    /// Release the claim `name` in `repo`: true when it was deleted, false
+    /// when it was gone already.
+    async fn release_claim(&self, repo: &str, name: &str) -> Result<bool> {
+        anyhow::bail!("this forge cannot release the claim {name} of {repo}")
+    }
     /// Open pull requests of `repo` that address `issue`, each in the way its
     /// kind is referenced: a GitHub issue by a closing keyword and `#N`, a
     /// `tickets_from` issue by `Tests for owner/name#N`, a Jira issue by its

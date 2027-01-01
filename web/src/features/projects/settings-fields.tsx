@@ -593,6 +593,14 @@ export function IntakeFields({ value: p, onChange, disabled }: FieldsProps) {
           onChange={(broken_builds) => set({ broken_builds })}
         />
       ) : null}
+      <SwitchRow
+        id="settings-shared-claims"
+        label="Share the repository with other installations"
+        hint="Claim each issue with a ref in the repository before work starts, and leave the issues another Amaru installation holds. The account needs the Write role."
+        checked={p.intake.shared_claims}
+        disabled={disabled}
+        onChange={(shared_claims) => set({ shared_claims })}
+      />
     </div>
   )
 }

@@ -143,6 +143,7 @@ export function projectOf(form: ProjectForm): ProjectSpec {
       priority_labels: [],
       analyze_label: null,
       broken_builds: false,
+      shared_claims: false,
     },
     checks: checksOf(form.checks).map((c) => ({ ...c, timeout: '30m', remote: false })),
   }
