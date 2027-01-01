@@ -1572,6 +1572,8 @@ case "$*" in
   *"POST repos/ro/app/git/commits"*) fail 'Not Found (HTTP 404)' ;;
   *"ref=refs/amaru/claims/github-2"*) fail 'Reference already exists (HTTP 422)' ;;
   *"ref=refs/amaru/claims/github-3"*) fail 'Resource not accessible by integration (HTTP 403)' ;;
+  *"ref=refs/amaru/claims/github-4"*) fail 'You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' ;;
+  *"POST repos/busy/app/git/commits"*) fail 'API rate limit exceeded for user ID 1. (HTTP 403)' ;;
   *"POST repos/me/app/git/commits"*) printf '%s\n' '{"sha":"c1"}' ;;
   *"POST repos/me/app/git/refs"*) printf '%s\n' '{"ref":"refs/amaru/claims/github-1","object":{"sha":"c1"}}' ;;
   *"matching-refs/amaru/claims"*) printf 'HTTP/2.0 200 OK\r\nETag: "e"\r\n\r\n%s\n' '[{"ref":"refs/amaru/claims/github-1","object":{"sha":"c1"}},{"ref":"refs/amaru/claims/jira-APP-1","object":{"sha":"c2"}}]' ;;
@@ -1664,5 +1666,31 @@ async fn lists_reads_and_releases_claims() {
     assert!(
         log.contains("api -X DELETE repos/me/app/git/refs/amaru/claims/github-1"),
         "{log}"
+    );
+}
+
+/// A rate limit is no missing right: the claim fails, and is tried again once
+/// the limit passes, instead of blocking the ticket for the Write role.
+#[tokio::test]
+async fn a_rate_limit_is_an_error_and_not_a_missing_right() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = scripted(dir.path(), CLAIMS);
+    let secondary = claim_of("github-4");
+    let error = gh
+        .create_claim("me/app", "main", &secondary)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("secondary rate limit"),
+        "{error:#}"
+    );
+    let primary = claim_of("github-1");
+    let error = gh
+        .create_claim("busy/app", "main", &primary)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("API rate limit exceeded"),
+        "{error:#}"
     );
 }

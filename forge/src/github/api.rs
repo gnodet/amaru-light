@@ -154,9 +154,22 @@ pub(super) fn is_existing_ref(error: &anyhow::Error) -> bool {
 
 /// Whether GitHub refused a write for want of the right to make it: 403, or
 /// 404, which it answers to a token that may read a repository but not write
-/// to it.
+/// to it. A 403 for a rate limit, primary or secondary, is not one: it passes
+/// once the limit does.
 pub(super) fn is_not_allowed(error: &anyhow::Error) -> bool {
-    refusal(error).is_some_and(|r| matches!(r.status, 403 | 404))
+    refusal(error).is_some_and(|r| match r.status {
+        404 => true,
+        403 => !is_rate_limit(&r.message),
+        _ => false,
+    })
+}
+
+/// Whether GitHub's message says a rate limit stopped the call: "API rate
+/// limit exceeded for ...", "You have exceeded a secondary rate limit", or
+/// the older "abuse detection mechanism".
+fn is_rate_limit(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("rate limit") || message.contains("abuse detection")
 }
 
 /// Calls GitHub's API as the bot.
