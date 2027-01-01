@@ -7,10 +7,14 @@
 //! received until its `done` is acknowledged, so the daemon can tell what the
 //! host has and redeliver what a lost answer dropped.
 //!
-//! Statuses: `401`, `403` and `426` (a wrong token or protocol) stop the
-//! program with the daemon's reason; `409` waits and tries again; `410` means
-//! the daemon forgot the session, so every call is killed and the host says
-//! hello again; anything else is retried with a growing pause.
+//! Statuses: `401`, `403`, `413` and `426` stop the program with the daemon's
+//! reason, but only when the daemon itself wrote the answer: its JSON body
+//! `{"error": "..."}`. The same status from something in between (a reverse
+//! proxy's HTML page, an empty body) is a lost connection, retried with a
+//! growing pause, except a `413`, which gives up on that one answer. `409`
+//! waits and tries again; `410` means the daemon forgot the session, so every
+//! call is killed and the host says hello again; anything else is retried
+//! with a growing pause.
 
 use super::protocol::{
     Answer, Call, Done, Hello, Lines, Op, PROTOCOL, Poll, PollAnswer, RunOp, Welcome,
@@ -21,7 +25,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
@@ -214,14 +218,107 @@ async fn real_path(path: &Path) -> Result<PathBuf> {
 /// Why a request did not succeed.
 #[derive(Debug)]
 enum Failure {
-    /// Try again after a pause.
+    /// Try again after a pause: no answer, an answer that is not the
+    /// daemon's own refusal (a proxy's `401`, `403` or `426`), or any other
+    /// status.
     Retry(String),
     /// `409`: wait, then try again.
     Conflict,
     /// `410`: the daemon does not know the session.
     Gone,
-    /// Stop the program with this reason.
+    /// A `413` the daemon did not write (a proxy's body limit, or an older
+    /// daemon's plain-text answer): sending the same body again cannot work.
+    TooLarge(String),
+    /// The daemon itself refused the host (`401`, `403`, `413` or `426`
+    /// with its JSON error): stop the program with this reason.
     Fatal(String),
+}
+
+/// The body of every refusal the daemon writes (`web::error`).
+#[derive(Deserialize)]
+struct DaemonError {
+    error: String,
+}
+
+/// The daemon's message, when `text` is its JSON error: a proxy's page or an
+/// empty body is not.
+fn daemon_error(text: &str) -> Option<String> {
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<DaemonError>(text)
+        .ok()
+        .map(|e| e.error)
+}
+
+/// The most characters of an answer a log line quotes.
+const QUOTE_LIMIT: usize = 100;
+
+/// A short account of an answer the daemon did not write: its content type,
+/// its length, and its HTML title or first line, never the whole page.
+fn summary(content_type: &str, text: &str) -> String {
+    let kind = if content_type.is_empty() {
+        "no content type"
+    } else {
+        content_type.split(';').next().unwrap_or_default().trim()
+    };
+    let body = text.trim();
+    if body.is_empty() {
+        return format!("{kind}, no body");
+    }
+    let quote = html_title(body)
+        .or_else(|| body.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or_default();
+    let mut quote: String = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+    if quote.chars().count() > QUOTE_LIMIT {
+        quote = quote.chars().take(QUOTE_LIMIT).collect();
+        quote.push_str("...");
+    }
+    format!("{kind}, {} bytes: {quote:?}", text.len())
+}
+
+/// The text between `<title>` and `</title>`, in any case.
+fn html_title(text: &str) -> Option<&str> {
+    // ASCII lowercasing keeps every byte where it was.
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find("<title>")? + "<title>".len();
+    let end = start + lower.get(start..)?.find("</title>")?;
+    text.get(start..end)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// What an answer means for the request: `Ok` for a success.
+fn classify(status: u16, content_type: &str, text: &str) -> Result<(), Failure> {
+    let daemon = daemon_error(text);
+    match (status, daemon) {
+        (200..=299, _) => Ok(()),
+        (409, _) => Err(Failure::Conflict),
+        (410, _) => Err(Failure::Gone),
+        (401 | 403 | 413 | 426, Some(message)) => Err(Failure::Fatal(format!(
+            "the daemon refused the host ({status}): {message}"
+        ))),
+        (413, None) => Err(Failure::TooLarge(format!(
+            "status 413 not from the daemon ({})",
+            summary(content_type, text)
+        ))),
+        (401 | 403 | 426, None) => Err(Failure::Retry(format!(
+            "status {status} not from the daemon ({})",
+            summary(content_type, text)
+        ))),
+        (_, Some(message)) => Err(Failure::Retry(format!("status {status}: {message}"))),
+        (_, None) => Err(Failure::Retry(format!(
+            "status {status} ({})",
+            summary(content_type, text)
+        ))),
+    }
+}
+
+/// Whether an answer ends the program: for the daemon's tests, which pin the
+/// shape of its refusals to what hosts recognise.
+#[cfg(test)]
+pub fn stops_the_host(status: u16, content_type: &str, text: &str) -> bool {
+    matches!(classify(status, content_type, text), Err(Failure::Fatal(_)))
 }
 
 /// The daemon's address and credentials, and the HTTP agent.
@@ -288,39 +385,24 @@ impl Transport {
         let sent = tokio::task::spawn_blocking(move || send(&agent, &url, &token, json, timeout))
             .await
             .map_err(|e| Failure::Retry(e.to_string()))?;
-        let (status, text) = sent.map_err(Failure::Retry)?;
-        match status {
-            200..=299 => Ok(text),
-            409 => Err(Failure::Conflict),
-            410 => Err(Failure::Gone),
-            401 | 403 | 413 | 426 => Err(Failure::Fatal(format!(
-                "the daemon answered {status}: {}",
-                text.trim()
-            ))),
-            _ => {
-                let body = text.trim();
-                let detail = if body.is_empty() {
-                    format!("status {status}")
-                } else {
-                    format!("status {status}: {body}")
-                };
-                Err(Failure::Retry(detail))
-            }
-        }
+        let (status, content_type, text) = sent.map_err(Failure::Retry)?;
+        classify(status, &content_type, &text)?;
+        Ok(text)
     }
 }
 
 /// The most bytes read from an answer, to match the server's body limit.
 const ANSWER_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// One blocking request.
+/// One blocking request: the status, the content type and the text of the
+/// answer.
 fn send(
     agent: &ureq::Agent,
     url: &str,
     token: &str,
     body: String,
     timeout: Duration,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String, String), String> {
     let mut response = agent
         .post(url)
         .config()
@@ -331,13 +413,19 @@ fn send(
         .send(body)
         .map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let text = response
         .body_mut()
         .with_config()
         .limit(ANSWER_LIMIT)
         .read_to_string()
         .map_err(|e| e.to_string())?;
-    Ok((status, text))
+    Ok((status, content_type, text))
 }
 
 /// The pause between failed attempts: it doubles up to a limit and starts
@@ -563,7 +651,7 @@ impl Host {
                     self.tuning.conflict_wait
                 }
                 Err(Failure::Gone) => link.failed("the daemon does not accept the hello"),
-                Err(Failure::Retry(why)) => link.failed(&why),
+                Err(Failure::Retry(why) | Failure::TooLarge(why)) => link.failed(&why),
             };
             tokio::time::sleep(pause).await;
         }
@@ -590,7 +678,7 @@ impl Host {
                 Err(Failure::Gone) => return Ok(()),
                 Err(Failure::Fatal(why)) => bail!("{why}"),
                 Err(Failure::Conflict) => self.tuning.conflict_wait,
-                Err(Failure::Retry(why)) => link.failed(&why),
+                Err(Failure::Retry(why) | Failure::TooLarge(why)) => link.failed(&why),
             };
             tokio::time::sleep(pause).await;
         }
@@ -750,17 +838,33 @@ impl Lane {
                     Err(failure) => failure,
                 },
             };
-            let pause = match failure {
-                Failure::Gone => return Err(Stop),
-                Failure::Fatal(why) => {
-                    eprintln!("host: {endpoint} refused: {why}");
-                    return Err(Stop);
-                }
-                Failure::Conflict => tuning.conflict_wait,
-                Failure::Retry(_) => backoff.failed(),
-            };
+            let pause = pause_after(endpoint, failure, tuning, &mut backoff)?;
             self.nap(pause).await?;
         }
+    }
+}
+
+/// How long a call task waits before it sends again, or `Stop` when sending
+/// again cannot work.
+fn pause_after(
+    endpoint: &str,
+    failure: Failure,
+    tuning: Tuning,
+    backoff: &mut Backoff,
+) -> Result<Duration, Stop> {
+    match failure {
+        Failure::Gone => Err(Stop),
+        Failure::Fatal(why) => {
+            eprintln!("host: {endpoint} refused: {why}");
+            Err(Stop)
+        }
+        // The same body can never pass: give up on it.
+        Failure::TooLarge(why) => {
+            eprintln!("host: {endpoint} too large: {why}");
+            Err(Stop)
+        }
+        Failure::Conflict => Ok(tuning.conflict_wait),
+        Failure::Retry(_) => Ok(backoff.failed()),
     }
 }
 
@@ -879,7 +983,8 @@ mod tests {
     use axum::{
         Json, Router,
         extract::State,
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, StatusCode, header},
+        response::{IntoResponse, Response},
         routing::post,
     };
     use std::{
@@ -921,6 +1026,33 @@ mod tests {
         /// Every `done` and `lines` request that reached the daemon, also
         /// the ones it refused.
         attempts: Mutex<Vec<(String, String)>>,
+        /// How many requests to each endpoint (`hello`, `poll`, `done`) a
+        /// proxy in front of the daemon refuses first, with its own `403`.
+        refusals: Mutex<BTreeMap<&'static str, usize>>,
+        /// When each refused request came, by endpoint.
+        refused: Mutex<Vec<(&'static str, std::time::Instant)>>,
+    }
+
+    /// What nginx answers when it refuses a request.
+    const PROXY_PAGE: &str = "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n\
+        <center><h1>403 Forbidden</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+
+    /// The proxy's `403`, when it still refuses requests to `endpoint`.
+    fn proxy_refuses(s: &Script, endpoint: &'static str) -> Option<Response> {
+        {
+            let mut refusals = locked(&s.refusals);
+            let left = refusals.get_mut(endpoint).filter(|n| **n > 0)?;
+            *left -= 1;
+        }
+        locked(&s.refused).push((endpoint, std::time::Instant::now()));
+        let html = [(header::CONTENT_TYPE, "text/html")];
+        Some((StatusCode::FORBIDDEN, html, PROXY_PAGE).into_response())
+    }
+
+    fn refused(s: &Script, endpoint: &str) -> Vec<std::time::Instant> {
+        let refused = locked(&s.refused);
+        let at = refused.iter().filter(|(e, _)| *e == endpoint);
+        at.map(|(_, when)| *when).collect()
     }
 
     type Shared = Arc<Script>;
@@ -932,30 +1064,35 @@ mod tests {
             .is_some_and(|v| v == format!("Bearer {TOKEN}"))
     }
 
-    async fn hello(
-        State(s): State<Shared>,
-        headers: HeaderMap,
-    ) -> Result<Json<Welcome>, StatusCode> {
+    async fn hello(State(s): State<Shared>, headers: HeaderMap) -> Response {
+        if let Some(refusal) = proxy_refuses(&s, "hello") {
+            return refusal;
+        }
         if !authorized(&headers) {
-            return Err(StatusCode::UNAUTHORIZED);
+            // As the real daemon answers it (`web::host::guard`).
+            let body = serde_json::json!({"error": "a valid host token is required"});
+            return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
         }
         locked(&s.seen).push(Seen::Hello);
         let n = s.sessions.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(Json(Welcome {
+        Json(Welcome {
             session: format!("s{n}"),
-        }))
+        })
+        .into_response()
     }
 
-    async fn poll(
-        State(s): State<Shared>,
-        Json(poll): Json<Poll>,
-    ) -> Result<Json<PollAnswer>, StatusCode> {
-        locked(&s.seen).push(Seen::Poll(poll.running.clone()));
+    async fn poll(State(s): State<Shared>, Json(poll): Json<Poll>) -> Response {
         // A step that waits for a file stays queued until the file is
         // there: waiting inside the poll could outlast the host's poll
-        // timeout, and the host would never hear the answer.
+        // timeout, and the host would never hear the answer. The proxy's
+        // refusals are checked under the same lock, so a test can queue
+        // refusals and a step together.
         let step = {
             let mut steps = locked(&s.steps);
+            if let Some(refusal) = proxy_refuses(&s, "poll") {
+                return refusal;
+            }
+            locked(&s.seen).push(Seen::Poll(poll.running.clone()));
             match steps.front() {
                 Some(Step::CancelWhen(file, _) | Step::GoneWhen(file)) if !file_ready(file) => None,
                 _ => steps.pop_front(),
@@ -974,9 +1111,9 @@ mod tests {
                 answer.calls = calls;
             }
             Some(Step::CancelWhen(_, ids)) => answer.cancel = ids,
-            Some(Step::GoneWhen(_)) => return Err(StatusCode::GONE),
+            Some(Step::GoneWhen(_)) => return StatusCode::GONE.into_response(),
         }
-        Ok(Json(answer))
+        Json(answer).into_response()
     }
 
     /// Whether the process wrote its pid to `file`: it is written before
@@ -998,29 +1135,42 @@ mod tests {
         StatusCode::OK
     }
 
-    async fn done(State(s): State<Shared>, Json(d): Json<Done>) -> StatusCode {
+    async fn done(State(s): State<Shared>, Json(d): Json<Done>) -> Response {
         locked(&s.attempts).push((format!("done {}", d.call), d.session.clone()));
+        if let Some(refusal) = proxy_refuses(&s, "done") {
+            return refusal;
+        }
         if !live(&s, &d.session) {
-            return StatusCode::GONE;
+            return StatusCode::GONE.into_response();
         }
         let failed = s
             .done_failures
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if failed {
-            return StatusCode::INTERNAL_SERVER_ERROR;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         locked(&s.seen).push(Seen::Done(d.call, d.result));
-        StatusCode::OK
+        StatusCode::OK.into_response()
     }
 
+    type Started = (Shared, Arc<Host>, tokio::task::JoinHandle<Result<()>>);
+
     /// Start the scripted daemon and a host working in `dir/root`.
-    async fn start(
+    async fn start(steps: Vec<Step>, dir: &Path) -> Started {
+        start_refused(steps, &[], dir).await
+    }
+
+    /// Like [`start`], with a proxy that first refuses requests to some
+    /// endpoints.
+    async fn start_refused(
         steps: Vec<Step>,
+        refusals: &[(&'static str, usize)],
         dir: &Path,
-    ) -> (Shared, Arc<Host>, tokio::task::JoinHandle<Result<()>>) {
+    ) -> Started {
         let script = Shared::default();
         *locked(&script.steps) = steps.into();
+        locked(&script.refusals).extend(refusals.iter().copied());
         let app = Router::new()
             .route("/host/v1/hello", post(hello))
             .route("/host/v1/poll", post(poll))
@@ -1320,8 +1470,150 @@ mod tests {
         let mut config = Config::new(&url, "mac1", &dir.path().join("root"), "wrong").unwrap();
         config.tuning.retry_min = Duration::from_millis(5);
         let host = Arc::new(Host::new(config).await.unwrap());
-        let error = Box::pin(host.serve()).await.unwrap_err();
-        assert!(error.to_string().contains("401"), "{error}");
+        let error = Box::pin(host.serve()).await.unwrap_err().to_string();
+        assert!(error.contains("401"), "{error}");
+        assert!(error.contains("a valid host token is required"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_403_during_the_poll_is_a_lost_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, host, handle) = start(vec![], dir.path()).await;
+        until("a first poll", || !polls(&script).is_empty()).await;
+        {
+            // Under the steps' lock, so no poll takes the call before the
+            // proxy has refused five.
+            let mut steps = locked(&script.steps);
+            locked(&script.refusals).insert("poll", 5);
+            steps.push_back(Step::Calls(vec![sh("c1", "echo hi")]));
+        }
+        until("done", || !dones(&script).is_empty()).await;
+        assert!(!handle.is_finished(), "the host goes on");
+        assert_eq!(
+            exited(&dones(&script)[0].1),
+            Some(crate::process::Exit::Code(0))
+        );
+        let at = refused(&script, "poll");
+        assert_eq!(at.len(), 5);
+        assert!(polls(&script).len() >= 2, "polled again after the refusals");
+        assert_eq!(hellos(&script), 1, "the same session goes on");
+        // Spaced by the growing pause, not one request after the other:
+        // 10 + 20 + 40 + 40 ms at the least.
+        let spread = at[4] - at[0];
+        assert!(spread >= Duration::from_millis(100), "{spread:?}");
+        stop(&host, handle).await;
+    }
+
+    #[tokio::test]
+    async fn a_proxy_403_during_hello_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, host, handle) = start_refused(vec![], &[("hello", 3)], dir.path()).await;
+        until("a poll", || !polls(&script).is_empty()).await;
+        assert!(!handle.is_finished(), "the host goes on");
+        assert_eq!(refused(&script, "hello").len(), 3);
+        assert_eq!(hellos(&script), 1);
+        stop(&host, handle).await;
+    }
+
+    #[tokio::test]
+    async fn a_proxy_403_while_a_result_is_sent_still_delivers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = vec![Step::Calls(vec![sh("c1", "echo one")])];
+        let (script, host, handle) = start_refused(steps, &[("done", 3)], dir.path()).await;
+        until("done", || !dones(&script).is_empty()).await;
+        let finished = dones(&script);
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        // The real result, not the "too large to deliver" fallback.
+        assert_eq!(exited(&finished[0].1), Some(crate::process::Exit::Code(0)));
+        assert_eq!(
+            attempts(&script, "done c1"),
+            4,
+            "three refusals, then an ack"
+        );
+        assert!(!handle.is_finished());
+        stop(&host, handle).await;
+    }
+
+    /// Which way an answer goes, and what the log says about it.
+    fn verdict(status: u16, content_type: &str, text: &str) -> (&'static str, String) {
+        match classify(status, content_type, text) {
+            Ok(()) => ("ok", String::new()),
+            Err(Failure::Retry(why)) => ("retry", why),
+            Err(Failure::Conflict) => ("conflict", String::new()),
+            Err(Failure::Gone) => ("gone", String::new()),
+            Err(Failure::TooLarge(why)) => ("too large", why),
+            Err(Failure::Fatal(why)) => ("fatal", why),
+        }
+    }
+
+    #[test]
+    fn only_the_daemons_own_refusal_stops_the_host() {
+        let json = "application/json";
+        let token = r#"{"error":"a valid host token is required"}"#;
+        let protocol = r#"{"error":"protocol 2 is not supported, use 1"}"#;
+        let limit = "Failed to buffer the request body: length limit exceeded";
+        let json_limit = format!(r#"{{"error":"{limit}"}}"#);
+        let cases = [
+            (200, json, "{}", "ok"),
+            (401, json, token, "fatal"),
+            (426, json, protocol, "fatal"),
+            (413, json, json_limit.as_str(), "fatal"),
+            (403, "text/html", PROXY_PAGE, "retry"),
+            (401, "", "", "retry"),
+            (426, "text/plain", "upgrade", "retry"),
+            (413, "text/plain; charset=utf-8", limit, "too large"),
+            (409, json, protocol, "conflict"),
+            (410, json, protocol, "gone"),
+            // JSON that is not the daemon's error is not its refusal.
+            (403, json, r#"["x"]"#, "retry"),
+            (403, json, r#"{"message":"denied"}"#, "retry"),
+        ];
+        for (status, content_type, text, expected) in cases {
+            let (kind, _) = verdict(status, content_type, text);
+            assert_eq!(kind, expected, "{status} {content_type} {text}");
+        }
+    }
+
+    #[test]
+    fn the_log_says_whose_refusal_it_was() {
+        let token = r#"{"error":"a valid host token is required"}"#;
+        let (_, why) = verdict(401, "application/json", token);
+        assert_eq!(
+            why,
+            "the daemon refused the host (401): a valid host token is required"
+        );
+        let (_, why) = verdict(403, "text/html", PROXY_PAGE);
+        assert_eq!(
+            why,
+            format!(
+                "status 403 not from the daemon (text/html, {} bytes: \"403 Forbidden\")",
+                PROXY_PAGE.len()
+            )
+        );
+        let page = format!(
+            "<html><head><title>502 Bad Gateway</title></head><body>{}</body></html>",
+            "x".repeat(10_000)
+        );
+        let (kind, why) = verdict(502, "text/html", &page);
+        assert_eq!(kind, "retry");
+        assert!(why.contains("502 Bad Gateway") && why.len() < 150, "{why}");
+        assert!(!why.contains("xxxx"), "{why}");
+    }
+
+    #[test]
+    fn a_long_refusal_is_quoted_short() {
+        let line = "y".repeat(500);
+        let said = summary("text/plain", &line);
+        assert!(said.len() < 150, "{said}");
+        assert!(said.starts_with("text/plain, 500 bytes: "), "{said}");
+    }
+
+    #[test]
+    fn a_long_outage_waits_the_longest_pause() {
+        let mut link = Link::new(Tuning::default());
+        let pauses: Vec<_> = (0..20).map(|_| link.failed("refused")).collect();
+        assert!(pauses.iter().all(|p| *p <= RETRY_MAX));
+        assert!(pauses[10..].iter().all(|p| *p == RETRY_MAX));
     }
 
     #[tokio::test]
