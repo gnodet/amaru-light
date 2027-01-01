@@ -50,7 +50,17 @@ pub struct PrReviewSettings {
     pub access: ReviewAccess,
     /// What the review ends with, by the verdict it goes out with.
     pub footers: ReviewFooters,
+    /// Also review the pull requests that Amaru opens on the project.
+    pub own: OwnPulls,
 }
+
+/// Whether the project reviews the pull requests Amaru opens on it, as well as
+/// those of others. It needs the daemon's reviewing account
+/// (`review_token_env`), whose reviews the ticket that opened the pull request
+/// then addresses as any reviewer's. Written as `true` or `false`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct OwnPulls(pub bool);
 
 /// The rights of the reviewers of a pull request, whose text and code someone
 /// else wrote and can use to direct them.
@@ -96,6 +106,7 @@ impl Default for PrReviewSettings {
             verdict: false,
             access: ReviewAccess::default(),
             footers: ReviewFooters::default(),
+            own: OwnPulls(false),
         }
     }
 }

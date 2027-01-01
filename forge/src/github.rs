@@ -522,6 +522,12 @@ impl GitHub {
         Self::with_api(Arc::new(GhCli::new(program)))
     }
 
+    /// GitHub through `program` as the account whose token is in the variable,
+    /// or stored secret, `token_env`: the reviewing account.
+    pub fn signed_in_from(program: String, token_env: String) -> Self {
+        Self::with_api(Arc::new(GhCli::new(program).signed_in_from(token_env)))
+    }
+
     pub fn with_api(api: Arc<dyn GitHubApi>) -> Self {
         Self {
             api,

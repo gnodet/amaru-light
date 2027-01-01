@@ -156,6 +156,7 @@ const project: Project = {
         request_changes: "I have requested changes on this PR @{{author}}. It's your turn now.",
         comment: '',
       },
+      own: false,
     },
     backport: { enabled: true, label_prefix: 'backport/' },
   },

@@ -247,14 +247,15 @@ impl Job<'_> {
         // same in its own.
         let store = &self.svc.store;
         let saved = store.save_with(&mut self.ticket, None, |t| {
-            match store.pull_owner(&t.repo, pr.number, t.id)? {
-                Some(other) if other.goal() == Goal::Review => Err(blocked(format!(
+            let owners = store.pull_owners(&t.repo, pr.number, t.id)?;
+            match owners.into_iter().find(|o| o.goal() == Goal::Review) {
+                Some(other) => Err(blocked(format!(
                     // Says what happens, not what to do: see `block_comment`.
                     "ticket {} reviews PR #{}: this ticket can go on, once unblocked, after \
                      that review is over or cancelled",
                     other.id, pr.number
                 ))),
-                _ => Ok(()),
+                None => Ok(()),
             }
         });
         if let Err(e) = saved {

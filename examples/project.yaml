@@ -82,6 +82,9 @@ pr_review:
   quiet_period: 10m        # the next round waits this long for the author to stop answering and pushing (an hour at most); 0 starts at the first
   # max_open: 3            # the most reviews at work at once (queued, running or blocked; not those waiting for the author); unset: no limit
   verdict: false           # true: may approve or request changes instead of only commenting
+  # Also review the pull requests Amaru opens here. Needs review_token_env in the daemon
+  # file, since GitHub takes no verdict from the account that opened a pull request.
+  own: false
   # What the reviewers may do. read_only: read the pull request and write only their
   # review, with no network but the model's. Claude Code, Codex and OpenCode can; IBM
   # Bob, oh-my-pi, Kimi Code and Grok Build cannot, and Codex needs a container that lets it start its sandbox (the review

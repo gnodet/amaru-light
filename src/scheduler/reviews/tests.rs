@@ -10,6 +10,7 @@ use crate::{
 };
 use std::sync::Arc;
 
+mod account;
 mod adopt;
 mod answers;
 mod limit;

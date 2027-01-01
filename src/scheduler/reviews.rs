@@ -10,6 +10,10 @@ use crate::{
     ticket::{Goal, Kind, Origin, State},
 };
 use anyhow::Result;
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, PoisonError},
+};
 
 /// Since when `project` takes every pull request people open, starting now
 /// when it did not. `None` when labels or review requests choose them: whoever
@@ -50,17 +54,48 @@ pub(super) fn skipped(project: &ProjectSettings, labels: &[String]) -> bool {
     labels.iter().any(skips)
 }
 
-/// Whether the project's settings ask for a review of `pull` as it is now.
+/// The projects told that their reviewing account is not one of their reviewers.
+static NOT_A_REVIEWER: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Whether `project` reviews the bot's own pull requests: `pr_review.own`, with
+/// a reviewing account whose reviews the ticket that opened one reads, as one of
+/// `review.reviewers` when it names any. Told once when it is not.
+async fn reviews_own(svc: &Services, project: &ProjectSettings) -> bool {
+    if !svc.reviews_beside_work(project) {
+        return false;
+    }
+    let reviewers = &project.review.reviewers;
+    let why = match svc.reviewing_login().await {
+        Ok(me) if reviewers.is_empty() || reviewers.iter().any(|r| r.eq_ignore_ascii_case(&me)) => {
+            return true;
+        }
+        Ok(me) => format!("the reviewing account {me} is not one of review.reviewers"),
+        Err(e) => format!("cannot read the reviewing account's login: {e:#}"),
+    };
+    let mut told = NOT_A_REVIEWER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if told.insert(project.repo.clone()) {
+        log(&format!(
+            "{}: pr_review.own reviews nothing: {why}",
+            project.repo
+        ));
+    }
+    false
+}
+
+/// Whether the project's settings ask for a review of `pull` as it is now. The
+/// bot's own pull requests only when the project reviews them (`own`).
 fn asks_for_review(
     svc: &Services,
-    project: &ProjectSettings,
+    (project, own): (&ProjectSettings, bool),
     pull: &Pull,
     since: Option<&str>,
 ) -> bool {
     let bot = svc.settings.daemon.bot_login.as_deref();
     pull.open
         && !pull.draft
-        && !bot.is_some_and(|b| pull.author.eq_ignore_ascii_case(b))
+        && (own || !bot.is_some_and(|b| pull.author.eq_ignore_ascii_case(b)))
         && !skipped(project, &pull.labels)
         && project
             .pr_review
@@ -144,15 +179,23 @@ async fn claim_pulls(
     since: Option<&str>,
 ) -> Result<()> {
     let repo = &project.repo;
-    pulls.retain(|p| asks_for_review(svc, project, p, since));
+    let own = reviews_own(svc, project).await;
+    pulls.retain(|p| asks_for_review(svc, (project, own), p, since));
     pulls.sort_by_key(|p| p.number);
     release_reviewed(svc, repo, &pulls).await?;
+    claim_each(svc, project, &pulls)
+}
+
+/// Claim each of `pulls` that is not held, in order, up to `pr_review.max_open`.
+fn claim_each(svc: &Services, project: &ProjectSettings, pulls: &[Pull]) -> Result<()> {
+    let repo = &project.repo;
     let most = project.pr_review.max_open;
-    let mut working = match most {
-        Some(_) => at_work(svc, repo)?,
-        None => 0,
+    let mut working = if most.is_some() {
+        at_work(svc, repo)?
+    } else {
+        0
     };
-    for pull in &pulls {
+    for pull in pulls {
         if svc.store.is_held(repo, &Kind::PullRequest, pull.number)? {
             continue;
         }
@@ -164,6 +207,7 @@ async fn claim_pulls(
             repo,
             pull,
             origin: Origin::Autonomous,
+            beside_work: svc.reviews_beside_work(project),
         };
         if let Some(ticket) = svc.store.claim_review(&new)? {
             log(&format!("reviewing {}", ticket.reference()));

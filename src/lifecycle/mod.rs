@@ -27,6 +27,7 @@ mod read_only;
 mod rerun;
 mod resolve;
 mod review;
+mod reviewer;
 mod risk;
 mod scope;
 mod screen;
@@ -81,6 +82,7 @@ pub use review::{
     end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with,
     waits_for_reviewers,
 };
+pub use reviewer::Reviewer;
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, parent_ticket,
     stack_conflict_holds,
@@ -102,6 +104,9 @@ pub struct Services {
     /// holds their issues.
     pub pulls: Arc<dyn TicketSource>,
     pub forge: Arc<dyn Forge>,
+    /// The second account that posts the reviews of pull requests, when the
+    /// daemon has one (`review_token_env`). Set at the start.
+    pub reviewer: Option<Arc<Reviewer>>,
     pub workspace: Workspace,
     pub prompts: Prompts,
     /// The built-in prompt guard loaded in memory, when the guard is on and

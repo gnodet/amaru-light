@@ -225,6 +225,24 @@ pub struct NewReviewTicket<'a> {
     pub repo: &'a str,
     pub pull: &'a crate::forge::Pull,
     pub origin: Origin,
+    /// A second account reviews the bot's pull requests (`pr_review.own`): the
+    /// review may run beside the ticket that opened it. See [`may_share_pull`].
+    pub beside_work: bool,
+}
+
+/// Whether tickets `a` and `b` may both have one pull request. Never two that
+/// review it. One that reviews it beside one that works on it only when a
+/// second account reviews the bot's own pull requests (`beside_work`), and the
+/// one that works on it opened it rather than adopted someone's.
+pub fn may_share_pull(beside_work: bool, a: &Ticket, b: &Ticket) -> bool {
+    let reviews = |t: &Ticket| t.goal() == Goal::Review;
+    let opened = |t: &Ticket| t.origin != Origin::Adopted;
+    match (reviews(a), reviews(b)) {
+        (true, true) => false,
+        (false, false) => true,
+        (true, false) => beside_work && opened(b),
+        (false, true) => beside_work && opened(a),
+    }
 }
 
 /// A merged pull request to put on another branch ([`Store::claim_backport`]).
@@ -674,29 +692,40 @@ impl Store {
         Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
 
-    /// The unfinished ticket that has pull request `pr` of `repo`, whatever its
-    /// own number names: it opened it, adopted it or reviews it. Not ticket
-    /// `but`.
-    pub fn pull_owner(&self, repo: &str, pr: u64, but: i64) -> Result<Option<Ticket>> {
+    /// The unfinished tickets that have pull request `pr` of `repo`, whatever
+    /// their own number names: they opened it, adopted it or review it. Not
+    /// ticket `but`. At most one reviews it, and one works on it
+    /// ([`may_share_pull`]).
+    pub fn pull_owners(&self, repo: &str, pr: u64, but: i64) -> Result<Vec<Ticket>> {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
              AND json_extract(data, '$.pr_number') = ?2 AND id <> ?3
-             AND state NOT IN ({}) ORDER BY id LIMIT 1",
+             AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
-        let row: Option<(String, i64)> = self.with(|c| {
+        let rows: Vec<(String, i64)> = self.with(|c| {
+            let mut stmt = c.prepare(&sql)?;
             let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
-            Ok(c.query_row(&sql, params![repo, pr, but], read).optional()?)
+            let rows = stmt.query_map(params![repo, pr, but], read)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        row.map(|(data, version)| decode(&data, version))
-            .transpose()
+        rows.iter()
+            .map(|(data, version)| decode(data, *version))
+            .collect()
     }
 
     /// Queue the review of a pull request, unless an unfinished ticket has it
-    /// already ([`Store::pull_owner`]). Checked in the transaction that adds the
-    /// ticket, as the adoption of one is, so that only one of the two wins.
+    /// already that it may not share it with ([`may_share_pull`]). Checked in the
+    /// transaction that adds the ticket, as the adoption of one is, so that only
+    /// one of the two wins.
     pub fn claim_review(&self, new: &NewReviewTicket) -> Result<Option<Ticket>> {
-        let has_one = || Ok(self.pull_owner(new.repo, new.pull.number, 0)?.is_some());
+        let clashes = |t: &Ticket| {
+            t.goal() == Goal::Review || !new.beside_work || t.origin == Origin::Adopted
+        };
+        let has_one = || {
+            let owners = self.pull_owners(new.repo, new.pull.number, 0)?;
+            Ok(owners.iter().any(clashes))
+        };
         // Most often it has, and a read is enough to know.
         let has: Result<bool> = has_one();
         if has? {

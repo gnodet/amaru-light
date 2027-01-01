@@ -174,7 +174,7 @@ async fn claim_review(svc: &Services, reference: &str, opts: &ClaimOpts<'_>) -> 
         svc.check_agent_account(project, agent)?;
     }
     let pull = open_pull(svc, &project.repo, parsed.number).await?;
-    enqueue_review(svc, &project.repo, &pull, opts, agent)
+    enqueue_review(svc, project, &pull, opts, agent)
 }
 
 async fn open_pull(svc: &Services, repo: &str, number: u64) -> Result<crate::forge::Pull> {
@@ -187,21 +187,26 @@ async fn open_pull(svc: &Services, repo: &str, number: u64) -> Result<crate::for
 
 fn enqueue_review(
     svc: &Services,
-    repo: &str,
+    project: &ProjectSettings,
     pull: &crate::forge::Pull,
     opts: &ClaimOpts<'_>,
     agent: Option<&str>,
 ) -> Result<Claimed> {
+    let repo = project.repo.as_str();
     let new = crate::db::NewReviewTicket {
         repo,
         pull,
         origin: Origin::Manual,
+        beside_work: svc.reviews_beside_work(project),
     };
     if let Some(ticket) = claim_with_choices(svc, opts, agent, || svc.store.claim_review(&new))? {
         return wake_on_queued(svc, Ok(Claimed::Queued(ticket)));
     }
-    // It may be an issue's ticket, which opened or adopted the pull request.
-    let existing = match svc.store.pull_owner(repo, pull.number, 0)? {
+    // It may be an issue's ticket, which opened or adopted the pull request:
+    // the review, when there is one, is what was asked for.
+    let mut owners = svc.store.pull_owners(repo, pull.number, 0)?;
+    owners.sort_by_key(|t| t.goal() != Goal::Review);
+    let existing = match owners.into_iter().next() {
         None => svc
             .store
             .open_ticket(repo, &Kind::PullRequest, pull.number)?,
@@ -846,15 +851,21 @@ fn refuse_reviewed_and_worked_on(svc: &Services, ticket: &Ticket) -> Result<()> 
     let Some(pr) = ticket.pr() else {
         return Ok(());
     };
-    let Some(other) = svc.store.pull_owner(&pr.repo, pr.number, ticket.id)? else {
+    let beside = svc
+        .settings
+        .project(&pr.repo)
+        .is_some_and(|p| svc.reviews_beside_work(p));
+    let owners = svc.store.pull_owners(&pr.repo, pr.number, ticket.id)?;
+    let clash = |o: &&Ticket| !crate::db::may_share_pull(beside, ticket, o);
+    let Some(other) = owners.iter().find(clash) else {
         return Ok(());
     };
     let reviews = |t: &Ticket| t.goal() == Goal::Review;
-    if reviews(ticket) || reviews(&other) {
+    if reviews(ticket) || reviews(other) {
         bail!(
             "ticket {} {} pull request #{}: cancel it first",
             other.id,
-            if reviews(&other) {
+            if reviews(other) {
                 "reviews"
             } else {
                 "works on"

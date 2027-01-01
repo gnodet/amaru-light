@@ -247,16 +247,17 @@ fn replies_of<'a>(feedback: &'a [Feedback], author: &str, me: &str) -> Vec<&'a F
 /// Whether the daemon said already that it cannot tell the answers to reviews.
 static NO_LOGIN_TOLD: AtomicBool = AtomicBool::new(false);
 
-/// The login the reviews are posted with, as `bot_login` names it, which
-/// saves a call on each poll, else as the forge says; `None` when it is
-/// unknown: without it no answer can be told from another comment, which
-/// starts no round, and the reviews go on with the pushes and requests. That
-/// is logged once, not on each poll of each review.
+/// The login the reviews are posted with: the reviewing account's, read once,
+/// else the bot's as `bot_login` names it, which saves a call on each poll, else
+/// as the forge says. `None` when it is unknown: without it no answer can be
+/// told from another comment, which starts no round, and the reviews go on with
+/// the pushes and requests. That is logged once, not on each poll of each
+/// review.
 async fn known_login(svc: &Services, ticket: &Ticket) -> Option<String> {
-    if let Some(login) = &svc.settings.daemon.bot_login {
+    if let (false, Some(login)) = (svc.reviews_apart(), &svc.settings.daemon.bot_login) {
         return Some(login.clone());
     }
-    match svc.forge.login().await {
+    match svc.reviewing_login().await {
         Ok(login) => Some(login),
         Err(e) => {
             if !NO_LOGIN_TOLD.swap(true, Ordering::Relaxed) {
@@ -265,15 +266,6 @@ async fn known_login(svc: &Services, ticket: &Ticket) -> Option<String> {
             }
             None
         }
-    }
-}
-
-/// The login the reviews are posted with.
-async fn reviewing_login(svc: &Services) -> Result<String> {
-    match svc.forge.login().await {
-        Ok(login) => Ok(login),
-        // An app's token cannot ask who it is.
-        Err(e) => svc.settings.daemon.bot_login.clone().ok_or(e),
     }
 }
 
@@ -319,7 +311,7 @@ pub async fn last_findings(
     }
     let run = posted.run_id.context("the posted review has no run")?;
     let marker = format!("<!-- amaru review {}-{run}-{} -->", ticket.id, round.round);
-    let me = reviewing_login(svc).await?;
+    let me = svc.reviewing_login().await?;
     let repo = &ticket.pr().context("the review has no pull request")?.repo;
     let all = svc.forge.feedback(repo, pr).await?.feedback;
     let found = all
@@ -389,10 +381,9 @@ async fn requested_at(svc: &Services, ticket: &Ticket, asked: &[String]) -> Resu
         return Ok(None);
     }
     let me = match &svc.settings.daemon.bot_login {
-        Some(login) => login.clone(),
-        None => svc
-            .forge
-            .login()
+        Some(login) if !svc.reviews_apart() => login.clone(),
+        _ => svc
+            .reviewing_login()
             .await
             .context("cannot tell whether the bot was asked for a review: set bot_login")?,
     };
@@ -1029,10 +1020,9 @@ impl Job<'_> {
     }
 
     /// The verdict to send: a decision only when the project lets it, and never
-    /// on the bot's own pull request or on commits that were not read.
-    fn round_verdict(&self, pull: &Pull, written: &[Written], moved: bool) -> Verdict {
-        let bot = self.svc.settings.daemon.bot_login.as_deref();
-        let own = bot.is_some_and(|b| pull.author.eq_ignore_ascii_case(b));
+    /// on a pull request of the account that posts it (`own`) or on commits that
+    /// were not read.
+    fn round_verdict(&self, written: &[Written], moved: bool, own: bool) -> Verdict {
         if self.project.pr_review.verdict && !own && !moved {
             combined(written)
         } else {
@@ -1049,7 +1039,8 @@ impl Job<'_> {
         head: &str,
     ) -> Result<Verdict> {
         let moved = pull.head_sha != head;
-        let verdict = self.round_verdict(pull, written, moved);
+        let own = self.svc.reviews_own(pull).await?;
+        let verdict = self.round_verdict(written, moved, own);
         let (run, _) = self.step.context("no workflow step runs")?;
         let marker = format!("<!-- amaru review {}-{run}-{round} -->", self.ticket.id);
         let draft = Draft {
@@ -1085,7 +1076,10 @@ impl Job<'_> {
         let body = self
             .svc
             .redact_outgoing(&self.ticket, "pull request comment", body)?;
-        self.svc.forge.comment_on_pr(&repo, number, &body).await
+        self.svc
+            .review_forge()
+            .comment_on_pr(&repo, number, &body)
+            .await
     }
 
     /// The verdict of this round's review when a try the daemon did not hear
@@ -1099,7 +1093,7 @@ impl Job<'_> {
         let PrRef { repo, number } = self.reviewed()?;
         let repo = repo.as_str();
         let forge = &self.svc.forge;
-        let me = reviewing_login(self.svc).await?;
+        let me = self.svc.reviewing_login().await?;
         let mine =
             |author: &str, body: &str| author.eq_ignore_ascii_case(&me) && body.contains(marker);
         let there = forge.submitted_reviews(repo, number).await?;
@@ -1141,7 +1135,7 @@ impl Job<'_> {
     async fn submit_as(&self, draft: &Draft<'_>, verdict: Verdict) -> Result<()> {
         let PrRef { repo, number } = self.reviewed()?;
         let repo = repo.as_str();
-        let forge = &self.svc.forge;
+        let forge = self.svc.review_forge();
         let review = draft.review(verdict, true);
         match forge.submit_review(repo, number, &review).await {
             Err(e) if !review.comments.is_empty() && refuses_request(&e) => {

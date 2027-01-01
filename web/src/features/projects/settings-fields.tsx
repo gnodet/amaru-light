@@ -1167,6 +1167,14 @@ export function PrReviewFields({
         onChange={(verdict) => set({ verdict })}
       />
       <SwitchRow
+        id="settings-pr-own"
+        label="Review Amaru's own pull requests"
+        hint="Needs a reviewing account (review_token_env in the daemon file): GitHub takes no verdict from the account that opened a pull request. The ticket that opened it addresses the review as any reviewer's."
+        checked={r.own}
+        disabled={disabled}
+        onChange={(own) => set({ own })}
+      />
+      <SwitchRow
         id="settings-pr-read-only"
         label="Read-only reviewers"
         hint="They read the pull request, write only their review, and reach no network but the model's. Claude Code, Codex and OpenCode can; IBM Bob, oh-my-pi, Kimi Code and Grok Build cannot. Off, they have all the rights of their runtime on code nobody has checked yet."

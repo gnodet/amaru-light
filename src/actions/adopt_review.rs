@@ -24,7 +24,8 @@ pub(super) async fn adopt(
 ) -> Result<Claimed> {
     check_adopt_supported(project)?;
     let pull = review.pr().context("the review has no pull request")?;
-    if let Some(worker) = svc.store.pull_owner(&pull.repo, pull.number, review.id)? {
+    let owners = svc.store.pull_owners(&pull.repo, pull.number, review.id)?;
+    if let Some(worker) = owners.into_iter().find(|t| t.goal() != Goal::Review) {
         // Another ticket works on it already, and the review goes on.
         return Ok(Claimed::Exists(Box::new(worker)));
     }

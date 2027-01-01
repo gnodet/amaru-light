@@ -391,6 +391,9 @@ export interface PrReviewSettings {
   /** What the reviewers may do while they read the pull request. */
   access: 'read_only' | 'full'
   footers: ReviewFooters
+  /** Also review the pull requests Amaru opens; needs the daemon's reviewing
+   *  account (`review_token_env`). */
+  own: boolean
 }
 
 /** Which merged pull requests go to other branches too, as `BackportSettings`. */

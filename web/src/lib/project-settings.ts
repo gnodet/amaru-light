@@ -96,6 +96,7 @@ export const noPrReview: PrReviewSettings = {
   verdict: false,
   access: 'read_only',
   footers: { approve: '', request_changes: '', comment: '' },
+  own: false,
 }
 
 /** What a project without `backport` settings has: it takes none. */

@@ -10,6 +10,10 @@ web:
   listen: 127.0.0.1:8765 # 0.0.0.0:8765 in a container
 # gh: gh                   # the GitHub CLI; it reads the bot's token from GH_TOKEN
 # github_host: github.com  # or a GitHub Enterprise host, such as github.example.com
+# The variable, or stored secret, with the token of a second GitHub account that
+# posts the reviews of pull requests (pr_review); everything else stays on the bot's
+# account. With it, pr_review.own can review the pull requests Amaru opens.
+# review_token_env: AMARU_REVIEW_TOKEN
 
 # The prompt guard's command and its own settings. Whether it is on is part of
 # the policy.
