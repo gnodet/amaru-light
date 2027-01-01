@@ -385,6 +385,8 @@ export interface PrReviewSettings {
   /** How long the next round waits for the author to stop answering and
    *  pushing: `10m`; `0` never. */
   quiet_period: string
+  /** The most reviews at work at once; absent: no limit. */
+  max_open?: number
   verdict: boolean
   /** What the reviewers may do while they read the pull request. */
   access: 'read_only' | 'full'

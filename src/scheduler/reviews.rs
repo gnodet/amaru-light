@@ -3,11 +3,11 @@
 
 use super::{Intake, Scheduler, log};
 use crate::{
-    db::NewReviewTicket,
+    db::{NewReviewTicket, TicketQuery},
     forge::Pull,
     lifecycle::{Services, asked_again},
     settings::ProjectSettings,
-    ticket::{Kind, Origin},
+    ticket::{Goal, Kind, Origin, State},
 };
 use anyhow::Result;
 
@@ -117,7 +117,23 @@ async fn release_reviewed(svc: &Services, repo: &str, pulls: &[Pull]) -> Result<
     Ok(())
 }
 
-/// Claim what of `pulls`, all the open ones, asks for a review, oldest first.
+/// How many reviews of `repo` are at work: queued, running or blocked. One
+/// that waits for its author (`AwaitingReview`) does not count, or a few
+/// silent authors would stop the intake. Those a person claimed count too.
+fn at_work(svc: &Services, repo: &str) -> Result<u32> {
+    let states = State::ALL.into_iter();
+    let states = states.filter(|s| !s.is_terminal() && *s != State::AwaitingReview);
+    let query = TicketQuery {
+        repo: Some(repo.to_owned()),
+        goal: Some(Goal::Review.as_str().to_owned()),
+        states: states.collect(),
+        ..TicketQuery::default()
+    };
+    Ok(u32::try_from(svc.store.count_tickets(&query)?)?)
+}
+
+/// Claim what of `pulls`, all the open ones, asks for a review, oldest first,
+/// up to `pr_review.max_open` reviews at work: the rest wait for a later poll.
 /// One that was reviewed is held until it stops asking (its label or the review
 /// request goes, it is a draft again, or it closes) or until someone asks the
 /// bot's account for another review: asking anew then reviews it anew.
@@ -131,9 +147,17 @@ async fn claim_pulls(
     pulls.retain(|p| asks_for_review(svc, project, p, since));
     pulls.sort_by_key(|p| p.number);
     release_reviewed(svc, repo, &pulls).await?;
+    let most = project.pr_review.max_open;
+    let mut working = match most {
+        Some(_) => at_work(svc, repo)?,
+        None => 0,
+    };
     for pull in &pulls {
         if svc.store.is_held(repo, &Kind::PullRequest, pull.number)? {
             continue;
+        }
+        if most.is_some_and(|most| working >= most) {
+            break;
         }
         // Not claimed when a ticket opened it or works on it.
         let new = NewReviewTicket {
@@ -143,6 +167,7 @@ async fn claim_pulls(
         };
         if let Some(ticket) = svc.store.claim_review(&new)? {
             log(&format!("reviewing {}", ticket.reference()));
+            working += 1;
         }
     }
     Ok(())

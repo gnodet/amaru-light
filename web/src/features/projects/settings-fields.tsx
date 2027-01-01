@@ -35,6 +35,7 @@ import type {
 } from '@/lib/api/types'
 import { accountRefusal, identityLine, reviewerOptions, scopeLabel } from '@/lib/agents'
 import {
+  maxOpen,
   noAttribution,
   noPrReview,
   person,
@@ -1132,6 +1133,21 @@ export function PrReviewFields({
             value={r.quiet_period}
             disabled={disabled}
             onChange={(e) => set({ quiet_period: e.target.value })}
+          />
+        </Field>
+        <Field
+          id="settings-pr-max-open"
+          label="Reviews at work at once"
+          hint="Queued, running or blocked; not those waiting for their author. The rest wait for a later poll, and a review you claim is never refused. Empty: no limit."
+        >
+          <Input
+            id="settings-pr-max-open"
+            type="number"
+            min={1}
+            value={r.max_open ?? ''}
+            disabled={disabled}
+            placeholder="No limit"
+            onChange={(e) => set({ max_open: maxOpen(e.target.value) })}
           />
         </Field>
       </Pair>

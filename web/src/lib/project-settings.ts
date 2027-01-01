@@ -331,3 +331,10 @@ export function changedSections(
       JSON.stringify(PICK[s](saved)) !== JSON.stringify(PICK[s](next)),
   )
 }
+
+/** `pr_review.max_open` from what the field holds: a whole number of 1 or more,
+ *  or `undefined`, no limit, for anything else. */
+export function maxOpen(text: string): number | undefined {
+  const n = Math.floor(Number(text))
+  return text.trim() !== '' && Number.isFinite(n) && n >= 1 ? n : undefined
+}

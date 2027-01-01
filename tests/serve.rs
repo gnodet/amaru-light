@@ -8400,6 +8400,50 @@ async fn answers_and_a_push_in_a_row_get_one_round() {
     check_invariants(&world);
 }
 
+/// alice's pull request, then one of mine, both labelled for a review.
+async fn two_labelled_pull_requests(world: &World) -> (u64, u64) {
+    let first = alice_opens_a_pull_request(world, None).await;
+    let second = me_opens_a_pull_request(world).await;
+    for pr in [first, second] {
+        world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    }
+    (first, second)
+}
+
+/// With one review at work at most, the second labelled pull request waits
+/// until the review of the first is posted.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_limit_of_one_reviews_the_second_once_the_first_is_posted() {
+    let setup = Setup {
+        project: "pr_review: {enabled: true, labels: [needs-review], max_open: 1, max_rounds: 2}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let gate = world.root().join("go");
+    let mut held = reviewer("comment", "First.");
+    held["run"] = json!([format!(
+        "while [ ! -f {} ]; do sleep 0.2; done",
+        gate.display()
+    )]);
+    world.scenario(&json!({ "turns": [held, reviewer("comment", "Second.")] }));
+    let (first, second) = two_labelled_pull_requests(&world).await;
+    world.start();
+    let runs = |t: &Value| t["state"] != "QUEUED";
+    world
+        .ticket_where(first, "the first review runs", runs)
+        .await;
+    wait_for_two_polls(&world).await;
+    let tickets = world.tickets().await;
+    assert_eq!(tickets.len(), 1, "{tickets:#?}");
+    std::fs::write(&gate, "").unwrap();
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(reviews_by_the_bot(&world, first).len(), 1);
+    assert_eq!(reviews_by_the_bot(&world, second).len(), 1);
+    check_invariants(&world);
+}
+
 /// Wait until the daemon listed the open pull requests twice more: what the
 /// first list asked for is claimed by then.
 async fn wait_for_two_polls(world: &World) {

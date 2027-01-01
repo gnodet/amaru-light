@@ -148,6 +148,7 @@ const project: Project = {
       agents: ['profile:software-architect', 'claude'],
       max_rounds: 2,
       quiet_period: '10m',
+      max_open: 3,
       verdict: true,
       access: 'read_only',
       footers: {

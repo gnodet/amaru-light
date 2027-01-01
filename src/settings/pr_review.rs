@@ -37,6 +37,12 @@ pub struct PrReviewSettings {
     /// at most. A review requested from the bot's account does not wait. `0`
     /// starts the round at the first answer or push.
     pub quiet_period: Span,
+    /// The most reviews of the project at work at once: queued, running or
+    /// blocked. One that waits for its author does not count. The intake takes
+    /// no more pull requests at the limit, and a person who claims one still
+    /// can. `None`, as by default, has no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_open: Option<u32>,
     /// Let the review approve the pull request or request changes. Off, it
     /// only comments.
     pub verdict: bool,
@@ -86,6 +92,7 @@ impl Default for PrReviewSettings {
             agents: Vec::new(),
             max_rounds: Rounds::default(),
             quiet_period: Span::secs(10 * 60),
+            max_open: None,
             verdict: false,
             access: ReviewAccess::default(),
             footers: ReviewFooters::default(),
@@ -142,6 +149,9 @@ impl PrReviewSettings {
         if self.quiet_period.0 > std::time::Duration::from_secs(3_600) {
             // A wait for the author lasts an hour at most (`lifecycle::quiet`).
             bail!("pr_review.quiet_period is at most 1h");
+        }
+        if self.max_open == Some(0) {
+            bail!("pr_review.max_open must be 1 or more; leave it out for no limit");
         }
         for (i, agent) in self.agents.iter().enumerate() {
             if self.agents.iter().take(i).any(|a| a == agent) {
@@ -245,13 +255,17 @@ mod tests {
         );
         assert_eq!(settings.access, ReviewAccess::ReadOnly);
         assert_eq!(settings.quiet_period, Span::secs(600));
+        assert_eq!(settings.max_open, None, "no limit");
     }
 
     #[test]
-    fn a_wait_is_an_hour_at_most() {
+    fn a_wait_is_an_hour_at_most_and_a_limit_one_or_more() {
         assert_eq!(read("quiet_period: 0").unwrap().quiet_period, Span::secs(0));
         assert!(read("quiet_period: 1h").is_ok());
         assert!(read("quiet_period: 61m").is_err());
+        assert_eq!(read("max_open: 2").unwrap().max_open, Some(2));
+        assert!(read("max_open: 0").is_err());
+        assert!(read("max_open: -1").is_err());
     }
 
     #[test]
