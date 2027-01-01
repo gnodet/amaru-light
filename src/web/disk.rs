@@ -99,7 +99,9 @@ async fn clean(State(web): State<Web>, body: Option<Json<CleanBody>>) -> ApiResu
 }
 
 /// Free the build output of the worktrees kept for a review or blocked, as
-/// `amaru clean --build` does. The daemon's jobs are kept out through
+/// `amaru clean --build` does, and of the tickets whose job waits for a
+/// worker slot, which this request reads from the daemon's own queue
+/// (`Services::slots`). The daemon's jobs are kept out through
 /// `Services::cleaning`, which the scheduler shares.
 async fn free_build(web: &Web, dry_run: bool) -> ApiResult<Value> {
     // In a task of its own: closing the page drops this request, and with it

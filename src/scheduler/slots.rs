@@ -385,6 +385,14 @@ impl Slots {
         lock(&self.inner).holders.values().any(|(h, _)| *h == id)
     }
 
+    /// Whether ticket `id` waits in the queue and holds no slot: its job
+    /// runs nothing yet. Both are read under one lock, so a ticket being
+    /// granted its slot is never seen as both, nor as neither.
+    pub fn only_waits(&self, id: i64) -> bool {
+        let inner = lock(&self.inner);
+        inner.waiting.iter().any(|w| w.id == id) && !inner.holders.values().any(|(h, _)| *h == id)
+    }
+
     /// Follow a changed `max_parallel`. Holders above a smaller capacity
     /// keep their slot until they free it.
     pub fn resize(&self, capacity: usize) {
@@ -411,6 +419,17 @@ impl Slots {
     pub fn age(&self, id: i64, by: Duration) {
         for waiter in lock(&self.inner).waiting.iter_mut().filter(|w| w.id == id) {
             waiter.since = waiter.since.checked_sub(by).unwrap_or(waiter.since);
+        }
+    }
+
+    /// Ask for a slot for ticket `id` in `state` from outside the scheduler,
+    /// as its `dispatch` does. Dropping what comes back gives the request, or
+    /// the slot it got, back.
+    #[cfg(test)]
+    pub(crate) fn request(self: &Arc<Self>, id: i64, state: State) -> Box<dyn std::any::Any> {
+        match self.acquire(id, state, step_rank(state)) {
+            Take::Now(guard) => Box::new(guard),
+            Take::Wait(pending) => Box::new(pending),
         }
     }
 
@@ -454,6 +473,21 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_ticket_in_the_queue_without_a_slot_only_waits() {
+        let slots = Arc::new(Slots::new(1));
+        let held = now(&slots, 1);
+        let (_, pending) = wait(&slots, 2, State::Checking, 5);
+        assert!(!slots.only_waits(1));
+        assert!(slots.only_waits(2));
+        assert!(!slots.only_waits(3));
+        drop(held);
+        // Granted, though its job has not taken the slot yet.
+        assert!(!slots.only_waits(2) && slots.holds(2));
+        drop(pending);
+        assert!(!slots.only_waits(2) && !slots.holds(2));
     }
 
     #[tokio::test]

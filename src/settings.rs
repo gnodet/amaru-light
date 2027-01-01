@@ -988,7 +988,8 @@ impl Default for WorkspaceSettings {
 /// A command that frees a worktree's build output and leaves the rest of
 /// it alone, such as `cargo clean`, `mvn -q clean` or
 /// `rm -rf node_modules dist`. It runs in the worktrees of tickets waiting
-/// for a review, and of blocked ones still kept.
+/// for a review, of blocked ones still kept, and of tickets whose job waits
+/// for a worker slot.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CleanSettings {

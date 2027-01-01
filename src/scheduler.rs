@@ -291,10 +291,12 @@ impl Scheduler {
     }
 
     /// Free, beside the loop, the build output of the worktrees kept for a
-    /// review or blocked, in the projects that set `workspace.clean`, once
-    /// they have been untouched for `clean.after`. Tickets dispatched while
-    /// it runs are safe: `dispatch` skips those being freed, and the pass
-    /// reads each ticket again once it holds it.
+    /// review, blocked, or of tickets whose job waits for a slot, in the
+    /// projects that set `workspace.clean`, once they have been untouched
+    /// for `clean.after`. Tickets dispatched while it runs are safe:
+    /// `dispatch` skips those being freed, a waiting job that gets its slot
+    /// waits for the clean to end, and the pass reads each ticket again once
+    /// it holds it.
     fn free_build(self: &Arc<Self>) {
         let svc = self.svc();
         let wanted = svc
@@ -413,6 +415,7 @@ mod sign_in;
 mod slots;
 
 pub use rest::{Errors, Resting};
+pub(crate) use run::WAITING_FOR_SLOT;
 pub(crate) use slots::{Place, Slots};
 
 #[cfg(test)]
