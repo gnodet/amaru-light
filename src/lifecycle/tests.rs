@@ -3780,6 +3780,7 @@ fn with_own_login(fake: &mut Fake, name: &str) -> String {
     let mut runtime = settings.daemon.agents["other"].clone();
     let dir = fake.dir.path().join(name).display().to_string();
     runtime.env.insert("CLAUDE_CONFIG_DIR".into(), dir);
+    crate::testing::off_the_cloud(&mut runtime);
     settings.daemon.agents.insert(name.into(), runtime);
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     fake.svc.resolve(name).unwrap().login()

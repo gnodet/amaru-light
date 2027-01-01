@@ -345,6 +345,8 @@ fn cloud(dir: &std::path::Path, switch: &str, provider: &str) -> AgentSettings {
     agent
         .env
         .insert("HOME".to_owned(), dir.display().to_string());
+    // Only `switch` is on, whatever the daemon's environment says.
+    crate::testing::off_the_cloud(&mut agent);
     agent.env.insert(switch.to_owned(), "1".to_owned());
     agent
 }

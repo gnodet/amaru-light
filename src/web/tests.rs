@@ -957,6 +957,7 @@ async fn a_finished_sign_in_clears_the_rejections_of_its_login() {
     // fails while it is signed out.
     let agent = settings.daemon.agents.get_mut("claude").unwrap();
     agent.login = Some(vec!["auth".into(), "status".into()]);
+    crate::testing::off_the_cloud(agent);
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     let app = router(Arc::clone(&fake.svc), None);
     let resolved = fake.svc.resolve("claude").unwrap();

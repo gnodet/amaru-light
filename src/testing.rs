@@ -1631,6 +1631,15 @@ fn write_settings(root: &Path, check: &str, extra: &str, guard: &str) -> PathBuf
     root.join("daemon.yaml")
 }
 
+/// Switch `agent`'s cloud back ends off in its own environment, which wins over
+/// the daemon's: a test run where `CLAUDE_CODE_USE_VERTEX` is set, as in an
+/// agent's session, must not make the runtime wait for cloud credentials.
+pub fn off_the_cloud(agent: &mut crate::settings::AgentSettings) {
+    for switch in agent.driver.cli().cloud {
+        agent.env.insert((*switch).to_owned(), "0".to_owned());
+    }
+}
+
 /// How often a test looks, every 50 ms, for what must happen before it gives
 /// up. Only a hang takes that long: a ticket starts more than a hundred
 /// processes, which takes many seconds on a busy machine that scans each one.
