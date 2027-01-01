@@ -870,7 +870,10 @@ async fn a_host_over_its_lowered_slots_keeps_them_from_an_outranking_waiter() {
 /// the daemon's machine at `max_parallel`; its check (`check`) is the
 /// project's.
 async fn hosted_at(check: &str, max_parallel: usize) -> (Fake, Arc<Hub>, Arc<Scheduler>) {
-    let fake = Fake::with_daemon(check, "", "hosts: {enabled: true}\n").await;
+    // The quiet period is off in the project file, not only in the fake's
+    // settings: `set_policy` reads the settings again from the files.
+    let review = "review: {reviewers: [me], quiet_period: 0s}\n";
+    let fake = Fake::with_daemon(check, review, "hosts: {enabled: true}\n").await;
     let hub = Hub::new();
     let mut svc = (*fake.svc).clone();
     svc.hub = Some(Arc::clone(&hub));
