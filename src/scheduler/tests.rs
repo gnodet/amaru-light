@@ -3240,7 +3240,7 @@ async fn two_conflicting_parents(fake: &Fake, scheduler: &Arc<Scheduler>) -> Str
 async fn parents_the_agent_cannot_merge_leave_a_ticket_waiting_until_one_moves() {
     let fake = Fake::new("").await;
     let scheduler = scheduler(&fake, Intake::Manual);
-    let second_branch = two_conflicting_parents(&fake, &scheduler).await;
+    let second_branch = Box::pin(two_conflicting_parents(&fake, &scheduler)).await;
     let comments = fake.forge.state().comments.len();
     // The agent gets one turn on the merge, and leaves it unfinished.
     std::fs::write(fake.dir.path().join("agent/leave-merge"), "").unwrap();
@@ -3635,7 +3635,7 @@ async fn the_intake_claims_only_what_the_free_slots_take() {
     settle(&scheduler).await;
     fake.forge
         .update_issue(6, |i| i.labels.push("urgent".into()));
-    settle_claiming(&fake, &scheduler, 6, max).await;
+    Box::pin(settle_claiming(&fake, &scheduler, 6, max)).await;
     assert_eq!(claimed(&fake), [4, 1, 6, 2, 3, 5]);
 }
 

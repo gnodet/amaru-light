@@ -23,7 +23,9 @@ async fn reviewing(extra: &str) -> (Fake, Arc<Scheduler>) {
     let project = format!("pr_review: {{enabled: true{extra}}}\n");
     let fake = Fake::with_project("", &project).await;
     let scheduler = scheduler(&fake, Intake::Autonomous);
-    settle(&scheduler).await;
+    // Boxed: with the fake, the poll's future is too large to keep on the
+    // stack of every test (clippy's `large_futures` on x86_64).
+    Box::pin(settle(&scheduler)).await;
     (fake, scheduler)
 }
 
@@ -229,7 +231,9 @@ async fn reviewing_as_the_bot(extra: &str) -> (Fake, Arc<Scheduler>) {
     let fake = Fake::with_daemon("", &project, "bot_login: amaru-bot\n").await;
     fake.forge.state().login = Some("amaru-bot".into());
     let scheduler = scheduler(&fake, Intake::Autonomous);
-    settle(&scheduler).await;
+    // Boxed: with the fake, the poll's future is too large to keep on the
+    // stack of every test (clippy's `large_futures` on x86_64).
+    Box::pin(settle(&scheduler)).await;
     (fake, scheduler)
 }
 
@@ -923,7 +927,9 @@ async fn reviewing_and_cleaning() -> (Fake, Arc<Scheduler>) {
                    workspace:\n  clean: {run: \"sh clean.sh\", after: 0s}\n";
     let fake = Fake::with_project("", project).await;
     let scheduler = scheduler(&fake, Intake::Autonomous);
-    settle(&scheduler).await;
+    // Boxed: with the fake, the poll's future is too large to keep on the
+    // stack of every test (clippy's `large_futures` on x86_64).
+    Box::pin(settle(&scheduler)).await;
     (fake, scheduler)
 }
 
