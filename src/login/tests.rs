@@ -298,6 +298,11 @@ fn cloud(dir: &std::path::Path, switch: &str, provider: &str) -> AgentSettings {
     agent
         .env
         .insert("HOME".to_owned(), dir.display().to_string());
+    // The other switches off, so that the host's environment, where the
+    // agent running the tests may itself use a cloud, cannot turn one on.
+    for other in agent.driver.cli().cloud {
+        agent.env.insert((*other).to_owned(), "0".to_owned());
+    }
     agent.env.insert(switch.to_owned(), "1".to_owned());
     agent
 }

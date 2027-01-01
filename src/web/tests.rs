@@ -908,6 +908,11 @@ async fn a_finished_sign_in_clears_the_rejections_of_its_login() {
     // fails while it is signed out.
     let agent = settings.daemon.agents.get_mut("claude").unwrap();
     agent.login = Some(vec!["auth".into(), "status".into()]);
+    // No cloud, whatever the host's environment says: the agent running the
+    // tests may itself use one.
+    for switch in agent.driver.cli().cloud {
+        agent.env.insert((*switch).to_owned(), "0".to_owned());
+    }
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     let app = router(Arc::clone(&fake.svc), None);
     let resolved = fake.svc.resolve("claude").unwrap();
