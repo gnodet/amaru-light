@@ -149,6 +149,29 @@ impl Job<'_> {
     }
 }
 
+/// The claims in `repo`, as `amaru claims` lists them: one GitHub call for
+/// the list, and two for each claim. A claim released as it is read is left
+/// out.
+pub async fn claims_of(svc: &Services, repo: &str) -> Result<Vec<Claim>> {
+    let mut found = Vec::new();
+    for name in svc.forge.claims(repo).await? {
+        found.extend(svc.forge.claim(repo, &name).await?);
+    }
+    Ok(found)
+}
+
+/// Delete the claim `name` of `repo` for a person, as `amaru claims release`
+/// does; `name` may be the whole ref. False when it was gone already. A ticket
+/// of this installation that still works on the issue goes on: release only
+/// the claims nobody works under.
+pub async fn release_by_hand(svc: &Services, repo: &str, name: &str) -> Result<bool> {
+    let name = name.strip_prefix(claim::PREFIX).unwrap_or(name);
+    if name.is_empty() || name.contains('/') {
+        bail!("{name:?} is not a claim: give its name, such as github-12, or its ref");
+    }
+    svc.forge.release_claim(repo, name).await
+}
+
 /// Let go of the claims of finished tickets: delete the ref, or keep it for an
 /// issue that nothing closes. Run on every poll; it reads the store only, and
 /// calls GitHub once per claim to delete. Tickets with a job running are left

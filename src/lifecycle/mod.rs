@@ -62,7 +62,7 @@ use tokio::sync::Notify;
 pub use approval::{keep_last_notes, refresh_decision};
 pub use branch::delete_owed;
 pub(crate) use build::{describe as describe_build, poll as poll_build};
-pub use claim::release_claims;
+pub use claim::{claims_of, installation, release_by_hand, release_claims};
 #[cfg(test)]
 pub use graph::disagreement;
 pub use graph::{

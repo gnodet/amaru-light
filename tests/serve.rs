@@ -8626,3 +8626,75 @@ async fn without_shared_claims_no_claim_reaches_github() {
     assert!(claims.is_empty(), "{claims:?}");
     check_invariants(&world);
 }
+
+/// Run `amaru` with `args` and give back what it printed; it must succeed.
+async fn amaru_says(world: &World, args: &[&str]) -> String {
+    let out = world.amaru(args).output().await.unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "amaru {args:?}: {error}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// An installation claims an issue and goes away: a person sees its claim with
+/// `amaru claims` and releases it, and another installation claims the issue.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_person_releases_the_claim_an_installation_left() {
+    let mut gone = World::new(&SHARED).await;
+    gone.hub.grant("me/app", "bot").unwrap();
+    gone.start();
+    let number = claim_by_hand(&gone, "Add a feature").await;
+    gone.wait_for(number, "AWAITING_REVIEW").await;
+    gone.kill().await;
+    let mut other = World::beside(&gone, &SHARED);
+    other.start();
+    let name = format!("github-{number}");
+    let listed = amaru_says(&other, &["claims", "me/app"]).await;
+    assert!(listed.starts_with(&format!("{name}  bot@")), "{listed}");
+    assert!(listed.contains("  since 20"), "{listed}");
+    assert!(!listed.contains("this installation"), "{listed}");
+    let released = amaru_says(&other, &["claims", "release", "me/app", &name]).await;
+    assert_eq!(released.trim(), format!("released {name} in me/app"));
+    assert!(claim_refs(&other).await.is_empty());
+    let claim = json!({ "issue": format!("me/app#{number}") });
+    let (status, answer) = call(&other, "POST", "/api/tickets", &claim).await;
+    assert_eq!(status, 201, "{answer}");
+    let ticket = other
+        .ticket_where(number, "it holds the claim", |t| {
+            t["claim"] == name.as_str()
+        })
+        .await;
+    assert_ne!(ticket["state"], "CANCELLED", "{ticket:#?}");
+    let listed = amaru_says(&other, &["claims", "me/app"]).await;
+    assert!(listed.contains("(this installation)"), "{listed}");
+    check_invariants(&other);
+}
+
+/// Without write access to `me/app` no claim can be made: the ticket blocks
+/// before any agent turn, and the project's access check says why.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn shared_claims_without_write_access_start_no_work() {
+    let setup = Setup {
+        intake: ", shared_claims: true",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    world.start();
+    let number = claim_by_hand(&world, "Add a feature").await;
+    let ticket = world.wait_for(number, "BLOCKED").await;
+    let reason = ticket["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("needs the Write role"), "{reason}");
+    assert!(world.turns().is_empty(), "{:#?}", world.turns());
+    let mut checks = String::new();
+    for _ in 0..60 {
+        let (_, info) = api_json(&world, "GET", "/api/info").await;
+        checks = info["projects"][0]["access"]["checks"].to_string();
+        if checks.contains("github:claims") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(checks.contains("needs the Write role"), "{checks}");
+    check_invariants(&world);
+}

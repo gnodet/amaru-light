@@ -60,6 +60,9 @@ pub struct Uses {
     pub labels_pulls: bool,
     /// It asks reviewers to look again.
     pub asks_again: bool,
+    /// Where it claims each issue with a ref (`intake.shared_claims`), which
+    /// needs write access there: `repo`, or `None` when it shares no claims.
+    pub claims_in: Option<String>,
 }
 
 impl Uses {
@@ -108,6 +111,7 @@ pub async fn check(forge: &dyn Forge, uses: &Uses, bot: Option<&str>) -> Found {
         .findings
         .push(readable("github:repo", &uses.repo, &upstream));
     found.findings.extend(push(forge, uses, own).await);
+    found.findings.extend(claimable(uses, own));
     let mut account = bot.map(str::to_owned);
     if let Some(bot) = bot {
         let login = forge.login().await;
@@ -142,6 +146,7 @@ pub async fn missing(forge: &dyn Forge, uses: &Uses, account: Option<String>) ->
         issues = known(&access);
         findings.push(readable("github:repo", repo, &access));
     }
+    findings.extend(claimable(uses, known(&upstream)));
     findings.retain(|one| one.outcome != Outcome::Ok);
     findings.extend(lacking(forge, uses, account, known(&upstream), issues).await);
     findings
@@ -191,6 +196,28 @@ fn pushable(to: &str, access: Access, fork: bool) -> Finding {
         Err(e) => (Outcome::Failed, format!("{e:#}")),
     };
     Finding::new("github:push", "Push access", outcome, detail)
+}
+
+/// Whether the account may make the claims in the project's repository. `None`
+/// when the project shares no claims, or its rights there are not known: that
+/// is said already.
+fn claimable(uses: &Uses, own: Option<Rights>) -> Option<Finding> {
+    let repo = uses.claims_in.as_deref()?;
+    let (outcome, detail) = if own?.push() {
+        (Outcome::Ok, format!("can claim issues in {repo}"))
+    } else {
+        let why = format!(
+            "intake.shared_claims claims each issue with a ref in {repo}, which needs the \
+             Write role there: no work starts until the account has it"
+        );
+        (Outcome::Failed, why)
+    };
+    Some(Finding::new(
+        "github:claims",
+        "Shared claims",
+        outcome,
+        detail,
+    ))
 }
 
 /// Whether the account is the configured bot.

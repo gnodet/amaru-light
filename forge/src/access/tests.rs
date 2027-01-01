@@ -57,6 +57,7 @@ fn uses() -> Uses {
         issues: Some("acme/app".into()),
         labels_pulls: false,
         asks_again: true,
+        claims_in: None,
     }
 }
 
@@ -119,4 +120,33 @@ fn a_token_is_refused_unknown_or_someones() {
         assert_eq!(found.outcome, outcome, "{message}");
         assert_eq!(found.detail == message, outcome == Outcome::Failed);
     }
+}
+
+#[tokio::test]
+async fn shared_claims_need_write_access() {
+    let shared = Uses {
+        claims_in: Some("acme/app".into()),
+        ..uses()
+    };
+    let (forge, _) = github([
+        ("repos/acme/app", repository("triage")),
+        ("repos/bot/app", repository("write")),
+    ]);
+    let found = missing(&forge, &shared, None).await;
+    let said: Vec<_> = found.iter().map(|f| (f.id, f.outcome)).collect();
+    assert_eq!(said, [("github:claims", Outcome::Failed)]);
+    assert!(
+        found[0].detail.contains("needs the Write role"),
+        "{}",
+        found[0].detail
+    );
+    assert!(missing(&forge, &uses(), None).await.is_empty());
+    let (forge, _) = github([
+        ("repos/acme/app", repository("write")),
+        ("repos/bot/app", repository("write")),
+    ]);
+    assert!(missing(&forge, &shared, None).await.is_empty());
+    let found = check(&forge, &shared, None).await;
+    let claims = found.findings.iter().find(|f| f.id == "github:claims");
+    assert_eq!(claims.map(|f| f.outcome), Some(Outcome::Ok));
 }

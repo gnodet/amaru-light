@@ -188,6 +188,7 @@ fn uses(project: &ProjectSettings) -> Uses {
         issues,
         labels_pulls: project.pr_review.enabled,
         asks_again: project.review.respond && project.review.rerequest,
+        claims_in: project.intake.shared_claims.then(|| project.repo.clone()),
     }
 }
 

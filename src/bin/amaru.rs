@@ -8,7 +8,7 @@ use amaru_light::{
     configure::{self, Document},
     diagnostics::{self, Status},
     guard::{Guard, Loaded},
-    lifecycle::Services,
+    lifecycle::{self, Services},
     live::Live,
     scheduler::{Intake, Scheduler},
     settings::{Level, Settings},
@@ -154,12 +154,37 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// List the claims in a repository that installations sharing it made
+    /// (`intake.shared_claims`), or release one.
+    Claims(ClaimsArgs),
     /// Check the tools and credentials the daemon needs.
     Doctor,
     /// Write the runtimes, projects and policy to a file, or take them from
     /// one.
     #[command(subcommand)]
     Config(ConfigCommand),
+}
+
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct ClaimsArgs {
+    #[command(subcommand)]
+    command: Option<ClaimsCommand>,
+    /// The repository, `owner/name`: list who holds which issue, and since
+    /// when.
+    repo: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ClaimsCommand {
+    /// Delete a claim, such as one an installation that is gone left: the
+    /// issue is free for any installation again.
+    Release {
+        /// The repository, `owner/name`.
+        repo: String,
+        /// The claim's name, such as `github-12`, or its ref.
+        claim: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -270,6 +295,7 @@ async fn operate(svc: &Services, command: Command) -> Result<()> {
         Command::Agent { ticket, agent } => switch_agent(svc, ticket, &agent),
         Command::DefaultAgent { repo, agent } => default_agent(svc, &repo, agent.as_deref()),
         Command::Cancel { ticket } => cancel(svc, ticket).await,
+        Command::Claims(args) => claims(svc, args).await,
         _ => unreachable!("dispatch runs the other commands"),
     }
 }
@@ -503,6 +529,46 @@ fn print_claim(claim: &Claimed) {
             t.state
         ),
     }
+}
+
+async fn claims(svc: &Services, args: ClaimsArgs) -> Result<()> {
+    if let Some(ClaimsCommand::Release { repo, claim }) = args.command {
+        let deleted = lifecycle::release_by_hand(svc, &repo, &claim).await?;
+        let done = if deleted {
+            "released"
+        } else {
+            "no such claim:"
+        };
+        println!("{done} {claim} in {repo}");
+        return Ok(());
+    }
+    let repo = args.repo.context("give a repository, owner/name")?;
+    let me = lifecycle::installation(svc)?;
+    let found = lifecycle::claims_of(svc, &repo).await?;
+    if found.is_empty() {
+        println!("no claims in {repo}");
+    }
+    for claim in found {
+        println!("{}", claim_line(&claim, &me.id));
+    }
+    Ok(())
+}
+
+/// One claim, as `amaru claims` lists it: the issue, who holds it, since when.
+fn claim_line(claim: &amaru_light::forge::claim::Claim, me: &str) -> String {
+    let holder = if claim.installation.is_empty() {
+        "made by hand".to_owned()
+    } else if claim.installation == me {
+        format!("{} (this installation)", claim.holder)
+    } else {
+        claim.holder.clone()
+    };
+    let since = if claim.since.is_empty() {
+        "?"
+    } else {
+        &claim.since
+    };
+    format!("{}  {holder}  since {since}", claim.name)
 }
 
 fn switch_agent(svc: &Services, ticket: i64, agent: &str) -> Result<()> {

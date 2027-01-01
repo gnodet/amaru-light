@@ -147,6 +147,8 @@ fn uses(needs: &Needs) -> Uses {
         },
         labels_pulls: needs.labels_pulls,
         asks_again: needs.asks_again,
+        // Runtime shares no claims between installations yet.
+        claims_in: None,
     }
 }
 

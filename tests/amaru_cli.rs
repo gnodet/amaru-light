@@ -53,10 +53,25 @@ fn lists_commands() {
     let (ok, text) = amaru(dir.path(), &["--help"]);
     assert!(ok);
     for command in [
-        "serve", "claim", "drain", "status", "unblock", "guide", "cancel", "clean", "doctor",
+        "serve", "claim", "drain", "status", "unblock", "guide", "cancel", "clean", "claims",
+        "doctor",
     ] {
         assert!(text.contains(command), "{command}");
     }
+}
+
+#[test]
+fn claims_need_a_repository_or_a_release() {
+    let dir = setup();
+    let (ok, text) = amaru(dir.path(), &["claims", "--help"]);
+    assert!(ok, "{text}");
+    assert!(text.contains("release"), "{text}");
+    let (ok, text) = amaru(dir.path(), &["claims"]);
+    assert!(!ok);
+    assert!(text.contains("give a repository"), "{text}");
+    let (ok, text) = amaru(dir.path(), &["claims", "release", "me/app", "a/b"]);
+    assert!(!ok);
+    assert!(text.contains("is not a claim"), "{text}");
 }
 
 #[test]

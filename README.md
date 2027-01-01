@@ -99,6 +99,16 @@ and `AMARU_LISTEN` set the file, the state directory and the address.
 Enterprise host instead of github.com.
 `amaru doctor` prints the same checks as the setup.
 
+Several installations can share a repository: with `intake.shared_claims: true`
+in the project, a ticket claims its issue with a ref
+(`refs/amaru/claims/github-12`) in the repository before any agent turn, and
+stops when another installation holds it. The bot needs the Write role there;
+`amaru doctor` says when it is missing. A finished ticket deletes its claim,
+except when its issue stays open (Jira, `tickets_from`, an analysis): then the
+claim keeps the others off it. `amaru claims owner/name` lists the claims,
+and `amaru claims release owner/name github-12` deletes one that an
+installation which is gone left.
+
 Building from source needs Rust (see `rust-toolchain.toml`) and Node.js 22
 or later, for the web page.
 
