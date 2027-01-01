@@ -349,6 +349,11 @@ fn cloud(dir: &std::path::Path, switch: &str, provider: &str) -> AgentSettings {
     agent
         .env
         .insert("HOME".to_owned(), dir.display().to_string());
+    // The other back end is off whatever the machine running the tests sets:
+    // a runtime's own value wins over the daemon's environment.
+    for other in ["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK"] {
+        agent.env.insert(other.to_owned(), "0".to_owned());
+    }
     agent.env.insert(switch.to_owned(), "1".to_owned());
     agent
 }

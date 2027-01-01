@@ -921,6 +921,14 @@ async fn a_finished_sign_in_clears_the_rejections_of_its_login() {
     // fails while it is signed out.
     let agent = settings.daemon.agents.get_mut("claude").unwrap();
     agent.login = Some(vec!["auth".into(), "status".into()]);
+    // Not a cloud runtime, whatever the machine running the tests sets: a
+    // runtime's own value wins over the daemon's environment.
+    agent
+        .env
+        .insert("CLAUDE_CODE_USE_VERTEX".into(), "0".into());
+    agent
+        .env
+        .insert("CLAUDE_CODE_USE_BEDROCK".into(), "0".into());
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     let app = router(Arc::clone(&fake.svc), None);
     let resolved = fake.svc.resolve("claude").unwrap();
