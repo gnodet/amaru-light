@@ -714,7 +714,7 @@ impl Store {
         let (repo, pull) = (new.repo.to_owned(), new.pull);
         let mut ticket = Ticket::new(0, repo, pull.number, pull.title.clone(), new.origin);
         ticket.kind = Kind::PullRequest;
-        ticket.data = crate::ticket::TicketData::Review;
+        ticket.data = crate::ticket::TicketData::Review(Box::default());
         ticket.work_on_pull(pull.number);
         let claimed = serde_json::json!({
             "origin": new.origin, "goal": Goal::Review.as_str(), "pr": pull.number,

@@ -60,7 +60,7 @@ fn tells_what_waits_for_a_person() {
 #[test]
 fn a_ticket_that_reviews_asks_for_no_review() {
     let mut reviewer = ticket();
-    reviewer.data = TicketData::Review;
+    reviewer.data = TicketData::Review(Box::default());
     let told = |to: &str| {
         let made = classify(&Note::of("STATE", &json!({ "to": to })), &reviewer);
         made.map(|d| d.kind)

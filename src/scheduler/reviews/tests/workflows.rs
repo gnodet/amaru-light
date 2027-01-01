@@ -69,7 +69,7 @@ fn map_two_steps(fake: &Fake) {
 
 /// Map `gated` to a review that a person approves before it is posted, and
 /// that waits for new commits when they do not.
-fn map_gated(fake: &Fake) {
+pub(super) fn map_gated(fake: &Fake) {
     let nodes = [
         step("review", "review", ""),
         approval(),
@@ -89,13 +89,13 @@ fn map_gated(fake: &Fake) {
     map(fake, "gated", &nodes, &edges);
 }
 
-async fn push_labelled(fake: &Fake, number: u64, labels: &[&str]) {
+pub(super) async fn push_labelled(fake: &Fake, number: u64, labels: &[&str]) {
     fake.push_pull(number, "parser.txt", "new").await;
     let labels: Vec<String> = labels.iter().map(|&l| l.to_owned()).collect();
     fake.update_pull(number, |p| p.labels.clone_from(&labels));
 }
 
-fn run_of(fake: &Fake, ticket: &Ticket) -> Run {
+pub(super) fn run_of(fake: &Fake, ticket: &Ticket) -> Run {
     let query = RunQuery {
         ticket: Some(ticket.id),
         limit: 1,

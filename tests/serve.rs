@@ -8449,6 +8449,78 @@ async fn a_limit_of_one_reviews_the_second_once_the_first_is_posted() {
     check_invariants(&world);
 }
 
+/// The review of alice's pull request asks for a change on a line and waits
+/// for her next push, and a person adopts the pull request in `mode`: the
+/// review ends with a link to the new ticket, which fixes the finding first.
+/// Gives the pull request, the head of alice's branch, the bot's line comment,
+/// and the new ticket once it waits for reviewers.
+async fn adopted_under_review(mode: &str) -> (World, u64, String, Comment, Value) {
+    let (mut world, pr, _) = alice_is_reviewed(2, "0", &["Say what is done"]).await;
+    let mut first = reviewer("request_changes", "Problems.");
+    first["comments"] = json!([{ "path": "feature.txt", "line": 1, "body": "Say what is done" }]);
+    world.scenario(&json!({ "turns": [first, docs_turn()] }));
+    if mode == "babysit" {
+        world.hub.grant("alice/app", "bot").unwrap();
+    }
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comment = bots_line_comments(&world, pr).remove(0);
+    let alice_head = head(&world, "alice/app", ALICE_BRANCH).await;
+    claimed(&world, &format!("me/app#{pr}"), mode).await;
+    let what = "the adopting ticket waits for reviewers";
+    let waits = |t: &Value| t["data"]["from_review"].is_number() && t["state"] == "AWAITING_REVIEW";
+    let ticket = world.ticket_where(pr, what, waits).await;
+    let review = world.wait_for(pr, "CANCELLED").await;
+    assert_eq!(review["data"]["adopted_in"], ticket["id"]);
+    assert_eq!(ticket["data"]["from_review"], review["id"]);
+    let reason = format!("adopted in ticket {}", ticket["id"]);
+    assert_eq!(review["reason"], reason.as_str());
+    assert_eq!(
+        kinds(&world)[..2],
+        ["review_pr", "address_review"],
+        "fixes first"
+    );
+    assert_eq!(reviews_by_the_bot(&world, pr).len(), 1, "no review since");
+    (world, pr, alice_head, comment, ticket)
+}
+
+/// Amaru reviews alice's pull request and a person takes it over: the new pull
+/// request holds her commits and the fix, and supersedes hers.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pull_request_under_review_is_taken_over() {
+    let (world, pr, alice_head, comment, ticket) = Box::pin(adopted_under_review("takeover")).await;
+    let new = took_over(&world, pr, &ticket, &alice_head).await;
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(comment.id);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    let branch = format!("{}:docs.txt", new.pr.unwrap().head_ref);
+    assert_eq!(
+        git(&world.hub.repo_path("bot/app"), &["show", &branch]).await,
+        "docs"
+    );
+    check_invariants(&world);
+}
+
+/// The same with a babysit: the fix is on alice's branch, and the thread of the
+/// finding is answered.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pull_request_under_review_is_babysat() {
+    let (world, pr, _, comment, ticket) = Box::pin(adopted_under_review("babysit")).await;
+    assert_eq!(ticket["pr_number"], pr);
+    let fork = world.hub.repo_path("alice/app");
+    let pushed = format!("{ALICE_BRANCH}:docs.txt");
+    assert_eq!(git(&fork, &["show", &pushed]).await, "docs");
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(comment.id);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
+    check_invariants(&world);
+}
+
 /// Wait until the daemon listed the open pull requests twice more: what the
 /// first list asked for is claimed by then.
 async fn wait_for_two_polls(world: &World) {

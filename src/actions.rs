@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 
+mod adopt_review;
 mod follow_ups;
 pub use follow_ups::{
     dismiss_follow_up, fix_follow_up, follow_up_status, issue_title, issues_in,
@@ -149,7 +150,7 @@ pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Resu
         svc.check_agent_account(r.project, agent)?;
     }
     if let Some(existing) = claimed_already(svc, &r)? {
-        return Box::pin(claimed_again(svc, existing, opts.adopt_mode)).await;
+        return Box::pin(claimed_again(svc, (r.project, &opts), existing)).await;
     }
     Box::pin(claim_new(svc, &r, &opts)).await
 }
@@ -328,18 +329,16 @@ fn claimed_already(svc: &Services, r: &Ref<'_>) -> Result<Option<Ticket>> {
 /// A claim of something that already has a ticket. With a mode, it settles
 /// how a blocked ticket adopts the pull request it asked about, and lets it
 /// go on. Only a ticket that asked (`awaiting_mode`) changes: one already
-/// adopted keeps its mode.
+/// adopted keeps its mode. A review ticket hands its pull request over to a
+/// new ticket that adopts it in that mode.
 async fn claimed_again(
     svc: &Services,
+    (project, opts): (&ProjectSettings, &ClaimOpts<'_>),
     mut ticket: Ticket,
-    mode: Option<AdoptMode>,
 ) -> Result<Claimed> {
-    if mode.is_some() && ticket.goal() == Goal::Review {
-        bail!(
-            "ticket {} reviews {}: cancel it to have Amaru work on the pull request",
-            ticket.id,
-            ticket.reference()
-        );
+    let mode = opts.adopt_mode;
+    if let (Some(mode), Goal::Review) = (mode, ticket.goal()) {
+        return Box::pin(adopt_review::adopt(svc, project, ticket, mode, opts)).await;
     }
     let awaiting = ticket.awaiting_mode().is_some();
     let Some(mode) = mode.filter(|_| awaiting) else {
@@ -453,7 +452,6 @@ fn is_not_found(result: &Result<Claimed>) -> bool {
     result.as_ref().is_err_and(crate::forge::is_not_found)
 }
 
-#[allow(clippy::too_many_lines)]
 async fn claim_pr(
     svc: &Services,
     project: &ProjectSettings,
@@ -469,15 +467,20 @@ async fn claim_pr(
         return Ok(Claimed::Exists(Box::new(existing)));
     }
     let pr = svc.forge.pr(repo, pr_number).await?;
-    if !pr.open {
-        bail!("{repo}#{pr_number} is not an open pull request");
-    }
-    if pr.merged {
-        bail!("{repo}#{pr_number} is already merged");
-    }
-    let Some(mode) = opts.adopt_mode else {
-        bail!("{repo}#{pr_number} is a pull request — choose babysit or takeover");
-    };
+    let adopt = adoption(svc, project, &pr, opts.adopt_mode).await?;
+    enqueue_adopted(svc, &adopt, opts, agent)
+}
+
+/// The adoption of `pr` in `mode`, once the pull request is open, a mode was
+/// chosen, and, for a babysit, the daemon can push to its branch.
+async fn adoption(
+    svc: &Services,
+    project: &ProjectSettings,
+    pr: &crate::forge::PullRequest,
+    mode: Option<AdoptMode>,
+) -> Result<crate::db::AdoptPr> {
+    let (repo, pr_number) = (&project.repo, pr.number);
+    let mode = adoptable(repo, pr, mode)?;
     let title = resolve_title(svc, repo, pr_number).await;
     let branch = format!("{}adopt-{pr_number}", project.branch_prefix);
     let head_ref = if mode == AdoptMode::Babysit && !pr.head_ref.is_empty() {
@@ -486,18 +489,11 @@ async fn claim_pr(
         None
     };
     let push_to = if mode == AdoptMode::Babysit {
-        let Some(target) = push_target(svc, project, &pr).await? else {
-            bail!(
-                "{repo}#{pr_number} comes from {} and the daemon cannot push there; \
-                 use takeover instead",
-                pr.head_repo
-            );
-        };
-        target
+        babysit_target(svc, project, pr).await?
     } else {
         None
     };
-    let adopt = crate::db::AdoptPr {
+    Ok(crate::db::AdoptPr {
         repo: project.repo.clone(),
         number: pr_number,
         title,
@@ -510,8 +506,42 @@ async fn claim_pr(
         adopt_mode: mode,
         head_ref,
         push_to,
+    })
+}
+
+/// The mode `pr` of `repo` is adopted in, once it is open and one was chosen.
+fn adoptable(
+    repo: &str,
+    pr: &crate::forge::PullRequest,
+    mode: Option<AdoptMode>,
+) -> Result<AdoptMode> {
+    let pr_number = pr.number;
+    if !pr.open {
+        bail!("{repo}#{pr_number} is not an open pull request");
+    }
+    if pr.merged {
+        bail!("{repo}#{pr_number} is already merged");
+    }
+    mode.with_context(|| {
+        format!("{repo}#{pr_number} is a pull request — choose babysit or takeover")
+    })
+}
+
+/// Where a babysit of `pr` pushes (see [`push_target`]), or why it cannot.
+async fn babysit_target(
+    svc: &Services,
+    project: &ProjectSettings,
+    pr: &crate::forge::PullRequest,
+) -> Result<Option<String>> {
+    let Some(target) = push_target(svc, project, pr).await? else {
+        bail!(
+            "{}#{} comes from {} and the daemon cannot push there; use takeover instead",
+            project.repo,
+            pr.number,
+            pr.head_repo
+        );
     };
-    enqueue_adopted(svc, &adopt, opts, agent)
+    Ok(target)
 }
 
 async fn resolve_title(svc: &Services, repo: &str, pr_number: u64) -> String {

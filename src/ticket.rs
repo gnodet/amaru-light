@@ -471,7 +471,8 @@ pub enum TicketData {
     /// Boxed: a ticket on the stack, or in a future, pays for its size.
     Implement(Box<ImplementationData>),
     Analyze,
-    Review,
+    /// Boxed as `Implement` is.
+    Review(Box<ReviewData>),
     Backport,
 }
 
@@ -515,6 +516,18 @@ pub struct ImplementationData {
     /// The failed build, for a ticket about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Box<BuildData>>,
+    /// The review ticket whose pull request this ticket adopted: a person
+    /// adopted a pull request that Amaru was reviewing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_review: Option<i64>,
+}
+
+/// Fields that only a `Goal::Review` ticket uses.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReviewData {
+    /// The ticket that adopted the pull request; the review ended then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_in: Option<i64>,
 }
 
 /// Where an agent session lives: see `Ticket::session_pin`.
@@ -1147,13 +1160,26 @@ impl Ticket {
         self.impl_data().and_then(|d| d.awaiting_mode)
     }
 
+    /// The review ticket whose pull request this ticket adopted.
+    pub fn adopted_review(&self) -> Option<i64> {
+        self.impl_data().and_then(|d| d.from_review)
+    }
+
+    /// The ticket that adopted the pull request this review ticket was about.
+    pub fn adopted_in(&self) -> Option<i64> {
+        match &self.data {
+            TicketData::Review(d) => d.adopted_in,
+            _ => None,
+        }
+    }
+
     /// What the ticket does with its issue, read from its payload: the goal
     /// is stored once, as the tag of `data`.
     pub const fn goal(&self) -> Goal {
         match self.data {
             TicketData::Implement(_) => Goal::Implement,
             TicketData::Analyze => Goal::Analyze,
-            TicketData::Review => Goal::Review,
+            TicketData::Review(_) => Goal::Review,
             TicketData::Backport => Goal::Backport,
         }
     }
@@ -1840,7 +1866,7 @@ mod tests {
         assert_eq!(json, serde_json::json!({ "goal": "analyze" }));
         assert_eq!(serde_json::from_value::<TicketData>(json).unwrap(), analyze);
 
-        let review = TicketData::Review;
+        let review = TicketData::Review(Box::default());
         let json = serde_json::to_value(&review).unwrap();
         assert_eq!(json, serde_json::json!({ "goal": "review" }));
         assert_eq!(serde_json::from_value::<TicketData>(json).unwrap(), review);

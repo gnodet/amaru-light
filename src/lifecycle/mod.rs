@@ -74,7 +74,7 @@ pub use limit::{LimitStop, UsageLimited};
 pub use mcp::McpChoice;
 pub use notice::is_bot_notice;
 pub use plan::PLAN_FILE;
-pub use pr_review::asked_again;
+pub use pr_review::{asked_again, last_findings};
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
 pub use review::{
@@ -336,7 +336,7 @@ impl Services {
             String::new(),
             origin,
         ));
-        ticket.data = crate::ticket::TicketData::Review;
+        ticket.data = crate::ticket::TicketData::Review(Box::default());
         self.reviewers(project, &ticket)
     }
 

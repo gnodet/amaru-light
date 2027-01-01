@@ -277,6 +277,72 @@ async fn reviewing_login(svc: &Services) -> Result<String> {
     }
 }
 
+/// What the reviewers of the last round that `ticket` posted wrote, each
+/// reviewer's latest, and that round's review: from its events.
+fn last_written(svc: &Services, ticket: &Ticket) -> Result<Option<(Event, Vec<Written>)>> {
+    let posts = svc.store.events_of_kind(ticket.id, POSTED)?;
+    let Some(posted) = posts.last() else {
+        return Ok(None);
+    };
+    let after = posts.iter().rev().nth(1).map_or(0, |e| e.id);
+    let mut written: Vec<Written> = Vec::new();
+    for event in svc.store.events_of_kind(ticket.id, WRITTEN)? {
+        if event.id <= after || event.id >= posted.id || event.run_id != posted.run_id {
+            continue;
+        }
+        let new: Written = serde_json::from_value(event.payload)?;
+        written.retain(|w| w.agent != new.agent);
+        written.push(new);
+    }
+    Ok(Some((posted.clone(), written)))
+}
+
+/// What the last round that `ticket` posted on `pr` found, as the forge has it:
+/// its review, or the comment it went out as, and its comments on lines. None
+/// when that round approved without a comment on a line, or none was posted.
+/// Amaru does not keep which findings of earlier rounds are still open: whoever
+/// takes these over checks each against the code. One call for the feedback,
+/// and one for the login when `bot_login` is not set.
+pub async fn last_findings(
+    svc: &Services,
+    ticket: &Ticket,
+    pr: &PullRequest,
+) -> Result<Vec<Feedback>> {
+    let Some((posted, written)) = last_written(svc, ticket)? else {
+        return Ok(Vec::new());
+    };
+    let round: Posted =
+        serde_json::from_value(posted.payload).context("cannot read REVIEW_POSTED")?;
+    let notes = lines::of_round(&written);
+    if round.verdict == Verdict::Approve && notes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run = posted.run_id.context("the posted review has no run")?;
+    let marker = format!("<!-- amaru review {}-{run}-{} -->", ticket.id, round.round);
+    let me = reviewing_login(svc).await?;
+    let repo = &ticket.pr().context("the review has no pull request")?.repo;
+    let all = svc.forge.feedback(repo, pr).await?.feedback;
+    let found = all
+        .into_iter()
+        .filter(|f| f.author.eq_ignore_ascii_case(&me) && of_round(f, &marker, &notes));
+    Ok(found.collect())
+}
+
+/// Whether `f`, from the reviewing account, is what a round posted: its review
+/// (with `marker`), or the first comment of a thread on one of its `notes`.
+fn of_round(f: &Feedback, marker: &str, notes: &[LineNote]) -> bool {
+    let same =
+        |n: &LineNote| f.path.as_deref() == Some(n.path.as_str()) && f.body.trim() == n.body.trim();
+    match f.kind {
+        FeedbackKind::Review | FeedbackKind::Comment => f.body.contains(marker),
+        FeedbackKind::LineComment => {
+            let root = f.thread_root.is_none_or(|r| f.id == format!("line-{r}"));
+            root && notes.iter().any(same)
+        }
+        FeedbackKind::FailedCheck | FeedbackKind::Conflict => false,
+    }
+}
+
 /// What the last round of `ticket` was for. One counts also when its reviewer was
 /// blocked, when its workflow did not post the review, or when a person declined
 /// it.

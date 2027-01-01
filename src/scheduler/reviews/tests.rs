@@ -10,6 +10,7 @@ use crate::{
 };
 use std::sync::Arc;
 
+mod adopt;
 mod answers;
 mod limit;
 mod lines;
@@ -649,19 +650,6 @@ async fn guidance_reaches_a_reviewer_once_after_a_crash() {
     job.drive().await.unwrap();
     let prompt = fake.prompts().pop().unwrap();
     assert_eq!(prompt.matches("Look at the licence").count(), 1, "{prompt}");
-}
-
-#[tokio::test]
-async fn a_pull_request_under_review_is_not_adopted() {
-    let (fake, scheduler) = reviewing(", max_rounds: unlimited").await;
-    fake.push_pull(300, "parser.txt", "new").await;
-    settle(&scheduler).await;
-    let adopt = ClaimOpts {
-        adopt_mode: Some(crate::ticket::AdoptMode::Babysit),
-        ..ClaimOpts::default()
-    };
-    let error = claim(&fake.svc, "me/app#300", adopt).await.unwrap_err();
-    assert!(error.to_string().contains("cancel it"), "{error}");
 }
 
 /// A review that waits to be posted, after a try whose answer never came.
