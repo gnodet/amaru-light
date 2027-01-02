@@ -35,6 +35,10 @@ impl IssueRef {
                 from: repo,
                 number: *number,
             }),
+            Self::Fork { repo, number } => Box::new(ForkLink {
+                fork: repo,
+                number: *number,
+            }),
             Self::Jira(key) => Box::new(JiraLink(key)),
         }
     }
@@ -60,6 +64,26 @@ impl IssueLink for OwnLink {
 
     fn search_terms(&self) -> String {
         format!("{} in:body", self.0)
+    }
+}
+
+/// An issue of the project's fork, named as [`OwnLink`] names one by a pull
+/// request inside the fork: always against the fork, whatever repository the
+/// pull request was looked up on.
+struct ForkLink<'a> {
+    fork: &'a str,
+    number: u64,
+}
+
+impl IssueLink for ForkLink<'_> {
+    fn named_in(&self, pr: &PullRequestText<'_>) -> bool {
+        let fork = self.fork.to_lowercase();
+        let inside = PullRequestText { repo: &fork, ..*pr };
+        OwnLink(self.number).named_in(&inside)
+    }
+
+    fn search_terms(&self) -> String {
+        OwnLink(self.number).search_terms()
     }
 }
 

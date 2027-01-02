@@ -1,11 +1,11 @@
 //! Paging, searching and counting tickets, for the web page.
 
-use super::{Event, Listed, Store, decode, terminal_states};
-use crate::ticket::{BuildData, Decided, Kind, Origin, State, Ticket};
+use super::{Event, IN_FORK, Listed, Store, decode, terminal_states};
+use crate::ticket::{BuildData, Decided, Kind, Origin, State, Ticket, WaitingOn};
 use anyhow::Result;
 use rusqlite::{params_from_iter, types::Value as Sql};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The column a page of tickets is sorted by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,15 +26,22 @@ pub struct TicketQuery {
     pub origin: Option<String>,
     /// `implement`, `analyze`, `review` or `backport`.
     pub goal: Option<String>,
+    /// Leave out the tickets with this goal, as the Tickets list leaves out the
+    /// reviews, which have a tab of their own.
+    pub not_goal: Option<String>,
     /// The ticket kind column, e.g. `discussion` for the Discussions page.
     pub kind: Option<String>,
     /// Text found in the reference, title, branch or reason; a number
     /// matches the ticket id or the issue number.
     pub q: Option<String>,
-    /// Only tickets whose workflow run has a request open for a person.
-    pub waiting: bool,
     /// Only tickets whose reviewers decided this (`Ticket::review_decision`).
     pub decision: Option<Decided>,
+    /// Only the tickets whose move it is of this side: `Ticket::waiting_on`.
+    pub waiting_on: Option<WaitingOn>,
+    /// The projects whose `review.by` is `me`: a ticket of theirs awaiting
+    /// review upstream waits for you. Any other project, one that is gone
+    /// included, is reviewed by others.
+    pub own_review: Vec<String>,
     pub sort: SortBy,
     pub ascending: bool,
 }
@@ -117,12 +124,39 @@ const OPEN_REQUESTS: &str = "SELECT 1 FROM interventions i
     JOIN workflow_runs r ON r.id = i.run_id
     WHERE r.ticket_id = tickets.id AND i.status = 'open'";
 
-/// The clauses of the origin, goal and decision filters, on the ticket's JSON.
-fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
-    if let Some(origin) = &query.origin {
-        let p = bind(args, Sql::Text(origin.clone()));
-        clauses.push(format!("json_extract(data, '$.origin') = {p}"));
+/// Whether the row is a discussion: awaiting review, it awaits the user's
+/// next message.
+const TALK: &str = "coalesce(kind, '') = 'discussion'";
+
+/// The clause of `waiting_on`: the rule of `Ticket::waiting_on`, row by row.
+fn waiting_on(side: WaitingOn, own_review: &[String], args: &mut Vec<Sql>) -> String {
+    let awaiting = bind(args, Sql::Text(State::AwaitingReview.as_str().into()));
+    let own = if own_review.is_empty() {
+        "0".to_string()
+    } else {
+        let marks: Vec<String> = own_review
+            .iter()
+            .map(|r| bind(args, Sql::Text(r.clone())))
+            .collect();
+        format!("repo COLLATE NOCASE IN ({})", marks.join(", "))
+    };
+    match side {
+        WaitingOn::You => {
+            let ended = terminal_states();
+            format!(
+                "(state NOT IN ({ended}) AND (EXISTS ({OPEN_REQUESTS})
+                  OR (state = {awaiting} AND ({IN_FORK} OR {TALK} OR {own}))))"
+            )
+        }
+        WaitingOn::Others => format!(
+            "(state = {awaiting} AND NOT EXISTS ({OPEN_REQUESTS})
+              AND NOT {IN_FORK} AND NOT {TALK} AND NOT ({own}))"
+        ),
     }
+}
+
+/// The clauses of the goal filters: the goal a ticket has, or the one it has not.
+fn goals(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
     if let Some(goal) = &query.goal {
         // The goal is the tag of the ticket's payload; a ticket without one
         // implements its issue, as `TicketData::default` does.
@@ -134,6 +168,21 @@ fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
              AND coalesce(kind, '') <> 'discussion'"
         ));
     }
+    if let Some(goal) = &query.not_goal {
+        let p = bind(args, Sql::Text(goal.clone()));
+        clauses.push(format!(
+            "coalesce(json_extract(data, '$.data.goal'), 'implement') <> {p}"
+        ));
+    }
+}
+
+/// The clauses of the origin, goal and decision filters, on the ticket's JSON.
+fn facets(query: &TicketQuery, clauses: &mut Vec<String>, args: &mut Vec<Sql>) {
+    if let Some(origin) = &query.origin {
+        let p = bind(args, Sql::Text(origin.clone()));
+        clauses.push(format!("json_extract(data, '$.origin') = {p}"));
+    }
+    goals(query, clauses, args);
     if let Some(decision) = query.decision {
         // As in `Ticket::review_decision`; one that waits is not stored.
         let p = bind(args, Sql::Text(decision.as_str().into()));
@@ -173,8 +222,8 @@ fn filter(query: &TicketQuery) -> (String, Vec<Sql>) {
     if let Some(text) = query.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         clauses.push(search(text, &mut args));
     }
-    if query.waiting {
-        clauses.push(format!("EXISTS ({OPEN_REQUESTS})"));
+    if let Some(side) = query.waiting_on {
+        clauses.push(waiting_on(side, &query.own_review, &mut args));
     }
     (clauses.join(" AND "), args)
 }
@@ -231,13 +280,43 @@ impl Store {
             .collect()
     }
 
+    /// Which of `ids` are tickets whose workflow run has a request open for
+    /// a person: one query for a whole page.
+    pub fn with_open_requests(&self, ids: &[i64]) -> Result<HashSet<i64>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut args = Vec::new();
+        let marks: Vec<String> = ids
+            .iter()
+            .map(|id| bind(&mut args, Sql::Integer(*id)))
+            .collect();
+        let sql = format!(
+            "SELECT id FROM tickets WHERE id IN ({}) AND EXISTS ({OPEN_REQUESTS})",
+            marks.join(", ")
+        );
+        self.with(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Tickets by state, of one project or of all.
-    pub fn state_counts(&self, repo: Option<&str>) -> Result<BTreeMap<String, i64>> {
+    pub fn state_counts(
+        &self,
+        repo: Option<&str>,
+        (goal, not_goal): (Option<&str>, Option<&str>),
+    ) -> Result<BTreeMap<String, i64>> {
         let sql = "SELECT state, COUNT(*) FROM tickets
-                   WHERE ?1 IS NULL OR repo = ?1 COLLATE NOCASE GROUP BY state";
+                   WHERE (?1 IS NULL OR repo = ?1 COLLATE NOCASE)
+                   AND (?2 IS NULL OR coalesce(json_extract(data, '$.data.goal'), 'implement') <> ?2)
+                   AND (?3 IS NULL OR coalesce(json_extract(data, '$.data.goal'), 'implement') = ?3)
+                   GROUP BY state";
         self.with(|c| {
             let mut stmt = c.prepare(sql)?;
-            let rows = stmt.query_map([repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let args = [repo, not_goal, goal];
+            let rows = stmt.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -307,4 +386,128 @@ fn project_event(row: EventRow) -> Result<ProjectEvent> {
         reference: reference(&repo, number, item),
         title,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        settings::ReviewBy,
+        ticket::{Ticket, tests::awaiting_review_samples},
+        workflow::{builtin, plan, records::InterventionKind},
+    };
+    use std::collections::BTreeSet;
+
+    /// Give ticket `id` a workflow run with a request open for a person.
+    fn ask(store: &Store, id: i64) {
+        let graph = builtin::default_graph();
+        let run = store
+            .start_run(
+                id,
+                builtin::DEFAULT_ID,
+                1,
+                &plan::start_at(&graph, &graph.start),
+            )
+            .unwrap();
+        let step = store.steps(run.id).unwrap()[0].id;
+        let request = serde_json::json!({ "prompt": "Ship?" });
+        store
+            .open_intervention(run.id, step, InterventionKind::Approval, &request)
+            .unwrap();
+    }
+
+    /// A ticket of every row of `Ticket::waiting_on` in `repo`, saved, each
+    /// with whether a request of its run is open.
+    fn every_row(store: &Store, repo: &str, first: u64) -> Vec<(Ticket, bool)> {
+        let mut tickets: Vec<(Ticket, bool)> = awaiting_review_samples()
+            .into_iter()
+            .map(|(_, t, _)| (t, false))
+            .collect();
+        let (_, in_fork, _) = awaiting_review_samples().remove(1);
+        for (state, open) in [
+            (State::Done, true),
+            (State::Cancelled, false),
+            (State::Blocked, true),
+            (State::Blocked, false),
+            (State::Implementing, true),
+            (State::AwaitingReview, true),
+            (State::AddressingReview, false),
+        ] {
+            let mut t = in_fork.clone();
+            t.state = state;
+            tickets.push((t, open));
+        }
+        for (number, (t, open)) in (first..).zip(tickets.iter_mut()) {
+            t.repo = repo.into();
+            t.number = number;
+            assert!(store.insert_unchecked(t).unwrap());
+            if *open {
+                ask(store, t.id);
+            }
+        }
+        tickets
+    }
+
+    /// The ids of the tickets `waiting_on` finds, checked against its count.
+    fn found(store: &Store, side: WaitingOn, own_review: &[&str]) -> BTreeSet<i64> {
+        let query = TicketQuery {
+            waiting_on: Some(side),
+            own_review: own_review.iter().map(|r| (*r).to_string()).collect(),
+            ..TicketQuery::default()
+        };
+        let listed: BTreeSet<i64> = store
+            .tickets_page(&query, 1000, 0)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.ticket.id)
+            .collect();
+        let count = usize::try_from(store.count_tickets(&query).unwrap()).unwrap();
+        assert_eq!(count, listed.len(), "{side:?}");
+        listed
+    }
+
+    /// The ids of `saved` that `Ticket::waiting_on` puts on `side`.
+    fn expected(
+        saved: &[(Ticket, bool)],
+        side: WaitingOn,
+        by: impl Fn(&str) -> ReviewBy,
+    ) -> BTreeSet<i64> {
+        saved
+            .iter()
+            .filter(|(t, open)| t.waiting_on(by(&t.repo), *open) == Some(side))
+            .map(|(t, _)| t.id)
+            .collect()
+    }
+
+    /// Every row, in a project reviewed by others, one reviewed by the
+    /// user (named in another case) and one that is gone: the SQL filter
+    /// finds exactly the tickets the function says.
+    #[test]
+    fn waiting_on_finds_what_the_ticket_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+        let mut saved = every_row(&store, "me/app", 1);
+        saved.extend(every_row(&store, "me/own", 100));
+        saved.extend(every_row(&store, "me/gone", 200));
+        let open: BTreeSet<i64> = saved
+            .iter()
+            .filter(|(_, o)| *o)
+            .map(|(t, _)| t.id)
+            .collect();
+        let ids: Vec<i64> = saved.iter().map(|(t, _)| t.id).collect();
+        let asked = store.with_open_requests(&ids).unwrap();
+        assert_eq!(asked.into_iter().collect::<BTreeSet<_>>(), open);
+        let by = |repo: &str| match repo {
+            "me/own" => ReviewBy::Me,
+            _ => ReviewBy::Others,
+        };
+        for side in [WaitingOn::You, WaitingOn::Others] {
+            let want = expected(&saved, side, by);
+            assert!(!want.is_empty(), "{side:?}");
+            assert_eq!(found(&store, side, &["ME/OWN"]), want, "{side:?}");
+            // Without a project reviewed by the user, its tickets wait on others.
+            let want = expected(&saved, side, |_| ReviewBy::Others);
+            assert_eq!(found(&store, side, &[]), want, "{side:?}");
+        }
+    }
 }

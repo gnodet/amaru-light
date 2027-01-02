@@ -7,7 +7,7 @@
 //! one would replay their old commits.
 
 use super::{PUSH_REMOTE, Workspace, git};
-use crate::{forge::Target, process};
+use crate::{forge::Target, process, site::Site};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -42,7 +42,7 @@ pub enum Started {
 /// Run git in `dir`; whether it exited 0, and its non-empty output lines.
 /// Exit 1 is git's "no" (a conflict, not an ancestor, no match); anything
 /// else is an error, such as a repository it cannot read.
-async fn ask(dir: &Path, args: &[&str]) -> Result<(bool, Vec<String>)> {
+async fn ask(site: &dyn Site, dir: &Path, args: &[&str]) -> Result<(bool, Vec<String>)> {
     let spec = process::Spec {
         program: "git".into(),
         args: args.iter().map(|s| (*s).to_owned()).collect(),
@@ -51,12 +51,14 @@ async fn ask(dir: &Path, args: &[&str]) -> Result<(bool, Vec<String>)> {
         ..process::Spec::default()
     };
     let mut lines = Vec::new();
-    let out = process::run(&spec, None, &mut |line| {
-        if !line.trim().is_empty() {
-            lines.push(line.trim().to_owned());
-        }
-    })
-    .await?;
+    let out = site
+        .run_watched(&spec, None, &mut |line| {
+            if !line.trim().is_empty() {
+                lines.push(line.trim().to_owned());
+            }
+            process::Line::Progress
+        })
+        .await?;
     match out.exit {
         process::Exit::Code(0) => Ok((true, lines)),
         process::Exit::Code(1) => Ok((false, lines)),
@@ -66,14 +68,14 @@ async fn ask(dir: &Path, args: &[&str]) -> Result<(bool, Vec<String>)> {
 
 /// Run git in `dir` and return its first line of output when it exits 0,
 /// `None` when it exits 1 (see [`ask`]).
-async fn answer(dir: &Path, args: &[&str]) -> Result<Option<String>> {
-    let (yes, lines) = ask(dir, args).await?;
+async fn answer(site: &dyn Site, dir: &Path, args: &[&str]) -> Result<Option<String>> {
+    let (yes, lines) = ask(site, dir, args).await?;
     Ok(yes.then(|| lines.into_iter().next().unwrap_or_default()))
 }
 
 /// The tree of merging `b` into `a`, or `None` on a conflict.
-async fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<Option<String>> {
-    answer(dir, &["merge-tree", "--write-tree", a, b]).await
+async fn merge_tree(site: &dyn Site, dir: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    answer(site, dir, &["merge-tree", "--write-tree", a, b]).await
 }
 
 /// Put before a `git` command that lists files: names as they are, not
@@ -82,7 +84,7 @@ const NO_QUOTES: [&str; 2] = ["-c", "core.quotePath=off"];
 
 /// The files that conflict when `b` is merged into `a`; none when it merges
 /// cleanly.
-async fn conflicted(dir: &Path, a: &str, b: &str) -> Result<Vec<String>> {
+async fn conflicted(site: &dyn Site, dir: &Path, a: &str, b: &str) -> Result<Vec<String>> {
     let args = [
         NO_QUOTES[0],
         NO_QUOTES[1],
@@ -93,7 +95,7 @@ async fn conflicted(dir: &Path, a: &str, b: &str) -> Result<Vec<String>> {
         a,
         b,
     ];
-    let (clean, lines) = ask(dir, &args).await?;
+    let (clean, lines) = ask(site, dir, &args).await?;
     if clean {
         return Ok(Vec::new());
     }
@@ -109,6 +111,7 @@ fn merge_message(branch: &str) -> String {
 /// Commit `tree` as the merge of `parent`, the tip of `branch`, onto `onto`,
 /// with the daemon's message. `commit-tree` runs no hook.
 async fn merge_commit(
+    site: &dyn Site,
     dir: &Path,
     tree: &str,
     (onto, parent): (&str, &str),
@@ -125,11 +128,11 @@ async fn merge_commit(
         "-m",
         &message,
     ];
-    Ok(git(dir, &args).await?.trim().to_owned())
+    Ok(git(site, dir, &args).await?.trim().to_owned())
 }
 
 /// Whether any of `files` still holds a conflict marker at `HEAD` in `dir`.
-async fn markers_left(dir: &Path, files: &[String]) -> Result<bool> {
+async fn markers_left(site: &dyn Site, dir: &Path, files: &[String]) -> Result<bool> {
     if files.is_empty() {
         return Ok(false);
     }
@@ -144,13 +147,14 @@ async fn markers_left(dir: &Path, files: &[String]) -> Result<bool> {
         "--",
     ];
     args.extend(files.iter().map(String::as_str));
-    Ok(ask(dir, &args).await?.0)
+    Ok(ask(site, dir, &args).await?.0)
 }
 
 impl Workspace {
     /// Merge each of `parents` (a branch name and its commit), in order, onto
     /// `base` (a ref of the clone of `target`, such as `upstream/main`), and
     /// return the integration commit; or where it stopped. Nothing is pushed.
+    /// It runs where the workspace's clone is, on its site.
     pub async fn merge_parents(
         &self,
         target: &Target,
@@ -170,11 +174,12 @@ impl Workspace {
         parents: &[(String, String)],
         (onto, from): (&str, usize),
     ) -> Result<Merged> {
+        let site = self.site();
         let mirror = self.mirror(&target.upstream);
         let mut tip = self.resolve(&mirror, onto).await?;
         for (k, (branch, parent)) in parents.iter().enumerate().skip(from) {
-            let Some(tree) = merge_tree(&mirror, &tip, parent).await? else {
-                return stopped(&mirror, base, &tip, parents, k).await;
+            let Some(tree) = merge_tree(site, &mirror, &tip, parent).await? else {
+                return stopped((site, &mirror), base, &tip, parents, k).await;
             };
             let message = merge_message(branch);
             let args = [
@@ -187,7 +192,7 @@ impl Workspace {
                 "-m",
                 &message,
             ];
-            tip = git(&mirror, &args).await?.trim().to_owned();
+            tip = git(site, &mirror, &args).await?.trim().to_owned();
         }
         Ok(Merged::Built(tip))
     }
@@ -231,7 +236,8 @@ impl Workspace {
             &message,
             parent,
         ];
-        if ask(dir, &args).await?.0 {
+        let site = self.site();
+        if ask(site, dir, &args).await?.0 {
             return Ok(Started::Committed(self.head(dir).await?));
         }
         let left = self.left_to_resolve(dir).await?;
@@ -240,26 +246,27 @@ impl Workspace {
         }
         // Every conflict resolved from memory and staged: the merge commit
         // gets the daemon's message, without Git's `# Conflicts:` lines.
-        let tree = git(dir, &["write-tree"]).await?;
-        let commit = merge_commit(dir, tree.trim(), (onto, parent), branch).await?;
+        let tree = git(site, dir, &["write-tree"]).await?;
+        let commit = merge_commit(site, dir, tree.trim(), (onto, parent), branch).await?;
         Ok(Started::Committed(commit))
     }
 
     /// Make a worktree at `dir` on `onto`, detached, replacing one an earlier
     /// run left there.
     async fn add_merge_worktree(&self, target: &Target, dir: &Path, onto: &str) -> Result<()> {
+        let site = self.site();
         let mirror = self.mirror(&target.upstream);
-        if dir.exists() {
+        if site.exists(dir).await? {
             self.remove(&target.upstream, dir).await?;
         }
         if let Some(parent_dir) = dir.parent() {
-            tokio::fs::create_dir_all(parent_dir).await?;
+            site.make_dir(parent_dir).await?;
         }
         let dest = dir.to_string_lossy().into_owned();
-        git(&mirror, &["worktree", "prune"]).await?;
+        git(site, &mirror, &["worktree", "prune"]).await?;
         let args = ["worktree", "add", "--quiet", "--detach", &dest, onto];
-        git(&mirror, &[&super::NO_HOOKS, &args[..]].concat()).await?;
-        super::exclude_amaru(&mirror).await
+        git(site, &mirror, &[&super::NO_HOOKS, &args[..]].concat()).await?;
+        super::exclude_amaru(site, &mirror).await
     }
 
     /// The files of the merge in progress in `dir` that are still to
@@ -267,7 +274,7 @@ impl Workspace {
     /// unmerged in the index.
     async fn left_to_resolve(&self, dir: &Path) -> Result<Vec<String>> {
         let remaining = [NO_QUOTES[0], NO_QUOTES[1], "rerere", "remaining"];
-        let mut left = super::lines(&git(dir, &remaining).await?);
+        let mut left = super::lines(&git(self.site(), dir, &remaining).await?);
         let unmerged = [
             NO_QUOTES[0],
             NO_QUOTES[1],
@@ -275,7 +282,7 @@ impl Workspace {
             "--name-only",
             "--diff-filter=U",
         ];
-        for file in super::lines(&git(dir, &unmerged).await?) {
+        for file in super::lines(&git(self.site(), dir, &unmerged).await?) {
             if !left.contains(&file) {
                 left.push(file);
             }
@@ -300,17 +307,22 @@ impl Workspace {
         if self.unfinished(dir).await?.is_some() || !self.merges_exactly(dir, onto, parent).await? {
             return Ok(None);
         }
-        if markers_left(dir, files).await? {
+        if markers_left(self.site(), dir, files).await? {
             return Ok(None);
         }
-        let commit = merge_commit(dir, "HEAD^{tree}", (onto, parent), branch).await?;
+        let commit = merge_commit(self.site(), dir, "HEAD^{tree}", (onto, parent), branch).await?;
         Ok(Some(commit))
     }
 
     /// Whether `HEAD` in `dir` is a merge of exactly `onto` and `parent`, in
     /// that order.
     async fn merges_exactly(&self, dir: &Path, onto: &str, parent: &str) -> Result<bool> {
-        let out = git(dir, &["rev-list", "--parents", "-n", "1", "HEAD"]).await?;
+        let out = git(
+            self.site(),
+            dir,
+            &["rev-list", "--parents", "-n", "1", "HEAD"],
+        )
+        .await?;
         let ids: Vec<&str> = out.split_whitespace().collect();
         Ok(matches!(ids.as_slice(), [_, first, second] if *first == onto && *second == parent))
     }
@@ -323,7 +335,7 @@ impl Workspace {
         onto: &str,
         parent: &str,
     ) -> Result<Vec<String>> {
-        conflicted(&self.mirror(&target.upstream), onto, parent).await
+        conflicted(self.site(), &self.mirror(&target.upstream), onto, parent).await
     }
 
     /// Force-push `commit` to `branch` on the push repository of `target`,
@@ -338,9 +350,9 @@ impl Workspace {
         let mirror = self.mirror(&target.upstream);
         let url = self.url(target.push_repo());
         let refspec = format!("+{commit}:refs/heads/{branch}");
-        git(&mirror, &["push", "--quiet", &url, &refspec]).await?;
+        git(self.site(), &mirror, &["push", "--quiet", &url, &refspec]).await?;
         let tracking = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
-        git(&mirror, &["update-ref", &tracking, commit]).await?;
+        git(self.site(), &mirror, &["update-ref", &tracking, commit]).await?;
         Ok(())
     }
 
@@ -349,20 +361,21 @@ impl Workspace {
     /// already gone is left so, which makes a second delete (an operator's
     /// cancel, then the job's own end) harmless.
     pub async fn delete_remote_branch(&self, target: &Target, branch: &str) -> Result<()> {
+        let site = self.site();
         let mirror = self.mirror(&target.upstream);
         let url = self.url(target.push_repo());
         let head = format!("refs/heads/{branch}");
-        if !git(&mirror, &["ls-remote", "--heads", &url, &head])
+        if !git(site, &mirror, &["ls-remote", "--heads", &url, &head])
             .await?
             .trim()
             .is_empty()
         {
             let refspec = format!(":{head}");
-            git(&mirror, &["push", "--quiet", &url, &refspec]).await?;
+            git(site, &mirror, &["push", "--quiet", &url, &refspec]).await?;
         }
         let tracking = format!("refs/remotes/{PUSH_REMOTE}/{branch}");
         if self.has_commit(&mirror, &tracking).await? {
-            git(&mirror, &["update-ref", "-d", &tracking]).await?;
+            git(site, &mirror, &["update-ref", "-d", &tracking]).await?;
         }
         Ok(())
     }
@@ -371,14 +384,14 @@ impl Workspace {
     /// commit git does not know is an error, not a "no".
     pub async fn is_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
         let args = ["merge-base", "--is-ancestor", ancestor, descendant];
-        Ok(answer(dir, &args).await?.is_some())
+        Ok(answer(self.site(), dir, &args).await?.is_some())
     }
 
     /// Whether `rev` names a commit in `dir`.
     pub async fn has_commit(&self, dir: &Path, rev: &str) -> Result<bool> {
         let rev = format!("{rev}^{{commit}}");
         let args = ["rev-parse", "--verify", "--quiet", &rev];
-        Ok(answer(dir, &args).await?.is_some())
+        Ok(answer(self.site(), dir, &args).await?.is_some())
     }
 }
 
@@ -387,18 +400,18 @@ impl Workspace {
 /// the first earlier parent it conflicts with on its own, or with their merge
 /// together, named by the parent just before it.
 async fn stopped(
-    mirror: &Path,
+    (site, mirror): (&dyn Site, &Path),
     base: &str,
     tip: &str,
     parents: &[(String, String)],
     k: usize,
 ) -> Result<Merged> {
     let parent = &parents[k].1;
-    if k == 0 || merge_tree(mirror, base, parent).await?.is_none() {
+    if k == 0 || merge_tree(site, mirror, base, parent).await?.is_none() {
         return Ok(Merged::Base(k));
     }
     for (j, (_, earlier)) in parents.iter().enumerate().take(k) {
-        if merge_tree(mirror, earlier, parent).await?.is_none() {
+        if merge_tree(site, mirror, earlier, parent).await?.is_none() {
             return Ok(Merged::Clash {
                 at: k,
                 with: j,

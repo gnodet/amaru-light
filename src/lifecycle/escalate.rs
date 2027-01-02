@@ -258,7 +258,7 @@ impl Job<'_> {
             return Ok(());
         };
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            self.site().make_dir(dir).await?;
         }
         let note = format!(
             "# Handover from an earlier attempt\n\nAnother agent worked on this before you, and \
@@ -269,8 +269,7 @@ impl Job<'_> {
             why.signal,
             self.attempt_details(why, again).await?
         );
-        std::fs::write(path, note)?;
-        Ok(())
+        self.site().write(&path, note.as_bytes(), 0o644).await
     }
 
     /// Where the handover note lives, or `None` when the branch has that path
@@ -279,7 +278,7 @@ impl Job<'_> {
     /// note: it is never read into a prompt, written or removed.
     async fn handover_file(&self) -> Result<Option<std::path::PathBuf>> {
         let worktree = self.worktree()?;
-        if crate::worktree::tracks(&worktree, HANDOVER_FILE).await? {
+        if crate::worktree::tracks(self.site(), &worktree, HANDOVER_FILE).await? {
             self.log(&format!(
                 "the branch has its own {HANDOVER_FILE}: no handover note"
             ));
@@ -303,11 +302,13 @@ impl Job<'_> {
         note.push_str(&self.directions_given(again)?);
         // A plan the branch tracks is someone else's file, not Amaru's plan:
         // it never goes into the note as Amaru's own text.
-        let tracked = crate::worktree::tracks(&self.worktree()?, super::plan::PLAN_FILE).await?;
+        let worktree = self.worktree()?;
+        let tracked =
+            crate::worktree::tracks(self.site(), &worktree, super::plan::PLAN_FILE).await?;
         let plan = if tracked {
             String::new()
         } else {
-            self.read_plan()
+            self.read_plan().await?
         };
         if !plan.trim().is_empty() {
             note.push_str(&format!("\n## The plan\n\n{}\n", plan.trim()));
@@ -375,9 +376,12 @@ impl Job<'_> {
         let Some(path) = self.handover_file().await? else {
             return Ok(String::new());
         };
-        let note = match std::fs::read_to_string(&path) {
-            Ok(note) => note,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let note = match self.site().read(&path).await {
+            Ok(note) => note
+                .map(|n| String::from_utf8_lossy(&n).into_owned())
+                .unwrap_or_default(),
+            // A lost host is not a missing note: the turn cannot run there.
+            Err(e) if e.is::<crate::site::HostGone>() => return Err(e),
             Err(e) => {
                 // The note helps the agent but is not needed to go on.
                 self.log(&format!("cannot read {}: {e}", path.display()));
@@ -404,11 +408,11 @@ impl Job<'_> {
         let Some(path) = self.handover_file().await? else {
             return Ok(());
         };
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("cannot remove {}", path.display())),
-        }
+        // A note that is not there any more is fine.
+        self.site()
+            .remove(&path)
+            .await
+            .with_context(|| format!("cannot remove {}", path.display()))
     }
 }
 

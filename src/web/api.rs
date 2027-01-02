@@ -4,15 +4,17 @@ use super::{
     Web,
     browse::{self, ListQuery},
 };
+use crate::ticket::KindIn;
 use crate::{
     actions::{self, Claimed},
     agents::InUse,
     db::{CheckSkip, Event, Guidance, Listed, UsageLimit},
     lifecycle::Services,
     scheduler::{Place, Resting},
-    settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, span_text},
-    ticket::State as TicketState,
+    settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, ReviewBy, span_text},
+    ticket::{State as TicketState, Ticket, WaitingOn},
 };
+use anyhow::Context as _;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -42,6 +44,8 @@ pub(super) fn routes() -> Router<Web> {
         .route("/api/tickets/{id}/guide", post(guide))
         .route("/api/tickets/{id}/skip-checks", post(skip_checks))
         .route("/api/tickets/{id}/publish", post(publish))
+        .route("/api/tickets/{id}/promote", post(promote))
+        .route("/api/tickets/{id}/fork-first", post(fork_first))
         .route("/api/tickets/{id}/retry", post(retry))
         .route("/api/tickets/{id}/cancel", post(cancel))
         .route("/api/tickets/{id}/resolve", post(resolve_discussion))
@@ -141,6 +145,74 @@ pub(super) struct TicketView {
     /// When its review round starts at the latest, while it waits for
     /// reviewers to finish commenting (`review.quiet_period`).
     waits_for_reviewers: Option<chrono::DateTime<chrono::Utc>>,
+    /// The ticket works on the fork first and is promoted upstream
+    /// (`Ticket::fork_first`, also true for every fork issue).
+    fork_first: bool,
+    /// Why the Promote button cannot send the ticket on now, for a fork-first
+    /// ticket not promoted yet: `actions::promote_refusal`.
+    promote_refusal: Option<String>,
+    /// Why the ticket cannot switch between the fork and upstream now:
+    /// `actions::fork_first_refusal`. Not said for a ticket that ended.
+    fork_first_refusal: Option<String>,
+    /// Whose move the ticket is: `Ticket::waiting_on`.
+    waiting_on: Option<WaitingOn>,
+    /// For a review ticket, who opened the pull request and the rounds posted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_review: Option<ReviewView>,
+    /// The other unfinished tickets of its pull request, on the page of one
+    /// ticket: the one that opened it beside its review. None in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pull_owners: Option<Vec<PullOwner>>,
+}
+
+/// What the page shows of a review ticket.
+#[derive(Debug, Serialize)]
+pub(super) struct ReviewView {
+    author: Option<String>,
+    rounds: Vec<crate::lifecycle::PostedRound>,
+}
+
+/// Another unfinished ticket of the same pull request.
+#[derive(Debug, Serialize)]
+pub(super) struct PullOwner {
+    id: i64,
+    goal: crate::ticket::Goal,
+    state: crate::ticket::State,
+}
+
+/// The review part of `t`, when it reviews. Its rounds are left out, with a log
+/// line, when their events cannot be read: the rest of the page still shows.
+fn review_view(svc: &Services, t: &crate::ticket::Ticket) -> Option<ReviewView> {
+    let crate::ticket::TicketData::Review(data) = &t.data else {
+        return None;
+    };
+    let rounds = crate::lifecycle::posted_rounds(svc, t).unwrap_or_else(|e| {
+        crate::scheduler::log(&format!("{}: cannot read its rounds: {e:#}", t.reference()));
+        Vec::new()
+    });
+    Some(ReviewView {
+        author: data.author.clone(),
+        rounds,
+    })
+}
+
+/// The other unfinished tickets of the pull request of `t`.
+pub(super) fn pull_owners(
+    svc: &Services,
+    t: &crate::ticket::Ticket,
+) -> anyhow::Result<Vec<PullOwner>> {
+    let Some(pr) = t.pr() else {
+        return Ok(Vec::new());
+    };
+    let owners = svc.store.pull_owners(&pr.repo, pr.number, t.id)?;
+    Ok(owners
+        .into_iter()
+        .map(|o| PullOwner {
+            id: o.id,
+            goal: o.goal(),
+            state: o.state,
+        })
+        .collect())
 }
 
 /// The page of what the ticket works on; for a Jira issue without the
@@ -156,19 +228,43 @@ pub(super) fn issue_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) ->
         .unwrap_or_default()
 }
 
-pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
+/// The views of `tickets`, with one query for which have a request open.
+pub(super) fn views(svc: &Services, tickets: Vec<Listed>) -> Result<Vec<TicketView>, ApiError> {
+    let ids: Vec<i64> = tickets.iter().map(|l| l.ticket.id).collect();
+    let open = svc.store.with_open_requests(&ids)?;
+    Ok(tickets
+        .into_iter()
+        .map(|l| {
+            let asked = open.contains(&l.ticket.id);
+            view(svc, l, asked)
+        })
+        .collect())
+}
+
+/// Whose move `t` is: `Ticket::waiting_on` with its project's `review.by`;
+/// a ticket whose project is gone is reviewed by others.
+fn waiting_on(svc: &Services, t: &crate::ticket::Ticket, open_request: bool) -> Option<WaitingOn> {
+    let review_by = svc
+        .settings
+        .project(&t.repo)
+        .map_or(ReviewBy::Others, |p| p.review.by);
+    t.waiting_on(review_by, open_request)
+}
+
+/// The view of a ticket; `open_request` says whether its workflow run has
+/// a request open for a person.
+fn view(svc: &Services, listed: Listed, open_request: bool) -> TicketView {
     let t = &listed.ticket;
+    let waiting_on = waiting_on(svc, t, open_request);
     let (issue_url, pr_url, branch_url) = links(svc, t);
-    let agent = svc
-        .settings
-        .project(&t.repo)
-        .and_then(|p| svc.ticket_agent(p, t).ok());
+    let (promote_refusal, fork_first_refusal) = fork_refusals(svc, t);
+    let project = svc.settings.project(&t.repo);
+    let agent = project.and_then(|p| svc.ticket_agent(p, t).ok());
     let waits_for_limit = waits_for_limit(svc, t);
-    let waits_for_reviewers = svc
-        .settings
-        .project(&t.repo)
-        .and_then(|p| crate::lifecycle::waits_for_reviewers(p, t));
+    let waits_for_reviewers = project.and_then(|p| crate::lifecycle::waits_for_reviewers(p, t));
     TicketView {
+        pr_review: review_view(svc, t),
+        pull_owners: None,
         waits_for_reviewers,
         goal: t.goal(),
         review_decision: t.review_decision(),
@@ -178,6 +274,10 @@ pub(super) fn view(svc: &Services, listed: Listed) -> TicketView {
         waits_after_error: waits_for_limit.is_none().then(|| svc.rests(t)).flatten(),
         waits_for_limit,
         waits_for_slot: waits_for_slot(svc, t),
+        fork_first: t.fork_first(),
+        promote_refusal,
+        fork_first_refusal,
+        waiting_on,
         listed: Box::new(listed),
         issue_url,
         pr_url,
@@ -224,6 +324,32 @@ fn branch_url(svc: &Services, t: &crate::ticket::Ticket, web: &str) -> Option<St
         .unwrap_or_else(|| t.repo.clone());
     let branch = t.head_ref.as_ref().or(t.branch.as_ref())?;
     Some(format!("{web}/{push_repo}/tree/{branch}"))
+}
+
+/// What keeps the page's Promote button and fork-first switch from
+/// acting now; nothing for a ticket that ended, where neither shows.
+fn fork_refusals(svc: &Services, t: &crate::ticket::Ticket) -> (Option<String>, Option<String>) {
+    if t.state.is_terminal() {
+        return (None, None);
+    }
+    // A reason that cannot be read is logged and left out: the action
+    // itself checks again and refuses with it.
+    let said = |what: &str, reason: anyhow::Result<Option<String>>| {
+        reason.unwrap_or_else(|e| {
+            let reference = t.reference();
+            crate::scheduler::log(&format!("{reference}: cannot tell whether {what}: {e:#}"));
+            None
+        })
+    };
+    let promote = t
+        .fork_first_unpromoted()
+        .then(|| said("it can be promoted", actions::promote_refusal(svc, t)))
+        .flatten();
+    let fork_first = said(
+        "it can change where it works",
+        actions::fork_first_refusal(svc, t),
+    );
+    (promote, fork_first)
 }
 
 /// Whether the blocked ticket waits for an answer on the web page. Only a
@@ -313,14 +439,28 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     let svc = &web.svc;
     let agent = svc.default_agent(p).unwrap_or_else(|_| p.agent.clone());
     let agents = svc.project_agents(p).unwrap_or_default();
-    let waiting: Vec<&String> = agents.iter().filter(|a| !svc.sign_ins.ready(a)).collect();
+    let places: serde_json::Map<String, Value> = agents
+        .iter()
+        .map(|a| (a.clone(), json!(agent_places(svc, a))))
+        .collect();
+    let waiting: Vec<&String> = agents.iter().filter(|a| !agent_ready(svc, a)).collect();
+    let mut view = project_settings(web, p, &agent);
+    view["waiting_for_sign_in"] = json!(waiting);
+    view["agent_places"] = Value::Object(places);
+    view
+}
+
+/// The project's settings as the page reads them, without the sign-in view.
+fn project_settings(web: &Web, p: &ProjectSettings, agent: &str) -> Value {
+    let svc = &web.svc;
     json!({
         "repo": p.repo,
         "fork": p.fork,
+        "promote": p.promote,
         "jira": p.jira.as_ref().map(|j| format!("{} ({})", j.project, j.url)),
         "tickets_from": p.tickets_from,
         "base_branch": p.base_branch,
-        "agent_detail": super::profiles::detail(svc, &agent),
+        "agent_detail": super::profiles::detail(svc, agent),
         "agent": agent,
         "configured_agent": p.agent,
         "own_accounts_only": p.own_accounts_only,
@@ -332,12 +472,63 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
         "reviewers": p.review.reviewers,
         "plan": p.plan,
         "effort": p.effort,
-        "waiting_for_sign_in": waiting,
         "usage_limits": or_none(svc.project_limits(p)),
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
         "access": web.live.access(svc, p),
         "settings": p,
     })
+}
+
+/// Whether `agent` can take work anywhere: on the daemon's machine, or on
+/// an online host. Hosts are capacity on top of the daemon's machine, so a
+/// host that is asleep or has no CLI does not make the agent unavailable.
+fn agent_ready(svc: &Services, agent: &str) -> bool {
+    agent_places(svc, agent).iter().any(|p| p.ready)
+}
+
+/// Where `agent` stands in each place that can take a new ticket, by the
+/// scheduler's rules (`Scheduler::ready_somewhere`): the daemon's machine
+/// first, unless it takes no new ticket (`max_parallel: 0`), then every
+/// online host that takes new tickets (`slots` above 0). The daemon's machine counts as ready until its first check;
+/// a host does not, since it takes no work before that check. The page
+/// names the place a sign-in is missing in, which a single flag cannot say.
+fn agent_places(svc: &Services, agent: &str) -> Vec<AgentPlace> {
+    let read = |name: &str, key: &str, unchecked: bool| {
+        let found = svc.sign_ins.found(key);
+        AgentPlace {
+            name: name.to_owned(),
+            ready: found.as_ref().map_or(unchecked, |r| r.ready),
+            detail: found.map_or_else(
+                || if unchecked { "" } else { "not checked yet" }.to_owned(),
+                |r| r.detail,
+            ),
+        }
+    };
+    let mut places = Vec::new();
+    if svc.settings.daemon.max_parallel > 0 {
+        places.push(read(LOCAL_PLACE, agent, true));
+    }
+    if let Some(hub) = &svc.hub {
+        let hosts = &svc.settings.daemon.hosts;
+        for host in (hub.hosts().iter()).filter(|h| h.online && hosts.slots(&h.name) > 0) {
+            let key = crate::scheduler::sign_in_key(Some(&host.name), agent);
+            places.push(read(&host.name, &key, false));
+        }
+    }
+    places
+}
+
+/// The name the page gives the daemon's own machine among the places.
+const LOCAL_PLACE: &str = "local";
+
+/// One place an agent may be signed in: the daemon's machine, or a host.
+#[derive(Debug, Serialize)]
+struct AgentPlace {
+    name: String,
+    ready: bool,
+    /// What the last check said; empty when it has not run yet.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
 }
 
 /// An agent's settings, with the names of its environment variables but
@@ -354,8 +545,10 @@ fn agent_settings(a: &AgentSettings) -> Value {
     })
 }
 
-/// The daemon's settings, as far as the page shows them.
-fn daemon(d: &DaemonSettings) -> Value {
+/// The daemon's settings, as far as the page shows them, and the number of
+/// unfinished tickets tied to its machine (`finishing`), which it still
+/// finishes at `max_parallel: 0`.
+fn daemon(d: &DaemonSettings, finishing: usize) -> Value {
     let agents: serde_json::Map<String, Value> = d
         .agents
         .iter()
@@ -365,6 +558,9 @@ fn daemon(d: &DaemonSettings) -> Value {
         "state_dir": d.state_dir,
         "poll_interval": span_text(d.poll_interval.0),
         "max_parallel": d.max_parallel,
+        "paused": d.paused,
+        "finishing": finishing,
+        "hosts_enabled": d.hosts.enabled,
         "gh": d.gh,
         "github_host": d.github_host,
         "bot_login": d.bot_login,
@@ -386,6 +582,15 @@ fn states() -> Vec<Value> {
 
 async fn info(State(web): State<Web>) -> Json<Value> {
     let settings = &web.svc.settings;
+    // Only a count the page shows: a failed read shows none, and the next
+    // request reads it again.
+    let finishing = super::host::Finishing::read(&web.svc).map_or_else(
+        |e| {
+            crate::scheduler::log(&format!("cannot count the tickets here: {e:#}"));
+            0
+        },
+        |tied| tied.here,
+    );
     let projects: Vec<Value> = settings.projects.iter().map(|p| project(&web, p)).collect();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -399,7 +604,7 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "agent_names": settings.daemon.agents.keys().collect::<Vec<_>>(),
         "agent_options": super::profiles::options(&web.svc),
         "states": states(),
-        "daemon": daemon(&settings.daemon),
+        "daemon": daemon(&settings.daemon, finishing),
         "sources": settings.sources,
         "setup_needed": super::setup::needed(&web),
         // The link to the Admin UI, shown only while Wanaku is on.
@@ -414,20 +619,22 @@ async fn tickets(State(web): State<Web>, Query(q): Query<ListQuery>) -> Result<R
     }
     let limit = q.limit.unwrap_or(200).clamp(1, MAX_TICKETS);
     let all = web.svc.store.listed(limit)?;
-    let views: Vec<TicketView> = all.into_iter().map(|l| view(&web.svc, l)).collect();
-    Ok(Json(views).into_response())
+    Ok(Json(views(&web.svc, all)?).into_response())
 }
 
 pub(super) fn load(web: &Web, id: i64) -> Result<TicketView, ApiError> {
     let listed = web.svc.store.get_listed(id)?;
-    Ok(view(
+    let mut one = views(
         &web.svc,
-        listed.ok_or_else(|| ApiError::not_found(id))?,
-    ))
+        vec![listed.ok_or_else(|| ApiError::not_found(id))?],
+    )?;
+    one.pop().ok_or_else(|| ApiError::not_found(id))
 }
 
 async fn ticket(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
-    Ok(Json(load(&web, id)?))
+    let mut view = load(&web, id)?;
+    view.pull_owners = Some(pull_owners(&web.svc, &view.listed.ticket)?);
+    Ok(Json(view))
 }
 
 #[derive(Debug, Deserialize)]
@@ -490,27 +697,49 @@ async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
         .store
         .get(id)?
         .ok_or_else(|| ApiError::not_found(id))?;
-    // A cancelled ticket keeps its `worktree` field after the sweep deleted the
-    // directory; a gone worktree is "no plan", like a missing file, not an error.
-    let text = match ticket.worktree.as_ref().filter(|w| w.exists()) {
-        // A plan the branch tracks (or under a directory linked elsewhere) is
-        // someone else's file on an adopted or reviewed pull request, not the
-        // plan Amaru wrote, like `attempt_details` in escalate.rs.
-        Some(w) if crate::worktree::tracks(w, crate::lifecycle::PLAN_FILE).await? => None,
-        // tokio::fs so the read never blocks a worker thread.
-        Some(w) => match tokio::fs::read_to_string(w.join(crate::lifecycle::PLAN_FILE)).await {
-            Ok(plan) => Some(plan).filter(|p| !p.trim().is_empty()),
-            // No plan written yet, or a recreated worktree lost it: the normal
-            // "no plan" case, like Job::read_plan.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            // A real read error (permissions, invalid UTF-8) is not "no plan":
-            // surface it instead of hiding it behind an empty plan.
-            Err(e) => return Err(anyhow::Error::new(e).context("cannot read the plan").into()),
-        },
-        None => None,
+    // The worktree may be on a host: read it through the ticket's site. A
+    // host that is offline or does not answer soon has no plan to show now;
+    // the page asks again on its next refresh, so "no plan" is safe here.
+    let text = match plan_text(&web, &ticket).await {
+        Ok(text) => text,
+        Err(e) if e.is::<crate::site::HostGone>() => {
+            crate::scheduler::log(&format!("{}: plan not read: {e:#}", ticket.reference()));
+            None
+        }
+        Err(e) => return Err(e.into()),
     };
     Ok(Json(json!({ "plan": text })))
 }
+
+/// The plan in the ticket's worktree, read through the ticket's site.
+async fn plan_text(web: &Web, ticket: &Ticket) -> anyhow::Result<Option<String>> {
+    let Some(w) = ticket.worktree.as_ref() else {
+        return Ok(None);
+    };
+    let svc = web.svc.for_ticket(ticket, PLAN_WAIT)?;
+    let site = svc.workspace.site();
+    // A cancelled ticket keeps its `worktree` field after the sweep deleted the
+    // directory; a gone worktree is "no plan", like a missing file, not an error.
+    if !site.exists(w).await? {
+        return Ok(None);
+    }
+    // A plan the branch tracks (or under a directory linked elsewhere) is
+    // someone else's file on an adopted or reviewed pull request, not the
+    // plan Amaru wrote, like `attempt_details` in escalate.rs.
+    if crate::worktree::tracks(site, w, crate::lifecycle::PLAN_FILE).await? {
+        return Ok(None);
+    }
+    // No plan written yet, or a recreated worktree lost it: the normal "no
+    // plan" case, like Job::read_plan. Invalid UTF-8 is an error, not "no plan".
+    let Some(bytes) = site.read(&w.join(crate::lifecycle::PLAN_FILE)).await? else {
+        return Ok(None);
+    };
+    let plan = String::from_utf8(bytes).context("cannot read the plan")?;
+    Ok(Some(plan).filter(|p| !p.trim().is_empty()))
+}
+
+/// How long the plan endpoint waits for a ticket's host to answer.
+const PLAN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct ClaimBody {
@@ -533,6 +762,10 @@ struct ClaimBody {
     /// Whether the ticket plans before implementing (used from #29).
     #[serde(default)]
     plan: Option<bool>,
+    /// Work on the fork first and be promoted upstream, or not; the
+    /// project's `promote` when absent.
+    #[serde(default)]
+    promote: Option<bool>,
 }
 
 async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response {
@@ -544,6 +777,7 @@ async fn claim(State(web): State<Web>, Json(body): Json<ClaimBody>) -> Response 
         effort: body.effort,
         plan: body.plan,
         workflow: None,
+        promote: body.promote,
     };
     let (status, outcome, ticket) = match actions::claim(&web.svc, &body.issue, opts).await {
         Ok(Claimed::Queued(t)) => (StatusCode::CREATED, "queued", t),
@@ -579,6 +813,28 @@ async fn publish(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Ticke
     load(&web, id)?;
     actions::publish(&web.svc, id, "web")
         .await
+        .map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+async fn promote(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::promote(&web.svc, id, "web").map_err(|e| ApiError::rejected(&e))?;
+    Ok(Json(load(&web, id)?))
+}
+
+#[derive(Deserialize)]
+struct ForkFirstBody {
+    fork_first: bool,
+}
+
+async fn fork_first(
+    State(web): State<Web>,
+    Path(id): Path<i64>,
+    Json(body): Json<ForkFirstBody>,
+) -> ApiResult<TicketView> {
+    load(&web, id)?;
+    actions::set_fork_first(&web.svc, id, body.fork_first, "web")
         .map_err(|e| ApiError::rejected(&e))?;
     Ok(Json(load(&web, id)?))
 }
@@ -737,23 +993,21 @@ async fn gh_login(web: &Web) -> Option<String> {
         .cloned()
 }
 
-async fn enrich(
-    web: &Web,
-    project: &ProjectSettings,
-    number: u64,
-    r: &mut crate::forge::ResolvedRef,
-) {
+async fn enrich(web: &Web, reference: &actions::Ref<'_>, r: &mut crate::forge::ResolvedRef) {
     use crate::forge::RefKind;
+    let (project, number) = (reference.project, reference.number);
     let repo = &project.repo;
     if r.kind == RefKind::PullRequest && !r.author.is_empty() {
         enrich_pr(web, repo, number, r).await;
     }
-    if r.kind == RefKind::Issue {
+    // A fork issue's ticket never adopts a pull request: nothing to offer.
+    let fork = matches!(reference.issues, crate::ticket::Kind::Fork(_));
+    if r.kind == RefKind::Issue && !fork {
         enrich_issue(web, project, number, r).await;
     }
     let kind = match r.kind {
         RefKind::PullRequest => crate::ticket::Kind::PullRequest,
-        RefKind::Issue => project.provider().kind(),
+        RefKind::Issue => reference.issues.clone(),
     };
     match web.svc.store.open_ticket(repo, &kind, number) {
         Ok(Some(t)) => {
@@ -901,23 +1155,28 @@ async fn resolve(State(web): State<Web>, Query(q): Query<ResolveQuery>) -> Respo
         Ok(r) => r,
         Err(e) => return ApiError::bad(&format!("{e:#}")).into_response(),
     };
-    let (project, number, from_source) = (r.project, r.number, r.from_source);
-    match web.svc.source.resolve(&project.repo, number).await {
+    let (project, number) = (r.project, r.number);
+    match web.svc.source.resolve(r.read_from(), number).await {
         Ok(mut resolved) => {
             // A reference to a `tickets_from` project's source repository is an
             // issue-kind (`External`) claim even when the source number is a
             // pull request, so preview it as an issue to match what the claim
-            // does (`resolve_ref`). A plain GitHub `/issues/N` URL that turns
-            // out to be a pull request keeps its pull-request kind.
-            if from_source {
+            // does (`resolve_ref`). A pull request inside a fork that gives its
+            // issues is refused, as the claim refuses it. A plain GitHub
+            // `/issues/N` URL that turns out to be a pull request keeps its
+            // pull-request kind.
+            if r.prs_are_issues() {
                 resolved.kind = crate::forge::RefKind::Issue;
+            } else if r.elsewhere() && resolved.kind == crate::forge::RefKind::PullRequest {
+                let refused = actions::fork_pr_refused(r.read_from(), number);
+                return ApiError::bad(&format!("{refused:#}")).into_response();
             }
             resolved.repo = project.repo.clone();
             resolved.name = match resolved.kind {
                 crate::forge::RefKind::PullRequest => format!("{}#{number}", project.repo),
-                crate::forge::RefKind::Issue => project.issue_name(number),
+                crate::forge::RefKind::Issue => r.issues.issue_name(project, number),
             };
-            enrich(&web, project, number, &mut resolved).await;
+            enrich(&web, &r, &mut resolved).await;
             Json(resolved).into_response()
         }
         Err(e) => ApiError::rejected(&e).into_response(),

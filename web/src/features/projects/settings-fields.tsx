@@ -30,11 +30,14 @@ import type {
   PrReviewSettings,
   ProjectSettings,
   Reaction,
+  ReviewBy,
   SelfReview,
   TicketsWork,
 } from '@/lib/api/types'
 import { accountRefusal, identityLine, reviewerOptions, scopeLabel } from '@/lib/agents'
 import {
+  forkWorkHint,
+  maxOpen,
   noAttribution,
   noPrReview,
   person,
@@ -245,6 +248,7 @@ export function RepositoryFields({
         disabled={disabled}
         onChange={(delete_merged_branches) => onChange({ ...p, delete_merged_branches })}
       />
+      <PromoteField value={p} onChange={onChange} disabled={disabled} />
     </div>
   )
 }
@@ -285,6 +289,42 @@ export function AttributionFields({ value: p, onChange, disabled }: FieldsProps)
         />
       </Field>
     </Pair>
+  )
+}
+
+const PROMOTE_OFF = 'off'
+
+/**
+ * `promote`: work on upstream issues inside the fork first. Disabled with the
+ * reason without a fork, except to turn it off.
+ */
+function PromoteField({ value: p, onChange, disabled }: FieldsProps) {
+  const hint = forkWorkHint(p)
+  return (
+    <Field
+      id="settings-promote"
+      label="Promote from the fork"
+      hint={
+        hint ??
+        'On ready: open the pull request inside the fork first, and upstream once you press Promote and approve its text.'
+      }
+    >
+      <Select
+        value={p.promote ?? PROMOTE_OFF}
+        disabled={disabled || (Boolean(hint) && !p.promote)}
+        onValueChange={(v) =>
+          onChange({ ...p, promote: v === PROMOTE_OFF ? undefined : 'on_ready' })
+        }
+      >
+        <SelectTrigger id="settings-promote" aria-label="Promote from the fork">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={PROMOTE_OFF}>Off: open pull requests upstream</SelectItem>
+          <SelectItem value="on_ready">On ready: work on the fork first</SelectItem>
+        </SelectContent>
+      </Select>
+    </Field>
   )
 }
 
@@ -593,6 +633,36 @@ export function IntakeFields({ value: p, onChange, disabled }: FieldsProps) {
           onChange={(broken_builds) => set({ broken_builds })}
         />
       ) : null}
+      <ForkIssuesField value={p} onChange={onChange} disabled={disabled} />
+    </div>
+  )
+}
+
+/**
+ * `intake.fork_issues`: also take the fork's issues. Disabled with the reason
+ * without a fork, except to turn it off.
+ */
+function ForkIssuesField({ value: p, onChange, disabled }: FieldsProps) {
+  const hint = forkWorkHint(p)
+  const on = Boolean(p.intake.fork_issues)
+  return (
+    <div className="flex items-start gap-2">
+      <Checkbox
+        id="settings-fork-issues"
+        className="mt-0.5"
+        checked={on}
+        disabled={disabled || (Boolean(hint) && !on)}
+        onCheckedChange={(v) =>
+          onChange({ ...p, intake: { ...p.intake, fork_issues: v === true } })
+        }
+      />
+      <div className="flex flex-col gap-0.5">
+        <Label htmlFor="settings-fork-issues">Take issues from the fork too</Label>
+        <p className="text-label font-normal text-muted-foreground">
+          {hint ??
+            `Issues of ${p.fork} with the same labels or assignee become tickets. They work on the fork, and promoting one opens the upstream issue too.`}
+        </p>
+      </div>
     </div>
   )
 }
@@ -779,6 +849,11 @@ const COMMENTS: { value: CommentTrust; label: string }[] = [
   { value: 'anyone', label: 'Anyone' },
 ]
 
+const REVIEW_BY: { value: ReviewBy; label: string }[] = [
+  { value: 'others', label: 'Others' },
+  { value: 'me', label: 'Me' },
+]
+
 const REACTIONS: { value: Reaction; label: string }[] = [
   { value: 'thumbs_up', label: '👍 thumbs up' },
   { value: 'eyes', label: '👀 eyes' },
@@ -922,6 +997,30 @@ export function ReviewFields({
                 </SelectTrigger>
                 <SelectContent>
                   {REACTIONS.map((x) => (
+                    <SelectItem key={x.value} value={x.value}>
+                      {x.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </Pair>
+          <Pair>
+            <Field
+              id="settings-review-by"
+              label="Reviewed by"
+              hint="Who reviews its pull requests once they are in the project's repository. Only changes what the page lists as waiting for you."
+            >
+              <Select
+                value={r.by}
+                disabled={disabled}
+                onValueChange={(v) => set({ by: v as ReviewBy })}
+              >
+                <SelectTrigger id="settings-review-by" aria-label="Reviewed by">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {REVIEW_BY.map((x) => (
                     <SelectItem key={x.value} value={x.value}>
                       {x.label}
                     </SelectItem>
@@ -1102,7 +1201,7 @@ export function PrReviewFields({
       <Field
         id="settings-pr-rounds"
         label="Rounds"
-        hint="Each push after a review starts the next one. Asking the bot for a review again always does."
+        hint="Each push after a review, or answer of the author in its threads, starts the next one. Asking the bot for a review again always does."
       >
         <Select
           value={rounds}
@@ -1121,6 +1220,35 @@ export function PrReviewFields({
           </SelectContent>
         </Select>
       </Field>
+      <Pair>
+        <Field
+          id="settings-pr-quiet-period"
+          label="Wait for the author"
+          hint="The next round starts once the author neither answered nor pushed for this long, an hour after the first answer or push at the latest. A review requested from the bot starts it at once. 0 never waits."
+        >
+          <Input
+            id="settings-pr-quiet-period"
+            value={r.quiet_period}
+            disabled={disabled}
+            onChange={(e) => set({ quiet_period: e.target.value })}
+          />
+        </Field>
+        <Field
+          id="settings-pr-max-open"
+          label="Reviews at work at once"
+          hint="Queued, running or blocked; not those waiting for their author. The rest wait for a later poll, and a review you claim is never refused. Empty: no limit."
+        >
+          <Input
+            id="settings-pr-max-open"
+            type="number"
+            min={1}
+            value={r.max_open ?? ''}
+            disabled={disabled}
+            placeholder="No limit"
+            onChange={(e) => set({ max_open: maxOpen(e.target.value) })}
+          />
+        </Field>
+      </Pair>
       <ReviewerList
         value={p}
         reviewers={r.agents}
@@ -1135,6 +1263,14 @@ export function PrReviewFields({
         checked={r.verdict}
         disabled={disabled}
         onChange={(verdict) => set({ verdict })}
+      />
+      <SwitchRow
+        id="settings-pr-own"
+        label="Review Amaru's own pull requests"
+        hint="Needs a reviewing account (review_token_env in the daemon file): GitHub takes no verdict from the account that opened a pull request. The ticket that opened it addresses the review as any reviewer's."
+        checked={r.own}
+        disabled={disabled}
+        onChange={(own) => set({ own })}
       />
       <SwitchRow
         id="settings-pr-read-only"
@@ -1201,7 +1337,7 @@ export function WorkspaceFields({ value: p, onChange, disabled }: FieldsProps) {
         <Field
           id="settings-clean"
           label="Free build output with"
-          hint="Optional: run in worktrees kept for review or blocked, never in pull requests Amaru reviews. The checkout and uncommitted work stay."
+          hint="Optional: run in worktrees kept for review, blocked or waiting for a slot, never in pull requests Amaru reviews. The checkout and uncommitted work stay."
         >
           <Input
             id="settings-clean"

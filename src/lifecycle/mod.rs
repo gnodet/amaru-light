@@ -22,11 +22,13 @@ mod plan;
 mod pr_base;
 mod pr_review;
 mod profile;
+mod promote;
 mod quiet;
 mod read_only;
 mod rerun;
 mod resolve;
 mod review;
+mod reviewer;
 mod risk;
 mod scope;
 mod screen;
@@ -40,11 +42,13 @@ use crate::{
     access::KnownRights,
     db::{AgentScope, Conflict, Note, Store, now},
     forge::{Forge, ForkError, Issue, PullRequest, Target, TicketSource},
+    host::{Hub, RemoteSite},
     login::SignIns,
     process::Cancel,
     prompts::Prompts,
     scheduler::Slots,
     settings::{Level, ProjectSettings, SelfReview, Settings},
+    site::{GoneSite, HostGone, Site},
     ticket::{EffortSource, ForgeItem, Goal, State, Ticket},
     workflow::{model::SystemAction, records::Intervention},
     worktree::Workspace,
@@ -56,6 +60,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::Notify;
 
@@ -66,7 +71,8 @@ pub(crate) use build::{describe as describe_build, poll as poll_build};
 pub use graph::disagreement;
 pub use graph::{
     ReviewEnd, Taken, answer, deliver_guidance, end_retry, end_review, give_runs, go_on,
-    resume_run, run_graph, start as start_run, stopped_in, take_stopped, waits_on_page,
+    promotion_blocked, request_promotion, resume_run, run_graph, start as start_run, stopped_in,
+    take_stopped, waits_on_page,
 };
 pub use item::comment_on;
 use item::{add_label_on, remove_label_on};
@@ -74,18 +80,25 @@ pub use limit::{LimitStop, UsageLimited};
 pub use mcp::McpChoice;
 pub use notice::is_bot_notice;
 pub use plan::PLAN_FILE;
-pub use pr_review::asked_again;
+pub use pr_review::{PostedRound, asked_again, last_findings, posted_rounds};
+pub use promote::parent_not_done;
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
 pub use review::{
     end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with,
     waits_for_reviewers,
 };
+pub use reviewer::Reviewer;
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, parent_ticket,
     stack_conflict_holds,
 };
 pub use steps::{is_pull, waiting_for};
+
+/// How long a remote host may stay silent during a call.
+pub(crate) const HOST_WAIT: Duration = Duration::from_secs(600);
+/// The same, for the scheduler's main loop.
+pub(crate) const QUICK_WAIT: Duration = Duration::from_secs(30);
 
 /// Marks an issue the daemon is working on.
 pub const WORKING_LABEL: &str = "amaru:working";
@@ -102,6 +115,9 @@ pub struct Services {
     /// holds their issues.
     pub pulls: Arc<dyn TicketSource>,
     pub forge: Arc<dyn Forge>,
+    /// The second account that posts the reviews of pull requests, when the
+    /// daemon has one (`review_token_env`). Set at the start.
+    pub reviewer: Option<Arc<Reviewer>>,
     pub workspace: Workspace,
     pub prompts: Prompts,
     /// The built-in prompt guard loaded in memory, when the guard is on and
@@ -121,7 +137,8 @@ pub struct Services {
     /// The tickets a usage limit stopped, by id.
     pub limit_stops: Arc<Mutex<HashMap<i64, LimitStop>>>,
     /// Ticket ids whose build output is being freed: the scheduler starts no
-    /// job on them until it is done (see [`crate::cleanup::free_build`]).
+    /// job on them, and a waiting job that gets its slot waits, until it is
+    /// done (see [`crate::cleanup::free_build`]).
     pub cleaning: Arc<Mutex<HashSet<i64>>>,
     /// Wakes the scheduler loop when a ticket needs attention now.
     pub wake: Arc<Notify>,
@@ -129,6 +146,8 @@ pub struct Services {
     pub wake_ids: Arc<Mutex<Vec<i64>>>,
     /// The worker slots the scheduler hands out, and who waits for one.
     pub(crate) slots: Arc<Slots>,
+    /// The hub that tracks connected remote hosts, when hosts are enabled.
+    pub hub: Option<Arc<Hub>>,
 }
 
 impl fmt::Debug for Services {
@@ -211,6 +230,61 @@ impl Services {
     pub fn queue_wake(&self, id: i64) {
         crate::scheduler::lock(&self.wake_ids).push(id);
         self.wake.notify_one();
+    }
+
+    /// A `Services` whose workspace routes through the host, when the ticket
+    /// has one. With hosts enabled, an offline or unknown host is `HostGone`,
+    /// never the server: a job that starts on the server would recreate the
+    /// worktree there. Without a host the ticket has not been assigned yet,
+    /// and the base services are returned.
+    pub fn for_ticket(self: &Arc<Self>, ticket: &Ticket, wait: Duration) -> Result<Arc<Self>> {
+        match ticket.host().filter(|_| self.hub.is_some()) {
+            Some(host) => self.on_host(host, wait),
+            None => Ok(Arc::clone(self)),
+        }
+    }
+
+    /// Like [`for_ticket`](Self::for_ticket) but for the main loop, which
+    /// must look after a ticket even when its host is away: a merged pull
+    /// request must still end the ticket, and a closed issue must cancel it.
+    /// For an away host, the returned services have a site that fails each
+    /// call with `HostGone`, so `present_worktree` and `release` handle it
+    /// gracefully.
+    pub fn for_ticket_maintain(self: &Arc<Self>, ticket: &Ticket) -> Arc<Self> {
+        let Some(hub) = &self.hub else {
+            return Arc::clone(self);
+        };
+        let Some(host) = ticket.host() else {
+            return Arc::clone(self);
+        };
+        if let Ok(svc) = self.on_host(host, QUICK_WAIT) {
+            return svc;
+        }
+        // The host is away: `on_host` said `HostGone`, and nothing else.
+        let site: Arc<dyn Site> = Arc::new(GoneSite(host.to_owned()));
+        let root = hub.root(host).unwrap_or_default();
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Arc::new(copy)
+    }
+
+    /// The services whose workspace and site are those of `host`, whose
+    /// calls wait up to `wait`: the one place a host's site is made, for a
+    /// ticket's job, the main loop, the sign-in checks and the cleanup alike.
+    /// An offline or unknown host is `HostGone`; without hosts it is an
+    /// error.
+    pub fn on_host(self: &Arc<Self>, host: &str, wait: Duration) -> Result<Arc<Self>> {
+        let hub = self.hub.as_ref().context("hosts are not enabled")?;
+        let root = hub
+            .root(host)
+            .ok_or_else(|| HostGone(format!("{host}: unknown")))?;
+        if !hub.online(host) {
+            return Err(HostGone(format!("{host}: offline")).into());
+        }
+        let site: Arc<dyn Site> = Arc::new(RemoteSite::new(Arc::clone(hub), host, wait));
+        let mut copy = (**self).clone();
+        copy.workspace = self.workspace.on_host(site, &root);
+        Ok(Arc::new(copy))
     }
 
     /// The agent new tickets of `project` get: the one chosen on the web
@@ -336,7 +410,7 @@ impl Services {
             String::new(),
             origin,
         ));
-        ticket.data = crate::ticket::TicketData::Review;
+        ticket.data = crate::ticket::TicketData::Review(Box::default());
         self.reviewers(project, &ticket)
     }
 
@@ -546,10 +620,66 @@ pub fn blocked(reason: impl Into<String>) -> anyhow::Error {
     Blocked(reason.into()).into()
 }
 
-/// Whether a ticket, at the step it is at now, should give its worker slot to a
-/// waiting job that outranks it: asked at each state change of a job that
-/// holds a slot.
-pub type Outranked = Arc<dyn Fn(&Ticket) -> bool + Send + Sync>;
+/// Whether a ticket, at the step it is at now, should give its worker slot
+/// up, and why: asked at each state change of a job that holds a slot.
+pub type Outranked = Arc<dyn Fn(&Ticket) -> Option<Yield> + Send + Sync>;
+
+/// Why a job gives its worker slot up at a state change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Yield {
+    /// A waiting job outranks the ticket's new step.
+    Outranked,
+    /// The daemon is paused: no step starts until it is resumed.
+    Paused,
+}
+
+impl Yield {
+    /// What the job's log says when it stops.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Outranked => "gives its worker slot to a ticket nearer done",
+            Self::Paused => "gives its worker slot up: the daemon is paused",
+        }
+    }
+}
+
+/// The error of setting the git remotes. A host that went away says nothing
+/// about the ticket, so it passes through for the scheduler to wait on; so
+/// does a network that cannot be reached, as changed remotes are fetched.
+/// Any other failure blocks the ticket.
+fn remotes_error(e: anyhow::Error, upstream: &str) -> anyhow::Error {
+    if e.is::<HostGone>() {
+        return e;
+    }
+    let what = format!("cannot set the git remotes of {upstream}");
+    if crate::process::is_unreachable(&e) {
+        return e.context(what);
+    }
+    blocked(format!("{what}: {e:#}"))
+}
+
+/// Where the context is written: the worktree on the daemon's machine, a
+/// directory of the server for a remote host.
+fn context_root_at(
+    site: &dyn Site,
+    state_dir: &std::path::Path,
+    ticket_id: i64,
+    worktree: PathBuf,
+) -> PathBuf {
+    if site.host().is_none() {
+        return worktree;
+    }
+    state_dir.join("host-context").join(ticket_id.to_string())
+}
+
+/// Whether the ticket's worktree exists on `site`; a ticket with none has
+/// none to find.
+async fn worktree_present(site: &dyn Site, worktree: Option<&std::path::Path>) -> Result<bool> {
+    match worktree {
+        Some(path) => site.exists(path).await,
+        None => Ok(false),
+    }
+}
 
 /// One ticket being moved through its states.
 pub struct Job<'a> {
@@ -627,14 +757,26 @@ impl<'a> Job<'a> {
         self
     }
 
-    /// Whether the job holds a slot that a waiting job nearer done should
-    /// have instead, now that the ticket is in its current state.
-    fn outranked(&self) -> bool {
-        self.worker == Some(true)
-            && self
-                .outranked
-                .as_ref()
-                .is_some_and(|outranked| outranked(&self.ticket))
+    /// Whether the job should give its slot up now that the ticket is in
+    /// its current state, and why: a waiting job nearer done should have it,
+    /// or the daemon is paused.
+    fn yields(&self) -> Option<Yield> {
+        if self.worker != Some(true) {
+            return None;
+        }
+        self.outranked
+            .as_ref()
+            .and_then(|outranked| outranked(&self.ticket))
+    }
+
+    /// Whether the job gives its slot up now (see [`Self::yields`]), with
+    /// why in its log.
+    fn gives_slot_up(&self) -> bool {
+        let why = self.yields();
+        if let Some(why) = why {
+            self.log(why.reason());
+        }
+        why.is_some()
     }
 
     pub fn into_ticket(self) -> Ticket {
@@ -686,6 +828,25 @@ impl<'a> Job<'a> {
         self.ticket.goal() != Goal::Review && !self.ticket.is_discussion()
     }
 
+    /// Where the ticket's pull request is opened: inside the fork, from a
+    /// branch of the fork, for a fork-first ticket not promoted yet;
+    /// otherwise [`Job::target`]. `target` itself stays the real upstream:
+    /// the remotes and `freshen` rebase on upstream's base either way.
+    fn pr_target(&self) -> Target {
+        match self.ticket.fork() {
+            Some(fork) if self.ticket.fork_first_unpromoted() => Target {
+                upstream: fork.to_owned(),
+                fork: None,
+            },
+            _ => self.target(),
+        }
+    }
+
+    /// Whether the ticket's pull request is the one inside the fork.
+    fn pr_in_fork(&self) -> bool {
+        self.pr_target() != self.target()
+    }
+
     /// Make sure the project's fork exists, creating it when it is missing.
     /// The daemon decides this, never the agent: a fork it cannot use stops
     /// the ticket with the reason.
@@ -719,14 +880,27 @@ impl<'a> Job<'a> {
             .workspace
             .ensure_remotes(&target, worktree)
             .await
-            .map_err(|e| {
-                let what = format!("cannot set the git remotes of {}", target.upstream);
-                // Changed remotes are fetched, which needs the network.
-                if crate::process::is_unreachable(&e) {
-                    return e.context(what);
-                }
-                blocked(format!("{what}: {e:#}"))
-            })
+            .map_err(|e| remotes_error(e, &target.upstream))
+    }
+
+    /// Where this ticket's processes and files are: the workspace's own site,
+    /// set up for the ticket's host by `Services::for_ticket`.
+    fn site(&self) -> &dyn Site {
+        self.svc.workspace.site()
+    }
+
+    /// Where the issue and review context is written: the turn's folder
+    /// itself on the daemon's machine (the worktree, unless `turn_in` runs
+    /// the turn elsewhere); for a remote host a directory on the server,
+    /// which `turn_reading` then copies to the turn's folder.
+    fn context_root(&self) -> Result<PathBuf> {
+        let state = self.svc.settings.state_dir();
+        Ok(context_root_at(
+            self.site(),
+            &state,
+            self.ticket.id,
+            self.turn_cwd()?,
+        ))
     }
 
     fn worktree(&self) -> Result<PathBuf> {
@@ -822,11 +996,12 @@ impl<'a> Job<'a> {
     /// Someone else saved the ticket while the job held it. Only an operator
     /// changes a ticket a job holds: they cancelled it, and maybe retried it
     /// since, or answered what it had just stopped for, or set its effort on
-    /// the page while it was preparing or planning. Their state stands, and a
-    /// person's effort stands too, but the job's copy keeps what the job did
-    /// that the stored one lacks, such as a pull request it opened or an
-    /// agent session. The job then ends; the scheduler starts it again if
-    /// the ticket still needs work.
+    /// the page while it was preparing or planning, or switched a ticket that
+    /// had not started between the fork and upstream
+    /// (`actions::set_fork_first`). Their change stands, but the job's copy
+    /// keeps what the job did that the stored one lacks, such as a pull
+    /// request it opened or an agent session. The job then ends; the
+    /// scheduler starts it again if the ticket still needs work.
     async fn give_way(&mut self, why: &str) -> Result<()> {
         self.log(&format!("{why}; stopping to let that change stand"));
         let stored = self
@@ -837,6 +1012,7 @@ impl<'a> Job<'a> {
         if stored.state == State::Cancelled {
             return Box::pin(self.end_cancelled()).await;
         }
+        self.keep_fork_switch(&stored);
         self.ticket.version = stored.version;
         self.ticket.state = stored.state;
         self.ticket.reason = stored.reason;
@@ -853,6 +1029,22 @@ impl<'a> Job<'a> {
             self.ticket.effort = stored.effort;
         }
         self.save()
+    }
+
+    /// Take the stored ticket's choice of working on the fork first, and the
+    /// fork it pins, unless the job adopted a pull request meanwhile: the
+    /// adopted pull request says where the work lives, whatever the switch.
+    fn keep_fork_switch(&mut self, stored: &Ticket) {
+        if self.ticket.origin == crate::ticket::Origin::Adopted {
+            return;
+        }
+        let Some(fork_first) = stored.impl_data().map(|d| d.fork_first) else {
+            return;
+        };
+        if let Some(d) = self.ticket.impl_data_mut() {
+            d.fork_first = fork_first;
+            self.ticket.push_to.clone_from(&stored.push_to);
+        }
     }
 
     /// End the job on a cancelled ticket. When the operator cancelled it,
@@ -879,14 +1071,14 @@ impl<'a> Job<'a> {
 
     /// Whether the job stops here and leaves the ticket to the scheduler:
     /// its need for a slot changed, or it entered a new step (`at` is the
-    /// last one seen) that a waiting ticket nearer done outranks.
+    /// last one seen) that a waiting ticket nearer done outranks, or the
+    /// daemon is paused.
     fn hands_back(&self, at: &mut State) -> bool {
         if !self.slot_fits() {
             return true;
         }
         if self.ticket.state != *at {
-            if self.outranked() {
-                self.log("gives its worker slot to a ticket nearer done");
+            if self.gives_slot_up() {
                 return true;
             }
             *at = self.ticket.state;
@@ -983,7 +1175,7 @@ impl<'a> Job<'a> {
 
     /// Recreate a missing worktree (after cleanup or on a new machine).
     async fn ensure_worktree(&mut self) -> Result<()> {
-        let present = self.ticket.worktree.as_ref().is_some_and(|p| p.exists());
+        let present = worktree_present(self.site(), self.ticket.worktree.as_deref()).await?;
         if !present {
             self.create_worktree().await?;
             self.save()?;
@@ -1360,5 +1552,7 @@ pub fn unblock(ticket: &mut Ticket) {
     ticket.review_rounds = 0;
 }
 
+#[cfg(test)]
+mod remote;
 #[cfg(test)]
 pub(crate) mod tests;

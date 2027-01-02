@@ -36,6 +36,12 @@ it('says what ended the rest after an error', () => {
   expect(describe(event('REST_ENDED', { by: 'review' })).text).toBe('New review: trying again now')
 })
 
+it('names the host a ticket was assigned to', () => {
+  const v = describe(event('HOST_ASSIGNED', { host: 'build-mac' }))
+  expect(v).toMatchObject({ tone: 'state', text: 'Runs on host build-mac' })
+  expect(v.hidden).toBeUndefined()
+})
+
 it('shows tool name and folds input', () => {
   const v = describe(event('AGENT_TOOL', { tool: 'Bash', input: 'cargo test\n--workspace' }))
   expect(v).toMatchObject({ tone: 'tool', text: 'Bash', fold: true, code: true })
@@ -414,6 +420,18 @@ it('says until when a review round waits for reviewers', () => {
   )
 })
 
+it('says when a review round waits for the author instead', () => {
+  const at = '2026-01-01T20:40:00Z'
+  const payload = { feedback: ['commits'], until: '2026-01-01T20:50:00Z', author: true }
+  const v = events.describe({ ...event('ROUND_WAITS', payload), at }, 'America/Sao_Paulo')
+  expect(v.text).toBe(
+    'The review round waits for the author to finish answering and pushing, until 17:50 (America/Sao_Paulo)',
+  )
+  expect(describe(event('ROUND_REQUESTED', { because: 'replies' })).text).toBe(
+    'The author answered the review',
+  )
+})
+
 it('names the reviewers a re-request went to', () => {
   const v = describe(event('REVIEW_REREQUESTED', { reviewers: ['me', 'you'] }))
   expect(v).toMatchObject({ tone: 'quiet', kind: 'review rerequested' })
@@ -509,6 +527,20 @@ it('says who holds the worker slots and where the ticket stands', () => {
   )
   expect(v.text).toBe('Waiting for a worker slot: 3rd of 9')
   expect(v.detail).toBe('Held by me/app#1 (PUBLISHING), me/app#2 (IMPLEMENTING)')
+})
+
+it('says that a worker slot wait comes from the pause', () => {
+  const v = describe(
+    event('WAITING_FOR_SLOT', {
+      state: 'CHECKING',
+      holders: [],
+      position: 1,
+      waiting: 1,
+      paused: true,
+    }),
+  )
+  expect(v.text).toBe('Waiting for a worker slot: 1st of 1')
+  expect(v.detail).toBe('The daemon is paused: no step starts until it is resumed')
 })
 
 it('reads worker slot waits recorded before the queue', () => {
@@ -655,4 +687,52 @@ it('reads build output freed, or not', () => {
   const failed = describe(event('BUILD_CLEAN_FAILED', { path: '/w/a', error: 'exit 3' }))
   expect(failed.tone).toBe('bad')
   expect(failed.detail).toBe('exit 3')
+})
+
+it('reads the switch to the fork and the promotion', () => {
+  const on = describe(event('FORK_FIRST_CHANGED', { fork_first: true, fork: 'bot/app', by: 'web' }))
+  expect(on.text).toBe('Set to work on bot/app first (from the web)')
+  const off = describe(event('FORK_FIRST_CHANGED', { fork_first: false, fork: null, by: 'web' }))
+  expect(off.text).toBe('Set to work upstream (from the web)')
+  const promoted = describe(event('PROMOTED', { fork_pr: 12, upstream_issue: 7, upstream_pr: 30 }))
+  expect(promoted.text).toBe(
+    "Promoted upstream: pull request #30 replaces the fork's #12, for issue #7",
+  )
+  const upstream = describe(
+    event('PROMOTED', { fork_pr: 12, upstream_issue: null, upstream_pr: 30 }),
+  )
+  expect(upstream.text).toBe("Promoted upstream: pull request #30 replaces the fork's #12")
+})
+
+it('reads a merge inside the fork and a fork pull request left open', () => {
+  const merged = describe(event('FORK_PR_MERGED', { repo: 'bot/app', pr: 12 }))
+  expect(merged.tone).toBe('bad')
+  expect(merged.text).toContain('bot/app#12 was merged inside the fork')
+  const open = describe(event('FORK_PR_NOT_CLOSED', { pr: 'bot/app#12', error: 'HTTP 502' }))
+  expect(open.tone).toBe('bad')
+  expect(open.text).toBe("Could not close the fork's pull request bot/app#12: it is still open")
+  expect(open.detail).toBe('HTTP 502')
+  const issue = describe(event('FORK_ISSUE_NOT_CLOSED', { issue: 'bot/app#1', error: 'HTTP 502' }))
+  expect(issue.tone).toBe('bad')
+  expect(issue.text).toBe(
+    'Could not close the fork issue bot/app#1 after the merge upstream: close it by hand',
+  )
+  expect(issue.detail).toBe('HTTP 502')
+})
+
+it('names the host build output was freed on, and never shows an unknown size as 0 B', () => {
+  const freed = describe(event('BUILD_CLEANED', { path: '/w/a', host: 'mac', bytes: null }))
+  expect(freed.text).toBe('Freed the build output of the worktree on mac (size unknown)')
+  const failed = describe(event('BUILD_CLEAN_FAILED', { path: '/w/a', host: 'mac', error: 'x' }))
+  expect(failed.text).toContain('on mac')
+})
+
+it('says a review ended because a ticket adopted its pull request', () => {
+  expect(describe(event('CANCELLED', { by: 'adoption' })).text).toBe(
+    'The review ended: a ticket adopted the pull request',
+  )
+  expect(describe(event('CANCELLED', {})).text).toBe('Cancelled by the operator')
+  expect(describe(event('ADOPTED_FROM_REVIEW', { review: 7, findings: 2 })).text).toBe(
+    'Adopted from the review in ticket 7, with 2 findings',
+  )
 })

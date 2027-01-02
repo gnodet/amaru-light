@@ -36,14 +36,18 @@ import { plural, relative, size } from '@/lib/format'
 import { stateLabel } from '@/lib/tickets'
 import { SizeValue } from './size-value'
 import {
+  byMachine,
   bySize,
   cleanable,
+  freedText,
+  type Machine,
   measuring,
   progress,
   type Sizes,
   total,
   upTo,
   useWorktreeSizes,
+  worktreeKey,
 } from './sizes'
 
 export const USAGE: Record<WorktreeUsage, { label: string; tone: 'info' | 'warning' | 'muted' }> = {
@@ -72,14 +76,25 @@ function sizeOf(ws: readonly Worktree[], sizes: Sizes): string {
   return t.partial && ws.length ? `≥ ${size(t.bytes)}` : size(t.bytes)
 }
 
+/** The name of a machine on the page; the daemon's is "Server", not the reader's computer. */
+export function machineName(host: string | null): string {
+  return host ?? 'Server'
+}
+
+/**
+ * Deletes worktrees on the daemon's machine only: give it those. With hosts,
+ * it says that the daemon deletes the hosts' left-over worktrees itself.
+ */
 function CleanCard({
   leftover,
   blocked,
   sizes,
+  hosts,
 }: {
   leftover: Worktree[]
   blocked: Worktree[]
   sizes: Sizes
+  hosts: boolean
 }) {
   const [withBlocked, setWithBlocked] = useState(false)
   const clean = useClean()
@@ -103,6 +118,12 @@ function CleanCard({
           <span className="text-muted-foreground">
             Their branches stay, and unblocking recreates them.
           </span>
+          {hosts ? (
+            <span className="mt-1 block text-muted-foreground">
+              Deletes the worktrees on the server. The daemon deletes the left-over worktrees on
+              hosts on its next poll.
+            </span>
+          ) : null}
         </span>
       </Label>
       <AlertDialog>
@@ -129,14 +150,14 @@ function CleanCard({
           <ul className="max-h-56 overflow-auto rounded-md border border-border bg-canvas text-label">
             {chosen.map((w) => (
               <li
-                key={w.path}
+                key={worktreeKey(w)}
                 className="flex items-center justify-between gap-3 border-b border-border px-3 py-2 last:border-0"
               >
                 <span className="min-w-0 truncate font-mono" title={w.path}>
                   {w.reference ?? w.path.split('/').pop()}
                 </span>
                 <span className="shrink-0 text-muted-foreground tabular-nums">
-                  <SizeValue path={w.path} sizes={sizes} />
+                  <SizeValue worktree={w} sizes={sizes} />
                 </span>
               </li>
             ))}
@@ -150,7 +171,9 @@ function CleanCard({
                   onSuccess: (r) => {
                     toast.success(
                       `Deleted ${plural(r.deleted.length, 'worktree', 'worktrees')}`,
-                      `Freed ${size(r.freed_bytes)}.`,
+                      r.unknown_sizes
+                        ? `Freed at least ${size(r.freed_bytes)}; ${plural(r.unknown_sizes, 'size', 'sizes')} unknown.`
+                        : `Freed ${size(r.freed_bytes)}.`,
                     )
                     for (const f of r.failed) {
                       toast.error(`Could not delete ${f.path}`, f.error ?? undefined)
@@ -170,18 +193,33 @@ function CleanCard({
   )
 }
 
-/** Free the build output of the worktrees kept for review or blocked, keeping the worktrees. */
-function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
+/**
+/**
+ * Free the build output of the worktrees kept for review, blocked, or waiting for a slot,
+ * keeping the worktrees: on the daemon's machine and on the hosts, exactly those the
+ * dialog lists.
+ */
+function FreeBuildCard({
+  ready,
+  sizes,
+  hosts,
+}: {
+  ready: Worktree[]
+  sizes: Sizes
+  /** Show the machine each worktree is on. */
+  hosts: boolean
+}) {
   const free = useFreeBuild()
   const bound = upTo(ready, sizes)
   const most = bound === null ? '' : ` (≤ ${size(bound)})`
   return (
     <Card className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
       <p className="text-body-sm">
-        Free the build output of the worktrees kept for review or blocked.{' '}
+        Free the build output of the worktrees kept for review, blocked, or waiting for a slot.{' '}
         <span className="text-muted-foreground">
           Each project&apos;s <code className="font-mono">workspace.clean</code> command runs in
-          them; the checkout, the branch and uncommitted work stay.
+          them{hosts ? ', on the machine each one is on' : ''}; the checkout, the branch and
+          uncommitted work stay.
         </span>
       </p>
       <AlertDialog>
@@ -197,21 +235,37 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
           <div className="flex flex-col gap-2">
             <AlertDialogTitle>Free the build output of these worktrees?</AlertDialogTitle>
             <AlertDialogDescription>
-              The worktrees stay; the next review round builds again. Sizes are of the whole
-              worktree, so this frees at most {bound === null ? 'their total' : size(bound)}.
+              The worktrees stay; the next step of their tickets builds again. Sizes are of the
+              whole worktree, so this frees at most {bound === null ? 'their total' : size(bound)}.
             </AlertDialogDescription>
           </div>
           <ul className="max-h-56 overflow-auto rounded-md border border-border bg-canvas text-label">
             {ready.map((w) => (
               <li
-                key={w.path}
+                key={worktreeKey(w)}
                 className="flex items-center justify-between gap-3 border-b border-border px-3 py-2 last:border-0"
               >
-                <span className="min-w-0 truncate font-mono" title={w.path}>
-                  {w.reference ?? w.path.split('/').pop()}
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="truncate font-mono" title={w.path}>
+                    {w.reference ?? w.path.split('/').pop()}
+                  </span>
+                  {/* On narrow screens the machine badge is hidden: say it here. */}
+                  {hosts ? (
+                    <span className="truncate text-caption text-muted-foreground sm:hidden">
+                      {machineName(w.host)}
+                    </span>
+                  ) : null}
                 </span>
+                {hosts ? (
+                  <Badge
+                    tone="neutral"
+                    className="ml-auto hidden max-w-32 shrink-0 truncate sm:inline-flex"
+                  >
+                    {machineName(w.host)}
+                  </Badge>
+                ) : null}
                 <span className="shrink-0 text-muted-foreground tabular-nums">
-                  ≤ <SizeValue path={w.path} sizes={sizes} />
+                  ≤ <SizeValue worktree={w} sizes={sizes} />
                 </span>
               </li>
             ))}
@@ -220,16 +274,23 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
             <AlertDialogCancel>Not now</AlertDialogCancel>
             <AlertDialogAction
               onClick={() =>
-                free.mutate(undefined, {
+                free.mutate(ready, {
                   onSuccess: (r) => {
-                    if (r.freed.length || !r.failed.length) {
+                    if (r.freed.length || (!r.failed.length && !r.offline.length)) {
                       toast.success(
                         `Freed ${plural(r.freed.length, 'build output', 'build outputs')}`,
-                        `Freed ${size(r.freed_bytes)}.`,
+                        freedText(r),
                       )
                     }
                     for (const f of r.failed) {
                       toast.error(`Could not free ${f.reference}`, f.error ?? undefined)
+                    }
+                    for (const o of r.offline) {
+                      const left = plural(o.worktrees.length, 'worktree', 'worktrees')
+                      toast.error(
+                        `Could not reach ${o.host}`,
+                        `${left} left as they are: ${o.error}`,
+                      )
                     }
                   },
                   onError: (e) => toast.error('Could not free the build output', errorText(e)),
@@ -247,7 +308,16 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
 
 const WORKTREE_PAGE_SIZES = [25, 50, 100] as const
 
-function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Sizes }) {
+function WorktreeTable({
+  worktrees,
+  sizes,
+  machines,
+}: {
+  worktrees: Worktree[]
+  sizes: Sizes
+  /** Show the machine each worktree is on. */
+  machines: boolean
+}) {
   const [perPage, setPerPage] = useState<number>(WORKTREE_PAGE_SIZES[0])
   const [wanted, setPage] = useState(1)
   // The list can shrink under the page shown, as worktrees are deleted.
@@ -259,6 +329,7 @@ function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Siz
         <TableHeader>
           <TableRow className="hover:bg-transparent">
             <TableHead>Ticket</TableHead>
+            {machines ? <TableHead className="hidden sm:table-cell">Machine</TableHead> : null}
             <TableHead className="hidden md:table-cell">Worktree</TableHead>
             <TableHead>Use</TableHead>
             <TableHead className="text-right">Size</TableHead>
@@ -269,7 +340,7 @@ function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Siz
             const folder = w.path.split('/').pop() ?? w.path
             const usage = USAGE[w.usage]
             return (
-              <TableRow key={w.path}>
+              <TableRow key={worktreeKey(w)}>
                 <TableCell className="max-w-0 md:w-1/3">
                   <div className="flex min-w-0 flex-col gap-0.5">
                     {w.ticket ? (
@@ -283,10 +354,21 @@ function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Siz
                       <span className="text-control">No ticket</span>
                     )}
                     <span className="truncate text-caption text-muted-foreground" title={w.path}>
+                      {/* On narrow screens the machine column is hidden: say it here. */}
+                      {machines ? (
+                        <span className="sm:hidden">{machineName(w.host)} · </span>
+                      ) : null}
                       {w.state ? `${stateLabel(w.state)} · ${folder}` : folder}
                     </span>
                   </div>
                 </TableCell>
+                {machines ? (
+                  <TableCell className="hidden w-32 max-w-32 sm:table-cell">
+                    <Badge tone="neutral" className="max-w-full truncate">
+                      {machineName(w.host)}
+                    </Badge>
+                  </TableCell>
+                ) : null}
                 <TableCell className="hidden max-w-0 md:table-cell">
                   <span
                     className="block truncate font-mono text-caption text-muted-foreground"
@@ -298,7 +380,7 @@ function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Siz
                 <TableCell className="w-28">
                   <div className="flex flex-col items-start gap-0.5">
                     <Badge tone={usage.tone}>{usage.label}</Badge>
-                    {w.build?.cleaned_at ? (
+                    {w.build?.freed && w.build.cleaned_at ? (
                       <span
                         className="text-caption text-muted-foreground"
                         title={w.build.cleaned_at}
@@ -308,8 +390,8 @@ function WorktreeTable({ worktrees, sizes }: { worktrees: Worktree[]; sizes: Siz
                     ) : null}
                   </div>
                 </TableCell>
-                <TableCell className="w-24 text-right tabular-nums">
-                  <SizeValue path={w.path} sizes={sizes} />
+                <TableCell className="w-24 text-right whitespace-nowrap tabular-nums">
+                  <SizeValue worktree={w} sizes={sizes} />
                 </TableCell>
               </TableRow>
             )
@@ -384,8 +466,13 @@ export function DiskPage() {
   const data = query.data
   const sizes = useWorktreeSizes(data?.worktrees ?? NONE)
   const all = data ? bySize(data.worktrees, sizes) : []
-  const leftover = all.filter((w) => w.usage === 'leftover')
-  const blocked = all.filter((w) => w.usage === 'blocked')
+  const hosts = Boolean(data?.hosts.length)
+  const machines = data ? byMachine(data, all) : []
+  // The clean card deletes on the daemon's machine only; the daemon deletes the
+  // hosts' left-over worktrees itself. Build output is freed on every machine.
+  const mine = all.filter((w) => w.host === null)
+  const leftover = mine.filter((w) => w.usage === 'leftover')
+  const blocked = mine.filter((w) => w.usage === 'blocked')
   const ready = cleanable(all)
   const freeable = all.some((w) => w.build)
   const inProgress = measuring(all, sizes)
@@ -419,15 +506,62 @@ export function DiskPage() {
         <ErrorState error={query.error} retry={() => void query.refetch()} />
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {hosts ? (
+            machines.map((m) => <MachineTiles key={m.host ?? ''} machine={m} sizes={sizes} named />)
+          ) : (
+            <MachineTiles machine={here(data.disk, all)} sizes={sizes} />
+          )}
+          <CleanCard leftover={leftover} blocked={blocked} sizes={sizes} hosts={hosts} />
+          {freeable ? <FreeBuildCard ready={ready} sizes={sizes} hosts={hosts} /> : null}
+          <Retention />
+          {inProgress ? <Measuring {...progress(all, sizes)} /> : null}
+          {all.length ? (
+            <WorktreeTable worktrees={all} sizes={sizes} machines={hosts} />
+          ) : (
+            <Card>
+              <EmptyState icon={FolderOpen} title="No worktrees on disk" />
+            </Card>
+          )}
+        </>
+      )}
+    </>
+  )
+}
+
+/** The daemon's machine, as `byMachine` gives it. */
+function here(disk: Machine['disk'], worktrees: Worktree[]): Machine {
+  return { host: null, available: true, disk, error: null, worktrees }
+}
+
+/**
+ * One machine's free space and the worktrees it holds. Named when there are
+ * hosts; an unavailable host shows dashes and why, never 0 B.
+ */
+function MachineTiles({
+  machine: m,
+  sizes,
+  named,
+}: {
+  machine: Machine
+  sizes: Sizes
+  named?: boolean
+}) {
+  const leftover = m.worktrees.filter((w) => w.usage === 'leftover')
+  const blocked = m.worktrees.filter((w) => w.usage === 'blocked')
+  const name = machineName(m.host)
+  const tiles = (
+    <>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Tile
+          value={m.disk ? size(m.disk.free_bytes) : '—'}
+          label={m.disk ? `free of ${size(m.disk.size_bytes)}` : 'free space unknown'}
+        />
+        {m.available ? (
+          <>
             <Tile
-              value={data.disk ? size(data.disk.free_bytes) : '—'}
-              label={data.disk ? `free of ${size(data.disk.size_bytes)}` : 'free space unknown'}
-            />
-            <Tile
-              value={sizeOf(all, sizes)}
-              label={`in ${plural(all.length, 'worktree', 'worktrees')}`}
-              busy={measuring(all, sizes)}
+              value={sizeOf(m.worktrees, sizes)}
+              label={`in ${plural(m.worktrees.length, 'worktree', 'worktrees')}`}
+              busy={measuring(m.worktrees, sizes)}
             />
             <Tile
               value={sizeOf(leftover, sizes)}
@@ -439,27 +573,35 @@ export function DiskPage() {
               label={`blocked tickets (${blocked.length})`}
               busy={measuring(blocked, sizes)}
             />
-          </div>
-          {data.disk ? (
-            // The tiles above say the same in words.
-            <div className="h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-              <DiskBar used={1 - data.disk.free_bytes / Math.max(1, data.disk.size_bytes)} />
-            </div>
-          ) : null}
-          <CleanCard leftover={leftover} blocked={blocked} sizes={sizes} />
-          {freeable ? <FreeBuildCard ready={ready} sizes={sizes} /> : null}
-          <Retention />
-          {inProgress ? <Measuring {...progress(all, sizes)} /> : null}
-          {all.length ? (
-            <WorktreeTable worktrees={all} sizes={sizes} />
-          ) : (
-            <Card>
-              <EmptyState icon={FolderOpen} title="No worktrees on disk" />
-            </Card>
-          )}
-        </>
-      )}
+          </>
+        ) : (
+          <>
+            <Tile value="—" label="worktrees unknown" />
+            <Tile value="—" label="left over unknown" />
+            <Tile value="—" label="blocked tickets unknown" />
+          </>
+        )}
+      </div>
+      {m.disk ? (
+        // The tiles above say the same in words.
+        <div className="h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+          <DiskBar used={1 - m.disk.free_bytes / Math.max(1, m.disk.size_bytes)} />
+        </div>
+      ) : null}
     </>
+  )
+  if (!named) return tiles
+  return (
+    <section aria-label={name} className="flex flex-col gap-3">
+      <h2 className="flex items-center gap-2 text-subheading">
+        <span className="min-w-0 truncate">{name}</span>
+        {m.available ? null : <Badge tone="muted">Unavailable</Badge>}
+      </h2>
+      {!m.available && m.error ? (
+        <p className="-mt-2 text-label text-muted-foreground">{m.error}</p>
+      ) : null}
+      {tiles}
+    </section>
   )
 }
 

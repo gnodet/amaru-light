@@ -15,6 +15,13 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+/// The repository of the CI runs on the ticket's pull request: the fork's
+/// while the pull request is still inside it, the ticket's own for a build.
+/// `awaited` asks nothing when the ticket has none.
+fn runs_repo(ticket: &Ticket) -> &str {
+    ticket.pr_repo().unwrap_or(&ticket.repo)
+}
+
 /// How long a run may still show its first attempt after the first request to
 /// start it again, before the agent looks at it all the same.
 const START_WITHIN: Duration = Duration::minutes(10);
@@ -75,7 +82,11 @@ pub(super) async fn awaited(
     let Some(runs) = failed_runs(feedback) else {
         return Ok(false);
     };
-    if svc.below_write(&ticket.repo).await {
+    // A fork-first ticket that lost its fork has no runs to ask about.
+    let Some(repo) = ticket.pr_repo() else {
+        return Ok(false);
+    };
+    if svc.below_write(repo).await {
         return Ok(false);
     }
     match second_try(svc, ticket, commit, &runs).await {
@@ -96,7 +107,7 @@ async fn second_try(
 ) -> Result<bool> {
     let mut again = Vec::new();
     for &run in runs {
-        let found = svc.forge.ci_run(&ticket.repo, run).await?;
+        let found = svc.forge.ci_run(runs_repo(ticket), run).await?;
         match next(found, asked(svc, ticket, run)?, Utc::now()) {
             Next::Fix => return Ok(false),
             Next::Wait => {}
@@ -118,7 +129,7 @@ pub(super) async fn start_again(
     commit: &str,
     run: u64,
 ) -> Result<()> {
-    match svc.forge.rerun_failed_jobs(&ticket.repo, run).await {
+    match svc.forge.rerun_failed_jobs(runs_repo(ticket), run).await {
         Ok(()) => {}
         // An earlier request came through and its answer did not, or a person
         // was faster.
@@ -171,7 +182,8 @@ fn already_running(e: &anyhow::Error) -> bool {
 
 /// Whether the forge will not repeat the run however often it is asked: the
 /// token lacks the permission, or the run is too old or gone. A rate limit,
-/// which GitHub also answers with 403, passes.
+/// which GitHub also answers with 403, passes. Promotion asks it about a
+/// comment the same way (a locked issue).
 pub(super) fn refused(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>().is_some_and(|r| {
         matches!(r.status, 403 | 404 | 410 | 422)

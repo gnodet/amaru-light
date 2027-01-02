@@ -25,29 +25,27 @@ fn spec(name: &str) -> WorkflowSpec {
 fn seeds_the_builtin_workflows_once() {
     let (dir, store) = store();
     let all = store.workflows(None).unwrap();
-    assert_eq!(all.len(), 9);
+    assert_eq!(all.len(), 10);
     assert!(all.iter().all(|w| w.builtin));
-    let default = all.iter().find(|w| w.id == builtin::DEFAULT_ID).unwrap();
-    assert_eq!(default.published, Some(1));
-    assert_eq!(default.draft, None);
-    let adopt = all.iter().find(|w| w.id == builtin::ADOPT_ID).unwrap();
-    assert_eq!(adopt.published, Some(1));
-    let analysis = all.iter().find(|w| w.id == builtin::ANALYSIS_ID).unwrap();
-    assert_eq!(analysis.published, Some(1));
-    let review = all.iter().find(|w| w.id == builtin::REVIEW_ID).unwrap();
-    assert_eq!(review.published, Some(1));
-    let backport = all.iter().find(|w| w.id == builtin::BACKPORT_ID).unwrap();
-    assert_eq!(backport.published, Some(1));
-    let discuss = all.iter().find(|w| w.id == builtin::DISCUSS_ID).unwrap();
-    assert_eq!(discuss.published, Some(1));
+    let builtins = [
+        builtin::DEFAULT_ID,
+        builtin::ADOPT_ID,
+        builtin::ANALYSIS_ID,
+        builtin::REVIEW_ID,
+        builtin::BACKPORT_ID,
+        builtin::DISCUSS_ID,
+        builtin::CONTRIBUTOR_ID,
+    ];
+    for id in builtins {
+        let found = all.iter().find(|w| w.id == id).unwrap();
+        assert_eq!((found.published, found.draft), (Some(1), None), "{id}");
+    }
     drop(store);
     let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
-    assert_eq!(again.workflows(None).unwrap().len(), 9);
-    assert!(again.archive_workflow(builtin::DEFAULT_ID).is_err());
-    assert!(again.archive_workflow(builtin::ADOPT_ID).is_err());
-    assert!(again.archive_workflow(builtin::ANALYSIS_ID).is_err());
-    assert!(again.archive_workflow(builtin::REVIEW_ID).is_err());
-    assert!(again.archive_workflow(builtin::DISCUSS_ID).is_err());
+    assert_eq!(again.workflows(None).unwrap().len(), 10);
+    for id in builtins {
+        assert!(again.archive_workflow(id).is_err(), "{id}");
+    }
 }
 
 /// A build that adds a built-in workflow leaves alone one a person made that
@@ -70,6 +68,37 @@ fn a_persons_workflow_is_never_taken_over() {
     assert_eq!(kept.published, Some(1));
     let version = again.version(builtin::ADOPT_ID, 1).unwrap().unwrap();
     assert_eq!(version.graph, old);
+}
+
+/// A database made before the Contributor workflow existed gets it the next
+/// time it opens, and keeps its other workflows as they were.
+#[test]
+fn seeds_a_builtin_workflow_added_later_into_an_existing_database() {
+    let (dir, store) = store();
+    store
+        .with(|c| {
+            c.execute(
+                "DELETE FROM workflow_versions WHERE workflow_id = ?1",
+                [builtin::CONTRIBUTOR_ID],
+            )?;
+            c.execute(
+                "DELETE FROM workflows WHERE id = ?1",
+                [builtin::CONTRIBUTOR_ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.workflows(None).unwrap().len(), 9);
+    drop(store);
+    let again = Store::open(&dir.path().join("state/amaru.db")).unwrap();
+    let contributor = again.workflow(builtin::CONTRIBUTOR_ID).unwrap().unwrap();
+    assert_eq!(contributor.published, Some(1));
+    let graph = again
+        .version(builtin::CONTRIBUTOR_ID, 1)
+        .unwrap()
+        .unwrap()
+        .graph;
+    assert_eq!(graph, builtin::contributor_graph());
 }
 
 #[test]
@@ -149,12 +178,19 @@ fn lists_a_projects_own_and_shared_workflows() {
         .map(|w| w.name)
         .collect();
     let builds = ["Fix build", "Report and fix build", "Report build"];
-    let (shared, own) = names.split_at(9);
-    let first = ["Adopt", "Analysis", "Backport", "Default", "Discuss"];
-    assert_eq!(shared[..5], first);
-    assert_eq!(shared[5..8], builds);
+    let (shared, own) = names.split_at(10);
+    let first = [
+        "Adopt",
+        "Analysis",
+        "Backport",
+        "Contributor",
+        "Default",
+        "Discuss",
+    ];
+    assert_eq!(shared[..6], first);
+    assert_eq!(shared[6..9], builds);
     assert_eq!(
-        (shared[8].as_str(), own),
+        (shared[9].as_str(), own),
         ("Review", &["Mine".to_owned()][..])
     );
 }

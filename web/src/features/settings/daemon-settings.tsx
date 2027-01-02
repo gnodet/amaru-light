@@ -7,7 +7,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { infoQuery } from '@/lib/api/queries'
 import type { AgentConfig, Info, Readiness } from '@/lib/api/types'
 import { relative } from '@/lib/format'
-import { commandLine, spanLabel } from '@/lib/settings'
+import { capacityText, commandLine, spanLabel } from '@/lib/settings'
 
 function Daemon({ info }: { info: Info }) {
   const d = info.daemon
@@ -15,7 +15,12 @@ function Daemon({ info }: { info: Info }) {
     <Section title="Daemon">
       <Setting name="Version">{info.version}</Setting>
       <Setting name="Polls every">{spanLabel(d.poll_interval)}</Setting>
-      <Setting name="Tickets at once">{d.max_parallel}</Setting>
+      <Setting name="Tickets at once">
+        {d.max_parallel === 0 ? `0 · ${capacityText(0, d.finishing, false)}` : d.max_parallel}
+      </Setting>
+      <Setting name="Paused">
+        <YesNo value={d.paused} yes="Paused: no step starts" no="No" />
+      </Setting>
       <Setting name="State" yaml="state_dir">
         <Mono value={d.state_dir} />
       </Setting>

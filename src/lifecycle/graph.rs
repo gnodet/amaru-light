@@ -30,9 +30,10 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 pub use entry::stopped_in;
+pub(crate) use human::rejection_comment;
 pub use human::{
-    ReviewEnd, answer, deliver_guidance, end_retry, end_review, resume_run, suspend_for,
-    waits_on_page,
+    ReviewEnd, answer, deliver_guidance, end_retry, end_review, promotion_blocked,
+    request_promotion, resume_run, suspend_for, waits_on_page,
 };
 pub use older::give_runs;
 pub use publish::{Taken, take_stopped};
@@ -74,7 +75,7 @@ const fn mirror(action: SystemAction) -> State {
         SystemAction::AwaitReview | SystemAction::AwaitGuidance => State::AwaitingReview,
         SystemAction::AddressReview => State::AddressingReview,
         SystemAction::RetryBuild => State::Waiting,
-        SystemAction::ReportBuild => State::Publishing,
+        SystemAction::ReportBuild | SystemAction::Promote => State::Publishing,
     }
 }
 
@@ -89,16 +90,59 @@ pub fn run_graph(svc: &Services, run: &Run) -> Result<Graph> {
 
 /// Start a run of a published version on a ticket, from its first step.
 pub fn start(svc: &Services, ticket: i64, workflow: &str, version: i64) -> Result<Run> {
-    start_at(svc, ticket, (workflow, version), &|_| None).map(|(run, _)| run)
+    start_at(svc, On::Id(ticket), (workflow, version), &|_| None).map(|(run, _)| run)
+}
+
+/// Refuse a workflow without a Promote step for a fork-first ticket that
+/// implements: its work would stay inside the fork, with nothing to take it
+/// upstream. Also for a workflow chosen when the ticket is claimed.
+fn refuse_unpromoting(graph: &Graph, ticket: &Ticket, workflow: &str) -> Result<()> {
+    if ticket.fork_first() && ticket.goal() == Goal::Implement && !graph.promotes() {
+        anyhow::bail!(
+            "{} works on the fork first, and the workflow {workflow} has no Promote step to take it upstream",
+            ticket.reference()
+        );
+    }
+    Ok(())
 }
 
 /// Picks the step of a graph a run starts at; none for its first step.
 type Entry<'a> = &'a dyn Fn(&Graph) -> Option<String>;
 
+/// The ticket a run starts on.
+#[derive(Clone, Copy)]
+enum On<'a> {
+    /// Any ticket, by its id.
+    Id(i64),
+    /// The ticket a job holds: the run starts only while nobody saved the
+    /// ticket since the job read it (`Store::start_run_at`).
+    Held(&'a Ticket),
+}
+
+impl<'a> On<'a> {
+    /// The ticket the checks before a run look at: the one a job holds, as
+    /// it decided on that copy (a newer save makes the start give way), or
+    /// the stored one.
+    fn ticket(self, svc: &Services) -> Result<std::borrow::Cow<'a, Ticket>> {
+        Ok(match self {
+            Self::Id(id) => std::borrow::Cow::Owned(svc.store.get(id)?.context("no such ticket")?),
+            Self::Held(ticket) => std::borrow::Cow::Borrowed(ticket),
+        })
+    }
+
+    fn start_run(self, svc: &Services, wf: (&str, i64), first: &Advance) -> Result<Run> {
+        let ((workflow, version), store) = (wf, &svc.store);
+        match self {
+            Self::Id(ticket) => store.start_run(ticket, workflow, version, first),
+            Self::Held(ticket) => store.start_run_at(ticket, workflow, version, first),
+        }
+    }
+}
+
 /// Start a run at the step `at` picks, and say whether it picked one.
 fn start_at(
     svc: &Services,
-    ticket: i64,
+    on: On<'_>,
     (workflow, version): (&str, i64),
     at: Entry<'_>,
 ) -> Result<(Run, bool)> {
@@ -108,17 +152,17 @@ fn start_at(
         .filter(|v| v.published_at.is_some())
         .with_context(|| format!("{workflow} has no published version {version}"))?
         .graph;
-    let of = svc.store.get(ticket)?.context("no such ticket")?;
+    let of = on.ticket(svc)?;
     refuse_other_item(&graph, item_of(&of))?;
     refuse_other_talk(&graph, &of)?;
+    refuse_unpromoting(&graph, &of, workflow)?;
     let picked = at(&graph);
     let first = picked.as_ref().unwrap_or(&graph.start);
+    let advance = plan::start_at(&graph, first);
     let run = svc.store.together(|| {
-        let run = svc
-            .store
-            .start_run(ticket, workflow, version, &plan::start_at(&graph, first))?;
+        let run = on.start_run(svc, (workflow, version), &advance)?;
         svc.store.run_event(
-            ticket,
+            run.ticket_id,
             (run.id, None),
             "RUN_STARTED",
             &json!({ "workflow": workflow, "name": run.workflow_name, "version": version,
@@ -130,7 +174,8 @@ fn start_at(
     Ok((run, picked.is_some()))
 }
 
-/// Start a run of the workflow's newest published version, as [`start_at`] does.
+/// Start a run of the workflow's newest published version, as [`start_at`] does,
+/// only while nobody saved `ticket` since it was read (`On::Held`).
 fn start_newest(
     svc: &Services,
     ticket: &Ticket,
@@ -144,7 +189,7 @@ fn start_newest(
     let version = flow
         .published
         .with_context(|| format!("{} has no published version", flow.name))?;
-    let started = start_at(svc, ticket.id, (workflow, version), at)?;
+    let started = start_at(svc, On::Held(ticket), (workflow, version), at)?;
     crate::scheduler::log(&format!(
         "{}: runs workflow {} v{version}",
         ticket.reference(),
@@ -288,7 +333,7 @@ impl Job<'_> {
         self.start_run_at(workflow, &|_| None).map(|(run, _)| run)
     }
 
-    fn start_run_at(&self, workflow: &str, at: Entry<'_>) -> Result<(Run, bool)> {
+    pub(super) fn start_run_at(&self, workflow: &str, at: Entry<'_>) -> Result<(Run, bool)> {
         start_newest(self.svc, &self.ticket, workflow, at)
     }
 
@@ -373,10 +418,9 @@ impl Job<'_> {
         if state.needs_slot() && !self.slot_fits() {
             return Ok(Flow::Stop);
         }
-        // A waiting ticket nearer done gets the slot first; this one starts
-        // again at its new step.
-        if moved && state.needs_slot() && self.outranked() {
-            self.log("gives its worker slot to a ticket nearer done");
+        // A waiting ticket nearer done gets the slot first, or the daemon is
+        // paused; this one starts again at its new step.
+        if moved && state.needs_slot() && self.gives_slot_up() {
             return Ok(Flow::Stop);
         }
         if let Err(e) = self.ensure_worktree().await {
@@ -431,6 +475,10 @@ impl Job<'_> {
         };
         match &node.kind {
             NodeKind::Agent(spec) => Box::pin(self.agent_step(&task, spec)).await,
+            NodeKind::System(s) if s.action == SystemAction::Promote => {
+                Box::pin(self.guide("")).await?;
+                Box::pin(self.promote_step(run, graph)).await
+            }
             NodeKind::System(s) => Box::pin(self.system_step(&task, s)).await,
             NodeKind::Plugin(p) => Box::pin(self.plugin_step(&task, p)).await,
             _ => Ok(Exec::Ended(Box::default())),
@@ -746,3 +794,9 @@ impl Job<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod promote_tests;
+
+#[cfg(test)]
+mod fork_issue_tests;

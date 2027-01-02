@@ -8,6 +8,7 @@ import {
   Settings,
   Bot,
   FolderGit2,
+  GitPullRequest,
   Plug,
   Puzzle,
   type LucideIcon,
@@ -18,6 +19,7 @@ export interface NavPage {
   to:
     | '/'
     | '/discussions'
+    | '/reviews'
     | '/projects'
     | '/agents'
     | '/mcp'
@@ -36,6 +38,12 @@ export interface NavPage {
 
 export const NAV: NavPage[] = [
   { to: '/', label: 'Tickets', icon: ListTodo, description: 'Issues the daemon works on' },
+  {
+    to: '/reviews',
+    label: 'Reviews',
+    icon: GitPullRequest,
+    description: 'Pull requests the daemon reviews',
+  },
   {
     to: '/discussions',
     label: 'Discussions',

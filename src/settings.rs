@@ -194,6 +194,18 @@ impl EndpointSettings {
     }
 }
 
+/// The reviewing account's variable must name one, and not one of the bot's own
+/// tokens: that account would review its own pull requests.
+fn validate_review_token_env(name: &str) -> Result<()> {
+    if !is_env_name(name) {
+        bail!("review_token_env '{name}' must be a variable name: letters, digits and _");
+    }
+    if crate::lifecycle::secrets::GITHUB_TOKENS.contains(&name) {
+        bail!("review_token_env must name the token of another account than the bot's {name}");
+    }
+    Ok(())
+}
+
 /// Whether `name` can be an environment variable: letters, digits and `_`,
 /// not starting with a digit.
 fn is_env_name(name: &str) -> bool {
@@ -418,9 +430,17 @@ pub struct DaemonSettings {
     /// How often to look for work. Policy, kept in the database.
     #[serde(skip_deserializing, default = "default_poll")]
     pub poll_interval: Span,
-    /// Tickets in progress at once, up to [`MAX_PARALLEL`]. Policy.
+    /// Tickets in progress at once, up to [`MAX_PARALLEL`]. With hosts
+    /// on, 0 takes no new ticket on the daemon's machine: the tickets whose
+    /// worktree is already here finish, one at a time (see [`slot_capacity`]).
+    /// Policy.
     #[serde(skip_deserializing, default = "default_parallel")]
     pub max_parallel: usize,
+    /// Start no step that takes a worker, on the daemon's machine or on a
+    /// host: running steps end, and a job gives up its slot at its next
+    /// step. For a deploy, and kept across a restart. Policy.
+    #[serde(skip_deserializing)]
+    pub paused: bool,
     /// The GitHub CLI; it reads the bot token from `GH_TOKEN`.
     #[serde(default = "default_gh")]
     pub gh: String,
@@ -430,6 +450,12 @@ pub struct DaemonSettings {
     /// `https://<host>/`, `gh` gets it as `GH_HOST`, and links point to it.
     #[serde(default = "default_github_host")]
     pub github_host: String,
+    /// The variable, of the daemon's environment or stored on the web page,
+    /// that holds the token of a second GitHub account that posts the reviews
+    /// of pull requests (`pr_review`). Only the reviews go out from it; the rest
+    /// stays on the bot's account. `None`: the bot's account posts them.
+    #[serde(default)]
+    pub review_token_env: Option<String>,
     /// The bot account, used by the assignee selector. Policy.
     #[serde(skip_deserializing)]
     pub bot_login: Option<String>,
@@ -449,6 +475,9 @@ pub struct DaemonSettings {
     /// off unless `enabled: true` or `AMARU_WANAKU=1`.
     #[serde(default)]
     pub wanaku: WanakuSettings,
+    /// Remote hosts that run agent turns and checks.
+    #[serde(default)]
+    pub hosts: HostsSettings,
 }
 
 impl DaemonSettings {
@@ -495,15 +524,135 @@ impl Default for DaemonSettings {
             state_dir: default_state_dir(),
             poll_interval: default_poll(),
             max_parallel: default_parallel(),
+            paused: false,
             gh: default_gh(),
             github_host: default_github_host(),
+            review_token_env: None,
             bot_login: None,
             timezone: None,
             agents: BTreeMap::new(),
             web: WebSettings::default(),
             guard: GuardSettings::default(),
             wanaku: WanakuSettings::default(),
+            hosts: HostsSettings::default(),
         }
+    }
+}
+
+/// Remote hosts that run agent turns and checks for the daemon.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsSettings {
+    /// Off by default: the daemon runs everything locally.
+    #[serde(default)]
+    pub enabled: bool,
+    /// What each host runs an agent with, by the host's `--name`. The
+    /// daemon file's runtimes name paths of the daemon's own machine, so a
+    /// host with the CLI elsewhere, or reaching a different endpoint, says
+    /// so here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, HostSettings>,
+}
+
+impl HostsSettings {
+    /// What `agent` runs with on `host`: the runtime's settings with the
+    /// host's overrides applied, or the runtime's own when the host names
+    /// none.
+    pub fn on_host(&self, host: &str, agent: &str, settings: &AgentSettings) -> AgentSettings {
+        let Some(over) = self.hosts.get(host).and_then(|h| h.agents.get(agent)) else {
+            return settings.clone();
+        };
+        over.apply(settings)
+    }
+
+    /// How many tickets `host` runs at once: its `slots`, or 1 for a host
+    /// the file does not name.
+    pub fn slots(&self, host: &str) -> usize {
+        self.hosts
+            .get(host)
+            .map_or_else(default_host_slots, |h| h.slots)
+    }
+}
+
+/// One host's own settings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSettings {
+    /// How many tickets the host runs at once, 1 by default. Each ticket
+    /// has its own worktree on the host, build output and all, so disk is
+    /// usually the limit before cores or memory: a Rust worktree with its
+    /// `target/` can take 10 to 20 GB. Lowered on a reload while tickets
+    /// run, the host keeps them and takes no new one until it is under the
+    /// new number. 0 takes no new ticket: the tickets already tied to the
+    /// host finish there, one at a time (see [`slot_capacity`]), so a host
+    /// can be retired cleanly.
+    #[serde(default = "default_host_slots")]
+    pub slots: usize,
+    /// What this host runs each agent with, by runtime name. A runtime the
+    /// host does not name runs with the daemon file's settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentOverride>,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            slots: default_host_slots(),
+            agents: BTreeMap::new(),
+        }
+    }
+}
+
+const fn default_host_slots() -> usize {
+    1
+}
+
+/// The most tickets one host may run at once.
+pub const MAX_HOST_SLOTS: usize = 16;
+
+/// How many tickets a machine set to `configured` slots (`max_parallel`, or
+/// a host's `slots`) runs at once for a ticket that is `resident`, tied to
+/// it by its worktree, or for a new one. 0 takes no new ticket, but keeps one
+/// slot for the tickets already there, so that they finish rather than wait
+/// for ever: a ticket never moves to another machine.
+pub const fn slot_capacity(configured: usize, resident: bool) -> usize {
+    if configured == 0 && resident {
+        1
+    } else {
+        configured
+    }
+}
+
+/// What one host changes about one runtime. Everything else — the driver,
+/// the login commands, the model — stays the runtime's.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOverride {
+    /// The executable on this host, when it is not the runtime's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra arguments on this host, replacing the runtime's when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// Environment variables merged over the runtime's: a name the runtime
+    /// also sets takes this value, the rest are added. An endpoint the
+    /// daemon reaches on a private network belongs here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl AgentOverride {
+    /// `settings` as this host runs them.
+    fn apply(&self, settings: &AgentSettings) -> AgentSettings {
+        let mut out = settings.clone();
+        if let Some(command) = &self.command {
+            out.command.clone_from(command);
+        }
+        if let Some(args) = &self.args {
+            out.args.clone_from(args);
+        }
+        out.env.extend(self.env.clone());
+        out
     }
 }
 
@@ -784,6 +933,12 @@ pub struct IntakeSettings {
     /// project that works on its own repository's issues.
     #[serde(default)]
     pub broken_builds: bool,
+    /// Also take tickets from the issues of the project's fork, picked with
+    /// the same `labels` and `assignee`; promoting one opens the upstream
+    /// issue too. Needs `fork`; not with `jira` or `tickets_from`. Milestone
+    /// intake stays upstream only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_issues: bool,
 }
 
 impl Default for IntakeSettings {
@@ -795,6 +950,7 @@ impl Default for IntakeSettings {
             priority_labels: Vec::new(),
             analyze_label: None,
             broken_builds: false,
+            fork_issues: false,
         }
     }
 }
@@ -935,6 +1091,23 @@ pub struct ReviewSettings {
     /// do not wait. `0` starts the round at the first comment.
     #[serde(default = "default_quiet_period")]
     pub quiet_period: Span,
+    /// Who reviews the project's pull requests once they are in the
+    /// project's repository. It only changes what the page shows as waiting
+    /// for you, never what the daemon does with a review.
+    #[serde(default)]
+    pub by: ReviewBy,
+}
+
+/// Who reviews a project's pull requests in the project's repository: see
+/// `ReviewSettings::by` and `Ticket::waiting_on`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBy {
+    /// The user: a ticket awaiting review waits for them.
+    Me,
+    /// Someone else: a ticket awaiting review waits for others.
+    #[default]
+    Others,
 }
 
 impl Default for ReviewSettings {
@@ -951,6 +1124,7 @@ impl Default for ReviewSettings {
             reaction: Reaction::default(),
             rerequest: true,
             quiet_period: default_quiet_period(),
+            by: ReviewBy::Others,
         }
     }
 }
@@ -989,7 +1163,8 @@ impl Default for WorkspaceSettings {
 /// A command that frees a worktree's build output and leaves the rest of
 /// it alone, such as `cargo clean`, `mvn -q clean` or
 /// `rm -rf node_modules dist`. It runs in the worktrees of tickets waiting
-/// for a review, and of blocked ones still kept.
+/// for a review, of blocked ones still kept, and of tickets whose job waits
+/// for a worker slot.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CleanSettings {
@@ -1193,6 +1368,14 @@ impl Default for EffortSettings {
     }
 }
 
+/// When fork-first work is promoted upstream.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromoteMode {
+    /// Once a person presses Promote and approves the upstream drafts.
+    OnReady,
+}
+
 /// Settings for one repository.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1204,6 +1387,11 @@ pub struct ProjectSettings {
     /// Push branches to this fork and open pull requests upstream.
     #[serde(default)]
     pub fork: Option<String>,
+    /// Work on upstream issues inside the fork first, and open the upstream
+    /// pull request only once a person promotes and approves the work. Needs
+    /// `fork`; not with `jira` or `tickets_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote: Option<PromoteMode>,
     #[serde(default = "default_prefix")]
     pub branch_prefix: String,
     /// Delete the branch Amaru pushed once its pull request merges, from the
@@ -1398,6 +1586,17 @@ pub struct Settings {
 /// The most tickets the daemon will work on at once.
 pub const MAX_PARALLEL: usize = 4;
 
+/// Refuse a `max_parallel` out of range. 0, a daemon that takes no new
+/// ticket and only finishes those whose worktree is on its machine, is only
+/// allowed with `hosts` on; without hosts the range is the one it always was.
+pub fn check_max_parallel(n: usize, hosts: bool) -> Result<()> {
+    let low = usize::from(!hosts);
+    if !(low..=MAX_PARALLEL).contains(&n) {
+        bail!("max_parallel must be between {low} and {MAX_PARALLEL}");
+    }
+    Ok(())
+}
+
 /// The daemon file read when none is named.
 pub const DEFAULT_FILE: &str = "amaru.yaml";
 /// The environment variable naming the daemon file.
@@ -1494,6 +1693,40 @@ fn validate_repos(project: &ProjectSettings) -> Result<()> {
     if project.intake.broken_builds && project.provider().elsewhere().is_some() {
         bail!(
             "{repo}: intake.broken_builds reports builds as issues of the project's repository, so it does not go with jira or tickets_from"
+        );
+    }
+    validate_promote(project)?;
+    validate_fork_issues(project)
+}
+
+/// Tickets from fork issues come from the fork, next to the project's own
+/// GitHub issues.
+fn validate_fork_issues(project: &ProjectSettings) -> Result<()> {
+    let repo = &project.repo;
+    if !project.intake.fork_issues {
+        return Ok(());
+    }
+    if project.fork.is_none() {
+        bail!("{repo}: intake.fork_issues needs a fork to take issues from");
+    }
+    if project.jira.is_some() || project.tickets_from.is_some() {
+        bail!("{repo}: intake.fork_issues is not for projects with jira or tickets_from");
+    }
+    Ok(())
+}
+
+/// Promotion works on upstream GitHub issues only, through the fork.
+fn validate_promote(project: &ProjectSettings) -> Result<()> {
+    let repo = &project.repo;
+    if project.promote.is_none() {
+        return Ok(());
+    }
+    if project.fork.is_none() {
+        bail!("{repo}: promote needs a fork to work on first");
+    }
+    if project.jira.is_some() || project.tickets_from.is_some() {
+        bail!(
+            "{repo}: promote works on GitHub issues of the project only, not with jira or tickets_from"
         );
     }
     Ok(())
@@ -1607,6 +1840,17 @@ impl Settings {
         })
     }
 
+    /// The project whose fork is `repo` and takes tickets from its issues
+    /// (`intake.fork_issues`).
+    pub fn fork_of(&self, repo: &str) -> Option<&ProjectSettings> {
+        self.projects.iter().find(|p| {
+            p.intake.fork_issues
+                && p.fork
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(repo))
+        })
+    }
+
     /// The project and issue number of a reference that only one tracker
     /// understands, such as a Jira key or browse URL.
     pub fn issue_by_key(&self, text: &str) -> Option<(&ProjectSettings, u64)> {
@@ -1624,8 +1868,14 @@ impl Settings {
     }
 
     fn validate_daemon(&self) -> Result<()> {
-        if !(1..=MAX_PARALLEL).contains(&self.daemon.max_parallel) {
-            bail!("max_parallel must be between 1 and {MAX_PARALLEL}");
+        if self.daemon.max_parallel == 0 && !self.daemon.hosts.enabled {
+            bail!("max_parallel is 0 and hosts are off: nothing would run a ticket");
+        }
+        check_max_parallel(self.daemon.max_parallel, self.daemon.hosts.enabled)?;
+        for (name, host) in &self.daemon.hosts.hosts {
+            if host.slots > MAX_HOST_SLOTS {
+                bail!("hosts.hosts.{name}.slots must be between 0 and {MAX_HOST_SLOTS}");
+            }
         }
         if self
             .daemon
@@ -1640,6 +1890,12 @@ impl Settings {
             );
         }
         validate_github_host(&self.daemon.github_host)?;
+        if self.daemon.hosts.enabled && !self.daemon.web.enabled {
+            bail!("hosts.enabled needs web.enabled: the host protocol runs over the web server");
+        }
+        if let Some(name) = &self.daemon.review_token_env {
+            validate_review_token_env(name)?;
+        }
         self.daemon.wanaku.validate()
     }
 
@@ -1666,10 +1922,40 @@ impl Settings {
         Ok(())
     }
 
-    /// Check a project: itself, and that the runtimes it names are there.
+    /// Check a project: itself, that its fork is not a project too when it
+    /// takes the fork's issues, that the runtimes it names are there, and that
+    /// the daemon has the account its reviews of Amaru's own pull requests need.
     pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         validate_project_itself(project)?;
+        self.validate_fork_project(project)?;
+        if project.pr_review.own.0 && self.daemon.review_token_env.is_none() {
+            bail!(
+                "{}: pr_review.own needs a reviewing account (review_token_env in the daemon file): \
+                 GitHub takes no verdict from the account that opened the pull request",
+                project.repo
+            );
+        }
         project.check_runtimes(&self.daemon.agents)
+    }
+
+    /// A fork that gives its issues (`intake.fork_issues`) is not a project
+    /// too: its issues would be tickets of both, claimed twice.
+    fn validate_fork_project(&self, project: &ProjectSettings) -> Result<()> {
+        let repo = &project.repo;
+        let fork = project
+            .fork
+            .as_deref()
+            .filter(|_| project.intake.fork_issues);
+        if let Some(fork) = fork.filter(|f| self.project(f).is_some()) {
+            bail!("{repo}: intake.fork_issues takes the issues of {fork}, which is a project too");
+        }
+        if let Some(upstream) = self.fork_of(repo) {
+            let upstream = &upstream.repo;
+            bail!(
+                "{repo}: {upstream} takes this repository's issues as its fork (intake.fork_issues)"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1824,6 +2110,33 @@ mod tests {
                 "{bad}: {error:#}"
             );
         }
+    }
+
+    /// `pr_review.own` needs the reviewing account, whose variable cannot be the
+    /// bot's own token.
+    #[test]
+    fn reviews_of_the_bots_own_pull_requests_need_a_reviewing_account() {
+        let own = format!("{PROJECT}pr_review: {{enabled: true, own: true}}\n");
+        let error = format!("{:#}", load(DAEMON, &own).unwrap_err());
+        assert!(
+            error.contains("pr_review.own needs a reviewing account"),
+            "{error}"
+        );
+        let apart = format!("review_token_env: AMARU_REVIEW_TOKEN\n{DAEMON}");
+        let settings = load(&apart, &own).unwrap();
+        assert_eq!(
+            settings.daemon.review_token_env.as_deref(),
+            Some("AMARU_REVIEW_TOKEN")
+        );
+        assert!(settings.project("me/demo").unwrap().pr_review.own.0);
+        for (bad, says) in [("GH_TOKEN", "another account"), ("'A B'", "variable name")] {
+            let daemon = format!("review_token_env: {bad}\n{DAEMON}");
+            let error = format!("{:#}", load(&daemon, PROJECT).unwrap_err());
+            assert!(error.contains(says), "{bad}: {error}");
+        }
+        let settings = load(DAEMON, PROJECT).unwrap();
+        assert!(settings.daemon.review_token_env.is_none());
+        assert!(!settings.project("me/demo").unwrap().pr_review.own.0);
     }
 
     #[test]
@@ -2067,6 +2380,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_who_reviews() {
+        let by = |project: &str| load(DAEMON, project).map(|s| s.projects[0].review.by);
+        assert_eq!(by(PROJECT).unwrap(), ReviewBy::Others);
+        let me = format!("{PROJECT}review:\n  by: me\n");
+        assert_eq!(by(&me).unwrap(), ReviewBy::Me);
+        let others = format!("{PROJECT}review:\n  by: others\n");
+        assert_eq!(by(&others).unwrap(), ReviewBy::Others);
+        let error = by(&format!("{PROJECT}review:\n  by: team\n")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unknown variant"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn rejects_unknown_keys() {
         let err = load(DAEMON, &format!("{PROJECT}chekcs: []\n")).unwrap_err();
         assert!(format!("{err:#}").contains("unknown field"));
@@ -2077,6 +2405,23 @@ mod tests {
         assert!(load(&format!("{DAEMON}max_parallel: 5\n"), PROJECT).is_err());
         let four = load(&format!("{DAEMON}max_parallel: 4\n"), PROJECT).unwrap();
         assert_eq!(four.daemon.max_parallel, 4);
+    }
+
+    #[test]
+    fn a_daemon_that_works_on_no_ticket_needs_hosts() {
+        // 0 takes no new ticket: every new one runs on a host. Without
+        // hosts nothing would ever run it, so the file is refused.
+        let err = load(&format!("{DAEMON}max_parallel: 0\n"), PROJECT).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("nothing would run a ticket"),
+            "{err:#}"
+        );
+        let with_hosts = load(
+            &format!("{DAEMON}max_parallel: 0\nhosts:\n  enabled: true\n"),
+            PROJECT,
+        )
+        .unwrap();
+        assert_eq!(with_hosts.daemon.max_parallel, 0);
     }
 
     #[test]
@@ -2217,6 +2562,79 @@ mod tests {
     }
 
     #[test]
+    fn promote_needs_a_fork_and_github_issues() {
+        let base = "repo: me/app\nagent: claude\nintake: {labels: [a]}\n";
+        let fork = format!("{base}fork: bot/app\n");
+        let promoted = load(DAEMON, &format!("{fork}promote: on_ready\n")).unwrap();
+        assert_eq!(promoted.projects[0].promote, Some(PromoteMode::OnReady));
+        assert_eq!(load(DAEMON, &fork).unwrap().projects[0].promote, None);
+        assert!(load(DAEMON, &format!("{base}promote: on_ready\n")).is_err());
+        assert!(load(DAEMON, &format!("{fork}promote: draft\n")).is_err());
+        let from = format!("{fork}tickets_from: org/lib\npromote: on_ready\n");
+        assert!(load(DAEMON, &from).is_err());
+        let jira = format!(
+            "{fork}promote: on_ready\njira:\n  url: https://issues.example.org/\n  project: APP\n"
+        );
+        assert!(load(DAEMON, &jira).is_err());
+    }
+
+    /// The fork whose issues a project takes cannot be a project as well,
+    /// whichever of the two comes first: the second is left out.
+    #[test]
+    fn refuses_a_fork_that_gives_its_issues_and_is_a_project_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::empty(dir.path());
+        let project = |yaml: &str| -> ProjectSettings { serde_yaml::from_str(yaml).unwrap() };
+        let upstream = "repo: me/app\nagent: claude\nfork: bot/app\nintake: {labels: [a], fork_issues: true}\n";
+        let fork = project("repo: bot/app\nagent: claude\nintake: {labels: [a]}\n");
+        let compose = |projects: Vec<ProjectSettings>| {
+            let claude = AgentSettings::bare(DriverKind::Claude, "claude");
+            let stored = Stored {
+                runtimes: std::collections::BTreeMap::from([("claude".into(), claude)]),
+                projects,
+                policy: Policy::default(),
+            };
+            settings.compose(&stored)
+        };
+        for pair in [
+            [project(upstream), fork.clone()],
+            [fork.clone(), project(upstream)],
+        ] {
+            let all = compose(pair.to_vec());
+            assert_eq!(all.projects.len(), 1, "{:?}", all.sources.problems);
+            let problem = all.sources.problems.join("\n");
+            assert!(problem.contains("fork_issues"), "{problem}");
+        }
+        // Without fork_issues, the fork may be a project of its own.
+        let plain = project(&upstream.replace(", fork_issues: true", ""));
+        let all = compose(vec![plain, fork]);
+        assert_eq!(all.projects.len(), 2, "{:?}", all.sources.problems);
+    }
+
+    #[test]
+    fn fork_issues_need_a_fork_and_github_issues() {
+        let base = "repo: me/app\nagent: claude\n";
+        let on = "intake: {labels: [a], fork_issues: true}\n";
+        let settings = load(DAEMON, &format!("{base}fork: Bot/App\n{on}")).unwrap();
+        assert!(settings.projects[0].intake.fork_issues);
+        assert_eq!(settings.fork_of("bot/app").unwrap().repo, "me/app");
+        assert!(settings.fork_of("me/app").is_none());
+        let off = load(
+            DAEMON,
+            &format!("{base}fork: bot/app\nintake: {{labels: [a]}}\n"),
+        )
+        .unwrap();
+        assert!(off.fork_of("bot/app").is_none());
+        assert!(load(DAEMON, &format!("{base}{on}")).is_err());
+        let from = format!("{base}fork: bot/app\ntickets_from: org/lib\n{on}");
+        assert!(load(DAEMON, &from).is_err());
+        let jira = format!(
+            "{base}fork: bot/app\n{on}jira:\n  url: https://issues.example.org/\n  project: APP\n"
+        );
+        assert!(load(DAEMON, &jira).is_err());
+    }
+
+    #[test]
     fn reads_jira_projects() {
         let jira = "repo: apache/camel\nagent: claude\njira:\n  url: https://issues.apache.org/jira/\n  project: CAMEL\n";
         let settings = load(DAEMON, jira).unwrap();
@@ -2309,6 +2727,29 @@ mod tests {
         assert_eq!(project["review"]["self"], "off");
         assert_eq!(project["review"]["reaction"], "thumbs_up");
     }
+
+    #[test]
+    fn a_host_runs_as_many_tickets_as_its_slots() {
+        let hosts = "hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: 3\n";
+        let settings = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap();
+        assert_eq!(settings.daemon.hosts.slots("m4"), 3);
+        assert_eq!(settings.daemon.hosts.slots("other"), 1);
+        let retired = "hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: 0\n";
+        let settings = load(&format!("{DAEMON}{retired}"), PROJECT).unwrap();
+        assert_eq!(settings.daemon.hosts.slots("m4"), 0);
+        let bad = MAX_HOST_SLOTS + 1;
+        let hosts = format!("hosts:\n  enabled: true\n  hosts:\n    m4:\n      slots: {bad}\n");
+        let err = load(&format!("{DAEMON}{hosts}"), PROJECT).unwrap_err();
+        assert!(format!("{err:#}").contains("between 0 and"), "{err:#}");
+    }
+
+    #[test]
+    fn zero_slots_keep_one_for_the_tickets_already_there() {
+        assert_eq!(slot_capacity(0, true), 1);
+        assert_eq!(slot_capacity(0, false), 0);
+        assert_eq!(slot_capacity(3, true), 3);
+        assert_eq!(slot_capacity(3, false), 3);
+    }
 }
 
 #[cfg(test)]
@@ -2328,5 +2769,45 @@ mod example_tests {
         let settings = Settings::load(Path::new("examples/amaru.yaml")).unwrap();
         let expected = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/data");
         assert_eq!(settings.state_dir(), expected);
+    }
+
+    /// The hosts block of `examples/daemon.yaml` is commented out, so this
+    /// checks the shape the comment shows actually parses and applies.
+    #[test]
+    fn the_documented_host_override_parses_and_applies() {
+        let hosts: HostsSettings = serde_yaml::from_str(
+            "enabled: true\n\
+             hosts:\n  \
+               macbook:\n    \
+                 slots: 2\n    \
+                 agents:\n      \
+                   claude:\n        \
+                     command: /opt/homebrew/bin/claude\n        \
+                     env:\n          \
+                       ANTHROPIC_BASE_URL: http://10.0.0.2:8080\n",
+        )
+        .unwrap();
+        let mut settings = AgentSettings::bare(DriverKind::Claude, "/usr/bin/claude");
+        settings.args = vec!["--print".to_owned()];
+        settings.env.insert(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "http://localhost".to_owned(),
+        );
+        settings.env.insert("KEEP".to_owned(), "mine".to_owned());
+
+        let on_mac = hosts.on_host("macbook", "claude", &settings);
+        assert_eq!(on_mac.command, "/opt/homebrew/bin/claude");
+        assert_eq!(on_mac.args, settings.args, "args it does not name are kept");
+        assert_eq!(on_mac.env["ANTHROPIC_BASE_URL"], "http://10.0.0.2:8080");
+        assert_eq!(on_mac.env["KEEP"], "mine", "env is merged, not replaced");
+
+        // A host or a runtime the block does not name runs as configured.
+        let elsewhere = hosts.on_host("linux-box", "claude", &settings);
+        assert_eq!(elsewhere.command, settings.command);
+        let other = hosts.on_host("macbook", "codex", &settings);
+        assert_eq!(other.command, settings.command);
+        assert_eq!(hosts.slots("macbook"), 2);
+        // A host the block does not name runs one ticket at a time.
+        assert_eq!(hosts.slots("linux-box"), 1);
     }
 }

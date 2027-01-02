@@ -209,6 +209,23 @@ fn frees_the_build_output_of_reviewed_worktrees() {
     assert!(ok && text.contains("in 0 worktree(s)"), "{text}");
 }
 
+/// `amaru clean --build` has no connection to the hosts: with hosts on, it
+/// says that it covers only this machine.
+#[test]
+fn freeing_build_output_says_it_covers_only_this_machine() {
+    let dir = setup();
+    reviewed_with_build_output(&dir);
+    let notice = "only this machine: the daemon frees the build output on remote hosts";
+    let (ok, text) = amaru(dir.path(), &["clean", "--build", "--dry-run"]);
+    assert!(ok && !text.contains(notice), "{text}");
+    let file = dir.path().join("amaru.yaml");
+    let mut daemon = std::fs::read_to_string(&file).unwrap();
+    daemon.push_str("hosts: {enabled: true}\n");
+    std::fs::write(&file, daemon).unwrap();
+    let (ok, text) = amaru(dir.path(), &["clean", "--build", "--dry-run"]);
+    assert!(ok && text.contains(notice), "{text}");
+}
+
 #[test]
 fn claim_takes_one_adoption_mode() {
     let dir = setup();

@@ -26,9 +26,12 @@ import type {
   ProjectEvents,
   Role,
   ResolvedRef,
+  PostedRound,
+  PostedVerdict,
   Ticket,
   TicketCostView,
   TicketCounts,
+  HostView,
   TicketEvent,
   TicketEvents,
   TicketPage,
@@ -55,6 +58,8 @@ export const NOW = new Date('2026-12-01T12:00:00Z')
 const at = (minutesAgo: number) => new Date(NOW.getTime() - minutesAgo * 60_000).toISOString()
 
 const REPO = 'acme/widgets'
+/** The project's fork: it works on upstream issues there first, and takes the fork's issues. */
+const FORK = 'octo-bot/widgets'
 
 const agent: AgentOption = {
   key: 'claude',
@@ -85,7 +90,7 @@ const limit: UsageLimit = {
 
 const project: Project = {
   repo: REPO,
-  fork: null,
+  fork: FORK,
   jira: null,
   tickets_from: null,
   base_branch: 'main',
@@ -101,11 +106,13 @@ const project: Project = {
   reviewers: ['octocat'],
   waiting_for_sign_in: [],
   usage_limits: [limit],
+  agent_places: { claude: [{ name: 'local', ready: true }] },
   jira_token_set: false,
   settings: {
     repo: REPO,
     base_branch: 'main',
-    fork: null,
+    fork: FORK,
+    promote: 'on_ready',
     branch_prefix: 'amaru/',
     delete_merged_branches: true,
     jira: null,
@@ -117,6 +124,7 @@ const project: Project = {
       priority_labels: [],
       analyze_label: null,
       broken_builds: true,
+      fork_issues: true,
     },
     agent: 'claude',
     step_timeout: '45m',
@@ -135,6 +143,7 @@ const project: Project = {
       reaction: 'eyes',
       rerequest: true,
       quiet_period: '10m',
+      by: 'others',
     },
     workspace: {
       keep_blocked: '7d',
@@ -147,6 +156,8 @@ const project: Project = {
       requested_from: [],
       agents: ['profile:software-architect', 'claude'],
       max_rounds: 2,
+      quiet_period: '10m',
+      max_open: 3,
       verdict: true,
       access: 'read_only',
       footers: {
@@ -154,6 +165,7 @@ const project: Project = {
         request_changes: "I have requested changes on this PR @{{author}}. It's your turn now.",
         comment: '',
       },
+      own: false,
     },
     backport: { enabled: true, label_prefix: 'backport/' },
   },
@@ -184,10 +196,12 @@ const jiraProject: Project = {
   repo: JIRA_REPO,
   jira: `GADGET (${gadgetsJira.url})`,
   jira_token_set: true,
+  // Its pull requests are reviewed by you: awaiting review waits for you.
   settings: {
     ...project.settings,
     repo: JIRA_REPO,
     jira: gadgetsJira,
+    review: { ...project.settings.review, by: 'me' },
     plan: 'adaptive',
     effort: {
       default: 'balanced',
@@ -242,6 +256,8 @@ export const info: Info = {
     state_dir: '/home/amaru/amaru',
     poll_interval: '60s',
     max_parallel: 2,
+    paused: false,
+    finishing: 0,
     gh: 'gh',
     github_host: 'github.com',
     bot_login: 'amaru-bot',
@@ -341,6 +357,14 @@ function ticket(
     waits_for_reviewers: null,
     // Not the daemon's whole rule, but what it gives for these tickets.
     review_decision: extra.pr_number && state !== 'DONE' ? waitingForReview : null,
+    fork_first: false,
+    promote_refusal: null,
+    // As `actions::fork_first_refusal`: only a ticket that did not start can switch.
+    fork_first_refusal:
+      state === 'QUEUED' || state === 'WAITING'
+        ? null
+        : `it is ${state}: it changes only before it starts`,
+    waiting_on: null,
     ...extra,
   }
 }
@@ -381,8 +405,10 @@ const tickets: Ticket[] = [
       escalations: ['lite'],
       review: { level: 'balanced', reasons: ['The change is more than a one-liner.'] },
     },
+    host: 'build-mac',
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
+    waiting_on: 'others',
     pr_number: 210,
     pr_url: `https://github.com/${REPO}/pull/210`,
     // Its approval came with notes: see `followUps`.
@@ -394,6 +420,8 @@ const tickets: Ticket[] = [
     reason: 'The checks fail on a test that also fails on main.',
     blocked_from: 'CHECKING',
     blocked_at: at(90),
+    // A host that said hello and then went away.
+    host: 'spare-linux',
   }),
   ticket(4, 'QUEUED', 'Document the export command', 120, {
     agent: 'profile:software-architect',
@@ -403,6 +431,8 @@ const tickets: Ticket[] = [
     pr_number: 198,
     pr_url: `https://github.com/${REPO}/pull/198`,
     complete: true,
+    // A host the daemon has not seen since it started.
+    host: 'old-linux',
   }),
   // Its workflow waits for an approval on this page: no Unblock, no Publish,
   // and guidance waits for the answer.
@@ -412,6 +442,7 @@ const tickets: Ticket[] = [
     blocked_from: 'IMPLEMENTING',
     blocked_at: at(30),
     answer_on_page: true,
+    waiting_on: 'you',
   }),
   // A review bot's comments, with the HTML such bots write.
   ticket(7, 'ADDRESSING_REVIEW', 'Read `SnapshotBuffer` without copying', 5, {
@@ -520,14 +551,144 @@ const tickets: Ticket[] = [
     body: 'Weigh a trait-based API against a config-driven one.',
     labels: [],
     summary: 'Compared the two plugin-API shapes.',
+    // A discussion awaits your next message.
+    waiting_on: 'you',
   }),
   // A reviewer writes single comments: the round waits for them to finish.
   ticket(13, 'AWAITING_REVIEW', 'Trim the export headers', 6, {
     pr_number: 216,
     pr_url: `https://github.com/${REPO}/pull/216`,
     waits_for_reviewers: at(-4),
+    waiting_on: 'others',
+  }),
+  // A review of a contributor's pull request, in its third round.
+  review(14, 'AWAITING_REVIEW', 'Stream the export instead of buffering it', 3, {
+    rounds: [
+      round(1, 'a1b2c3d4e5', 'request_changes', 4),
+      round(2, 'b2c3d4e5f6', 'request_changes', 1),
+      round(3, 'c3d4e5f6a7', 'comment', 0),
+    ],
+  }),
+  // A review a person adopted: it ended, and ticket 16 took the pull request over.
+  review(15, 'CANCELLED', 'Accept gzip uploads', 50, {
+    rounds: [round(1, 'd4e5f6a7b8', 'request_changes', 2)],
+    adopted_in: 16,
+  }),
+  ticket(16, 'IMPLEMENTING', 'Accept gzip uploads', 45, {
+    origin: 'adopted',
+    kind: 'pull_request',
+    number: 231,
+    reference: `${REPO}#231`,
+    issue_url: `https://github.com/${REPO}/pull/231`,
+    pr_number: 232,
+    pr_url: `https://github.com/${REPO}/pull/232`,
+    data: { goal: 'implement', from_review: 15 },
   }),
 ]
+
+// Fork-first tickets, opened from their own pages only: one in review on the
+// fork with Promote, one whose upstream drafts wait for approval, one promoted.
+const forkTickets: Ticket[] = [
+  ticket(14, 'AWAITING_REVIEW', 'Cache the parsed widget manifests', 25, {
+    push_to: FORK,
+    pr_number: 14,
+    pr_url: `https://github.com/${FORK}/pull/14`,
+    data: { goal: 'implement', fork_first: true },
+    fork_first: true,
+    waiting_on: 'you',
+    review_rounds: 1,
+    self_reviewed: true,
+    complete: true,
+  }),
+  ticket(15, 'BLOCKED', 'Explain the widget sizes in the README', 15, {
+    kind: `fork:${FORK}`,
+    reference: `${FORK}#107`,
+    issue_url: `https://github.com/${FORK}/issues/107`,
+    push_to: FORK,
+    pr_number: 15,
+    pr_url: `https://github.com/${FORK}/pull/15`,
+    reason: 'Approve upstream text: waiting for your approval',
+    blocked_from: 'IMPLEMENTING',
+    blocked_at: at(15),
+    answer_on_page: true,
+    waiting_on: 'you',
+    data: { goal: 'implement', fork_first: true },
+    fork_first: true,
+    promote_refusal: 'ticket 15 is BLOCKED: it can be promoted while it waits for review',
+    fork_first_refusal: `an issue of ${FORK} always works on the fork first`,
+    complete: true,
+  }),
+  ticket(16, 'AWAITING_REVIEW', 'Keep the widget order after a reload', 300, {
+    push_to: FORK,
+    pr_number: 230,
+    pr_url: `https://github.com/${REPO}/pull/230`,
+    data: {
+      goal: 'implement',
+      fork_first: true,
+      promotion: { fork_pr: 12, upstream_pr: 230, fork_pr_closed: true },
+    },
+    fork_first: true,
+    waiting_on: 'others',
+    review_rounds: 2,
+    complete: true,
+  }),
+]
+
+// Awaiting review upstream in acme/gadgets, whose pull requests you review.
+const ownReview = ticket(17, 'AWAITING_REVIEW', 'Show the gadget firmware version', 55, {
+  repo: JIRA_REPO,
+  kind: 'jira',
+  key: 'GADGET-109',
+  reference: 'GADGET-109',
+  issue_url: `${gadgetsJira.url}/browse/GADGET-109`,
+  pr_number: 64,
+  pr_url: `https://github.com/${JIRA_REPO}/pull/64`,
+  waiting_on: 'you',
+  complete: true,
+})
+
+/** The tickets awaiting each side, as `waiting_on=you` and `waiting_on=others` list them. */
+const waitingOn = (side: string | null): TicketPage | null => {
+  const all = [...tickets, ...forkTickets, ownReview]
+  const found = all.filter((t) => t.waiting_on === side)
+  return side ? { tickets: found, total: found.length, page: 1, per_page: 50 } : null
+}
+
+const hosts: HostView[] = [
+  { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
+  { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: 3 },
+]
+
+/** A posted review round; `lines` line comments. */
+function round(n: number, head: string, verdict: PostedVerdict, lines: number): PostedRound {
+  const url = `https://github.com/${REPO}/pull/2${n}#pullrequestreview-${n}`
+  return { round: n, head, verdict, url, lines, at: at(60 * (4 - n)) }
+}
+
+/** A review of pull request `200 + id` by `octo-contrib`, with the rounds it posted. */
+function review(
+  id: number,
+  state: TicketState,
+  title: string,
+  minutesAgo: number,
+  { rounds, adopted_in = null }: { rounds: PostedRound[]; adopted_in?: number | null },
+): Ticket {
+  const number = 200 + id
+  return ticket(id, state, title, minutesAgo, {
+    goal: 'review',
+    kind: 'pull_request',
+    origin: id % 2 ? 'manual' : 'autonomous',
+    number,
+    reference: `${REPO}#${number}`,
+    issue_url: `https://github.com/${REPO}/pull/${number}`,
+    pr_number: number,
+    pr_url: `https://github.com/${REPO}/pull/${number}`,
+    labels: ['needs-review'],
+    data: { goal: 'review', author: 'octo-contrib', adopted_in },
+    pr_review: { author: 'octo-contrib', rounds },
+    review_rounds: rounds.length,
+  })
+}
 
 const counts: TicketCounts = {
   by_state: {
@@ -541,7 +702,8 @@ const counts: TicketCounts = {
   },
   total: tickets.length,
   by_agent: { claude: 8 },
-  waiting: 1,
+  waiting: 5,
+  waiting_others: 3,
 }
 
 const page: TicketPage = { tickets, total: tickets.length, page: 1, per_page: 50 }
@@ -584,7 +746,15 @@ const eventList: TicketEvent[] = [
   },
 ]
 
-const events: TicketEvents = { events: eventList, has_more: false }
+/** A ticket's events: the shared list, with `HOST_ASSIGNED` for its own host when it has one. */
+function eventsOf(t: Ticket): TicketEvents {
+  const assigned: TicketEvent[] = t.host
+    ? [{ id: 8, at: at(30), kind: 'HOST_ASSIGNED', payload: { host: t.host } }]
+    : []
+  // After the wait for a slot, before the ticket starts preparing.
+  const events = [...eventList.slice(0, 3), ...assigned, ...eventList.slice(3)]
+  return { events, has_more: false }
+}
 
 const discussionEventList: TicketEvent[] = [
   {
@@ -1034,6 +1204,90 @@ const runDetail: RunDetail = {
   ],
 }
 
+// Ticket 15 runs the Contributor workflow: its upstream drafts wait for approval.
+const promotionRun: Run = {
+  ...run,
+  id: 9,
+  ticket_id: 15,
+  number: 107,
+  title: 'Explain the widget sizes in the README',
+  workflow_id: 'contributor',
+  workflow_name: 'Contributor',
+  version: 1,
+  started_at: at(80),
+  updated_at: at(15),
+  current: 'approve_promotion',
+}
+
+const promotionStep = (
+  id: number,
+  node: string,
+  status: 'done' | 'waiting',
+  minutesAgo: number,
+) => ({
+  ...step(id, node, status, minutesAgo),
+  run_id: promotionRun.id,
+})
+
+const promotionDetail: RunDetail = {
+  run: promotionRun,
+  graph: {
+    start: 'prepare_upstream',
+    nodes: [
+      { id: 'prepare_upstream', name: 'Prepare upstream', kind: 'agent' },
+      {
+        id: 'approve_promotion',
+        name: 'Approve upstream text',
+        kind: 'human',
+        request: 'approval',
+        show: [
+          'prepare_upstream.pr_body',
+          'prepare_upstream.upstream_title',
+          'prepare_upstream.upstream_body',
+        ],
+      },
+    ],
+    edges: [{ id: 'e1', from: 'prepare_upstream', to: 'approve_promotion' }],
+  },
+  steps: [
+    promotionStep(21, 'prepare_upstream', 'done', 25),
+    promotionStep(22, 'approve_promotion', 'waiting', 15),
+  ],
+  interventions: [
+    {
+      id: 11,
+      run_id: promotionRun.id,
+      step_id: 22,
+      ticket_id: 15,
+      repo: REPO,
+      number: 107,
+      node: 'approve_promotion',
+      kind: 'approval',
+      request: {
+        prompt:
+          'Read the upstream drafts. Approve to open them upstream; reject with a comment to go back to the fork.',
+        shown: {
+          'prepare_upstream.pr_body':
+            'Adds a **Sizes** section to the README: what `small`, `medium` and `large` mean in pixels, and how a widget picks one.',
+          'prepare_upstream.upstream_body':
+            'The README names the widget sizes but never says what they are. People guess, and pick `large` to be safe.',
+          'prepare_upstream.upstream_title': 'Document what the widget sizes mean',
+        },
+      },
+      status: 'open',
+      response: null,
+      responded_by: null,
+      created_at: at(15),
+      responded_at: null,
+    },
+  ],
+}
+
+const runsOf: Record<number, Run[]> = {
+  [run.ticket_id]: [run],
+  [promotionRun.ticket_id]: [promotionRun],
+}
+
 const worktrees: Worktrees = {
   worktrees: [
     {
@@ -1043,7 +1297,8 @@ const worktrees: Worktrees = {
       reference: `${REPO}#101`,
       state: 'IMPLEMENTING',
       usage: 'active',
-      build: { cleanable: false, cleaned_at: null },
+      build: { cleanable: false, freed: false, cleaned_at: null },
+      host: null,
     },
     {
       repo: REPO,
@@ -1052,7 +1307,8 @@ const worktrees: Worktrees = {
       reference: `${REPO}#98`,
       state: 'AWAITING_REVIEW',
       usage: 'active',
-      build: { cleanable: true, cleaned_at: null },
+      build: { cleanable: true, freed: false, cleaned_at: null },
+      host: null,
     },
     {
       repo: REPO,
@@ -1061,10 +1317,95 @@ const worktrees: Worktrees = {
       reference: `${REPO}#95`,
       state: 'AWAITING_REVIEW',
       usage: 'active',
-      build: { cleanable: false, cleaned_at: '2026-12-01T09:00:00Z' },
+      build: { cleanable: false, freed: true, cleaned_at: '2026-12-01T09:00:00Z' },
+      host: null,
+    },
+    // Freed, then built again: no "Build freed" line.
+    {
+      repo: REPO,
+      path: '/home/amaru/amaru/worktrees/acme-widgets-93',
+      ticket: 6,
+      reference: `${REPO}#93`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      build: { cleanable: true, freed: false, cleaned_at: '2026-11-28T16:00:00Z' },
+      host: null,
+    },
+    // Its job waits for a worker slot: its build output can be freed.
+    {
+      repo: REPO,
+      path: '/home/amaru/amaru/worktrees/acme-widgets-91',
+      ticket: 7,
+      reference: `${REPO}#91`,
+      state: 'CHECKING',
+      usage: 'active',
+      build: { cleanable: true, freed: false, cleaned_at: null },
+      host: null,
     },
   ],
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },
+  hosts: [],
+}
+
+/** The Disk page with remote hosts: one online, one offline. */
+const HOSTED_FAILS = '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-98-flaky-test'
+const hostedWorktrees: Worktrees = {
+  worktrees: [
+    ...worktrees.worktrees,
+    {
+      repo: REPO,
+      path: '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-104-dark-mode',
+      ticket: 6,
+      reference: `${REPO}#104`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      build: { cleanable: true, freed: false, cleaned_at: null },
+      host: 'studio-mac',
+    },
+    {
+      repo: REPO,
+      path: '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-97-old-fix',
+      ticket: null,
+      reference: null,
+      state: null,
+      usage: 'leftover',
+      build: null,
+      host: 'studio-mac',
+    },
+    {
+      repo: REPO,
+      path: HOSTED_FAILS,
+      ticket: null,
+      reference: null,
+      state: null,
+      usage: 'leftover',
+      build: null,
+      host: 'studio-mac',
+    },
+  ],
+  disk: worktrees.disk,
+  hosts: [
+    {
+      name: 'studio-mac',
+      available: true,
+      disk: { size_bytes: 1_000_000_000_000, free_bytes: 120_000_000_000 },
+      error: null,
+    },
+    { name: 'travel-laptop', available: false, disk: null, error: 'offline' },
+  ],
+}
+
+/** What the Disk page with hosts gets, besides `ANSWERS`. */
+export const HOSTED_DISK: Record<string, Answer> = {
+  '/api/worktrees': hostedWorktrees,
+  '/api/worktrees/size': (url: URL) =>
+    url.searchParams.get('path') === HOSTED_FAILS
+      ? new Refused(503, 'host offline: studio-mac: no answer in time')
+      : {
+          path: url.searchParams.get('path'),
+          host: url.searchParams.get('host'),
+          bytes: 184_000_000,
+        },
 }
 
 /** An error answer: the status and the message the daemon sends. */
@@ -2040,13 +2381,24 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/costs': (url: URL) => (url.searchParams.get('project') ? projectCosts : allCosts),
   '/api/insights': insights,
   '/api/tickets': (url: URL) => {
+    const waiting = waitingOn(url.searchParams.get('waiting_on'))
+    if (waiting) return waiting
     const states = url.searchParams.get('state')?.split(',')
-    const found = states ? tickets.filter((t) => states.includes(t.state)) : tickets
+    const goal = url.searchParams.get('goal')
+    const notGoal = url.searchParams.get('not_goal')
+    const found = tickets.filter(
+      (t) =>
+        (!states || states.includes(t.state)) &&
+        (!goal || t.goal === goal) &&
+        (!notGoal || t.goal !== notGoal),
+    )
     return { ...page, tickets: found, total: found.length }
   },
   '/api/tickets/counts': counts,
+  '/api/hosts': hosts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
+  [`/api/runs/${promotionRun.id}`]: promotionDetail,
   [`/api/runs/${run.id}/steps/1`]: {
     step: planStep,
     attempts: [planStep],
@@ -2054,7 +2406,11 @@ export const ANSWERS: Record<string, Answer> = {
     interventions: [],
   },
   '/api/worktrees': worktrees,
-  '/api/worktrees/size': (url: URL) => ({ path: url.searchParams.get('path'), bytes: 184_000_000 }),
+  '/api/worktrees/size': (url: URL) => ({
+    path: url.searchParams.get('path'),
+    host: null,
+    bytes: 184_000_000,
+  }),
   '/api/resolve': (url: URL) => {
     const ref = url.searchParams.get('ref') ?? ''
     if (ref === `${JIRA_REPO}#7`)
@@ -2091,6 +2447,7 @@ export const ANSWERS: Record<string, Answer> = {
     effective: {
       poll_interval: '1m',
       max_parallel: 2,
+      paused: false,
       bot_login: 'amaru-bot',
       timezone: null,
       guard_enabled: false,
@@ -2099,6 +2456,10 @@ export const ANSWERS: Record<string, Answer> = {
       guard_timeout: '30s',
     },
     stored: { max_parallel: 2, bot_login: 'amaru-bot' },
+    // Hosts are on, and three tickets have their worktree on this machine:
+    // the hint for 0 tickets at once says so.
+    hosts_enabled: true,
+    finishing: 3,
   },
   '/api/secrets': {
     secrets: [{ name: 'CONTEXT7_API_KEY', set_at: '2026-11-20T09:00:00Z', from_env: false }],
@@ -2125,7 +2486,7 @@ export const ANSWERS: Record<string, Answer> = {
   // Each ticket; its events only on the first fetch (limit without after),
   // polling fetches return an empty page.
   ...Object.fromEntries(
-    tickets.flatMap((t) => [
+    [...tickets, ...forkTickets, ownReview].flatMap((t) => [
       [`/api/tickets/${t.id}`, t],
       [`/api/tickets/${t.id}/pending`, pending],
       [`/api/tickets/${t.id}/plan`, { plan: t.id === 1 ? TICKET_PLAN : null }],
@@ -2134,11 +2495,11 @@ export const ANSWERS: Record<string, Answer> = {
         `/api/tickets/${t.id}/events`,
         (url: URL) => {
           const noAfter = !url.searchParams.has('after')
-          return noAfter ? events : { events: [], has_more: false }
+          return noAfter ? eventsOf(t) : { events: [], has_more: false }
         },
       ],
       [`/api/costs/tickets/${t.id}`, costs],
-      [`/api/tickets/${t.id}/runs`, t.id === run.ticket_id ? [run] : []],
+      [`/api/tickets/${t.id}/runs`, runsOf[t.id] ?? []],
     ]),
   ),
   // The discussion (id 12) shows its conversation instead of the shared log.

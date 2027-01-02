@@ -270,6 +270,7 @@ fn feedback(id: String, kind: FeedbackKind, raw: &Value) -> Feedback {
         ci_run: None,
         review: None,
         url: raw["html_url"].as_str().map(str::to_owned),
+        written_at: None,
     }
 }
 
@@ -294,6 +295,7 @@ fn line_feedback(thread_id: Option<&str>, resolved: bool, c: &Value) -> Feedback
         ci_run: None,
         review: Some(review_state(&c["pullRequestReview"]["state"])),
         url: c["url"].as_str().map(str::to_owned),
+        written_at: c["createdAt"].as_str().map(str::to_owned),
     }
 }
 
@@ -375,7 +377,7 @@ const THREAD_COMMENTS_QUERY: &str = "query($thread: ID!, $after: String) \
 const COMMENTS_PAGE: &str = " fragment page on PullRequestReviewCommentConnection \
     { pageInfo { hasNextPage endCursor } \
     nodes { databaseId id body path line originalLine originalStartLine originalCommit { oid } \
-    url pullRequestReview { state } state author { __typename login } } }";
+    createdAt url pullRequestReview { state } state author { __typename login } } }";
 
 /// Where the page after `connection`, a page of a GraphQL list, starts, or
 /// `None` when it is the last one.
@@ -518,6 +520,12 @@ impl GitHub {
     /// GitHub through the `gh` command `program`.
     pub fn new(program: String) -> Self {
         Self::with_api(Arc::new(GhCli::new(program)))
+    }
+
+    /// GitHub through `program` as the account whose token is in the variable,
+    /// or stored secret, `token_env`: the reviewing account.
+    pub fn signed_in_from(program: String, token_env: String) -> Self {
+        Self::with_api(Arc::new(GhCli::new(program).signed_in_from(token_env)))
     }
 
     pub fn with_api(api: Arc<dyn GitHubApi>) -> Self {
@@ -1028,6 +1036,11 @@ impl Forge for GitHub {
         })
     }
 
+    /// One GraphQL query, none while the pull request did not change.
+    async fn line_threads(&self, repo: &str, pr: &PullRequest) -> Result<Vec<Feedback>> {
+        self.review_threads_cached(repo, pr).await
+    }
+
     async fn ci_run(&self, repo: &str, run: u64) -> Result<CiRun> {
         let path = format!("repos/{repo}/actions/runs/{run}");
         Ok(to_run(&self.get(Request::get(path)).await?))
@@ -1266,7 +1279,12 @@ impl Forge for GitHub {
         to_pull(&self.get(Request::get(path)).await?)
     }
 
-    async fn submit_review(&self, repo: &str, pr: u64, review: &NewReview) -> Result<()> {
+    async fn submit_review(
+        &self,
+        repo: &str,
+        pr: u64,
+        review: &NewReview,
+    ) -> Result<Option<String>> {
         let event = match review.verdict {
             Verdict::Comment => "COMMENT",
             Verdict::Approve => "APPROVE",
@@ -1280,8 +1298,8 @@ impl Forge for GitHub {
             let comments: Vec<Value> = review.comments.iter().map(line_comment).collect();
             request = request.field("comments", comments);
         }
-        self.send(request).await?;
-        Ok(())
+        let sent = self.send(request).await?;
+        Ok(sent["html_url"].as_str().map(str::to_owned))
     }
 
     async fn submitted_reviews(&self, repo: &str, pr: u64) -> Result<Vec<Submitted>> {
@@ -1615,6 +1633,7 @@ fn check_feedback(sha: &str, r: &Value) -> Feedback {
         ci_run: None,
         review: None,
         url: r["html_url"].as_str().map(str::to_owned),
+        written_at: None,
     }
 }
 

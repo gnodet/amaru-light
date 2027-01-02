@@ -27,6 +27,7 @@ import type {
   Deleted,
   EffortLevel,
   FollowUps,
+  HostView,
   Info,
   InstallResult,
   McpCatalogEntry,
@@ -55,6 +56,7 @@ import type {
   TicketCounts,
   TicketPage,
   TicketEvents,
+  Worktree,
   Worktrees,
   WorktreeSize,
 } from './types'
@@ -67,14 +69,20 @@ const OUTPUT_POLL_MS = 1_500
  *  walks the disk. */
 export const ON_DEMAND = { onDemand: true }
 
+/** The goal the tickets counted have, or the one they do not have. */
+export interface GoalFilter {
+  goal?: string
+  not_goal?: string
+}
+
 export const keys = {
   info: ['info'] as const,
   tickets: ['tickets'] as const,
   ticketPages: ['tickets', 'page'] as const,
   ticketPage: (params: string) => ['tickets', 'page', params] as const,
   ticketCountsAll: ['tickets', 'counts'] as const,
-  ticketCounts: (repo: string | undefined, kind?: string) =>
-    ['tickets', 'counts', repo ?? '', ...(kind ? [kind] : [])] as const,
+  ticketCounts: (repo: string | undefined, kind?: string, goals: GoalFilter = {}) =>
+    ['tickets', 'counts', repo ?? '', kind ?? '', goals.goal ?? '', goals.not_goal ?? ''] as const,
   projects: ['projects'] as const,
   projectEvents: (repo: string) => ['projects', repo, 'events'] as const,
   ticket: (id: number) => ['tickets', id] as const,
@@ -85,6 +93,7 @@ export const keys = {
   followUps: (id: number) => ['tickets', id, 'follow-ups'] as const,
   runtimes: ['runtimes'] as const,
   installs: ['install'] as const,
+  hosts: ['hosts'] as const,
   install: (name: string) => ['install', name] as const,
   accounts: ['accounts'] as const,
   accountStatuses: ['account-status'] as const,
@@ -104,7 +113,8 @@ export const keys = {
   wanaku: ['wanaku'] as const,
   worktrees: ['worktrees'] as const,
   worktreeList: ['worktrees', 'list'] as const,
-  worktreeSize: (path: string) => ['worktrees', 'size', path] as const,
+  worktreeSize: (host: string | null, path: string) =>
+    ['worktrees', 'size', host ?? '', path] as const,
   cronJobs: ['cron-jobs'] as const,
   cronLogsAll: ['cron-logs'] as const,
   cronLogs: (id: number) => ['cron-logs', id] as const,
@@ -126,6 +136,16 @@ export const infoQuery = queryOptions({
   queryFn: () => api.get<Info>('/api/info'),
 })
 
+/** The daemon sends no notice when a host comes or goes, so the hosts poll. */
+const HOSTS_POLL_MS = 10_000
+
+/** The remote hosts that said hello since the daemon started; `[]` with hosts disabled. */
+export const hostsQuery = queryOptions({
+  queryKey: keys.hosts,
+  queryFn: () => api.get<HostView[]>('/api/hosts'),
+  refetchInterval: HOSTS_POLL_MS,
+})
+
 /** One page of tickets; `params` from `ticketParams`. The old page stays up while the next loads. */
 export const ticketPageQuery = (params: string) =>
   queryOptions({
@@ -136,15 +156,19 @@ export const ticketPageQuery = (params: string) =>
 
 /**
  * Every ticket by state, and the unfinished ones by agent; of one project or of
- * all. With a `kind`, only the tickets of that kind count as waiting.
+ * all. With a `kind`, only the tickets of that kind count as waiting; with a
+ * `goal`, only the tickets of that goal count, and with `not_goal` those of that
+ * goal do not.
  */
-export const ticketCountsQuery = (repo?: string, kind?: string) =>
+export const ticketCountsQuery = (repo?: string, kind?: string, goals: GoalFilter = {}) =>
   queryOptions({
-    queryKey: keys.ticketCounts(repo, kind),
+    queryKey: keys.ticketCounts(repo, kind, goals),
     queryFn: () => {
       const params = new URLSearchParams()
       if (repo) params.set('repo', repo)
       if (kind) params.set('kind', kind)
+      if (goals.goal) params.set('goal', goals.goal)
+      if (goals.not_goal) params.set('not_goal', goals.not_goal)
       const query = params.toString()
       return api.get<TicketCounts>(`/api/tickets/counts${query ? `?${query}` : ''}`)
     },
@@ -426,17 +450,18 @@ export const worktreesQuery = queryOptions({
 const measuring = limiter(4)
 
 /**
- * The size of one worktree. Measuring walks every file: only on demand. The
- * request is cancelled when no page shows the size any more.
+ * The size of one worktree, measured on the machine it is on. Measuring walks
+ * every file: only on demand. The request is cancelled when no page shows the
+ * size any more.
  */
-export const worktreeSizeQuery = (path: string) =>
+export const worktreeSizeQuery = (w: Pick<Worktree, 'host' | 'path'>) =>
   queryOptions({
-    queryKey: keys.worktreeSize(path),
+    queryKey: keys.worktreeSize(w.host, w.path),
     queryFn: ({ signal }) =>
-      measuring(
-        () => api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(path)}`, signal),
-        signal,
-      ),
+      measuring(() => {
+        const on = w.host === null ? '' : `&host=${enc(w.host)}`
+        return api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(w.path)}${on}`, signal)
+      }, signal),
     staleTime: Infinity,
     retry: false,
     meta: ON_DEMAND,
@@ -472,7 +497,8 @@ export function useClaim() {
   })
 }
 
-export type TicketAction = 'unblock' | 'publish' | 'skip-checks' | 'retry' | 'cancel' | 'resolve'
+export type TicketAction =
+  'unblock' | 'publish' | 'skip-checks' | 'promote' | 'retry' | 'cancel' | 'resolve'
 
 /** Start a discussion: a conversation with the agent, no forge issue. */
 export function useStartDiscussion() {
@@ -508,6 +534,16 @@ export function useSetEffort(id: number) {
     // plan: true/false sets it, null clears it back to automatic, omitted keeps it.
     mutationFn: (body: { level?: EffortLevel; plan?: boolean | null }) =>
       api.post<Ticket>(`/api/tickets/${id}/effort`, body),
+    onSuccess: (ticket) => refreshTicket(client, ticket),
+  })
+}
+
+/** `POST /api/tickets/{id}/fork-first`: work on the fork first, or upstream. */
+export function useForkFirst(id: number) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (forkFirst: boolean) =>
+      api.post<Ticket>(`/api/tickets/${id}/fork-first`, { fork_first: forkFirst }),
     onSuccess: (ticket) => refreshTicket(client, ticket),
   })
 }
@@ -860,11 +896,16 @@ export function useClean() {
   })
 }
 
-/** Free the build output of the worktrees kept for review or blocked. */
+/** Free the build output of the worktrees kept for review, blocked or waiting for a slot. */
 export function useFreeBuild() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: () => api.post<BuildFreed>('/api/worktrees/clean', { build: true }),
+    // Exactly the worktrees the page listed, each on its machine.
+    mutationFn: (worktrees: readonly Pick<Worktree, 'host' | 'path'>[]) =>
+      api.post<BuildFreed>('/api/worktrees/clean', {
+        build: true,
+        worktrees: worktrees.map(({ host, path }) => ({ host, path })),
+      }),
     // The sizes are under `keys.worktrees` too: they are measured again.
     onSettled: () => client.invalidateQueries({ queryKey: keys.worktrees }),
   })

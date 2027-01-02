@@ -146,6 +146,22 @@ export interface ImplementationData {
   supersedes?: number | null
   /** What a ticket about a failed build works on. */
   build?: { name: string; issue: number | null }
+  /** Work on the fork first and be promoted upstream; fixed once the workflow starts. */
+  fork_first?: boolean
+  /** How far promoting the work upstream got, from the first Promote attempt. */
+  promotion?: Promotion | null
+  /** The review ticket whose pull request this ticket adopted. */
+  from_review?: number | null
+}
+
+/** As `Promotion` in src/ticket.rs: each number is saved as soon as it exists. */
+export interface Promotion {
+  /** The pull request inside the fork that the upstream one replaces. */
+  fork_pr: number
+  /** The upstream issue created for a ticket from a fork issue. */
+  upstream_issue?: number | null
+  upstream_pr?: number | null
+  fork_pr_closed?: boolean
 }
 
 /** A `Goal::Analyze` ticket carries no extra fields. */
@@ -153,9 +169,36 @@ export interface AnalyzeData {
   goal: 'analyze'
 }
 
-/** A `Goal::Review` ticket carries no extra fields. */
+/** What a `Goal::Review` ticket carries, as `ReviewData` in src/ticket.rs. */
 export interface ReviewData {
   goal: 'review'
+  /** Who opened the pull request; absent on reviews from before it was kept. */
+  author?: string | null
+  /** The ticket that adopted the pull request; the review ended then. */
+  adopted_in?: number | null
+}
+
+/** The verdict a review went out with, as `Verdict` in forge/src/lib.rs. */
+export type PostedVerdict = 'approve' | 'request_changes' | 'comment'
+
+/** A round a review ticket posted, as `PostedRound` in src/lifecycle/pr_review.rs. */
+export interface PostedRound {
+  round: number
+  /** The commit the reviewers read. */
+  head: string
+  verdict: PostedVerdict
+  /** The review on GitHub; `null` when it is not known. */
+  url: string | null
+  /** Comments next to their lines; `null` on rounds from before it was kept. */
+  lines: number | null
+  at: string
+}
+
+/** Another unfinished ticket of the same pull request. */
+export interface PullOwner {
+  id: number
+  goal: Goal
+  state: TicketState
 }
 
 /** A `Goal::Backport` ticket carries no extra fields. */
@@ -179,11 +222,16 @@ export interface Ticket {
   /** `Ticket::goal()`, which the view adds: the ticket stores it once, as
    * `data.goal`. */
   goal: Goal
+  /** What `number` names, as `Kind` in src/ticket.rs, such as
+   * `external:owner/name` or `fork:owner/name`. */
   kind: Kind
   state: TicketState
   reason: string | null
   branch: string | null
   base: string | null
+  /** The repository the branch is pushed to when not the project's fork; the
+   * pinned fork of a fork-first ticket. */
+  push_to?: string | null
   /** The issues this ticket is stacked on, in order; empty when it is not. */
   stacked_on: number[]
   worktree: string | null
@@ -214,6 +262,9 @@ export interface Ticket {
   pr_url: string | null
   branch_url: string | null
   agent: string | null
+  /** The remote host the ticket runs on, by name; absent on the daemon's own
+   *  machine. A finished ticket keeps it. */
+  host?: string | null
   /** Blocked for a workflow approval or required form, answered only on the page. */
   answer_on_page: boolean
   /** The usage limit its next turn waits for; it goes on by itself. */
@@ -227,6 +278,18 @@ export interface Ticket {
   waits_for_reviewers: string | null
   /** `null` unless the ticket works on a pull request that is open. */
   review_decision: ReviewDecision | null
+  /** Works on the fork first and is promoted upstream (always, for a fork issue). */
+  fork_first: boolean
+  /** Why Promote cannot send the ticket on now; null when it can, or does not apply. */
+  promote_refusal: string | null
+  /** Why the ticket cannot switch between the fork and upstream now. */
+  fork_first_refusal: string | null
+  /** Whose move the ticket is, as `Ticket::waiting_on` in src/ticket.rs. */
+  waiting_on: WaitingOn | null
+  /** For a review ticket: who opened the pull request, and the rounds posted. */
+  pr_review?: { author: string | null; rounds: PostedRound[] }
+  /** On the page of one ticket: the other unfinished tickets of its pull request. */
+  pull_owners?: PullOwner[]
 }
 
 /** The rest a ticket takes after an error (src/scheduler/rest.rs). */
@@ -262,6 +325,24 @@ export interface UsageLimit {
   /** `null` when the CLI did not say. */
   resets_at: string | null
   until: string
+}
+
+/** As `ReviewBy` in src/settings.rs. */
+export type ReviewBy = 'me' | 'others'
+
+/** Whose move a ticket is: a request is open for you, a discussion awaits
+ * your next message, or its pull request waits for your review (in the
+ * fork, or `review.by: me`) or for others'. */
+export type WaitingOn = 'you' | 'others'
+
+/** `GET /api/hosts` (`HostView` in src/host/hub.rs): a host that said hello
+ *  since the daemon started. Empty when hosts are disabled. */
+export interface HostView {
+  name: string
+  platform: string
+  online: boolean
+  /** The ticket that holds the host. */
+  ticket: number | null
 }
 
 export interface TicketEvent {
@@ -382,10 +463,18 @@ export interface PrReviewSettings {
   /** Runtimes and profiles, in order; empty is the project's review agent. */
   agents: string[]
   max_rounds: number | 'unlimited'
+  /** How long the next round waits for the author to stop answering and
+   *  pushing: `10m`; `0` never. */
+  quiet_period: string
+  /** The most reviews at work at once; absent: no limit. */
+  max_open?: number
   verdict: boolean
   /** What the reviewers may do while they read the pull request. */
   access: 'read_only' | 'full'
   footers: ReviewFooters
+  /** Also review the pull requests Amaru opens; needs the daemon's reviewing
+   *  account (`review_token_env`). */
+  own: boolean
 }
 
 /** Which merged pull requests go to other branches too, as `BackportSettings`. */
@@ -432,6 +521,8 @@ export interface ProjectSettings {
     analyze_label: string | null
     /** Watch the builds of the base branch; the workflow for broken builds says what comes of one that fails. */
     broken_builds: boolean
+    /** Also take tickets from the fork's issues. Needs `fork`. */
+    fork_issues?: boolean
   }
   agent: string
   step_timeout: string
@@ -453,6 +544,9 @@ export interface ProjectSettings {
     rerequest: boolean
     /** How long single comments wait for more before a round starts: `10m`; `0` never. */
     quiet_period: string
+    /** Who reviews the pull requests in the project's repository: only
+     * changes what the page lists as waiting for you. */
+    by: ReviewBy
   }
   workspace: { keep_blocked: string; clean?: CleanSettings | null }
   plan?: PlanMode
@@ -464,6 +558,8 @@ export interface ProjectSettings {
   attribution?: AttributionSettings
   /** Absent while nothing in it is set. */
   backport?: BackportSettings
+  /** When work done on the fork first is promoted upstream; absent: it is not. */
+  promote?: 'on_ready'
 }
 
 /** How a project frees the build output of the worktrees it keeps (`workspace.clean`). */
@@ -508,6 +604,11 @@ export interface DaemonSettings {
   state_dir: string
   poll_interval: string
   max_parallel: number
+  /** No step that takes a worker starts on any machine. */
+  paused: boolean
+  /** Unfinished tickets whose worktree is on the daemon's machine: at
+   *  `max_parallel: 0` it still finishes them, one at a time. */
+  finishing: number
   gh: string
   /** The GitHub instance: github.com, or a GitHub Enterprise host. */
   github_host: string
@@ -541,11 +642,23 @@ export interface Project {
   waiting_for_sign_in: string[]
   /** Limits of the accounts its agents use. */
   usage_limits: UsageLimit[]
+  /** Where each of the project's agents stands, by agent name: the daemon's
+   *  machine (`local`) first, then every online host. */
+  agent_places: Record<string, AgentPlace[]>
   /** Whether the Jira token's environment variable is set; never the token. */
   jira_token_set: boolean
   settings: ProjectSettings
   /** The last access check since the daemon started, or `null`. */
   access: AccessReport | null
+}
+
+/** One place an agent may be signed in (src/web/api.rs): the daemon's own
+ *  machine, named `local`, or a connected host, named after the host. */
+export interface AgentPlace {
+  name: string
+  ready: boolean
+  /** What the last check said; absent when it has not run yet. */
+  detail?: string
 }
 
 /** `POST /api/projects/{owner}/{name}/access` (src/access.rs): whether the
@@ -901,31 +1014,58 @@ export interface Worktree {
   reference: string | null
   state: TicketState | null
   usage: WorktreeUsage
-  /** Its build output, when its project sets `workspace.clean` and the worktree stays. */
+  /** Its build output, when its project sets `workspace.clean`; on the daemon's machine or a host. */
   build: WorktreeBuild | null
+  /** The remote host it is on; `null` for the daemon's machine. */
+  host: string | null
 }
 
 export interface WorktreeBuild {
-  /** Waiting for review or blocked, and not freed since its ticket last changed. */
+  /**
+   * Waiting for review, blocked, or its job waits for a worker slot, and not
+   * freed since its ticket last changed.
+   */
   cleanable: boolean
-  /** When its build output was last freed. */
+  /** Freed, and nothing happened on the ticket since: the worktree is still clean. */
+  freed: boolean
+  /** When its build output was last freed, even if the ticket built again since. */
   cleaned_at: string | null
+}
+
+export interface DiskSpace {
+  size_bytes: number
+  free_bytes: number
+}
+
+/** A remote host on the Disk page. */
+export interface HostDisk {
+  name: string
+  /** Whether its worktrees and disk could be read. */
+  available: boolean
+  disk: DiskSpace | null
+  /** Why it is unavailable. */
+  error: string | null
 }
 
 export interface Worktrees {
   worktrees: Worktree[]
-  disk: { size_bytes: number; free_bytes: number } | null
+  /** The daemon's machine. */
+  disk: DiskSpace | null
+  /** Each remote host the daemon knows; empty with hosts off. */
+  hosts: HostDisk[]
 }
 
 export interface WorktreeSize {
   path: string
+  host: string | null
   bytes: number
 }
 
 export interface Removed {
   repo: string
   path: string
-  bytes: number
+  /** `null` when it could not be measured. */
+  bytes: number | null
   error: string | null
 }
 
@@ -935,22 +1075,39 @@ export interface Freed {
   path: string
   ticket: number
   reference: string
-  /** Freed; in a dry run, the whole worktree (an upper bound). */
-  bytes: number
+  /** Freed; in a dry run, the whole worktree (an upper bound). `null` when it could not be measured. */
+  bytes: number | null
   error: string | null
+  /** The remote host it is on; `null` for the daemon's machine. */
+  host: string | null
+}
+
+/** A host whose build output a request could not free: offline, or lost during the pass. */
+export interface BuildOffline {
+  host: string
+  error: string
+  /** The worktrees the request named there. */
+  worktrees: string[]
 }
 
 export interface BuildFreed {
   freed: Freed[]
   failed: Freed[]
+  offline: BuildOffline[]
+  /** The bytes freed whose size is known. */
   freed_bytes: number
+  /** How many worktrees freed have no known size. */
+  unknown_sizes: number
   dry_run: boolean
 }
 
 export interface Cleaned {
   deleted: Removed[]
   failed: Removed[]
+  /** The bytes of the worktrees deleted whose size is known. */
   freed_bytes: number
+  /** How many worktrees deleted have no known size. */
+  unknown_sizes: number
 }
 
 /** One page of `GET /api/tickets?page=…`. */
@@ -966,8 +1123,10 @@ export interface TicketCounts {
   by_state: Partial<Record<TicketState, number>>
   total: number
   by_agent: Record<string, number>
-  /** Tickets whose workflow run waits for a person's answer. */
+  /** Tickets whose move is yours (`waiting_on=you`). */
   waiting: number
+  /** Tickets awaiting someone else's review (`waiting_on=others`). */
+  waiting_others: number
 }
 
 /** An event of one of a project's tickets. */
@@ -1031,6 +1190,7 @@ export interface RepoLookup {
 export interface Policy {
   poll_interval?: string
   max_parallel?: number
+  paused?: boolean
   bot_login?: string
   timezone?: string
   guard_enabled?: boolean
@@ -1047,6 +1207,7 @@ export interface PolicyView {
   effective: {
     poll_interval: string
     max_parallel: number
+    paused: boolean
     bot_login: string | null
     timezone: string | null
     guard_enabled: boolean
@@ -1055,6 +1216,10 @@ export interface PolicyView {
     guard_timeout: string
   }
   stored: Policy
+  /** Hosts are on, so the daemon may take no new ticket of its own. */
+  hosts_enabled: boolean
+  /** Unfinished tickets whose worktree is on the daemon's machine. */
+  finishing: number
 }
 
 export interface SecretInfo {

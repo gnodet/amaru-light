@@ -1,12 +1,24 @@
 import { useQuery } from '@tanstack/react-query'
+import { CircleHelp, WifiOff } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Markdown } from '@/components/app/markdown'
+import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
-import { infoQuery, ticketCostsQuery } from '@/lib/api/queries'
+import { hostsQuery, infoQuery, ticketCostsQuery } from '@/lib/api/queries'
 import type { Goal, Ticket } from '@/lib/api/types'
 import { duration, stamp, tokens, usd } from '@/lib/format'
+import { githubUrl } from '@/lib/github'
+import { forkFlow } from '@/lib/promotion'
+import { hostProblem, hostProblemTone, ticketHost } from '@/lib/hosts'
 import { useTimeZone } from '@/lib/time-zone'
-import { failedBuild, isDiscussion, projectOf, roundsText, stateLabel } from '@/lib/tickets'
+import {
+  failedBuild,
+  isDiscussion,
+  isFinished,
+  projectOf,
+  roundsText,
+  stateLabel,
+} from '@/lib/tickets'
 
 function Fact({ name, children }: { name: string; children: ReactNode }) {
   if (children === null || children === undefined || children === '' || children === false) {
@@ -37,13 +49,49 @@ const ORIGIN = {
   adopted: 'Adopted pull request',
 } as const
 
+/** Where fork-first work is: each place a link once it exists, else what makes it. */
+function ForkFlow({ ticket, web }: { ticket: Ticket; web: string }) {
+  const flow = forkFlow(ticket, web)
+  if (!flow) return null
+  return (
+    <>
+      <h2 id="fork-flow-title" className="text-subheading">
+        Fork → upstream
+      </h2>
+      <Card className="px-5 py-2">
+        <dl aria-labelledby="fork-flow-title" className="divide-y divide-border">
+          {flow.map((item) => (
+            <Fact key={item.name} name={item.name}>
+              {item.url ? (
+                <a
+                  href={item.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-mono text-code break-all text-primary hover:underline"
+                >
+                  {item.label}
+                </a>
+              ) : item.label ? (
+                <code className="font-mono text-code break-all">{item.label}</code>
+              ) : (
+                <span className="text-muted-foreground">{item.pending}</span>
+              )}
+            </Fact>
+          ))}
+        </dl>
+      </Card>
+    </>
+  )
+}
+
 export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
   const zone = useTimeZone()
   const { data: info } = useQuery(infoQuery)
   const project = projectOf(info?.projects, t.repo)
   return (
     <section aria-labelledby="details-title" className="flex flex-col gap-3">
-      <h2 id="details-title" className="text-subheading">
+      <ForkFlow ticket={t} web={githubUrl(info?.daemon.github_host)} />
+      <h2 id="details-title" className={forkFlow(t) ? 'mt-3 text-subheading' : 'text-subheading'}>
         Details
       </h2>
       <Card className="px-5 py-2">
@@ -57,6 +105,7 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
             {t.stacked_on.length ? t.stacked_on.map((n) => `#${n}`).join(', ') : null}
           </Fact>
           <Fact name="Agent">{t.agent}</Fact>
+          <Fact name="Host">{t.host ? <HostFact ticket={t} /> : null}</Fact>
           <Fact name="Goal">{isDiscussion(t) ? 'Discussion' : GOAL[t.goal]}</Fact>
           <Fact name="Origin">
             {failedBuild(t) ? 'Picked up from a failed build' : (ORIGIN[t.origin] ?? t.origin)}
@@ -95,6 +144,33 @@ export function TicketDetails({ ticket: t }: { ticket: Ticket }) {
       ) : null}
       <TicketCostSection id={t.id} />
     </section>
+  )
+}
+
+/** The remote host's name, its platform while online, and a badge when it is lost. */
+function HostFact({ ticket: t }: { ticket: Ticket }) {
+  const { data: info } = useQuery(infoQuery)
+  const { data: hosts } = useQuery(hostsQuery)
+  const host = ticketHost(t, hosts)
+  if (!host) return null
+  const problem = hostProblem(host)
+  const Icon = host.status === 'offline' ? WifiOff : CircleHelp
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      {code(host.name)}
+      {host.status === 'online' && host.platform ? (
+        <span className="text-muted-foreground">{host.platform}</span>
+      ) : null}
+      {problem ? (
+        <Badge
+          tone={hostProblemTone(isFinished(t.state, info?.states))}
+          className="whitespace-normal"
+        >
+          <Icon aria-hidden="true" />
+          {problem}
+        </Badge>
+      ) : null}
+    </span>
   )
 }
 

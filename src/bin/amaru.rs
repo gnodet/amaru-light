@@ -8,6 +8,7 @@ use amaru_light::{
     configure::{self, Document},
     diagnostics::{self, Status},
     guard::{Guard, Loaded},
+    host::client,
     lifecycle::Services,
     live::Live,
     scheduler::{Intake, Scheduler},
@@ -80,6 +81,14 @@ enum Command {
         /// Do not plan before implementing (used from #29).
         #[arg(long, conflicts_with = "plan")]
         no_plan: bool,
+        /// Work on the project's fork first, and open the upstream pull
+        /// request once promoted and approved.
+        #[arg(long, conflicts_with = "no_promote")]
+        promote: bool,
+        /// Open the pull request upstream directly, whatever the project's
+        /// `promote` says.
+        #[arg(long)]
+        no_promote: bool,
     },
     /// Put a merged pull request on other branches too: one ticket, and one pull
     /// request, for each.
@@ -146,8 +155,10 @@ enum Command {
         /// for a review, and of blocked ones still kept, with each project's
         /// `workspace.clean` command; the checkout, the branch and
         /// uncommitted work stay. It cannot see the jobs of a running daemon:
-        /// it relies on the tickets' states alone, so prefer the Disk page
-        /// while one runs.
+        /// it relies on the tickets' states alone, and leaves alone the
+        /// tickets waiting for a worker slot. Prefer the Disk page while one
+        /// runs: it frees those too. It covers only this machine: the daemon,
+        /// and its Disk page, free the build output on remote hosts.
         #[arg(long, conflicts_with = "blocked")]
         build: bool,
         /// List what would be deleted or freed, and change nothing.
@@ -156,6 +167,20 @@ enum Command {
     },
     /// Check the tools and credentials the daemon needs.
     Doctor,
+    /// Run as a remote host for a daemon: connect out to it, and run the
+    /// processes and file operations it sends, inside one root directory.
+    /// The token comes from the environment variable AMARU_HOST_TOKEN.
+    Host {
+        /// The daemon's address; `http://` only for a loopback address.
+        #[arg(long)]
+        url: String,
+        /// This host's name.
+        #[arg(long)]
+        name: String,
+        /// The only directory calls may touch; created when missing.
+        #[arg(long, default_value = "~/.amaru-host")]
+        root: PathBuf,
+    },
     /// Write the runtimes, projects and policy to a file, or take them from
     /// one.
     #[command(subcommand)]
@@ -233,6 +258,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
     if matches!(cli.command, Command::Doctor) {
         return doctor(config).await;
     }
+    if let Command::Host { url, name, root } = &cli.command {
+        return host(url, name, root).await;
+    }
     let live = live(config)?;
     let svc = live.current();
     match cli.command {
@@ -250,9 +278,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Clean {
             blocked, dry_run, ..
         } => clean(&svc, blocked, dry_run).await,
-        Command::Doctor => Ok(()),
+        Command::Doctor | Command::Host { .. } => Ok(()),
         other => operate(&svc, other).await,
     }
+}
+
+/// Serve a daemon's calls on this machine. It needs no settings or database.
+async fn host(url: &str, name: &str, root: &std::path::Path) -> Result<()> {
+    let token = std::env::var("AMARU_HOST_TOKEN").context("AMARU_HOST_TOKEN is not set")?;
+    let config = client::Config::new(url, name, root, &token)?;
+    client::run(config).await
 }
 
 /// The commands that act on one ticket or project for the operator.
@@ -386,6 +421,9 @@ fn reload_on_hangup(live: Arc<Live>, config: Option<PathBuf>) -> Result<()> {
 /// done, or Ctrl-C is pressed or SIGTERM comes.
 async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
     warn_deprecated(&live.current());
+    if !web {
+        amaru_light::scheduler::refuse_without_web(&live.current().settings, &intake)?;
+    }
     prepare_guard(&live).await;
     let svc = live.current();
     let file = svc.settings.sources.file.clone();
@@ -405,13 +443,24 @@ async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
     reconcile_wanaku(&svc);
     start_cron(Arc::clone(&live), stop_rx.clone());
     stop_on_signal(stop.clone())?;
-    let result = Box::pin(Arc::new(Scheduler::live(live, intake)).run(stop_rx)).await;
+    let result = Box::pin(Arc::new(Scheduler::live(Arc::clone(&live), intake)).run(stop_rx)).await;
+    shutdown(live, stop, server).await;
+    result
+}
+
+async fn shutdown(
+    live: Arc<Live>,
+    stop: watch::Sender<bool>,
+    server: Option<tokio::task::JoinHandle<()>>,
+) {
     let _ = stop.send(true);
+    if let Some(hub) = &live.current().hub {
+        hub.close();
+    }
     if let Some(server) = server {
         // The server ends with the stop signal; a panic in it is not ours.
         let _ = server.await;
     }
-    result
 }
 
 /// Put Wanaku's forwards in step with the MCP servers, while Wanaku is on;
@@ -473,6 +522,8 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         effort,
         plan,
         no_plan,
+        promote,
+        no_promote,
     } = cmd
     else {
         unreachable!("run_claim gets a claim command");
@@ -485,6 +536,7 @@ async fn run_claim(live: Arc<Live>, cmd: Command) -> Result<()> {
         effort,
         plan: plan.then_some(true).or(no_plan.then_some(false)),
         workflow: None,
+        promote: (promote || no_promote).then_some(promote),
     };
     claim(live, &issue, now, opts).await
 }
@@ -496,6 +548,9 @@ async fn claim(
     opts: actions::ClaimOpts<'_>,
 ) -> Result<()> {
     let svc = live.current();
+    if now {
+        amaru_light::scheduler::refuse_without_web(&svc.settings, &Intake::Manual)?;
+    }
     print_claim(&actions::claim(&svc, reference, opts).await?);
     if now {
         return run(live, Intake::Manual, false).await;
@@ -647,14 +702,14 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     let (failed, removed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let verb = if dry_run { "would delete" } else { "deleted" };
     for gone in &removed {
-        let size = amaru_support::disk::human(gone.bytes);
+        let size = cleanup::human_opt(gone.bytes);
         println!("{verb} {size:>9}  {}", gone.path.display());
     }
     for kept in &failed {
         let error = kept.error.as_deref().unwrap_or_default();
         eprintln!("cannot delete {}: {error}", kept.path.display());
     }
-    let total = amaru_support::disk::human(removed.iter().map(|r| r.bytes).sum());
+    let total = cleanup::human_total(&removed);
     println!("{verb} {} worktree(s), {total}", removed.len());
     if !failed.is_empty() {
         bail!("{} worktree(s) could not be deleted", failed.len());
@@ -662,7 +717,10 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Free the build output of the worktrees kept for review or blocked.
+/// Free the build output of the worktrees kept for review or blocked, on
+/// this machine: without the daemon there is no connection to the hosts.
+/// This process has no queue of its own, so tickets waiting for a slot in a
+/// running daemon are left alone.
 async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
     let options = cleanup::Free {
         dry_run,
@@ -673,7 +731,7 @@ async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
     let (failed, freed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let verb = if dry_run { "would free ≤" } else { "freed" };
     for done in &freed {
-        let size = amaru_support::disk::human(done.bytes);
+        let size = cleanup::human_opt(done.bytes);
         println!("{verb} {size:>9}  {}", done.path.display());
     }
     for kept in &failed {
@@ -683,12 +741,23 @@ async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
             kept.path.display()
         );
     }
-    let total = amaru_support::disk::human(freed.iter().map(|r| r.bytes).sum());
+    let total = cleanup::human_freed(&freed);
     println!("{verb} {total} in {} worktree(s)", freed.len());
+    only_here(svc);
     if !failed.is_empty() {
         bail!("{} worktree(s) could not be freed", failed.len());
     }
     Ok(())
+}
+
+/// With hosts on, say that `amaru clean --build` covered only this machine.
+fn only_here(svc: &Services) {
+    if svc.settings.daemon.hosts.enabled {
+        println!(
+            "only this machine: the daemon frees the build output on remote hosts \
+             (Disk page, \"Free build output\")"
+        );
+    }
 }
 
 /// Check the tools, accounts and settings the daemon needs.
@@ -697,7 +766,7 @@ async fn doctor(config: Option<&std::path::Path>) -> Result<()> {
     let file = svc.settings.sources.file.as_ref();
     let from = file.map_or_else(|| "no daemon file".to_owned(), |f| f.display().to_string());
     println!("ok    settings: {from}");
-    let checks = diagnostics::run(&svc.settings).await;
+    let checks = diagnostics::run(&svc.settings, svc.forge.as_ref()).await;
     for check in &checks {
         let mark = match check.status {
             Status::Ok => "ok  ",

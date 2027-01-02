@@ -271,8 +271,7 @@ impl Job<'_> {
         let agent = self.step_agent(t.node)?.context("the step has no agent")?;
         let mode = session(spec.session);
         Box::pin(self.prepare_agent_input()).await?;
-        let prompt = self.step_prompt(t, spec).await?;
-        let prompt = self.with_guidance(prompt)? + self.step_describes();
+        let (prompt, drafts) = Box::pin(self.step_input(t, spec)).await?;
         let before = self.head().await?;
         let report = self.step_turn(&agent, &prompt, mode).await?;
         let (report, invalid) = Box::pin(self.challenge((t, spec), &agent, report)).await?;
@@ -295,9 +294,20 @@ impl Job<'_> {
             let error = format!("the agent's result was not valid: {why}");
             return Ok(Exec::Ended(Box::new(Outcome::failed(error))));
         }
-        self.record_report(t.run.id, &report).await?;
-        self.describe_step(&before, &report).await?;
+        self.record_report(t.run.id, &report, !drafts).await?;
+        if !drafts {
+            self.describe_step(&before, &report).await?;
+        }
         Ok(Exec::Ended(Box::new(outcome(&report))))
+    }
+
+    /// The step's prompt, and whether the step drafts the upstream text of a
+    /// promotion: such drafts say nothing about the branch's change.
+    async fn step_input(&mut self, t: &Task<'_>, spec: &AgentStep) -> Result<(String, bool)> {
+        let (promotion, drafts) = Box::pin(self.step_promotion(spec)).await?;
+        let prompt = self.step_prompt(t, spec, &promotion).await?;
+        let describes = if drafts { "" } else { self.step_describes() };
+        Ok((self.with_guidance(prompt)? + describes, drafts))
     }
 
     /// What an implementation's step is told about the summary of the
@@ -378,9 +388,19 @@ impl Job<'_> {
 
     /// Keep what the agent reported on the ticket, and post the questions
     /// it went on without.
-    async fn record_report(&mut self, run: i64, report: &StepReport) -> Result<()> {
-        self.ticket.summary = Some(report.summary.clone());
-        self.note_complete(run, report);
+    /// `of_the_work` is false for the step that drafts the upstream texts:
+    /// its summary is about the drafts, and the ticket's summary stays the
+    /// work's, for the next draft's `{{summary}}` and the page.
+    async fn record_report(
+        &mut self,
+        run: i64,
+        report: &StepReport,
+        of_the_work: bool,
+    ) -> Result<()> {
+        if of_the_work {
+            self.ticket.summary = Some(report.summary.clone());
+            self.note_complete(run, report);
+        }
         for assumption in &report.assumptions {
             if !self.ticket.assumptions.contains(assumption) {
                 self.ticket.assumptions.push(assumption.clone());
@@ -403,11 +423,25 @@ impl Job<'_> {
         crate::lifecycle::comment_on(self.svc, &self.ticket, &body).await
     }
 
-    async fn step_prompt(&self, t: &Task<'_>, spec: &AgentStep) -> Result<String> {
+    /// What fills a step's `{{promotion}}`, and whether the step drafts the
+    /// promotion texts at all: only an objective holding the placeholder does.
+    async fn step_promotion(&mut self, spec: &AgentStep) -> Result<(String, bool)> {
+        let placeholder = crate::workflow::builtin::PROMOTION_PLACEHOLDER;
+        if !spec.contract.objective.contains(placeholder) {
+            return Ok((String::new(), false));
+        }
+        Ok((Box::pin(self.promotion_brief()).await?, true))
+    }
+
+    /// The step's prompt. `promotion` fills the objective's `{{promotion}}`,
+    /// which only the objective may hold: it follows the contract's own
+    /// variables and comes before the earlier steps' outputs.
+    async fn step_prompt(&self, t: &Task<'_>, spec: &AgentStep, promotion: &str) -> Result<String> {
         let mut vars = self.issue_vars();
         vars.push(("workflow".into(), t.run.workflow_name.clone()));
         vars.push(("step".into(), t.node.name.clone()));
         vars.extend(contract_vars(&spec.contract));
+        vars.push(("promotion".into(), promotion.to_owned()));
         vars.push(("before".into(), self.before(t)?));
         // Both the step-to-step handover context and, after an escalation, the
         // note the stronger agent reads (#31).
@@ -420,7 +454,7 @@ impl Job<'_> {
             ),
         ));
         vars.push(("answers".into(), self.answers(t)?));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), self.plan_section().await?));
         // Last, so a prior output that happens to contain a `{{...}}` of its
         // own is never expanded by a var that follows it.
         vars.extend(self.prior_outputs(t)?);
@@ -633,9 +667,10 @@ impl Job<'_> {
         ))
     }
 
-    /// What people answered to earlier attempts of this step.
+    /// The answers people gave this step, and why a rejection sent the run
+    /// back to it.
     fn answers(&self, t: &Task<'_>) -> Result<String> {
-        let lines: Vec<String> = self
+        let mut lines: Vec<String> = self
             .svc
             .store
             .interventions(None, Some(t.run.id), false)?
@@ -643,6 +678,18 @@ impl Job<'_> {
             .filter(|i| i.node == t.node.id && i.status == InterventionStatus::Answered)
             .filter_map(|i| answer_line(&i))
             .collect();
+        let from = t.step.from_step;
+        let as_guidance = super::system::rejection_is_guidance(&t.node.kind);
+        let comment = if as_guidance {
+            None
+        } else {
+            super::rejection_comment(self.svc, from)?
+        };
+        if let Some(comment) = comment {
+            lines.push(format!(
+                "- Why was the work sent back to this step?\n  **Answer:** {comment}"
+            ));
+        }
         if lines.is_empty() {
             return Ok(String::new());
         }

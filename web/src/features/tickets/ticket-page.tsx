@@ -22,6 +22,7 @@ import { relative, stamp } from '@/lib/format'
 import { useTimeZone } from '@/lib/time-zone'
 import {
   awaitedMode,
+  badgeLabel,
   failedBuild,
   goalNote,
   isDiscussion,
@@ -39,6 +40,7 @@ import { FeedbackItem, FeedbackPanel } from './feedback-panel'
 import { FollowUpsPanel } from './follow-ups-panel'
 import { GuideForm } from './guide-form'
 import { PendingPanel } from './pending-panel'
+import { ReviewPanel } from './review-panel'
 import { TicketActions } from './ticket-actions'
 import { TicketDetails } from './ticket-details'
 import { Timeline } from './timeline'
@@ -109,7 +111,7 @@ export function TicketPage({ id }: { id: number }) {
         description={
           <span className="flex flex-wrap items-center gap-2">
             <code className="font-mono text-code text-foreground">{t.reference}</code>
-            <StateBadge state={t.state} waits={isHeld(t)} />
+            <StateBadge state={t.state} waits={isHeld(t)} label={badgeLabel(t)} />
             {t.review_decision ? <DecisionBadge decision={t.review_decision} /> : null}
             {t.review_decision?.outdated ? (
               <span className="text-label">the approval is for an older commit</span>
@@ -175,12 +177,24 @@ export function TicketPage({ id }: { id: number }) {
         </Callout>
       ) : null}
       {t.waits_for_reviewers ? (
-        <Callout tone="info" icon={Hourglass} title={reviewersText(t.waits_for_reviewers, zone)}>
-          <p>
-            The review round starts once no reviewer wrote anything new for the quiet period, an
-            hour after the first comment at the latest. A review that approves or asks for changes,
-            a failed check or guidance for the agent starts it now.
-          </p>
+        <Callout
+          tone="info"
+          icon={Hourglass}
+          title={reviewersText({ ...t, waits_for_reviewers: t.waits_for_reviewers }, zone)}
+        >
+          {t.goal === 'review' ? (
+            <p>
+              The next round starts once the author of the pull request neither answered the review
+              nor pushed for the quiet period, an hour after the first answer or push at the latest.
+              A review requested from the bot starts it now.
+            </p>
+          ) : (
+            <p>
+              The review round starts once no reviewer wrote anything new for the quiet period, an
+              hour after the first comment at the latest. A review that approves or asks for
+              changes, a failed check or guidance for the agent starts it now.
+            </p>
+          )}
         </Callout>
       ) : null}
       {t.state === 'WAITING' && t.reason ? (
@@ -215,6 +229,7 @@ export function TicketPage({ id }: { id: number }) {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-6">
           <DescriptionPanel body={t.body} />
+          <ReviewPanel ticket={t} />
           <TicketRunCard ticket={t.id} waits={isHeld(t)} />
           <PendingPanel id={t.id} />
           {isDiscussion(t) ? null : <FeedbackPanel ticket={t} />}

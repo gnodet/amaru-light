@@ -118,7 +118,7 @@ fn turns_a_plugin_off() {
 #[test]
 fn a_database_of_an_older_build_gets_the_tables() {
     let (dir, store) = store();
-    let back = "DROP INDEX events_moves; DROP TABLE marketplaces; DROP TABLE plugin_versions; DROP TABLE plugins; PRAGMA user_version = 21;";
+    let back = "ALTER TABLE projects DROP COLUMN promote; DROP INDEX events_moves; DROP TABLE marketplaces; DROP TABLE plugin_versions; DROP TABLE plugins; PRAGMA user_version = 21;";
     store.with(|c| Ok(c.execute_batch(back)?)).unwrap();
     drop(store);
     let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
@@ -145,7 +145,8 @@ fn an_approval_is_not_for_a_file_from_elsewhere() {
 fn a_plugin_of_an_older_build_came_from_a_file() {
     let (dir, store) = store();
     add(&store, "1.0.0");
-    let back = "DROP INDEX events_moves; DROP TABLE marketplaces; ALTER TABLE plugin_versions DROP COLUMN source;
+    let back = "ALTER TABLE projects DROP COLUMN promote; DROP INDEX events_moves; DROP TABLE marketplaces;
+                ALTER TABLE plugin_versions DROP COLUMN source;
                 PRAGMA user_version = 22;";
     store.with(|c| Ok(c.execute_batch(back)?)).unwrap();
     drop(store);

@@ -12,7 +12,7 @@ use crate::{
     lifecycle::Services,
     scheduler::{lock, log},
     settings::ProjectSettings,
-    ticket::Ticket,
+    ticket::{Kind, Ticket},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -123,11 +123,14 @@ impl Services {
     }
 
     /// The GitHub repository that holds what `ticket` works on: its own for a
-    /// pull request, the one its tracker reads for an issue. `None` for an
-    /// issue that is not on GitHub.
+    /// pull request, the fork for an issue of the fork, the one its tracker
+    /// reads for another issue. `None` for an issue that is not on GitHub.
     fn label_repo(&self, ticket: &Ticket) -> Option<String> {
         if ticket.on_pull() {
             return Some(ticket.repo.clone());
+        }
+        if let Kind::Fork(fork) = &ticket.kind {
+            return Some(fork.clone());
         }
         match self.settings.project(&ticket.repo) {
             Some(project) => project

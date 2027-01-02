@@ -3,13 +3,10 @@
 use crate::{forge::Issue, lifecycle::Services, live::Live};
 pub(crate) use amaru_support::lock;
 pub use amaru_support::log;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -42,6 +39,29 @@ pub enum Intake {
     Manual,
 }
 
+/// The key a host's sign-in is recorded under: `<host>/<agent>`. Without a
+/// host it is the agent's own name, the daemon's machine.
+pub fn sign_in_key(host: Option<&str>, agent: &str) -> String {
+    host.map_or_else(|| agent.to_owned(), |h| format!("{h}/{agent}"))
+}
+
+/// Refuse a command that runs the scheduler without the web page when hosts
+/// are enabled: hosts connect through the web page, so none could.
+pub fn refuse_without_web(settings: &crate::settings::Settings, intake: &Intake) -> Result<()> {
+    let command = match intake {
+        Intake::Manual => "claim --now",
+        Intake::Milestone { .. } => "drain",
+        Intake::Autonomous => "serve",
+    };
+    if settings.daemon.hosts.enabled {
+        bail!(
+            "amaru {command} needs the web page when hosts.enabled is set; \
+             use amaru serve"
+        );
+    }
+    Ok(())
+}
+
 /// Log the failure of a step whose loss the caller can go on without,
 /// such as a note in the event log.
 pub(crate) fn log_err<T>(result: Result<T>, what: &str) {
@@ -58,12 +78,18 @@ struct RunSlot {
     dispatched_at: String,
 }
 
-/// Keeps tickets moving with at most `max_parallel` running at once.
+/// Keeps tickets moving with at most `max_parallel` running at once. At 0
+/// the daemon's machine finishes the tickets tied to it, one at a time, and
+/// takes no new one; while `paused`, no step that takes a worker starts on
+/// any machine.
 pub struct Scheduler {
     live: Arc<Live>,
-    /// The worker slots, `max_parallel` as of the last round, served by
-    /// step (see [`slots`]).
+    /// The worker slots, `max_parallel` and `paused` as of the last round or
+    /// dispatch, served by step (see [`slots`]).
     slots: Arc<slots::Slots>,
+    /// The jobs that wait for a host, with hosts enabled: they take no
+    /// worker slot, and are served by step too (see [`host_queue`]).
+    host_queue: Arc<host_queue::HostQueue>,
     running: Arc<Mutex<HashMap<i64, RunSlot>>>,
     /// `Services::errors`.
     errors: Arc<Mutex<HashMap<i64, Errors>>>,
@@ -75,9 +101,12 @@ pub struct Scheduler {
     wake_ids: Mutex<Vec<i64>>,
     /// Held while the projects' access is checked, one round at a time.
     checking_access: Arc<tokio::sync::Mutex<()>>,
-    /// Whether a pass freeing build output runs: it can take minutes, so it
-    /// runs beside the loop, one at a time.
-    freeing: Arc<AtomicBool>,
+    /// The machines with a pass freeing build output running, `None` for the
+    /// daemon's: a pass can take minutes, so it runs beside the loop, one at
+    /// a time on each machine, and the machines never wait for one another.
+    freeing: Arc<Mutex<HashSet<Option<String>>>>,
+    /// The settings `resize` last followed: a reload makes new ones.
+    followed: Mutex<Option<Arc<crate::settings::Settings>>>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -102,25 +131,89 @@ fn rank(issue: &Issue, priority: &[String]) -> (usize, String, String) {
     (level, due, issue.created_at.clone())
 }
 
-/// Holds `Scheduler::freeing` raised while a pass frees build output.
-struct Freeing(Arc<AtomicBool>);
+/// Holds a machine in `Scheduler::freeing` while its pass frees build
+/// output; dropped when the pass ends, a panic included, so a failed pass
+/// does not stop the next ones.
+struct Freeing {
+    passes: Arc<Mutex<HashSet<Option<String>>>>,
+    host: Option<String>,
+}
 
-impl Drop for Freeing {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+impl Freeing {
+    /// `None` when the machine's pass runs already.
+    fn claim(passes: &Arc<Mutex<HashSet<Option<String>>>>, host: Option<String>) -> Option<Self> {
+        if !lock(passes).insert(host.clone()) {
+            return None;
+        }
+        Some(Self {
+            passes: Arc::clone(passes),
+            host,
+        })
     }
 }
 
-fn log_freed(all: &[crate::cleanup::Freed]) {
-    for freed in all {
-        let path = freed.path.display();
-        match &freed.error {
-            Some(e) => log(&format!("cannot free the build output of {path}: {e}")),
-            None => log(&format!(
-                "freed the build output of {path} ({})",
-                amaru_support::disk::human(freed.bytes)
-            )),
+impl Drop for Freeing {
+    fn drop(&mut self) {
+        lock(&self.passes).remove(&self.host);
+    }
+}
+
+/// One machine's pass of [`Scheduler::free_build`]: `host`, or the daemon's
+/// machine for `None`, logged. A host that is offline or lost is logged as
+/// skipped and left for a later round.
+async fn free_on(svc: Arc<Services>, host: Option<String>, running: Vec<i64>) {
+    let done = pass_on(svc, host.as_deref(), running).await;
+    for line in pass_lines(host.as_deref(), &done) {
+        log(&line);
+    }
+}
+
+/// One machine's pass, run.
+async fn pass_on(
+    svc: Arc<Services>,
+    host: Option<&str>,
+    running: Vec<i64>,
+) -> Result<Vec<crate::cleanup::Freed>> {
+    let options = crate::cleanup::Free {
+        running,
+        ..Default::default()
+    };
+    let svc = match host {
+        Some(host) => svc.on_host(host, crate::cleanup::CLEAN_WAIT)?,
+        None => svc,
+    };
+    crate::cleanup::free_build(&svc, &options).await
+}
+
+/// What the log says of one machine's pass.
+fn pass_lines(host: Option<&str>, done: &Result<Vec<crate::cleanup::Freed>>) -> Vec<String> {
+    let on = machine(host);
+    match done {
+        Ok(all) => all.iter().map(freed_line).collect(),
+        Err(e) if e.is::<crate::site::HostGone>() => {
+            vec![format!(
+                "freeing build output skipped {on}: offline ({e:#})"
+            )]
         }
+        Err(e) => vec![format!("freeing build output on {on} failed: {e:#}")],
+    }
+}
+
+/// "this machine" or "host mac", for the log.
+fn machine(host: Option<&str>) -> String {
+    host.map_or_else(|| "this machine".to_owned(), |h| format!("host {h}"))
+}
+
+/// What the log says of one worktree a pass freed, or could not.
+fn freed_line(freed: &crate::cleanup::Freed) -> String {
+    let path = freed.path.display();
+    let on = machine(freed.host.as_deref());
+    match &freed.error {
+        Some(e) => format!("cannot free the build output of {path} on {on}: {e}"),
+        None => format!(
+            "freed the build output of {path} on {on} ({})",
+            crate::cleanup::human_opt(freed.bytes)
+        ),
     }
 }
 
@@ -134,11 +227,13 @@ impl Scheduler {
     pub fn live(live: Arc<Live>, intake: Intake) -> Self {
         let svc = live.current();
         let slots = Arc::clone(&svc.slots);
-        slots.resize(svc.settings.daemon.max_parallel);
+        let daemon = &svc.settings.daemon;
+        slots.set(daemon.max_parallel, daemon.paused);
         let errors = Arc::clone(&svc.errors);
         Self {
             live,
             slots,
+            host_queue: Arc::default(),
             running: Arc::default(),
             errors,
             retry_pauses: RETRY_PAUSES.to_vec(),
@@ -147,6 +242,7 @@ impl Scheduler {
             wake_ids: Mutex::default(),
             checking_access: Arc::default(),
             freeing: Arc::default(),
+            followed: Mutex::default(),
         }
     }
 
@@ -155,10 +251,25 @@ impl Scheduler {
         self.live.current()
     }
 
-    /// Follow a changed `max_parallel`: hand out new slots, or take busy
-    /// ones away as they come free.
+    /// Follow a changed `max_parallel`, `paused` or hosts' `slots`: hand out
+    /// new slots, take busy ones away as they come free, and after a reload
+    /// let the jobs that wait for a host look again, since a host's `slots`,
+    /// the daemon's or a resume may change where they go.
     fn resize(&self) {
-        self.slots.resize(self.svc().settings.daemon.max_parallel);
+        let svc = self.svc();
+        let daemon = &svc.settings.daemon;
+        self.slots.set(daemon.max_parallel, daemon.paused);
+        let reloaded = {
+            let mut followed = lock(&self.followed);
+            let same = followed
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &svc.settings));
+            *followed = Some(Arc::clone(&svc.settings));
+            !same
+        };
+        if reloaded && let Some(hub) = &svc.hub {
+            hub.changed().notify_waiters();
+        }
     }
 
     /// Signal the main loop to run `maintain()` for one ticket now.
@@ -246,6 +357,10 @@ impl Scheduler {
                 log(&format!("ticket update failed: {e:#}"));
             }
         }
+        // A wake may come from a host's hello: check it before it gets work.
+        if self.svc().hub.is_some() {
+            self.check_new_hosts().await;
+        }
         if let Err(e) = self.dispatch() {
             log(&format!("dispatch after wake failed: {e:#}"));
         }
@@ -262,7 +377,7 @@ impl Scheduler {
         self.check_access();
         let result = self.poll().await;
         // Even when GitHub cannot be reached, the disk is freed.
-        if let Err(e) = self.sweep().await {
+        if let Err(e) = Box::pin(self.sweep()).await {
             log(&format!("worktree cleanup failed: {e:#}"));
         }
         let running: Vec<i64> = lock(&self.running).keys().copied().collect();
@@ -291,73 +406,80 @@ impl Scheduler {
     }
 
     /// Free, beside the loop, the build output of the worktrees kept for a
-    /// review or blocked, in the projects that set `workspace.clean`, once
-    /// they have been untouched for `clean.after`. Tickets dispatched while
-    /// it runs are safe: `dispatch` skips those being freed, and the pass
-    /// reads each ticket again once it holds it.
-    fn free_build(self: &Arc<Self>) {
+    /// review, blocked, or of tickets whose job waits for a slot, in the
+    /// projects that set `workspace.clean`, once they have been untouched
+    /// for `clean.after`: on the daemon's machine and on each online host, in
+    /// a pass of its own for each, so a slow host holds up neither the loop
+    /// nor the other machines. An offline host is left for a round where it
+    /// is back. Tickets dispatched while it runs are safe: `dispatch` skips
+    /// those being freed, a waiting job that gets its slot waits for the
+    /// clean to end, and the pass reads each ticket again once it holds it.
+    ///
+    /// A pass takes no worker slot and no host slot, as on the daemon's
+    /// machine: the ticket's claim in `Services::cleaning` already keeps a
+    /// build off its worktree, and a host lowered to 0 slots, or full of
+    /// work, is the one whose disk needs it.
+    pub(super) fn free_build(self: &Arc<Self>) {
         let svc = self.svc();
         let wanted = svc
             .settings
             .projects
             .iter()
             .any(|p| p.workspace.clean.is_some());
-        if !wanted || self.freeing.swap(true, Ordering::SeqCst) {
+        if !wanted {
             return;
         }
-        let me = Arc::clone(self);
-        // Lowered when the task ends, a panic included, so a failed pass does
-        // not stop the next ones.
-        let pass = Freeing(Arc::clone(&self.freeing));
-        tokio::spawn(async move {
-            let _pass = pass;
-            let running = lock(&me.running).keys().copied().collect();
-            let options = crate::cleanup::Free {
-                running,
-                ..Default::default()
+        let machines = std::iter::once(None).chain(self.online_hosts().into_iter().map(Some));
+        for host in machines {
+            let Some(pass) = Freeing::claim(&self.freeing, host.clone()) else {
+                continue;
             };
-            match crate::cleanup::free_build(&svc, &options).await {
-                Ok(all) => log_freed(&all),
-                Err(e) => log(&format!("freeing build output failed: {e:#}")),
-            }
-        });
+            let running = lock(&self.running).keys().copied().collect();
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let _pass = pass;
+                free_on(svc, host, running).await;
+            });
+        }
     }
 
     async fn poll(self: &Arc<Self>) -> Result<()> {
-        self.check_agents().await;
+        Box::pin(self.check_agents()).await;
         self.claim_new().await?;
         self.claim_reviews().await?;
         self.claim_backports().await?;
-        for ticket in self.svc().store.unfinished()? {
-            let (id, rested) = (ticket.id, self.rested(&ticket));
-            if let Err(e) = Box::pin(self.maintain(ticket)).await {
-                log(&format!("ticket update failed: {e:#}"));
-            }
-            // Also after a failed update, which must not hold it for ever.
-            if rested {
-                self.end_rested(id);
-            }
-        }
+        self.maintain_all().await?;
         self.dispatch()
     }
 
-    /// Delete the worktrees no unfinished ticket uses, build output and all.
-    /// The first poll after a start also catches what older versions left.
-    async fn sweep(&self) -> Result<()> {
-        let running = lock(&self.running).keys().copied().collect();
-        let options = crate::cleanup::Sweep {
-            running,
-            ..Default::default()
-        };
-        for gone in crate::cleanup::sweep(&self.svc(), &options).await? {
-            let path = gone.path.display();
-            match gone.error {
-                Some(e) => log(&format!("cannot remove the worktree {path}: {e}")),
-                None => log(&format!(
-                    "removed the worktree {path} ({})",
-                    amaru_support::disk::human(gone.bytes)
-                )),
-            }
+    /// Keep every unfinished ticket in step. The tickets of one host go one
+    /// after the other; the hosts and the daemon's machine go at the same
+    /// time, so a host that stops answering holds up only its own tickets.
+    async fn maintain_all(self: &Arc<Self>) -> Result<()> {
+        let mut groups: BTreeMap<Option<String>, Vec<crate::ticket::Ticket>> = BTreeMap::new();
+        let hosts = self.svc().hub.is_some();
+        for ticket in self.svc().store.unfinished()? {
+            let host = ticket.host().map(str::to_owned).filter(|_| hosts);
+            groups.entry(host).or_default().push(ticket);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for tickets in groups.into_values() {
+            let me = Arc::clone(self);
+            set.spawn(async move {
+                for ticket in tickets {
+                    let (id, rested) = (ticket.id, me.rested(&ticket));
+                    if let Err(e) = Box::pin(me.maintain(ticket)).await {
+                        log(&format!("ticket update failed: {e:#}"));
+                    }
+                    // Also after a failed update, which must not hold it for ever.
+                    if rested {
+                        me.end_rested(id);
+                    }
+                }
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            log_err(done.map_err(Into::into), "ticket update task");
         }
         Ok(())
     }
@@ -403,6 +525,8 @@ impl Scheduler {
 
 mod backports;
 mod builds;
+mod host_queue;
+mod hosts;
 mod intake;
 mod limits;
 mod maintain;
@@ -412,8 +536,12 @@ mod run;
 mod sign_in;
 mod slots;
 
+pub(crate) use hosts::tied_here;
 pub use rest::{Errors, Resting};
+pub(crate) use run::WAITING_FOR_SLOT;
 pub(crate) use slots::{Place, Slots};
 
+#[cfg(test)]
+mod hosts_test;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -4,9 +4,10 @@ use super::{
     Blocked, Brief, Cancelled, Job, Phase, StepEnd, WORKING_LABEL, blocked, description,
     ended_pull, escalate::Struggle, plan::LEVELS, risk, try_label, turn::Session, turn::as_refs,
 };
+use crate::ticket::KindIn;
 use crate::workflow::{
     builtin,
-    model::Graph,
+    model::{Graph, SystemAction},
     plan::RunStatus,
     records::{Run, item_of},
 };
@@ -17,8 +18,8 @@ use crate::{
     lifecycle::risk::RiskAssessment,
     settings::{CheckSettings, GuardInput, Level, SelfReview, span_text},
     ticket::{
-        Effort, EffortSource, Goal, Kind, Origin, Owed, PrRef, PrTarget, ReviewEffort, State,
-        Subject, slug,
+        Effort, EffortSource, Goal, IssueRef, Kind, Origin, Owed, PrRef, PrTarget, ReviewEffort,
+        State, Subject, slug,
     },
     worktree::Refresh,
 };
@@ -65,7 +66,7 @@ impl Job<'_> {
         self.ticket.body = issue.body;
         self.ticket.key = issue.key;
         self.ticket.branch = Some(self.branch_name().await?);
-        self.ticket.reason = waiting_for(self.svc, self.project, &issue.blocked_by).await?;
+        self.ticket.reason = self.dependencies_without_pr(&issue.blocked_by).await?;
         if let Some(state) = self.waits() {
             return Ok(state);
         }
@@ -83,6 +84,13 @@ impl Job<'_> {
         try_label(self.svc, &mut self.ticket, WORKING_LABEL).await;
         self.announce_issue().await?;
         Ok(State::Preparing)
+    }
+
+    /// Why the ticket waits for its dependencies, issues of its own kind's
+    /// siblings (`Kind::siblings`): none when each has a pull request.
+    async fn dependencies_without_pr(&self, blocked_by: &[u64]) -> Result<Option<String>> {
+        let siblings = self.ticket.kind.siblings(self.project);
+        waiting_for(self.svc, self.project, &siblings, blocked_by).await
     }
 
     /// WAITING, noted, when the ticket has a reason to wait.
@@ -110,20 +118,48 @@ impl Job<'_> {
         // What the ticket works on, as its kind names it. A Jira ticket that
         // somehow has no key yet falls back to the project, which derives the
         // key from the number. (An adopted pull-request ticket never reaches
-        // `prepare_issue`.)
+        // `prepare_issue`.) A fork issue's pull requests are in the fork.
         let issue = self
             .ticket
             .issue()
             .unwrap_or_else(|| self.project.issue_ref(number));
-        let mut prs = self
-            .svc
-            .forge
-            .prs_for_issue(&self.ticket.repo, &issue)
-            .await?;
+        let in_repo = issue.pr_repo(&self.ticket.repo);
+        let mut prs = self.svc.forge.prs_for_issue(in_repo, &issue).await?;
         // Not the one a retried ticket opened itself.
         let own = self.ticket.pr().map(|p| p.number);
         prs.retain(|pr| pr.open && Some(pr.number) != own);
         Ok(prs)
+    }
+
+    /// The open pull request that addresses the issue, with the mode a person
+    /// chose for it, if any. A fork issue's ticket refuses one.
+    async fn existing_pr(
+        &mut self,
+        number: u64,
+    ) -> Result<Option<(PullRequest, Option<crate::ticket::AdoptMode>)>> {
+        let found = match self.chosen_pr().await? {
+            Some((pr, mode)) => Some((pr, Some(mode))),
+            None => {
+                let first = self.prs_for_issue(number).await?.into_iter().next();
+                first.map(|pr| (pr, self.mode_for_any()))
+            }
+        };
+        if let Some((pr, _)) = &found {
+            self.refuse_fork_adoption(pr)?;
+        }
+        Ok(found)
+    }
+
+    /// A fork issue's ticket always works on the fork first: adopting `pr`
+    /// would turn it into upstream work it cannot promote.
+    fn refuse_fork_adoption(&self, pr: &PullRequest) -> Result<()> {
+        let Kind::Fork(fork) = &self.ticket.kind else {
+            return Ok(());
+        };
+        Err(blocked(format!(
+            "{fork}#{n} already addresses this fork issue, and a fork issue's ticket cannot adopt a pull request: close it and unblock the ticket, or claim the issue's upstream pull request instead",
+            n = pr.number,
+        )))
     }
 
     /// Adopt an open pull request that already addresses the issue, the way
@@ -131,12 +167,8 @@ impl Job<'_> {
     /// or when babysitting needs a push access the daemon lacks, the ticket
     /// stops and asks.
     async fn try_adopt_existing(&mut self, number: u64) -> Result<Option<State>> {
-        let (pr, mode) = match self.chosen_pr().await? {
-            Some((pr, mode)) => (pr, Some(mode)),
-            None => match self.prs_for_issue(number).await?.into_iter().next() {
-                Some(pr) => (pr, self.mode_for_any()),
-                None => return Ok(None),
-            },
+        let Some((pr, mode)) = self.existing_pr(number).await? else {
+            return Ok(None);
         };
         let reference = self.ticket.reference();
         let Some(mode) = mode else {
@@ -247,14 +279,15 @@ impl Job<'_> {
         // same in its own.
         let store = &self.svc.store;
         let saved = store.save_with(&mut self.ticket, None, |t| {
-            match store.pull_owner(&t.repo, pr.number, t.id)? {
-                Some(other) if other.goal() == Goal::Review => Err(blocked(format!(
+            let owners = store.pull_owners(&t.repo, pr.number, t.id)?;
+            match owners.into_iter().find(|o| o.goal() == Goal::Review) {
+                Some(other) => Err(blocked(format!(
                     // Says what happens, not what to do: see `block_comment`.
                     "ticket {} reviews PR #{}: this ticket can go on, once unblocked, after \
                      that review is over or cancelled",
                     other.id, pr.number
                 ))),
-                _ => Ok(()),
+                None => Ok(()),
             }
         });
         if let Err(e) = saved {
@@ -277,6 +310,9 @@ impl Job<'_> {
         d.adopt_mode = Some(mode);
         d.mode_for = None;
         d.awaiting_mode = None;
+        // The adopted pull request is upstream: a fork-first ticket would look
+        // for it inside the fork (`Ticket::pr_repo`).
+        d.fork_first = false;
         self.ticket.work_on_pull(pr.number);
         let branch = format!("{}adopt-{}", self.project.branch_prefix, pr.number);
         self.ticket.branch = Some(branch);
@@ -349,6 +385,18 @@ impl Job<'_> {
         )))
     }
 
+    /// Whether the ticket took over a review whose findings it has to fix
+    /// first (`Store::hand_over`).
+    fn has_findings(&self) -> Result<bool> {
+        if self.ticket.adopted_review().is_none() {
+            return Ok(false);
+        }
+        let follow_ups = self.svc.store.follow_ups(self.ticket.id)?;
+        Ok(follow_ups
+            .iter()
+            .any(|f| f.status == crate::db::FollowUpStatus::Fix))
+    }
+
     fn start_adopt_workflow(&self) -> Result<()> {
         let store = &self.svc.store;
         let query = crate::db::RunQuery {
@@ -357,6 +405,17 @@ impl Job<'_> {
             ..crate::db::RunQuery::default()
         };
         if store.runs(&query)?.1 > 0 {
+            return Ok(());
+        }
+        if self.has_findings()? {
+            // It starts by fixing what the review it took over found: the
+            // checks and a takeover's pull request come after.
+            let fix = |graph: &Graph| {
+                let mut nodes = graph.nodes.iter();
+                let node = nodes.find(|n| n.kind.action() == Some(SystemAction::AddressReview));
+                node.map(|n| n.id.clone())
+            };
+            self.start_run_at(builtin::ADOPT_ID, &fix)?;
             return Ok(());
         }
         if let Some(workflow) = store.workflow(builtin::ADOPT_ID)?
@@ -427,6 +486,9 @@ impl Job<'_> {
     /// for what the ticket is there to do.
     pub(super) fn start_new(&self, labels: &[String]) -> Result<()> {
         let mapped = self.mapped(labels)?;
+        if self.ticket.fork_first() && self.ticket.goal() == Goal::Implement {
+            return self.start_fork_first(mapped);
+        }
         let built_in = match self.ticket.goal() {
             _ if self.ticket.kind == Kind::Build => builtin::FIX_BUILD_ID,
             Goal::Implement => builtin::DEFAULT_ID,
@@ -436,6 +498,29 @@ impl Job<'_> {
         };
         self.start_run(mapped.as_ref().map_or(built_in, |(id, _)| id))?;
         Ok(())
+    }
+
+    /// A fork-first ticket runs a workflow that can promote it: the one its
+    /// labels map to when that has a Promote step, else the built-in
+    /// Contributor workflow. Never the built-in Default, which cannot.
+    fn start_fork_first(&self, mapped: Option<(String, Graph)>) -> Result<()> {
+        if self.ticket.fork().is_none() {
+            return Err(blocked(
+                "this ticket works on the fork first, but it was claimed without a fork",
+            ));
+        }
+        let Some((id, graph)) = mapped else {
+            return self
+                .start_run(crate::workflow::builtin::CONTRIBUTOR_ID)
+                .map(drop);
+        };
+        if !graph.promotes() {
+            let name = self.svc.store.workflow(&id)?.map_or(id, |w| w.name);
+            return Err(blocked(format!(
+                "workflow {name} has no Promote step, and this ticket works on the fork first"
+            )));
+        }
+        self.start_run(&id).map(drop)
     }
 
     /// The branch the ticket works on, named after its issue. A ticket whose own
@@ -461,7 +546,9 @@ impl Job<'_> {
     async fn choose_base(&mut self, blocked_by: &[u64]) -> Result<Option<String>> {
         self.ticket.base = Some(self.project.base_branch.clone());
         self.ticket.unstack();
-        let parents = super::stack::stackable_parents(self.svc, self.project, blocked_by)?;
+        let siblings = self.ticket.kind.siblings(self.project);
+        let parents =
+            super::stack::stackable_parents(self.svc, self.project, &siblings, blocked_by)?;
         if parents.is_empty() {
             return Ok(None);
         }
@@ -636,7 +723,7 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), self.plan_section().await?));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         // Appended, not a placeholder, so that an installation's own template
         // still carries the escalation's note (#31).
@@ -900,7 +987,7 @@ impl Job<'_> {
                 continue;
             }
             let cancel = self.cancel.clone();
-            if let Some(failure) = checks::run_one(check, worktree, cancel).await? {
+            if let Some(failure) = checks::run_one(self.site(), check, worktree, cancel).await? {
                 return Ok(Some(failure));
             }
             progress.pass(check);
@@ -981,7 +1068,8 @@ impl Job<'_> {
                 return Ok(Some(failure));
             }
             self.log(&format!("running `{}` again", failure.name));
-            let again = checks::run(&checks[at..], &worktree, self.cancel.clone()).await?;
+            let again =
+                checks::run(self.site(), &checks[at..], &worktree, self.cancel.clone()).await?;
             let Some(next) = again.as_ref().filter(|f| f.timed_out()) else {
                 return Ok(again);
             };
@@ -1397,8 +1485,13 @@ impl Job<'_> {
             (pr, true)
         } else {
             self.choose_pr_target().await?;
-            let pr = self.ensure_pr(&target, &branch).await?;
+            let pr = self.own_pr(&branch).await?;
             let known = self.ticket.pr().is_some_and(|p| p.number == pr.number);
+            if !known && self.ticket.fork_first_unpromoted() {
+                // The one before was merged inside the fork (`ensure_pr`): a
+                // review round on it has nothing to answer on the new one.
+                self.ticket.leave_pull();
+            }
             self.ticket.work_on_pull(pr.number);
             (pr, known)
         };
@@ -1420,12 +1513,19 @@ impl Job<'_> {
         if known {
             let described = self.update_description((&own, &pr)).await?;
             self.answer_review((&own, &pr), described).await?;
+        } else if self.ticket.review.is_some() {
+            // A takeover that started with the findings of the review it ended:
+            // they are answered on the pull request they were posted on.
+            self.answer_review((&own, &pr), false).await?;
         }
         self.ticket.checks_skipped_by = None;
         self.ticket.flaky_checks.clear();
         if !known {
             let why = match self.ticket.backport_to() {
                 Some(onto) => format!("to backport this to `{onto}`"),
+                None if self.pr_in_fork() => {
+                    "for this issue on the fork, to be promoted upstream once approved".into()
+                }
                 None => "for this issue".into(),
             };
             let note = format!("Amaru opened {} {why}.", pr.url);
@@ -1522,9 +1622,10 @@ impl Job<'_> {
             .workspace
             .summary(&self.worktree()?, &self.base_ref()?)
             .await?;
-        let text = self
-            .svc
-            .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log))?;
+        let plan = self.read_plan().await?;
+        let text =
+            self.svc
+                .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log, &plan))?;
         let Some(body) = description::replace(&pr.body, &text) else {
             self.log("the pull request's description has no block of Amaru's; leaving it as it is");
             return Ok(false);
@@ -1565,7 +1666,7 @@ impl Job<'_> {
         match self
             .svc
             .store
-            .dependents(&self.ticket.repo, self.ticket.number)
+            .dependents(&self.ticket.repo, &self.ticket.kind, self.ticket.number)
         {
             Ok(deps) if !deps.is_empty() => {
                 self.log(&format!(
@@ -1584,7 +1685,7 @@ impl Job<'_> {
     /// Put the branch in order for the push: history repaired, leftovers
     /// committed, work on it, and on the latest base. True when the agent
     /// changed the branch on the way, so it goes through the checks first.
-    async fn ready_to_push(&mut self) -> Result<bool> {
+    pub(super) async fn ready_to_push(&mut self) -> Result<bool> {
         // First: the rebase onto a new base would abort what the agent left.
         Box::pin(self.finish_unfinished()).await?;
         Box::pin(self.follow_pr_base()).await?;
@@ -1619,12 +1720,37 @@ impl Job<'_> {
         Ok(false)
     }
 
+    /// Find or open the ticket's pull request where [`Job::pr_target`] says.
+    /// A pull request inside the fork targets the fork's base branch, so
+    /// that branch is brought up to upstream's first: against a stale base
+    /// the pull request would show upstream's newer commits as its own. One
+    /// more GitHub call on each publish of a fork-first ticket.
+    async fn own_pr(&self, branch: &str) -> Result<PullRequest> {
+        let target = self.pr_target();
+        if self.pr_in_fork() {
+            let base = &self.project.base_branch;
+            // Only a person can reset a diverged fork's branch: block at once
+            // instead of retrying.
+            if let Err(e) = self.svc.forge.sync_fork(&target.upstream, base).await {
+                return Err(if e.is::<crate::forge::ForkDiverged>() {
+                    blocked(format!("{e:#}"))
+                } else {
+                    e
+                });
+            }
+        }
+        self.ensure_pr(&target, branch).await
+    }
+
     pub(super) async fn ensure_pr(&self, target: &Target, branch: &str) -> Result<PullRequest> {
         let existing = self.svc.forge.find_pr(target, branch).await?;
         let own = self.ticket.pr().map(|p| p.number);
+        // A merge inside the fork takes nothing upstream: it does not end the
+        // ticket (as in `ended_pull`), which opens another pull request there.
+        let in_fork = self.ticket.fork_first_unpromoted();
         let ended_own = existing
             .as_ref()
-            .is_some_and(|pr| !pr.open && Some(pr.number) == own);
+            .is_some_and(|pr| !pr.open && Some(pr.number) == own && !(pr.merged && in_fork));
         match existing.filter(|pr| pr.open) {
             Some(pr) => Ok(pr),
             // It ended since the push: another one would propose the same work.
@@ -1646,8 +1772,10 @@ impl Job<'_> {
         // parent's branch, or its integration branch, so that its diff shows
         // only its own commits. One that takes over a pull request targets the
         // same branch as that one, which is upstream, and a backport the branch
-        // it is for.
-        let stacked_base = t.is_stacked() && self.project.fork.is_none() && !t.pr_on_base();
+        // it is for. A pull request inside the fork is within one repository,
+        // where those branches are, so it targets them as without a fork.
+        let stacked_base =
+            t.is_stacked() && (self.project.fork.is_none() || self.pr_in_fork()) && !t.pr_on_base();
         let keeps_base = t.origin == Origin::Adopted || t.goal() == Goal::Backport || stacked_base;
         let base = if keeps_base { t.base.clone() } else { None };
         let worktree = self.worktree()?;
@@ -1656,9 +1784,10 @@ impl Job<'_> {
             .workspace
             .summary(&worktree, &self.base_ref()?)
             .await?;
-        let body = self
-            .svc
-            .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log))?;
+        let plan = self.read_plan().await?;
+        let body =
+            self.svc
+                .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log, &plan))?;
         Ok(NewPullRequest {
             branch: branch.to_owned(),
             base: base.unwrap_or_else(|| self.project.base_branch.clone()),
@@ -1669,7 +1798,7 @@ impl Job<'_> {
 
     /// The issue title; a Jira ticket's starts with its key, as projects such
     /// as Apache Camel require, and tests name the item they test.
-    fn pr_title(&self) -> String {
+    pub(super) fn pr_title(&self) -> String {
         let t = &self.ticket;
         let subject = t.subject();
         if self.tested_repo().is_some() {
@@ -1681,21 +1810,52 @@ impl Job<'_> {
     /// How the pull request names another issue of the project, such as
     /// the one it stacks on: `#42`, `owner/name#42` in the repository the
     /// tickets come from, or a link to Jira.
+    /// Inside the fork, `#42` would name the fork's own issue: the link
+    /// names the upstream repository. A fork issue's parent is another fork
+    /// issue: `#42` inside the fork, `owner/fork#42` upstream.
     fn issue_link(&self, number: u64) -> String {
+        if let Kind::Fork(fork) = &self.ticket.kind {
+            return if self.pr_in_fork() {
+                format!("#{number}")
+            } else {
+                format!("{fork}#{number}")
+            };
+        }
         let provider = self.project.provider();
-        Subject::Issue(provider.issue(number)).markdown(Some(&*provider))
+        let subject = Subject::Issue(provider.issue(number));
+        match subject {
+            Subject::Issue(IssueRef::GitHub(_)) if self.pr_in_fork() => {
+                subject.display(&self.project.repo)
+            }
+            _ => subject.markdown(Some(&*provider)),
+        }
     }
 
-    fn pr_body(&self, log: &str) -> String {
+    /// How the pull request's body opens: the word and the issue it is for.
+    /// A pull request inside the fork only refers to the upstream issue:
+    /// merging it inside the fork must close nothing.
+    fn pr_link(&self) -> String {
         let t = &self.ticket;
         let subject = t.subject();
+        if self.pr_in_fork() {
+            return format!("Refs {}", subject.display(&t.repo));
+        }
         // A takeover of a pull request supersedes it; one that came from an
         // issue closes the issue as usual, and names the pull request too.
-        let link = if t.number_is_pr() {
+        let word = if t.number_is_pr() {
             "Supersedes"
         } else {
             subject.closing_word(t.complete, self.tested_repo().is_some())
         };
+        format!(
+            "{word} {}",
+            subject.markdown(Some(&*self.project.provider()))
+        )
+    }
+
+    fn pr_body(&self, log: &str, plan: &str) -> String {
+        let t = &self.ticket;
+        let link = self.pr_link();
         let supersedes = t
             .impl_data()
             .and_then(|d| d.supersedes)
@@ -1708,9 +1868,8 @@ impl Job<'_> {
         let summary = summary.cloned().unwrap_or_default();
         let decisions = decisions(&t.assumptions);
         format!(
-            "{link} {}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
-            subject.markdown(Some(&*self.project.provider())),
-            self.effort_section(),
+            "{link}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
+            self.effort_section(plan),
             self.verification(),
         )
     }
@@ -1752,13 +1911,13 @@ impl Job<'_> {
     /// The effort the ticket ran at and whether it was planned, for the pull
     /// request. Shown only when a project opted into the effort or plan phase,
     /// so a project that did not keeps today's pull request body.
-    fn effort_section(&self) -> String {
+    fn effort_section(&self, plan: &str) -> String {
         let opted_in = self.project.plan != crate::settings::Adaptive::Off
             || self.project.effort != crate::settings::EffortSettings::default();
         if !opted_in {
             return String::new();
         }
-        let planned = !self.read_plan().trim().is_empty();
+        let planned = !plan.trim().is_empty();
         let Some(effort) = self.ticket.effort.as_deref() else {
             return String::new();
         };
@@ -1783,7 +1942,7 @@ impl Job<'_> {
     }
 
     /// What the pull request says about the checks.
-    fn verification(&self) -> String {
+    pub(super) fn verification(&self) -> String {
         if self.ticket.checks_skipped_by.is_some() {
             return "The person who runs Amaru skipped the project checks.".into();
         }
@@ -1943,9 +2102,12 @@ pub(super) fn decisions(assumptions: &[String]) -> String {
 pub async fn is_pull(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<bool> {
-    if project.provider().kind() == crate::ticket::Kind::Jira {
+    // A Jira key names no pull request, and a fork issue's dependency is a
+    // fork issue, never an upstream pull request.
+    if matches!(kind, Kind::Jira | Kind::Fork(_)) {
         return Ok(false);
     }
     match svc.source.resolve(&project.repo, dependency).await {
@@ -1963,13 +2125,17 @@ pub async fn is_pull(
 /// has no unfinished ticket for an issue, the forge is queried for open pull
 /// requests that address it the way its kind is referenced (see
 /// `pr_addresses`).
+///
+/// `kind` is the kind of the dependencies (`Kind::siblings`): a fork issue
+/// depends on other fork issues, whose pull requests are inside the fork.
 pub async fn waiting_for(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     blocked_by: &[u64],
 ) -> Result<Option<String>> {
     for &dependency in blocked_by {
-        let reason = Box::pin(waiting_for_one(svc, project, dependency)).await?;
+        let reason = Box::pin(waiting_for_one(svc, project, kind, dependency)).await?;
         if reason.is_some() {
             return Ok(reason);
         }
@@ -1980,14 +2146,10 @@ pub async fn waiting_for(
 /// The pull request of `parent`, the ticket of `dependency`, that has to be
 /// merged before work on what depends on it starts, as its branch cannot be
 /// stacked on. None while `parent` still opens its own.
-fn pull_to_merge(
-    project: &crate::settings::ProjectSettings,
-    dependency: u64,
-    parent: &crate::ticket::Ticket,
-) -> Option<String> {
+fn pull_to_merge(kind: &Kind, dependency: u64, parent: &crate::ticket::Ticket) -> Option<String> {
     // Named by its own item, and not as the pull request it takes over. Only
     // numbers of the same tracker compare.
-    let own = parent.kind == project.provider().kind() && parent.number == dependency;
+    let own = parent.kind == *kind && parent.number == dependency;
     let opens = own && super::stack::is_taking_over(parent);
     let pull = parent.pr().filter(|_| !opens)?;
     Some(format!("{}#{}", pull.repo, pull.number))
@@ -2007,10 +2169,10 @@ enum Landed {
 async fn landed(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<Landed>> {
-    let kind = project.provider().kind();
-    let done = svc.store.done_with_pr(&project.repo, &kind, dependency)?;
+    let done = svc.store.done_with_pr(&project.repo, kind, dependency)?;
     let Some((ticket, own)) = done.and_then(|t| Some((t.id, t.pr()?))) else {
         return Ok(None);
     };
@@ -2021,23 +2183,12 @@ async fn landed(
     if pr.base_ref == project.base_branch {
         return Ok(Some(Landed::OnBase));
     }
-    let name = project.issue_name(dependency);
+    let name = kind.issue_name(project, dependency);
     Ok(Some(Landed::Elsewhere(format!(
         "waiting for [{name}](#/tickets/{ticket}), which this issue depends on, to be closed: \
          its pull request {}#{} merged into {}, not into {}",
         own.repo, own.number, pr.base_ref, project.base_branch
     ))))
-}
-
-/// Whether an open pull request that is no ticket's addresses `dependency`.
-async fn has_external_pr(
-    svc: &super::Services,
-    project: &crate::settings::ProjectSettings,
-    dependency: u64,
-) -> Result<bool> {
-    let issue = project.issue_ref(dependency);
-    let external = svc.forge.prs_for_issue(&project.repo, &issue).await?;
-    Ok(external.iter().any(|pr| pr.open))
 }
 
 fn until_merged(pull: &str) -> String {
@@ -2048,22 +2199,38 @@ fn until_pull(name: &str) -> String {
     format!("waiting for {name}, which this issue depends on, to have a pull request")
 }
 
+/// Whether a pull request that is no ticket's addresses `dependency`, an
+/// issue of `kind`: inside the fork for a fork issue.
+async fn has_open_pr(
+    svc: &super::Services,
+    project: &crate::settings::ProjectSettings,
+    kind: &Kind,
+    dependency: u64,
+) -> Result<bool> {
+    let issue = kind.issue_ref(project, dependency);
+    let in_repo = issue.pr_repo(&project.repo);
+    let external = svc.forge.prs_for_issue(in_repo, &issue).await?;
+    Ok(external.iter().any(|pr| pr.open))
+}
+
 async fn waiting_for_one(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<String>> {
-    match super::stack::parent_ticket(svc, project, dependency)? {
-        Some(parent) => waiting_for_ticket(svc, project, dependency, &parent).await,
-        None => waiting_for_item(svc, project, dependency).await,
+    match super::stack::parent_ticket(svc, project, kind, dependency)? {
+        Some(parent) => waiting_for_ticket(svc, project, kind, dependency, &parent).await,
+        None => waiting_for_item(svc, project, kind, dependency).await,
     }
 }
 
-/// What a ticket waits for that depends on `dependency`, which has the
-/// unfinished ticket `parent`.
+/// What a ticket waits for that depends on `dependency`, an issue of `kind`
+/// which has the unfinished ticket `parent`.
 async fn waiting_for_ticket(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
     parent: &crate::ticket::Ticket,
 ) -> Result<Option<String>> {
@@ -2071,32 +2238,35 @@ async fn waiting_for_ticket(
         return Ok(None);
     }
     let link = |name: &str| format!("[{name}](#/tickets/{})", parent.id);
-    if let Some(pull) = pull_to_merge(project, dependency, parent) {
+    if let Some(pull) = pull_to_merge(kind, dependency, parent) {
         return Ok(Some(until_merged(&link(&pull))));
     }
     // One that is taken over is open, and is not the one to wait for.
-    if !super::stack::is_taking_over(parent) && has_external_pr(svc, project, dependency).await? {
+    if !super::stack::is_taking_over(parent) && has_open_pr(svc, project, kind, dependency).await? {
         return Ok(None);
     }
-    Ok(Some(until_pull(&link(&project.issue_name(dependency)))))
+    Ok(Some(until_pull(&link(
+        &kind.issue_name(project, dependency),
+    ))))
 }
 
-/// What a ticket waits for that depends on `dependency`, which has no
-/// unfinished ticket.
+/// What a ticket waits for that depends on `dependency`, an issue of `kind`
+/// which has no unfinished ticket.
 async fn waiting_for_item(
     svc: &super::Services,
     project: &crate::settings::ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<String>> {
-    let landed = landed(svc, project, dependency).await?;
+    let landed = landed(svc, project, kind, dependency).await?;
     if matches!(landed, Some(Landed::OnBase)) {
         return Ok(None);
     }
-    let name = project.issue_name(dependency);
-    if is_pull(svc, project, dependency).await? {
+    let name = kind.issue_name(project, dependency);
+    if is_pull(svc, project, kind, dependency).await? {
         return Ok(Some(until_merged(&name)));
     }
-    if has_external_pr(svc, project, dependency).await? {
+    if has_open_pr(svc, project, kind, dependency).await? {
         return Ok(None);
     }
     Ok(Some(match landed {

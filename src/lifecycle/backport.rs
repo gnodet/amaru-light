@@ -162,7 +162,9 @@ impl Job<'_> {
         let differs = ws
             .differs(&worktree, &base, &change, MAX_DIFF_BYTES)
             .await?;
-        let dir = fresh_dir(&worktree)?;
+        // Where the context goes: the worktree, or for a host the daemon's
+        // copy that is sent to it.
+        let dir = fresh_dir(&self.context_root()?)?;
         self.write_source_pull(&dir, &change)?;
         let title = format!("`git diff {range}`");
         self.context_diff(

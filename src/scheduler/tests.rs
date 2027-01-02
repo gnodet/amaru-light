@@ -14,6 +14,29 @@ use std::time::Duration;
 /// itself.
 const HELD: &str = "sleep 120";
 
+async fn wait_for_file(path: &std::path::Path) {
+    for _ in 0..200 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(path.exists(), "{} never appeared", path.display());
+}
+
+/// The open ticket for issue `number` once it is in `state`.
+async fn wait_for_state(fake: &Fake, number: u64, state: State) -> crate::ticket::Ticket {
+    for _ in 0..200 {
+        if let Some(ticket) = open(fake, number).filter(|t| t.state == state) {
+            return ticket;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ticket = open(fake, number).unwrap();
+    assert_eq!(ticket.state, state);
+    ticket
+}
+
 pub(super) fn scheduler(fake: &Fake, intake: Intake) -> Arc<Scheduler> {
     let mut scheduler = Scheduler::new(Arc::clone(&fake.svc), intake);
     scheduler.retry_pauses = vec![Duration::ZERO; 4];
@@ -510,6 +533,7 @@ fn line_comment(id: &str) -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 
@@ -548,28 +572,30 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
 
 #[tokio::test]
 async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
-    let fake = Fake::new(HELD).await;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("check-running");
+    let check = format!("touch {}; {HELD}", marker.display());
+    let fake = Fake::new(&check).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
-    let mut ticket = None;
-    for _ in 0..PATIENCE {
-        ticket = open(&fake, 1);
-        if ticket.as_ref().is_some_and(|t| t.state == State::Checking) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let ticket = ticket.unwrap();
-    assert_eq!(ticket.state, State::Checking);
+    let ticket = wait_for_state(&fake, 1, State::Checking).await;
+    wait_for_file(&marker).await;
     crate::actions::skip_checks(&fake.svc, ticket.id, "web")
         .await
         .unwrap();
-    // This poll stops the checks; the next one goes on without them.
+    // This poll stops the checks; the next one goes on without them. When the
+    // stopped job ends before the same poll dispatches, that poll goes on
+    // already, so the ticket may be past the checks after the first.
     settle(&scheduler).await;
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
     assert!(events.iter().any(|e| e.kind == "INTERRUPTED"));
-    assert_eq!(states(&fake), [(1, State::Checking)]);
+    let after = states(&fake);
+    let stopped = [(1, State::Checking)];
+    assert!(
+        after == stopped || after == [(1, State::AwaitingReview)],
+        "{after:?}"
+    );
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
@@ -1851,6 +1877,7 @@ async fn claiming_a_ticket_wakes_the_scheduler() {
         effort: None,
         plan: None,
         workflow: None,
+        promote: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -2016,6 +2043,7 @@ pub(super) fn review_feedback(id: &str) -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 
@@ -2591,6 +2619,7 @@ async fn taken_over(fake: &Fake, scheduler: &Arc<Scheduler>) -> crate::ticket::T
         effort: None,
         plan: None,
         workflow: None,
+        promote: None,
     };
     let crate::actions::Claimed::Queued(ticket) =
         crate::actions::claim(&fake.svc, "me/app#100", opts)
@@ -2716,7 +2745,12 @@ async fn hold_slot(
     number: u64,
 ) -> (i64, slots::SlotGuard) {
     let holder = claim_in(fake, number, State::AwaitingReview).await;
-    match scheduler.slots.acquire(holder.id, State::Implementing, 4) {
+    match scheduler.slots.acquire(slots::Request {
+        id: holder.id,
+        state: State::Implementing,
+        rank: 4,
+        resident: true,
+    }) {
         slots::Take::Now(guard) => (holder.id, guard),
         slots::Take::Wait(..) => unreachable!("the slot was taken"),
     }
@@ -2982,7 +3016,12 @@ async fn a_ticket_with_a_slot_does_not_wait_for_a_usage_limit() {
         let path = format!("/api/tickets/{}", working.id);
         !api(&fake, &path).await["waits_for_limit"].is_null()
     };
-    let slot = scheduler.slots.acquire(working.id, State::Implementing, 4);
+    let slot = scheduler.slots.acquire(slots::Request {
+        id: working.id,
+        state: State::Implementing,
+        rank: 4,
+        resident: true,
+    });
     assert!(!waits().await);
     drop(slot);
     assert!(waits().await);
@@ -3598,7 +3637,7 @@ async fn a_tick_frees_the_build_output_of_reviewed_worktrees() {
     eventually(|| !worktree.join("target").exists()).await;
     assert!(!worktree.join("target").exists());
     assert!(worktree.join("notes.txt").exists());
-    eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
+    eventually(|| lock(&scheduler.freeing).is_empty()).await;
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
     assert!(
         events
@@ -3607,10 +3646,175 @@ async fn a_tick_frees_the_build_output_of_reviewed_worktrees() {
     );
 }
 
+/// A scheduler of `fake`'s services with `hub`, whose host `mac` has the
+/// project's agent signed in, as the check after a hello says.
+fn hosted_on_mac(fake: &Fake, hub: &Arc<crate::host::Hub>) -> Arc<Scheduler> {
+    let mut svc = (*fake.svc).clone();
+    svc.hub = Some(Arc::clone(hub));
+    let mut scheduler = Scheduler::new(Arc::new(svc), Intake::Manual);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let agent = fake.svc.project_agents(project).unwrap();
+    let ready = crate::login::Readiness {
+        ready: true,
+        detail: String::new(),
+        checked_at: crate::db::now(),
+        cloud_fingerprint: None,
+    };
+    let key = sign_in_key(Some("mac"), &agent[0]);
+    fake.svc.sign_ins.record(&key, "default:claude", ready);
+    Arc::new(scheduler)
+}
+
+/// Two tickets waiting for review, with build output in their worktrees:
+/// the first on host `mac`, which works in the daemon's directory so that
+/// its worktree is the one the ticket made, the second on the daemon's
+/// machine. The clean command waits while a worktree holds a `gate` file.
+async fn reviewed_here_and_on_mac() -> (Fake, crate::ticket::Ticket, crate::ticket::Ticket) {
+    let run = "while [ -e gate ]; do sleep 0.05; done; rm -rf target";
+    let extra = format!("workspace:\n  clean: {{run: \"{run}\", after: 0s}}\n");
+    let fake = Fake::with_project("", &extra).await;
+    let mut there = fake.drive(fake.claim(1).await).await;
+    let here = fake.drive(fake.claim(2).await).await;
+    assert_eq!(
+        (there.state, here.state),
+        (State::AwaitingReview, State::AwaitingReview)
+    );
+    there.set_host(Some("mac"));
+    fake.svc.store.save(&mut there).unwrap();
+    for ticket in [&there, &here] {
+        std::fs::create_dir_all(ticket.worktree.clone().unwrap().join("target")).unwrap();
+    }
+    (fake, there, here)
+}
+
+/// A host ticket whose build output is being freed is not started under
+/// the clean, even once a review woke it: it starts at the dispatch after.
+/// The host's pass runs beside the daemon's own, which a slow host does not
+/// hold up. Fails if `dispatch` starts it during the clean, or if the
+/// machines' passes run one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_ticket_woken_during_its_clean_starts_only_after_it() {
+    let (fake, ticket, here) = reviewed_here_and_on_mac().await;
+    let root = fake.svc.workspace.root().parent().unwrap();
+    let (hub, client) = crate::host::remote_test::connected_at(&root.canonicalize().unwrap()).await;
+    let (worktree, local) = (ticket.worktree.clone().unwrap(), here.worktree.unwrap());
+    std::fs::write(worktree.join("gate"), "").unwrap();
+    let scheduler = hosted_on_mac(&fake, &hub);
+
+    scheduler.free_build();
+    let cleaning = || lock(&fake.svc.cleaning).contains(&ticket.id);
+    eventually(cleaning).await;
+    assert!(cleaning(), "the host's pass did not claim the ticket");
+    // The daemon's own pass is done while the host's still runs.
+    eventually(|| !local.join("target").exists()).await;
+    assert!(!local.join("target").exists());
+    assert!(cleaning() && worktree.join("target").exists());
+    // A review came in: the ticket has work to do.
+    let mut woken = open(&fake, 1).unwrap();
+    woken.state = State::AddressingReview;
+    fake.svc.store.save(&mut woken).unwrap();
+    scheduler.dispatch().unwrap();
+    assert!(!scheduler.is_running(ticket.id), "started under the clean");
+
+    std::fs::remove_file(worktree.join("gate")).unwrap();
+    eventually(|| !cleaning()).await;
+    assert!(!cleaning());
+    eventually(|| lock(&scheduler.freeing).is_empty()).await;
+    scheduler.dispatch().unwrap();
+    assert!(scheduler.is_running(ticket.id));
+    client.abort();
+}
+
 /// A tick, and the pass freeing build output that it spawns.
 async fn tick_and_free(scheduler: &Arc<Scheduler>) {
     scheduler.tick().await.unwrap();
-    eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
+    eventually(|| lock(&scheduler.freeing).is_empty()).await;
+}
+
+/// Drive issue `number` to its review, give its worktree build output, then
+/// put it back in `CHECKING` and dispatch it: its job waits for the slot
+/// held by someone else.
+async fn waiting_with_build_output(
+    fake: &Fake,
+    scheduler: &Arc<Scheduler>,
+    number: u64,
+) -> (i64, std::path::PathBuf) {
+    let mut ticket = fake.drive(fake.claim(number).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let path = ticket.worktree.clone().unwrap();
+    std::fs::create_dir_all(path.join("target")).unwrap();
+    std::fs::write(path.join("target/big"), vec![0u8; 4096]).unwrap();
+    ticket.state = State::Checking;
+    fake.svc.store.save(&mut ticket).unwrap();
+    scheduler.dispatch().unwrap();
+    eventually(|| scheduler.slots.only_waits(ticket.id)).await;
+    assert!(scheduler.slots.only_waits(ticket.id));
+    (ticket.id, path)
+}
+
+/// The daemon's pass frees the build output of a ticket whose job waits for a
+/// slot, although the job counts as running.
+#[tokio::test]
+async fn a_tick_frees_the_build_output_of_a_ticket_waiting_for_a_slot() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 0s}\n";
+    let (fake, scheduler) = one_slot("", extra).await;
+    let (_holder, _slot) = hold_slot(&fake, &scheduler, 9).await;
+    let (id, path) = waiting_with_build_output(&fake, &scheduler, 1).await;
+    assert!(scheduler.is_running(id));
+    tick_and_free(&scheduler).await;
+    assert!(path.exists() && !path.join("target").exists());
+    assert_eq!(events_of(&fake, id, crate::cleanup::BUILD_CLEANED).len(), 1);
+    assert!(scheduler.slots.only_waits(id));
+}
+
+/// Free build output as the Disk page asks: no running jobs known, and no
+/// idle delay.
+fn ask_to_free(fake: &Fake) -> tokio::task::JoinHandle<Result<Vec<crate::cleanup::Freed>>> {
+    let svc = Arc::clone(&fake.svc);
+    let asked = crate::cleanup::Free {
+        idle: crate::cleanup::Idle::Ignore,
+        ..Default::default()
+    };
+    tokio::spawn(async move { crate::cleanup::free_build(&svc, &asked).await })
+}
+
+/// A ticket that gets its slot while its build output is being freed starts
+/// only after the clean. Fails if the job works as soon as it has the slot:
+/// it moves the ticket on, and the clean then records nothing.
+#[tokio::test]
+async fn a_ticket_granted_its_slot_during_the_clean_starts_after_it() {
+    let extra = "workspace:\n  clean: {run: \"sleep 1; rm -rf target\", after: 0s}\n";
+    let (fake, scheduler) = one_slot("", extra).await;
+    // Held before the ticket is dispatched: it waits.
+    let (_holder, slot) = hold_slot(&fake, &scheduler, 9).await;
+    let (id, path) = waiting_with_build_output(&fake, &scheduler, 1).await;
+    let last = || fake.svc.store.events(id, 0).unwrap().last().map(|e| e.id);
+
+    let pass = ask_to_free(&fake);
+    let cleaning = || lock(&fake.svc.cleaning).contains(&id);
+    eventually(cleaning).await;
+    assert!(cleaning());
+    let before = last();
+    drop(slot);
+    eventually(|| scheduler.slots.holds(id)).await;
+    assert!(scheduler.slots.holds(id));
+    // The clean goes on for most of a second: the job does nothing meanwhile.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(cleaning());
+    assert_eq!(last(), before);
+    assert_eq!(open(&fake, 1).unwrap().state, State::Checking);
+
+    let freed = pass.await.unwrap().unwrap();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    assert_eq!(freed[0].error, None);
+    assert!(path.exists() && !path.join("target").exists());
+    let cleaned = events_of(&fake, id, crate::cleanup::BUILD_CLEANED);
+    assert_eq!(cleaned.len(), 1);
+    // Then the job works: the ticket moves on.
+    let moved = || open(&fake, 1).is_none_or(|t| t.state != State::Checking);
+    eventually(moved).await;
+    assert!(moved());
 }
 
 /// A clean command that fails is not run again at every poll: the daemon
@@ -3652,4 +3856,70 @@ async fn a_failing_clean_command_does_not_run_at_every_poll() {
     };
     crate::cleanup::free_build(&fake.svc, &asked).await.unwrap();
     assert_eq!(runs(), 3);
+}
+
+const FORK_ISSUES: &str = "fork: bot/app\nintake: {labels: [amaru], fork_issues: true}\n";
+
+/// The fork's #1 and upstream #1 are two tickets, each of its own kind.
+#[tokio::test]
+async fn claims_fork_and_upstream_issues_with_the_same_number() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge.update_issue(1, |_| {});
+    fake.forge
+        .add_repo_issue("bot/app", 1, "Fix the fork's docs");
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    let upstream = open(&fake, 1).unwrap();
+    assert!(!upstream.fork_first());
+    let fork = Kind::Fork("bot/app".into());
+    let store = &fake.svc.store;
+    let from_fork = store.open_ticket("me/app", &fork, 1).unwrap().unwrap();
+    assert_eq!(from_fork.title, "Fix the fork's docs");
+    assert!(from_fork.fork_first() && from_fork.fork() == Some("bot/app"));
+    assert_ne!(upstream.id, from_fork.id);
+    // Claimed once each, whatever the number.
+    scheduler.claim_new().await.unwrap();
+    assert_eq!(store.unfinished().unwrap().len(), 2);
+}
+
+/// A fork issue's dependency is a fork issue: an upstream ticket with the same
+/// number and a pull request does not let it start, the fork's one does.
+#[tokio::test]
+async fn a_fork_issue_waits_for_the_fork_issue_it_depends_on() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge
+        .add_repo_issue("bot/app", 2, "Extend the feature");
+    fake.forge.state().repo_issues[0].1.blocked_by = vec![1];
+    let mut upstream = fake.claim(1).await;
+    upstream.work_on_pull(100);
+    fake.svc.store.save(&mut upstream).unwrap();
+    let scheduler = scheduler(&fake, Intake::Autonomous);
+    scheduler.claim_new().await.unwrap();
+    let fork = Kind::Fork("bot/app".into());
+    let store = &fake.svc.store;
+    assert!(store.open_ticket("me/app", &fork, 2).unwrap().is_none());
+    fake.forge.add_repo_issue("bot/app", 1, "Add the feature");
+    let mut parent = fake.claim_fork(1).await;
+    parent.work_on_pull(101);
+    store.save(&mut parent).unwrap();
+    scheduler.claim_new().await.unwrap();
+    assert!(store.open_ticket("me/app", &fork, 2).unwrap().is_some());
+}
+
+/// Milestone intake takes upstream issues only.
+#[tokio::test]
+async fn a_milestone_drain_leaves_the_fork_issues() {
+    let fake = Fake::with_project("", FORK_ISSUES).await;
+    fake.forge
+        .update_issue(1, |i| i.milestone = Some("v1".into()));
+    fake.forge
+        .add_repo_issue("bot/app", 1, "Fix the fork's docs");
+    let milestone = Intake::Milestone {
+        repo: "me/app".into(),
+        milestone: "v1".into(),
+    };
+    scheduler(&fake, milestone).claim_new().await.unwrap();
+    let unfinished = fake.svc.store.unfinished().unwrap();
+    let kinds: Vec<_> = unfinished.iter().map(|t| t.kind.clone()).collect();
+    assert_eq!(kinds, [Kind::GitHub]);
 }

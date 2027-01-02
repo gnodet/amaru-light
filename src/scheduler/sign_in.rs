@@ -6,20 +6,29 @@
 //! issue is claimed for the projects whose default it is, and no ticket that
 //! uses it is started.
 
-use super::{Scheduler, log, log_err};
+use super::{Scheduler, hosts::Place, log, log_err, sign_in_key};
 use crate::{
     lifecycle::Resolved,
+    login::Readiness,
     settings::ProjectSettings,
+    site::Site,
     ticket::{State, Ticket},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use anyhow::Result;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 impl Scheduler {
     /// Check the sign-in of every agent a project or an unfinished ticket uses,
     /// and of those with an alert: only a workflow step may name such an agent.
     /// One that is used and signed out gets an alert, also when no turn runs that
     /// would find it.
-    pub(super) async fn check_agents(&self) {
+    ///
+    /// With hosts, each online host is asked as well, all at the same time,
+    /// and its answers are recorded as `<host>/<agent>`.
+    pub(super) async fn check_agents(self: &Arc<Self>) {
         let alerted = self.svc().store.sign_in_alerts().unwrap_or_else(|e| {
             // They stay open until a poll can read them.
             log(&format!("cannot read the sign-in alerts: {e:#}"));
@@ -29,6 +38,11 @@ impl Scheduler {
         let (used, all_known) = self.used_agents();
         let mut names = used.clone();
         names.extend(alerted.keys().cloned());
+        let mut set = tokio::task::JoinSet::new();
+        for host in self.online_hosts() {
+            let (me, names) = (Arc::clone(self), names.clone());
+            set.spawn(async move { me.check_host(&host, &names).await });
+        }
         for name in &names {
             let ready = self.check_agent(name).await;
             let settled = match alerted.get(name) {
@@ -43,6 +57,9 @@ impl Scheduler {
                 None => self.alert(name),
             };
             log_err(settled, "cannot keep a sign-in alert");
+        }
+        while let Some(done) = set.join_next().await {
+            log_err(done.map_err(Into::into), "sign-in check task");
         }
     }
 
@@ -72,6 +89,28 @@ impl Scheduler {
         // As much as a turn tells.
         let detail = detail.lines().next().unwrap_or_default();
         svc.store.alert_signed_out(agent, detail)
+    }
+
+    /// Check the online hosts whose agents were never checked, such as a
+    /// host that just said hello, so that a wake can give them work at once:
+    /// until then they take none (`ready_on`). Hosts already checked wait
+    /// for the next poll, and cost no call here.
+    pub(super) async fn check_new_hosts(self: &Arc<Self>) {
+        let (names, _) = self.used_agents();
+        let sign_ins = Arc::clone(&self.svc().sign_ins);
+        let mut set = tokio::task::JoinSet::new();
+        for host in self.online_hosts() {
+            let unchecked = names
+                .iter()
+                .any(|name| sign_ins.found(&sign_in_key(Some(&host), name)).is_none());
+            if unchecked {
+                let (me, names) = (Arc::clone(self), names.clone());
+                set.spawn(async move { me.check_host(&host, &names).await });
+            }
+        }
+        while let Some(done) = set.join_next().await {
+            log_err(done.map_err(Into::into), "sign-in check task");
+        }
     }
 
     /// The agents a project or an unfinished ticket uses, without those that
@@ -107,6 +146,20 @@ impl Scheduler {
         (names, true)
     }
 
+    /// Check the agents on one host, until it stops answering.
+    pub(super) async fn check_host(&self, host: &str, names: &BTreeSet<String>) {
+        let Some(svc) = self.host_svc(host) else {
+            return;
+        };
+        for name in names {
+            let key = sign_in_key(Some(host), name);
+            if let Err(e) = self.check_agent_at(svc.workspace.site(), &key, name).await {
+                log(&format!("host {host}: cannot check {name}: {e:#}"));
+                return;
+            }
+        }
+    }
+
     /// Check one agent again; true when it can take work.
     async fn check_agent(&self, name: &str) -> bool {
         // Loading the settings already checked that every agent is defined.
@@ -114,31 +167,48 @@ impl Scheduler {
             return true;
         };
         let found = crate::login::readiness(&resolved.settings).await;
+        self.record(name, &resolved.login(), found)
+    }
+
+    /// Check one agent again on `site`, and record it under `key`. Only a
+    /// host that went away is an error: it says nothing about the agent.
+    async fn check_agent_at(&self, site: &dyn Site, key: &str, name: &str) -> Result<bool> {
+        let Ok(resolved) = self.svc().resolve_at(name, site.host()) else {
+            return Ok(true);
+        };
+        let found = crate::login::readiness_at(site, &resolved.settings).await?;
+        Ok(self.record(key, &resolved.login(), found))
+    }
+
+    /// Keep a check of the agent `key`, signed in with `login`, tell the
+    /// pages when it shows something new, and log when it changes what the
+    /// agent can do. True when it can take work.
+    fn record(&self, key: &str, login: &str, found: Readiness) -> bool {
+        let svc = self.svc();
         let detail = found.detail.lines().next().unwrap_or_default().to_owned();
-        let shown = self.svc().sign_ins.shown(name);
-        let login = resolved.login();
-        let changed = self.svc().sign_ins.record(name, &login, found);
+        let shown = svc.sign_ins.shown(key);
+        let changed = svc.sign_ins.record(key, login, found);
         if changed {
             // The kept answer is about the sign-in as it was. Forgotten before
             // the pages are told, which then ask for a new one.
-            self.svc().sign_ins.forget_account(&resolved.login());
+            svc.sign_ins.forget_account(login);
         }
         // Not on every poll: only the time of the check is new then.
-        if self.svc().sign_ins.shown(name) != shown {
-            self.svc().tell_sign_ins();
+        if svc.sign_ins.shown(key) != shown {
+            svc.tell_sign_ins();
         }
         // Read the effective readiness after recording: a mid-run credential
         // rejection keeps an agent not-ready even when this check's presence
         // probe is happy, so the raw `found.ready` would reverse the sign-out.
-        let ready = self.svc().sign_ins.ready(name);
+        let ready = svc.sign_ins.ready(key);
         if changed {
             if ready {
                 log(&format!(
-                    "agent {name} is signed in; taking work for it again"
+                    "agent {key} is signed in; taking work for it again"
                 ));
             } else {
                 log(&format!(
-                    "agent {name} is not signed in, so no work is claimed or started for it \
+                    "agent {key} is not signed in, so no work is claimed or started for it \
                      until it is: {detail}"
                 ));
             }
@@ -148,7 +218,11 @@ impl Scheduler {
 
     /// The agents new work for `project`, or `ticket`, needs. When the
     /// database cannot say, the ones in the project file.
-    fn agents_of(&self, project: &ProjectSettings, ticket: Option<&Ticket>) -> Vec<String> {
+    pub(super) fn agents_of(
+        &self,
+        project: &ProjectSettings,
+        ticket: Option<&Ticket>,
+    ) -> Vec<String> {
         let found = match ticket {
             Some(ticket) => self.svc().ticket_agents(project, ticket),
             None => self.svc().project_agents(project),
@@ -176,31 +250,56 @@ impl Scheduler {
     }
 
     /// Whether every agent new work for `project` needs could take work at
-    /// the last check, and has usage left.
+    /// the last check, in any place: the daemon's machine, or an online
+    /// host, and has usage left. A host that is asleep or has no CLI does not
+    /// stop an issue being claimed; the ticket waits in the queue and runs
+    /// where it can. Nothing is claimed while the daemon is paused.
     pub(super) fn can_work(&self, project: &ProjectSettings) -> bool {
-        let names = self.agents_of(project, None);
-        names.iter().all(|name| self.svc().sign_ins.ready(name)) && self.have_usage(&names)
+        if self.svc().settings.daemon.paused {
+            return false;
+        }
+        let agents = self.agents_of(project, None);
+        self.ready_somewhere(&agents) && self.have_usage(&agents)
     }
 
-    /// Whether every agent `ticket` needs could take work at the last check.
+    /// Whether every agent `ticket` needs could take work at the last check:
+    /// on its own host, which must be online, or in any place while it has
+    /// none yet.
     pub(super) fn can_run(&self, project: &ProjectSettings, ticket: &Ticket) -> bool {
-        self.agents_of(project, Some(ticket))
-            .iter()
-            .all(|name| self.svc().sign_ins.ready(name))
+        let agents = self.agents_of(project, Some(ticket));
+        match self.place(ticket) {
+            Place::Local => self.ready_here(&agents),
+            Place::Host(host) => {
+                self.online_hosts().contains(&host) && self.ready_on(&host, &agents)
+            }
+            Place::Any => self.ready_somewhere(&agents),
+        }
     }
 
-    /// Check the agents of a ticket again, after a failed run: the first that
-    /// cannot take work.
-    pub(super) async fn signed_out(&self, ticket: &Ticket) -> Option<String> {
+    /// Check the agents of a ticket again, after a failed run, where it ran:
+    /// the first that cannot take work. A host that went away is an error,
+    /// which says nothing about them.
+    pub(super) async fn signed_out(&self, ticket: &Ticket) -> Result<Option<String>> {
         let svc = self.svc();
-        let project = svc.settings.project(&ticket.repo)?;
+        let Some(project) = svc.settings.project(&ticket.repo) else {
+            return Ok(None);
+        };
         let mut out = None;
         for name in self.agents_of(project, Some(ticket)) {
-            if !self.check_agent(&name).await {
+            let ready = match self.place(ticket) {
+                Place::Host(host) => {
+                    let on_host = svc.on_host(&host, crate::lifecycle::QUICK_WAIT)?;
+                    let key = sign_in_key(Some(&host), &name);
+                    self.check_agent_at(on_host.workspace.site(), &key, &name)
+                        .await?
+                }
+                _ => self.check_agent(&name).await,
+            };
+            if !ready {
                 out.get_or_insert(name);
             }
         }
-        out
+        Ok(out)
     }
 
     /// What the alert says when a ticket has a session of `agent` on another login

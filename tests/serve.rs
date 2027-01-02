@@ -23,6 +23,9 @@ use tokio::{
 };
 
 const BOT_TOKEN: &str = "bot-token-of-simhub";
+/// The token of `amaru-review`, the daemon's reviewing account when a scenario
+/// sets `review_token_env: AMARU_REVIEW_TOKEN`.
+const REVIEW_TOKEN: &str = "review-token-of-simhub";
 const JIRA_TOKEN: &str = "jira-token";
 
 /// What the host may set that must not reach the daemon.
@@ -86,6 +89,17 @@ struct Setup {
     fork: &'static str,
 }
 
+/// The daemon file of the host scenarios turns remote hosts on.
+const HOSTS_ON: &str = "hosts: {enabled: true}\n";
+
+impl Setup {
+    /// Whether the daemon file turns remote hosts on, with `HOSTS_ON` or a
+    /// `hosts` block that starts as it does and says more.
+    fn hosts(&self) -> bool {
+        self.daemon.contains(HOSTS_ON.trim_end_matches("}\n"))
+    }
+}
+
 const DEFAULT: Setup = Setup {
     driver: "claude",
     check: "test -f feature.txt",
@@ -136,6 +150,8 @@ impl Daemon {
     }
 }
 
+const HOST_TOKEN: &str = "test-host-token";
+
 /// A running `amaru serve`, the simhub it talks to and the scripted agent.
 struct World {
     dir: tempfile::TempDir,
@@ -143,6 +159,8 @@ struct World {
     daemon: Option<Daemon>,
     /// The servers the daemon reaches without the proxy to simhub.
     direct: &'static str,
+    hosts: Vec<Daemon>,
+    hosts_enabled: bool,
 }
 
 impl World {
@@ -153,6 +171,7 @@ impl World {
         let hub = Simhub::start(dir.path()).await.unwrap();
         hub.add_user("me", "me-token");
         hub.add_user("bot", BOT_TOKEN);
+        hub.add_user("amaru-review", REVIEW_TOKEN);
         hub.add_user("jira-bot", JIRA_TOKEN);
         hub.create_repo("me/app", &[("README", "hi\n")])
             .await
@@ -163,6 +182,8 @@ impl World {
             hub,
             daemon: None,
             direct: "",
+            hosts: Vec::new(),
+            hosts_enabled: setup.hosts(),
         }
     }
 
@@ -226,11 +247,41 @@ impl World {
             ("NO_PROXY", self.direct),
             ("no_proxy", self.direct),
         ]);
+        if self.hosts_enabled {
+            command.env("AMARU_HOST_TOKEN", HOST_TOKEN);
+        }
         self.daemon = Some(Daemon::spawn(&mut command));
+    }
+
+    /// Start a remote host process and wait for it to connect.
+    async fn start_host(&mut self, name: &str) {
+        let host_root = self.root().join(format!("host-{name}"));
+        std::fs::create_dir_all(&host_root).unwrap();
+        let log_file = std::fs::File::create(self.root().join(format!("host-{name}.log"))).unwrap();
+        let url = self.url("").await;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_amaru"));
+        command
+            .arg("host")
+            .arg("--url")
+            .arg(&url)
+            .arg("--name")
+            .arg(name)
+            .arg("--root")
+            .arg(&host_root)
+            .stdin(Stdio::null())
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .kill_on_drop(true);
+        isolate_host(&mut command, self.root(), &self.hub);
+        command.env("AMARU_HOST_TOKEN", HOST_TOKEN);
+        self.hosts.push(Daemon::spawn(&mut command));
     }
 
     /// Stop the daemon at once, as a crash or a killed container would.
     async fn kill(&mut self) {
+        for mut host in self.hosts.drain(..) {
+            host.child.kill().await.ok();
+        }
         let mut daemon = self.daemon.take().unwrap();
         daemon.child.kill().await.unwrap();
     }
@@ -378,11 +429,31 @@ impl World {
         serde_json::from_slice(&out.stdout).unwrap_or_default()
     }
 
+    /// GET a page API with its query parameters URL-encoded.
+    async fn api_get(&self, path: &str, query: &[(&str, &str)]) -> Value {
+        let url = self.url(path).await;
+        let mut curl = Command::new("curl");
+        curl.args(["-sS", "--noproxy", "*", "--max-time", "60", "-G"]);
+        for (key, value) in query {
+            curl.args(["--data-urlencode", &format!("{key}={value}")]);
+        }
+        let out = curl.arg(&url).output().await.unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    }
+
     /// Wait until the ticket for issue `number` is in `state`.
     async fn wait_for(&self, number: u64, state: &str) -> Value {
         let what = format!("ticket {number} reaches {state}");
         self.ticket_where(number, &what, |t| t["state"] == state)
             .await
+    }
+
+    /// Wait until the ticket for item `number` of `kind` (any kind when
+    /// `None`) is in `state`.
+    async fn wait_for_kind(&self, kind: Option<&str>, number: u64, state: &str) -> Value {
+        let what = format!("ticket {number} of kind {kind:?} reaches {state}");
+        let found = |t: &Value| t["state"] == state && kind.is_none_or(|k| t["kind"] == k);
+        self.ticket_where(number, &what, found).await
     }
 
     /// Wait until the ticket for issue `number` satisfies `done`, and return
@@ -444,6 +515,7 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
         // No machine that tests is there: the daemon's times must follow it.
         ("TZ", ":Asia/Kolkata"),
         ("GH_TOKEN", BOT_TOKEN),
+        ("AMARU_REVIEW_TOKEN", REVIEW_TOKEN),
         ("JIRA_TOKEN", JIRA_TOKEN),
         // A password, not a token simhub knows: Basic auth takes it.
         ("JIRA_PASSWORD", "jira-password"),
@@ -452,6 +524,32 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
         ("GH_PROMPT_DISABLED", "1"),
         ("HTTP_PROXY", proxy.as_str()),
         ("http_proxy", proxy.as_str()),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", &format!("url.{remotes}.insteadOf")),
+        ("GIT_CONFIG_VALUE_0", "https://github.localhost/"),
+    ];
+    command.envs(set);
+}
+
+/// The environment of a host: simhub's git rewriting, no GH_TOKEN, no proxy
+/// variables from the host machine.
+fn isolate_host(command: &mut Command, root: &Path, hub: &Simhub) {
+    for name in UNSET {
+        command.env_remove(name);
+    }
+    command.env_remove("GH_TOKEN");
+    let remotes = format!("file://{}/", hub.remotes().display());
+    let path = |name: &str| root.join(name).display().to_string();
+    let (home, agent) = (path("home"), path("agent"));
+    let set = [
+        ("HOME", home.as_str()),
+        ("SIMHUB_AGENT", agent.as_str()),
+        ("GH_HOST", "github.localhost"),
+        ("GH_NO_UPDATE_NOTIFIER", "1"),
+        ("GH_PROMPT_DISABLED", "1"),
         ("NO_PROXY", ""),
         ("no_proxy", ""),
         ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -504,7 +602,7 @@ fn write_files(root: &Path, setup: &Setup, hub: &Simhub) {
     };
     let project = format!(
         "repo: me/app\n{fork}agent: {driver}\nintake: {{labels: [amaru]{}}}\n\
-         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
+         review: {{reviewers: [me, amaru-review, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
         setup.intake,
         setup.resolve_threads,
         setup.review_self,
@@ -7712,7 +7810,7 @@ fn reviews_by_the_bot(world: &World, pr: u64) -> Vec<Comment> {
 }
 
 const REVIEWING: Setup = Setup {
-    project: "pr_review:\n  enabled: true\n  labels: [needs-review]\n  agents: [claude, second]\n  max_rounds: 2\n  verdict: true\n  footers: {approve: 'Approved, @{{author}}', request_changes: 'Your turn, @{{author}}'}\n",
+    project: "pr_review:\n  enabled: true\n  labels: [needs-review]\n  agents: [claude, second]\n  max_rounds: 2\n  quiet_period: 0\n  verdict: true\n  footers: {approve: 'Approved, @{{author}}', request_changes: 'Your turn, @{{author}}'}\n",
     extra_agents: "  second: {driver: codex, command: \"{bin}\"}\n",
     ..DEFAULT
 };
@@ -8249,7 +8347,7 @@ async fn a_push_during_a_review_gets_a_round_of_its_own() {
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_pull_request_is_reviewed_or_worked_on_but_never_both() {
     let setup = Setup {
-        project: "pr_review: {max_rounds: unlimited}\n",
+        project: "pr_review: {max_rounds: unlimited, quiet_period: 0}\n",
         ..DEFAULT
     };
     let mut world = World::new(&setup).await;
@@ -8323,7 +8421,7 @@ async fn reviews_a_labelled_pull_request_in_two_rounds() {
 /// it, then approves; what it could read the second time goes to the file.
 async fn comments_on_lines() -> (World, u64, PathBuf) {
     let setup = Setup {
-        project: "pr_review: {enabled: true, labels: [needs-review], max_rounds: 2, verdict: true}\n",
+        project: "pr_review: {enabled: true, labels: [needs-review], max_rounds: 2, verdict: true, quiet_period: 0}\n",
         ..DEFAULT
     };
     let world = World::new(&setup).await;
@@ -8390,6 +8488,230 @@ async fn a_reviewer_comments_on_the_lines_it_means() {
     assert!(read.contains("It is now"), "{read}");
     assert_eq!(reviews_by_the_bot(&world, pr).len(), 2);
     only_reviewed(&world, pr);
+    check_invariants(&world);
+}
+
+/// A review of alice's pull request over `rounds` rounds, whose next round waits
+/// `quiet` for her to finish: the first reviewer asks for changes with a
+/// comment on each of `lines` of `feature.txt`, the second approves, and copies
+/// what it read of the pull request's reviews to the file it gives back.
+async fn alice_is_reviewed(rounds: u32, quiet: &str, lines: &[&str]) -> (World, u64, PathBuf) {
+    let project = format!(
+        "pr_review: {{enabled: true, labels: [needs-review], max_rounds: {rounds}, verdict: true, quiet_period: \"{quiet}\"}}\n"
+    );
+    let setup = Setup {
+        project: Box::leak(project.into_boxed_str()),
+        ..DEFAULT
+    };
+    let world = World::new(&setup).await;
+    let read = world.root().join("read");
+    let mut first = reviewer("request_changes", "Problems.");
+    let comments: Vec<Value> = lines
+        .iter()
+        .map(|body| json!({ "path": "feature.txt", "line": 1, "body": body }))
+        .collect();
+    first["comments"] = json!(comments);
+    let mut second = reviewer("approve", "Settled.");
+    second["run"] = json!([format!(
+        "cp .amaru/context/pr-reviews.md {}",
+        read.display()
+    )]);
+    world.scenario(&json!({ "turns": [first, second] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    (world, pr, read)
+}
+
+/// The bot's comments on lines of `pr`, as it posted them.
+fn bots_line_comments(world: &World, pr: u64) -> Vec<Comment> {
+    let pull = world.hub.item("me/app", pr).unwrap().pr.unwrap();
+    let mut comments = pull.line_comments;
+    comments.retain(|c| c.user == "bot");
+    comments
+}
+
+/// alice answers `comment` of the review in its thread.
+fn alice_answers(world: &World, pr: u64, comment: &Comment, body: &str) {
+    let answer = Comment {
+        user: "alice".into(),
+        body: body.into(),
+        in_reply_to: Some(comment.id),
+        ..comment.clone()
+    };
+    world.hub.add_line_comment("me/app", pr, answer).unwrap();
+}
+
+/// alice answers a finding without pushing: round 2, about the same commit,
+/// reads her answer.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn an_answer_without_a_push_gets_a_round_that_reads_it() {
+    let (mut world, pr, read) = alice_is_reviewed(2, "0", &["@done is not a word"]).await;
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comment = bots_line_comments(&world, pr).remove(0);
+    alice_answers(&world, pr, &comment, "It is one in this project");
+    world.wait_for(pr, "DONE").await;
+    let read = std::fs::read_to_string(read).unwrap();
+    assert!(read.contains("It is one in this project"), "{read}");
+    let reviews = reviews_by_the_bot(&world, pr);
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[1].commit, reviews[0].commit, "nothing was pushed");
+    assert_eq!(reviews[1].state.as_deref(), Some("APPROVED"));
+    check_invariants(&world);
+}
+
+/// alice answers two findings one after the other and pushes, with polls of
+/// the daemon in between, each within the quiet period of the one before: one
+/// round reads all of it. Without the wait the first answer would have a round
+/// of its own, about the commit before the push.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_and_a_push_in_a_row_get_one_round() {
+    let lines = ["@done is not a word", "Say what is done"];
+    let (mut world, pr, read) = alice_is_reviewed(3, "8s", &lines).await;
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comments = bots_line_comments(&world, pr);
+    assert_eq!(comments.len(), 2, "{comments:#?}");
+    alice_answers(&world, pr, &comments[0], "It is one here");
+    wait_for_two_polls(&world).await;
+    alice_answers(&world, pr, &comments[1], "Done now");
+    wait_for_two_polls(&world).await;
+    assert_eq!(reviews_by_the_bot(&world, pr).len(), 1, "waits for alice");
+    let files = [("feature.txt", "the parser is done\n")];
+    let head = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &files)
+        .await
+        .unwrap();
+    let two = |w: &World| reviews_by_the_bot(w, pr).len() == 2;
+    world.until("round 2 is posted", two).await;
+    wait_for_two_polls(&world).await;
+    let reviews = reviews_by_the_bot(&world, pr);
+    assert_eq!(reviews.len(), 2, "one round for all of it");
+    assert_eq!(reviews[1].commit.as_deref(), Some(head.as_str()));
+    let read = std::fs::read_to_string(read).unwrap();
+    for answer in ["It is one here", "Done now"] {
+        assert!(read.contains(answer), "{answer}: {read}");
+    }
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// alice's pull request, then one of mine, both labelled for a review.
+async fn two_labelled_pull_requests(world: &World) -> (u64, u64) {
+    let first = alice_opens_a_pull_request(world, None).await;
+    let second = me_opens_a_pull_request(world).await;
+    for pr in [first, second] {
+        world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    }
+    (first, second)
+}
+
+/// With one review at work at most, the second labelled pull request waits
+/// until the review of the first is posted.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_limit_of_one_reviews_the_second_once_the_first_is_posted() {
+    let setup = Setup {
+        project: "pr_review: {enabled: true, labels: [needs-review], max_open: 1, max_rounds: 2}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let gate = world.root().join("go");
+    let mut held = reviewer("comment", "First.");
+    held["run"] = json!([format!(
+        "while [ ! -f {} ]; do sleep 0.2; done",
+        gate.display()
+    )]);
+    world.scenario(&json!({ "turns": [held, reviewer("comment", "Second.")] }));
+    let (first, second) = two_labelled_pull_requests(&world).await;
+    world.start();
+    let runs = |t: &Value| t["state"] != "QUEUED";
+    world
+        .ticket_where(first, "the first review runs", runs)
+        .await;
+    wait_for_two_polls(&world).await;
+    let tickets = world.tickets().await;
+    assert_eq!(tickets.len(), 1, "{tickets:#?}");
+    std::fs::write(&gate, "").unwrap();
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(reviews_by_the_bot(&world, first).len(), 1);
+    assert_eq!(reviews_by_the_bot(&world, second).len(), 1);
+    check_invariants(&world);
+}
+
+/// The review of alice's pull request asks for a change on a line and waits
+/// for her next push, and a person adopts the pull request in `mode`: the
+/// review ends with a link to the new ticket, which fixes the finding first.
+/// Gives the pull request, the head of alice's branch, the bot's line comment,
+/// and the new ticket once it waits for reviewers.
+async fn adopted_under_review(mode: &str) -> (World, u64, String, Comment, Value) {
+    let (mut world, pr, _) = alice_is_reviewed(2, "0", &["Say what is done"]).await;
+    let mut first = reviewer("request_changes", "Problems.");
+    first["comments"] = json!([{ "path": "feature.txt", "line": 1, "body": "Say what is done" }]);
+    world.scenario(&json!({ "turns": [first, docs_turn()] }));
+    if mode == "babysit" {
+        world.hub.grant("alice/app", "bot").unwrap();
+    }
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comment = bots_line_comments(&world, pr).remove(0);
+    let alice_head = head(&world, "alice/app", ALICE_BRANCH).await;
+    claimed(&world, &format!("me/app#{pr}"), mode).await;
+    let what = "the adopting ticket waits for reviewers";
+    let waits = |t: &Value| t["data"]["from_review"].is_number() && t["state"] == "AWAITING_REVIEW";
+    let ticket = world.ticket_where(pr, what, waits).await;
+    let review = world.wait_for(pr, "CANCELLED").await;
+    assert_eq!(review["data"]["adopted_in"], ticket["id"]);
+    assert_eq!(ticket["data"]["from_review"], review["id"]);
+    let reason = format!("adopted in ticket {}", ticket["id"]);
+    assert_eq!(review["reason"], reason.as_str());
+    assert_eq!(
+        kinds(&world)[..2],
+        ["review_pr", "address_review"],
+        "fixes first"
+    );
+    assert_eq!(reviews_by_the_bot(&world, pr).len(), 1, "no review since");
+    (world, pr, alice_head, comment, ticket)
+}
+
+/// Amaru reviews alice's pull request and a person takes it over: the new pull
+/// request holds her commits and the fix, and supersedes hers.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pull_request_under_review_is_taken_over() {
+    let (world, pr, alice_head, comment, ticket) = Box::pin(adopted_under_review("takeover")).await;
+    let new = took_over(&world, pr, &ticket, &alice_head).await;
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(comment.id);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    let branch = format!("{}:docs.txt", new.pr.unwrap().head_ref);
+    assert_eq!(
+        git(&world.hub.repo_path("bot/app"), &["show", &branch]).await,
+        "docs"
+    );
+    check_invariants(&world);
+}
+
+/// The same with a babysit: the fix is on alice's branch, and the thread of the
+/// finding is answered.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pull_request_under_review_is_babysat() {
+    let (world, pr, _, comment, ticket) = Box::pin(adopted_under_review("babysit")).await;
+    assert_eq!(ticket["pr_number"], pr);
+    let fork = world.hub.repo_path("alice/app");
+    let pushed = format!("{ALICE_BRANCH}:docs.txt");
+    assert_eq!(git(&fork, &["show", &pushed]).await, "docs");
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(comment.id);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
     check_invariants(&world);
 }
 
@@ -8506,6 +8828,56 @@ async fn answer_review(world: &World, pr: u64, answer: &Value) {
     world.wait_for(pr, "BLOCKED").await;
     assert!(reviews_by_the_bot(world, pr).is_empty());
     let approval = open_approval(world).await;
+    let path = format!("/api/interventions/{}/answer", approval["id"]);
+    let (status, answered) = call(world, "POST", &path, answer).await;
+    assert_eq!(status, 200, "{answered}");
+}
+
+const PROMOTE: Setup = Setup {
+    project: "promote: on_ready\n",
+    ..DEFAULT
+};
+
+/// The step turn that drafts the upstream description.
+fn draft(body: &str) -> Value {
+    let result = json!({ "contract": 2, "outcome": "completed", "summary": "Drafted",
+                         "outputs": { "pr_body": body } });
+    json!({ "when": "step", "result": result })
+}
+
+/// The agent's step turns on a fork-first ticket: the work, then `rest`.
+fn contributor_turns(rest: &[Value]) -> Value {
+    let mut turns = vec![json!({ "when": "step", "files": { "feature.txt": "done\n" } })];
+    turns.extend_from_slice(rest);
+    json!({ "turns": turns })
+}
+
+/// The pull request inside the fork: from the bot's branch, referring to
+/// the upstream issue without closing it, and none upstream yet.
+fn opened_inside_the_fork(world: &World, number: u64, ticket: &Value) -> u64 {
+    assert!(world.hub.pulls("me/app").is_empty(), "nothing upstream yet");
+    let pulls = world.hub.pulls("bot/app");
+    assert_eq!(pulls.len(), 1, "{pulls:#?}");
+    let pr = pulls[0].pr.clone().unwrap();
+    assert_eq!(pr.head_ref, ticket["branch"].as_str().unwrap());
+    let body = &pulls[0].body;
+    assert!(body.contains(&format!("Refs me/app#{number}")), "{body}");
+    assert!(!body.contains("Fixes"), "{body}");
+    assert_eq!(ticket["pr_number"], pulls[0].number);
+    pulls[0].number
+}
+
+/// Press Promote, and give back the approval of the drafts.
+async fn promote(world: &World, number: u64, ticket: &Value) -> Value {
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    let path = format!("/api/tickets/{}/promote", ticket["id"]);
+    let (status, answer) = call(world, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{answer}");
+    world.wait_for(number, "BLOCKED").await;
+    open_approval(world).await
+}
+
+async fn answer_approval(world: &World, approval: &Value, answer: &Value) {
     let path = format!("/api/interventions/{}/answer", approval["id"]);
     let (status, answered) = call(world, "POST", &path, answer).await;
     assert_eq!(status, 200, "{answered}");
@@ -8645,5 +9017,1414 @@ async fn a_project_reviews_with_a_workflow_of_its_own() {
     }
     // The first step's reviewer took no second turn.
     assert_eq!(kinds(&world), ["review_pr"; 3]);
+    check_invariants(&world);
+}
+
+/// The upstream pull request, from the fork branch, fixing the issue, with
+/// the fork one closed. Gives back its number.
+async fn opened_upstream(world: &World, number: u64, fork_pr: u64, body: &str) -> u64 {
+    world
+        .until("the upstream pull request opens", |w| {
+            w.hub.pulls("me/app").len() == 1
+        })
+        .await;
+    world
+        .until("the fork pull request closes", |w| {
+            !w.hub.item("bot/app", fork_pr).unwrap().open
+        })
+        .await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pulls = world.hub.pulls("me/app");
+    let pr = pulls[0].pr.clone().unwrap();
+    assert_eq!(pr.head_repo, "bot/app");
+    assert_eq!(pr.head_ref, ticket["branch"].as_str().unwrap());
+    let opened = &pulls[0].body;
+    assert!(
+        opened.starts_with(&format!("{body}\n\nFixes #{number}")),
+        "{opened}"
+    );
+    assert_eq!(ticket["pr_number"], pulls[0].number);
+    pulls[0].number
+}
+
+/// The issue links the upstream pull request; its merge ends the ticket and
+/// closes the issue, and promotion created no issue.
+async fn merged_upstream(world: &World, number: u64, upstream: u64) {
+    let item = world.hub.item("me/app", number).unwrap();
+    let link = format!("Amaru opened me/app#{upstream} for this issue.");
+    let linked = bot_comments(&item).filter(|c| c.contains(&link)).count();
+    assert_eq!(linked, 1, "{:#?}", item.comments);
+    world.hub.merge("me/app", upstream).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    assert!(!world.hub.item("me/app", number).unwrap().open);
+    let after = world.hub.item("me/app", upstream + 1);
+    assert!(after.is_none(), "an item was created: {after:#?}");
+    check_invariants(world);
+}
+
+/// Which list of the page, waiting for `you` or for `others`, shows
+/// `ticket`, checked against the `waiting_on` of the list and of its page.
+async fn listed_waiting_on(world: &World, ticket: &Value) -> Option<&'static str> {
+    let mut found = None;
+    for side in ["you", "others"] {
+        let path = format!("/api/tickets?page=1&per_page=100&waiting_on={side}");
+        let (status, page) = call(world, "GET", &path, &Value::Null).await;
+        assert_eq!(status, 200, "{page}");
+        let tickets = page["tickets"].as_array().unwrap();
+        if let Some(t) = tickets.iter().find(|t| t["id"] == ticket["id"]) {
+            assert_eq!(found, None, "listed on both sides: {page}");
+            assert_eq!(t["waiting_on"], side, "{t}");
+            found = Some(side);
+        }
+    }
+    let path = format!("/api/tickets/{}", ticket["id"]);
+    let (_, page) = call(world, "GET", &path, &Value::Null).await;
+    assert_eq!(page["waiting_on"], json!(found), "{page}");
+    found
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn promotes_an_upstream_issue_after_approval() {
+    let mut world = World::new(&PROMOTE).await;
+    let body = "Adds the feature the issue asks for.";
+    world.scenario(&contributor_turns(&[draft(body)]));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    // Its pull request is inside the fork: the user reviews it.
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("you"));
+    let approval = promote(&world, number, &ticket).await;
+    // The drafts wait for the user's approval.
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("you"));
+    assert_eq!(
+        approval["request"]["shown"]["prepare_upstream.pr_body"],
+        body
+    );
+    assert!(
+        world.hub.pulls("me/app").is_empty(),
+        "nothing before the approval"
+    );
+    answer_approval(&world, &approval, &json!({"approved": true})).await;
+    let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    // Upstream, the project's reviewers (`review.by: others`) have it.
+    assert_eq!(listed_waiting_on(&world, &ticket).await, Some("others"));
+    merged_upstream(&world, number, upstream).await;
+    assert_eq!(listed_waiting_on(&world, &ticket).await, None);
+    check_invariants(&world);
+}
+
+/// "Work on the fork first" switched on from the page while the ticket waits
+/// for its dependency: once it starts, its pull request opens inside the
+/// fork, and from then on the switch is refused.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_ticket_switched_to_the_fork_before_it_starts_works_there() {
+    let mut world = World::new(&DEFAULT).await;
+    world.scenario(&contributor_turns(&[]));
+    let blocker = issue("Lay the groundwork", &[]);
+    let blocker = world.hub.open_issue("me/app", blocker).unwrap();
+    // Claimed by hand: the intake leaves an issue whose dependency has no
+    // pull request alone.
+    let mut wanted = issue("Add a feature", &[]);
+    wanted.body = format!("Depends on #{blocker}");
+    let number = world.hub.open_issue("me/app", wanted).unwrap();
+    world.start();
+    claimed(&world, &format!("me/app#{number}"), "").await;
+    let ticket = world.wait_for(number, "WAITING").await;
+    assert_eq!(ticket["fork_first"], false, "{ticket}");
+    assert!(ticket["fork_first_refusal"].is_null(), "{ticket}");
+    let path = format!("/api/tickets/{}/fork-first", ticket["id"]);
+    let on = json!({ "fork_first": true });
+    let (status, answer) = call(&world, "POST", &path, &on).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["push_to"], "bot/app", "{answer}");
+    world.hub.close("me/app", blocker).unwrap();
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    opened_inside_the_fork(&world, number, &ticket);
+    assert!(ticket["promote_refusal"].is_null(), "{ticket}");
+    let off = json!({ "fork_first": false });
+    let (status, refused) = call(&world, "POST", &path, &off).await;
+    assert_eq!(status, 422, "{refused}");
+    check_invariants(&world);
+}
+
+/// Reject the drafts with a comment: the agent reads it, and its rework
+/// lands on the fork branch.
+async fn reject_to_the_fork(world: &World, number: u64, ticket: &Value, approval: &Value) {
+    let no = json!({"approved": false, "comment": "Mention the migration"});
+    answer_approval(world, approval, &no).await;
+    world
+        .until("the agent reads why", |w| {
+            w.turns().iter().any(|t| {
+                t["kind"] == "guidance"
+                    && t["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Mention the migration")
+            })
+        })
+        .await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    let fork = world.hub.repo_path("bot/app");
+    let branch = format!("{}:migration.txt", ticket["branch"].as_str().unwrap());
+    let rework = git(&fork, &["show", &branch]).await;
+    assert_eq!(rework, "up", "the rework is on the fork");
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_rejected_promotion_goes_back_to_the_fork() {
+    let mut world = World::new(&PROMOTE).await;
+    let body = "Adds the feature, with the migration.";
+    let rework = json!({ "when": "guidance", "files": { "migration.txt": "up\n" } });
+    world.scenario(&contributor_turns(&[
+        draft("First draft."),
+        rework,
+        draft(body),
+    ]));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    let approval = promote(&world, number, &ticket).await;
+    reject_to_the_fork(&world, number, &ticket, &approval).await;
+    assert!(world.hub.pulls("me/app").is_empty());
+    let approval = promote(&world, number, &ticket).await;
+    answer_approval(&world, &approval, &json!({"approved": true})).await;
+    let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    merged_upstream(&world, number, upstream).await;
+}
+
+/// Every request that closes fork pull request `pr` fails, `times` times.
+fn fail_fork_close(world: &World, pr: u64, times: u32) {
+    world.hub.fail(Fault {
+        method: "PATCH".into(),
+        path: format!("/repos/bot/app/pulls/{pr}"),
+        status: 502,
+        after: false,
+        times,
+        // The close, not an edit of the description.
+        body_has: Some("\"state\"".into()),
+    });
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn promotes_once_after_a_crash_during_promote() {
+    let mut world = World::new(&PROMOTE).await;
+    let body = "Adds the feature the issue asks for.";
+    world.scenario(&contributor_turns(&[draft(body)]));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    let approval = promote(&world, number, &ticket).await;
+    // The daemon dies with the upstream pull request open and the fork one
+    // not closed yet.
+    fail_fork_close(&world, fork_pr, 1000);
+    answer_approval(&world, &approval, &json!({"approved": true})).await;
+    world
+        .until("the upstream pull request opens", |w| {
+            w.hub.pulls("me/app").len() == 1
+        })
+        .await;
+    world.kill().await;
+    world.hub.clear_faults();
+    world.start();
+    let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    assert_eq!(
+        world.hub.pulls("me/app").len(),
+        1,
+        "one upstream pull request"
+    );
+    merged_upstream(&world, number, upstream).await;
+}
+
+/// GitHub posts the comment that links the upstream pull request, but its
+/// answer is lost: the next attempt finds the comment, though the bot is an
+/// ordinary account, and does not post it again.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn links_the_upstream_pull_request_once_when_the_answer_is_lost() {
+    let mut world = World::new(&PROMOTE).await;
+    let body = "Adds the feature the issue asks for.";
+    world.scenario(&contributor_turns(&[draft(body)]));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let fork_pr = opened_inside_the_fork(&world, number, &ticket);
+    let approval = promote(&world, number, &ticket).await;
+    world.hub.fail(Fault {
+        method: "POST".into(),
+        path: format!("/repos/me/app/issues/{number}/comments"),
+        status: 502,
+        after: true,
+        times: 1,
+        body_has: None,
+    });
+    answer_approval(&world, &approval, &json!({"approved": true})).await;
+    let upstream = opened_upstream(&world, number, fork_pr, body).await;
+    merged_upstream(&world, number, upstream).await;
+}
+
+const FORK_ISSUES: Setup = Setup {
+    intake: ", fork_issues: true",
+    ..DEFAULT
+};
+const FORK: &str = "fork:bot/app";
+
+/// The step turn that drafts the upstream issue and pull request.
+fn draft_issue(pr_body: &str, title: &str) -> Value {
+    let outputs = json!({ "pr_body": pr_body, "upstream_title": title,
+                          "upstream_body": format!("{title}: what the work found.") });
+    let result = json!({ "contract": 2, "outcome": "completed", "summary": "Drafted",
+                         "outputs": outputs });
+    json!({ "when": "step", "result": result })
+}
+
+/// The bot's fork `bot/app`, with its issues turned on, as a person sets it
+/// up to take tickets from it.
+async fn fork_with_issues(world: &World) {
+    world.hub.fork("me/app", "bot").await.unwrap();
+    world.hub.enable_issues("bot/app").unwrap();
+}
+
+/// Open a labelled issue on the fork.
+fn fork_issue(world: &World, title: &str) -> u64 {
+    let opened = world.hub.open_issue("bot/app", issue(title, &["amaru"]));
+    opened.unwrap()
+}
+
+/// Press Promote on a fork ticket, and give back the approval of the drafts.
+async fn promote_fork(world: &World, number: u64) -> Value {
+    let ticket = world
+        .wait_for_kind(Some(FORK), number, "AWAITING_REVIEW")
+        .await;
+    let path = format!("/api/tickets/{}/promote", ticket["id"]);
+    let (status, answer) = call(world, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{answer}");
+    world.wait_for_kind(Some(FORK), number, "BLOCKED").await;
+    open_approval(world).await
+}
+
+/// The pull request inside the fork for fork issue `number`: it refers to the
+/// fork issue without closing it. Gives back its number.
+fn fork_pull_request(world: &World, number: u64, ticket: &Value) -> u64 {
+    let branch = ticket["branch"].as_str().unwrap();
+    assert!(
+        branch.starts_with(&format!("amaru/fork-{number}-")),
+        "{branch}"
+    );
+    let pulls = world.hub.pulls("bot/app");
+    let pull = pulls
+        .iter()
+        .find(|p| p.pr.as_ref().unwrap().head_ref == branch);
+    let pull = pull.unwrap_or_else(|| panic!("no fork pull request: {pulls:#?}"));
+    assert_eq!(
+        closing_line(&pull.body),
+        format!("Refs bot/app#{number}"),
+        "{}",
+        pull.body
+    );
+    assert_eq!(ticket["pr_number"], pull.number);
+    pull.number
+}
+
+/// The upstream issue promotion opened for fork issue `number`, from the
+/// agent's draft and with the marker that finds it again.
+fn upstream_issue_of(world: &World, number: u64, title: &str) -> u64 {
+    let marker = format!("<!-- amaru:promoted-from bot/app#{number} -->");
+    let item = (1..=20)
+        .filter_map(|n| world.hub.item("me/app", n))
+        .find(|i| i.pr.is_none() && i.body.contains(&marker));
+    let item = item.unwrap_or_else(|| panic!("no upstream issue for bot/app#{number}"));
+    assert_eq!(item.title, title);
+    assert!(
+        item.body
+            .starts_with(&format!("{title}: what the work found.")),
+        "{}",
+        item.body
+    );
+    item.number
+}
+
+/// The upstream pull request from the fork branch, fixing `issue`.
+async fn upstream_pull_of(world: &World, branch: &str, body: &str, issue: u64) -> u64 {
+    world
+        .until("the upstream pull request opens", |w| {
+            let pulls = w.hub.pulls("me/app");
+            pulls
+                .iter()
+                .any(|p| p.pr.as_ref().unwrap().head_ref == branch)
+        })
+        .await;
+    let pulls = world.hub.pulls("me/app");
+    let pull = pulls
+        .iter()
+        .find(|p| p.pr.as_ref().unwrap().head_ref == branch)
+        .unwrap();
+    assert_eq!(pull.pr.as_ref().unwrap().head_repo, "bot/app");
+    let opens = format!("{body}\n\nFixes #{issue}");
+    assert!(pull.body.starts_with(&opens), "{}", pull.body);
+    pull.number
+}
+
+/// The bot's comments on fork issue `number`.
+fn fork_comments(world: &World, number: u64) -> Vec<String> {
+    let item = world.hub.item("bot/app", number).unwrap();
+    bot_comments(&item).map(str::to_owned).collect()
+}
+
+/// Merging the upstream pull request ends the fork ticket: the fork issue is
+/// closed with a link, the upstream issue by the pull request.
+async fn merged_fork_issue(world: &World, number: u64, issue: u64, upstream: u64) {
+    world.hub.merge("me/app", upstream).await.unwrap();
+    world.wait_for_kind(Some(FORK), number, "DONE").await;
+    world
+        .until("the fork issue closes", |w| {
+            !w.hub.item("bot/app", number).unwrap().open
+        })
+        .await;
+    let merged = format!("Merged upstream in me/app#{upstream}.");
+    assert!(fork_comments(world, number).contains(&merged));
+    assert!(!world.hub.item("me/app", issue).unwrap().open);
+    let comments = fork_comments(world, number);
+    let mut once = comments.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), comments.len(), "{comments:#?}");
+    check_invariants(world);
+}
+
+/// Wait until the ticket for fork issue `number` is in `state`.
+async fn fork_ticket(world: &World, number: u64, state: &str) -> Value {
+    world.wait_for_kind(Some(FORK), number, state).await
+}
+
+/// Press Promote on fork issue `number`'s ticket and approve the drafts.
+async fn promote_and_approve(world: &World, number: u64) -> Value {
+    let approval = promote_fork(world, number).await;
+    answer_approval(world, &approval, &json!({"approved": true})).await;
+    approval
+}
+
+/// A project that takes its fork's issues, with the scripted `turns`, and
+/// fork issue "Add a feature" open: the world and the issue's number.
+async fn fork_issue_world(turns: &[Value]) -> (World, u64) {
+    let world = World::new(&FORK_ISSUES).await;
+    fork_with_issues(&world).await;
+    world.scenario(&contributor_turns(turns));
+    let number = fork_issue(&world, "Add a feature");
+    (world, number)
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn promotes_a_fork_issue_upstream() {
+    let body = "Adds the feature.";
+    let (mut world, number) = fork_issue_world(&[draft_issue(body, "Add the feature")]).await;
+    world.start();
+    let ticket = fork_ticket(&world, number, "AWAITING_REVIEW").await;
+    let fork_pr = fork_pull_request(&world, number, &ticket);
+    assert!(world.hub.pulls("me/app").is_empty(), "nothing upstream yet");
+    let approval = promote_and_approve(&world, number).await;
+    let shown = &approval["request"]["shown"]["prepare_upstream.upstream_title"];
+    assert_eq!(shown, "Add the feature");
+    let branch = ticket["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, body, 1).await;
+    let issue = upstream_issue_of(&world, number, "Add the feature");
+    world
+        .until("the fork pull request closes", |w| {
+            !w.hub.item("bot/app", fork_pr).unwrap().open
+        })
+        .await;
+    let told = format!("Amaru promoted this work upstream: me/app#{issue} and me/app#{upstream}.");
+    world
+        .until("the fork issue links the upstream work", |w| {
+            fork_comments(w, number).contains(&told)
+        })
+        .await;
+    merged_fork_issue(&world, number, issue, upstream).await;
+}
+
+/// How many times the bot said it opened a pull request on `repo`'s `number`.
+fn opened_notes(world: &World, repo: &str, number: u64) -> usize {
+    let item = world.hub.item(repo, number).unwrap();
+    let notes = bot_comments(&item).filter(|c| c.starts_with("Amaru opened"));
+    notes.count()
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn fork_and_upstream_issues_with_the_same_number() {
+    let (mut world, fork) = fork_issue_world(&[]).await;
+    let labelled = issue("Add a feature", &["amaru"]);
+    let upstream = world.hub.open_issue("me/app", labelled).unwrap();
+    assert_eq!(upstream, fork, "the same number in both");
+    world.start();
+    let from_fork = fork_ticket(&world, fork, "AWAITING_REVIEW").await;
+    let own = world
+        .wait_for_kind(Some("github"), fork, "AWAITING_REVIEW")
+        .await;
+    assert_ne!(from_fork["id"], own["id"]);
+    // The fork issue's pull request is inside the fork, the upstream issue's
+    // upstream, each on its own branch.
+    fork_pull_request(&world, fork, &from_fork);
+    let pulls = world.hub.pulls("me/app");
+    assert_eq!(pulls.len(), 1, "{pulls:#?}");
+    let head = &pulls[0].pr.as_ref().unwrap().head_ref;
+    assert_eq!(head, own["branch"].as_str().unwrap());
+    let body = &pulls[0].body;
+    assert!(
+        closing_line(body).starts_with(&format!("Closes #{fork}")),
+        "{body}"
+    );
+    assert_eq!(world.hub.pulls("bot/app").len(), 1);
+    // Each issue was told on its own repository.
+    let notes = (
+        opened_notes(&world, "me/app", fork),
+        opened_notes(&world, "bot/app", fork),
+    );
+    assert_eq!(notes, (1, 1));
+    check_invariants(&world);
+}
+
+/// GitHub opens the upstream issue but the answer is lost, and the daemon
+/// dies before it could save anything; it starts again.
+async fn crash_while_opening_the_upstream_issue(world: &mut World, number: u64) {
+    let approval = promote_fork(world, number).await;
+    world.hub.fail(Fault {
+        method: "POST".into(),
+        path: "/repos/me/app/issues".into(),
+        status: 502,
+        after: true,
+        times: 1,
+        body_has: None,
+    });
+    answer_approval(world, &approval, &json!({"approved": true})).await;
+    world
+        .until("the upstream issue opens", |w| {
+            w.hub.item("me/app", 1).is_some()
+        })
+        .await;
+    world.kill().await;
+    world.hub.clear_faults();
+    world.start();
+}
+
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn promotes_one_issue_after_a_crash_during_promote() {
+    let body = "Adds the feature.";
+    let (mut world, number) = fork_issue_world(&[draft_issue(body, "Add the feature")]).await;
+    world.start();
+    let ticket = fork_ticket(&world, number, "AWAITING_REVIEW").await;
+    crash_while_opening_the_upstream_issue(&mut world, number).await;
+    let branch = ticket["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, body, 1).await;
+    let issue = upstream_issue_of(&world, number, "Add the feature");
+    assert_eq!(issue, 1);
+    let items = (1..=upstream).filter_map(|n| world.hub.item("me/app", n));
+    let issues = items.filter(|i| i.pr.is_none()).count();
+    assert_eq!(issues, 1, "one upstream issue");
+    merged_fork_issue(&world, number, issue, upstream).await;
+}
+
+/// The commits and files an upstream pull request from fork branch `branch`
+/// adds to upstream's `main`.
+async fn upstream_change(world: &World, branch: &str) -> (String, String) {
+    let scratch = world.root().join("scratch");
+    let upstream = world.hub.repo_path("me/app").display().to_string();
+    let fork = world.hub.repo_path("bot/app").display().to_string();
+    git(world.root(), &["clone", "-q", &upstream, "scratch"]).await;
+    git(&scratch, &["fetch", "-q", &fork, branch]).await;
+    let count = ["rev-list", "--count", "origin/main..FETCH_HEAD"];
+    let commits = git(&scratch, &count).await;
+    let names = ["diff", "--name-only", "origin/main...FETCH_HEAD"];
+    let files = git(&scratch, &names).await;
+    (commits, files)
+}
+
+/// Fork issue "Extend the feature", which depends on the fork issue `parent`,
+/// and both tickets in review: the child's number, and both tickets.
+async fn stacked_fork_tickets(world: &mut World, parent: u64) -> (u64, Value, Value) {
+    let mut extend = issue("Extend the feature", &["amaru"]);
+    extend.body = format!("Depends on #{parent}");
+    let child = world.hub.open_issue("bot/app", extend).unwrap();
+    world.start();
+    let first = fork_ticket(world, parent, "AWAITING_REVIEW").await;
+    let second = fork_ticket(world, child, "AWAITING_REVIEW").await;
+    let child_pr = fork_pull_request(world, child, &second);
+    let item = world.hub.item("bot/app", child_pr).unwrap();
+    let base = item.pr.unwrap().base;
+    assert_eq!(
+        base,
+        first["branch"].as_str().unwrap(),
+        "on the parent's branch"
+    );
+    (child, first, second)
+}
+
+/// Promote is refused for `ticket` while its parent is not done.
+async fn promote_refused(world: &World, ticket: &Value) {
+    let path = format!("/api/tickets/{}/promote", ticket["id"]);
+    let (status, refused) = call(world, "POST", &path, &json!({})).await;
+    assert_ne!(status, 200, "{refused}");
+    let said = refused.to_string();
+    assert!(said.contains("promote it once that one is done"), "{said}");
+}
+
+/// Wait until `ticket` sits on the project's base, its parent merged.
+async fn moved_to_main(world: &World, ticket: &Value) {
+    let path = format!("/api/tickets/{}/events?after=0", ticket["id"]);
+    for _ in 0..240 {
+        let (_, log) = call(world, "GET", &path, &Value::Null).await;
+        let events = log["events"].as_array().unwrap();
+        if events.iter().any(|e| e["kind"] == "RETARGETED") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("never moved to main\n{}", world.log());
+}
+
+/// Fork issue #2 depends on fork issue #1: its pull request inside the fork
+/// targets #1's branch, and it cannot be promoted before #1 is done. Once #1
+/// merged upstream, it goes upstream on `main` with only its own commit.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_stacked_fork_ticket_promotes_after_its_parent_merges() {
+    // The parent implements first (the child waits for its pull request),
+    // with the default `feature.txt`; the child adds its own file.
+    let parent_work = json!({ "when": "implement" });
+    let child_work = json!({ "when": "implement", "files": { "child.txt": "child\n" } });
+    let first_draft = draft_issue("Adds the feature.", "Add the feature");
+    let second_draft = draft_issue("Extends it.", "Extend the feature");
+    let turns = [parent_work, child_work, first_draft, second_draft];
+    let (mut world, parent) = fork_issue_world(&turns).await;
+    let (child, first, second) = stacked_fork_tickets(&mut world, parent).await;
+    promote_refused(&world, &second).await;
+    // The parent goes upstream and merges.
+    promote_and_approve(&world, parent).await;
+    let branch = first["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, "Adds the feature.", 1).await;
+    let issue = upstream_issue_of(&world, parent, "Add the feature");
+    merged_fork_issue(&world, parent, issue, upstream).await;
+    // Then the child, onto `main` with its own commit only. It awaits review
+    // already, and leaves that state to move there: wait for the move.
+    moved_to_main(&world, &second).await;
+    promote_and_approve(&world, child).await;
+    let branch = second["branch"].as_str().unwrap();
+    let upstream = upstream_pull_of(&world, branch, "Extends it.", upstream + 1).await;
+    let pull = world.hub.item("me/app", upstream).unwrap();
+    assert_eq!(pull.pr.unwrap().base, "main");
+    let (commits, files) = upstream_change(&world, branch).await;
+    assert_eq!((commits.as_str(), files.as_str()), ("1", "child.txt"));
+    let issue = upstream_issue_of(&world, child, "Extend the feature");
+    merged_fork_issue(&world, child, issue, upstream).await;
+}
+
+// --- Remote host scenarios ---
+
+/// Hosts take every ticket: the daemon's machine works on none of its own
+/// (`max_parallel: 0`), so a scenario does not race the host's first poll
+/// — without it the daemon claims and starts the ticket here before the
+/// host has said hello.
+const HOST_SETUP: Setup = Setup {
+    daemon: HOSTS_ON,
+    policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 0",
+    ..DEFAULT
+};
+
+/// Wait for the daemon's /api/hosts to show `name` as online.
+async fn wait_host_online(world: &World, name: &str) {
+    for _ in 0..120 {
+        let url = world.url("/api/hosts").await;
+        let out = Command::new("curl")
+            .args(["-sS", "--noproxy", "*", "--max-time", "2", &url])
+            .output()
+            .await
+            .unwrap();
+        let hosts: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if let Some(arr) = hosts.as_array() {
+            let found = arr.iter().any(|h| h["name"] == name && h["online"] == true);
+            if found {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "host {name} never came online\n--- daemon log ---\n{}",
+        world.log()
+    );
+}
+
+/// The server has no worktrees and the host has a worktree under its root.
+fn assert_work_on_host(world: &World, host: &str, ticket: &Value) {
+    let server_worktrees = world.root().join("state/repos/me/app/worktrees");
+    assert!(
+        !server_worktrees.exists(),
+        "the server should not have worktrees"
+    );
+    let host_root = world.root().join(format!("host-{host}"));
+    assert!(host_root.join("repos").exists(), "the host has repos");
+    let wt = ticket["worktree"]
+        .as_str()
+        .unwrap_or_else(|| panic!("ticket has no worktree: {ticket:#?}"));
+    let wt = std::fs::canonicalize(wt).unwrap_or_else(|_| PathBuf::from(wt));
+    let root = std::fs::canonicalize(&host_root).unwrap_or(host_root);
+    assert!(
+        wt.starts_with(&root),
+        "worktree {wt:?} is not under the host root {root:?}"
+    );
+    assert!(wt.exists(), "worktree directory {wt:?} does not exist");
+}
+
+/// Scenario 1: an issue becomes a PR, a review is answered, and the PR is
+/// merged. The server never creates a worktree and the host does.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_takes_an_issue_to_a_merged_pull_request() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [docs] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(ticket["host"], "mac1");
+    assert_work_on_host(&world, "mac1", &ticket);
+    let review = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please add documentation")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+    let before = world.wait_for(number, "AWAITING_REVIEW").await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    assert_worktree_gone(&world, &before).await;
+    check_invariants(&world);
+}
+
+/// An issue taken to a pull request waiting for review on host `mac1`,
+/// whose implement turn leaves build output: the ticket and its worktree.
+async fn reviewed_on_mac1(world: &mut World) -> (Value, PathBuf) {
+    world.scenario(&json!({ "turns": [build_output_turns()["turns"][0].clone()] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+    assert_work_on_host(world, "mac1", &ticket);
+    let worktree = PathBuf::from(ticket["worktree"].as_str().unwrap());
+    assert!(worktree.join("build-out/big").exists());
+    (ticket, worktree)
+}
+
+/// The worktree of host `host` the Disk page lists, which it offers to
+/// free the build output of.
+async fn cleanable_on(world: &World, host: &str) -> Value {
+    let (status, page) = call(world, "GET", "/api/worktrees", &Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let listed: Vec<&Value> = (page["worktrees"].as_array().unwrap().iter())
+        .filter(|w| w["host"] == host)
+        .collect();
+    assert_eq!(listed.len(), 1, "{page}");
+    assert_eq!(listed[0]["build"]["cleanable"], true, "{page}");
+    listed[0].clone()
+}
+
+/// The payloads of the ticket's events of `kind`.
+async fn payloads(world: &World, ticket: &Value, kind: &str) -> Vec<Value> {
+    let events = format!("/api/tickets/{}/events?after=0", ticket["id"]);
+    let (_, page) = call(world, "GET", &events, &Value::Null).await;
+    (page["events"].as_array().unwrap().iter())
+        .filter(|e| e["kind"] == kind)
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+/// The build output of a worktree kept for review on a host is freed there
+/// when a person asks from the Disk page, and nothing else: the checkout,
+/// the branch and the scratch file stay. Fails if the request only covers
+/// the daemon's machine, or acts on a path of the daemon's disk.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_hosts_reviewed_worktree_has_its_build_output_freed_on_request() {
+    // An hour idle: the daemon does not free it by itself during the test.
+    let setup = Setup {
+        project: "workspace:\n  clean: {run: \"rm -rf build-out\", after: 1h}\n",
+        ..HOST_SETUP
+    };
+    let mut world = World::new(&setup).await;
+    let (ticket, worktree) = reviewed_on_mac1(&mut world).await;
+    let listed = cleanable_on(&world, "mac1").await;
+
+    let request = json!({
+        "build": true,
+        "worktrees": [{ "host": "mac1", "path": listed["path"] }],
+    });
+    let (status, freed) = call(&world, "POST", "/api/worktrees/clean", &request).await;
+    assert_eq!(status, 200, "{freed}");
+    assert_eq!(freed["freed"][0]["host"], "mac1", "{freed}");
+    assert_eq!(freed["offline"], json!([]), "{freed}");
+    assert!(!worktree.join("build-out").exists());
+    let scratch = std::fs::read_to_string(worktree.join("scratch.txt")).unwrap();
+    assert_eq!(scratch, "kept\n");
+    assert!(worktree.join("feature.txt").exists());
+    assert!(worktree.join(".amaru/build-cleaned").exists());
+    let branch = git(&worktree, &["branch", "--show-current"]).await;
+    assert_eq!(branch, ticket["branch"].as_str().unwrap());
+    let cleaned = payloads(&world, &ticket, "BUILD_CLEANED").await;
+    assert_eq!(cleaned.len(), 1, "{cleaned:?}");
+    assert_eq!(cleaned[0]["host"], "mac1");
+    check_invariants(&world);
+}
+
+async fn assert_worktree_gone(world: &World, before: &Value) {
+    let log = world.log();
+    assert!(
+        !log.contains("cannot remove the worktree"),
+        "removal error in log"
+    );
+    if let Some(wt) = before["worktree"].as_str() {
+        let wt = PathBuf::from(wt);
+        for _ in 0..40 {
+            if !wt.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(!wt.exists(), "worktree directory should be gone: {wt:?}");
+    }
+}
+
+/// Scenario 2: two hosts and two issues. Each ticket is assigned to a
+/// different host and both reach a pull request.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn two_hosts_work_two_issues_at_the_same_time() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let n1 = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]))
+        .unwrap();
+    let n2 = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    world.start_host("mac2").await;
+    wait_host_online(&world, "mac1").await;
+    wait_host_online(&world, "mac2").await;
+    // Both tickets get assigned and reach a pull request.
+    let (t1, t2) = tokio::join!(
+        world.wait_for(n1, "AWAITING_REVIEW"),
+        world.wait_for(n2, "AWAITING_REVIEW"),
+    );
+    assert_ne!(t1["host"], t2["host"], "each ticket on its own host");
+    assert_eq!(world.hub.pulls("me/app").len(), 2);
+    check_invariants(&world);
+}
+
+/// The path of `ticket`'s worktree as the Disk page lists it on `host`,
+/// with the host available and its free space known.
+async fn listed_on_host(world: &World, host: &str, ticket: &Value) -> String {
+    let page = world.api_get("/api/worktrees", &[]).await;
+    let worktrees = page["worktrees"].as_array().unwrap();
+    let entry = (worktrees.iter())
+        .find(|w| w["host"] == host && w["ticket"] == ticket["id"])
+        .unwrap_or_else(|| panic!("the host's worktree is not listed: {page:#}"));
+    assert_eq!(entry["usage"], "active");
+    assert!(
+        worktrees.iter().all(|w| w["host"] == host),
+        "the server has no worktree: {page:#}"
+    );
+    assert_eq!(page["hosts"][0]["name"], host);
+    assert_eq!(page["hosts"][0]["available"], true);
+    assert!(page["hosts"][0]["disk"]["free_bytes"].as_u64().unwrap() > 0);
+    entry["path"].as_str().unwrap().to_owned()
+}
+
+/// Scenario: the Disk page lists the worktree of a ticket on a host, with
+/// its size measured on the host and the host's free space.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_hosts_worktree_shows_on_the_disk_page_with_a_size() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let big = "x".repeat(20_000);
+    let files = json!({ "feature.txt": "feature\n", "big.txt": big });
+    let turn = json!({ "when": "implement", "files": files });
+    world.scenario(&json!({ "turns": [turn] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+
+    let path = listed_on_host(&world, "mac1", &ticket).await;
+    let query = [("path", path.as_str()), ("host", "mac1")];
+    let size = world.api_get("/api/worktrees/size", &query).await;
+    assert_eq!(size["host"], "mac1", "{size:#}");
+    assert!(size["bytes"].as_u64().unwrap() >= 20_000, "{size:#}");
+
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    assert_worktree_gone(&world, &ticket).await;
+    assert!(
+        !world.log().contains("(0 B)"),
+        "a size logged as 0 B:\n{}",
+        world.log()
+    );
+    check_invariants(&world);
+}
+
+/// The daemon's `/api/hosts`.
+async fn hosts_api(world: &World) -> Value {
+    let url = world.url("/api/hosts").await;
+    let out = Command::new("curl")
+        .args(["-sS", "--noproxy", "*", "--max-time", "2", &url])
+        .output()
+        .await
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+/// Script implement turns that wait until two of them run at once, then
+/// until the gate file exists; the gate's path.
+fn two_turns_side_by_side(world: &World) -> PathBuf {
+    let (running, go) = (world.root().join("running"), world.root().join("go"));
+    std::fs::create_dir_all(&running).unwrap();
+    let both = format!(
+        "touch {0}/$$; while [ $(ls {0} | wc -l) -lt 2 ]; do sleep 0.2; done; \
+         while [ ! -f {1} ]; do sleep 0.2; done",
+        running.display(),
+        go.display()
+    );
+    let turn = json!({ "when": "implement", "files": { "feature.txt": "done\n" }, "run": [both] });
+    world.scenario(&json!({ "turns": [turn, turn] }));
+    go
+}
+
+/// Wait until both scripted turns run, and check that `/api/hosts` shows
+/// both tickets on `mac1` with its two slots.
+async fn both_hold_the_host(world: &World) {
+    let running = world.root().join("running");
+    let started = |_: &World| std::fs::read_dir(&running).map_or(0, Iterator::count) == 2;
+    world
+        .until("both implement turns run at once", started)
+        .await;
+    let hosts = hosts_api(world).await;
+    assert_eq!(hosts[0]["name"], "mac1", "{hosts:#}");
+    assert_eq!(hosts[0]["slots"], 2, "{hosts:#}");
+    let held = hosts[0]["tickets"].as_array().map_or(0, Vec::len);
+    assert_eq!(held, 2, "both tickets hold the host: {hosts:#}");
+}
+
+/// Both tickets ran on `mac1`, each in its own worktree there, and each
+/// opened a pull request.
+fn on_their_own_worktrees_on_mac1(world: &World, t1: &Value, t2: &Value) {
+    for ticket in [t1, t2] {
+        assert_eq!(ticket["host"], "mac1");
+        assert_work_on_host(world, "mac1", ticket);
+    }
+    assert_ne!(
+        t1["worktree"], t2["worktree"],
+        "each ticket has its own worktree"
+    );
+    assert_eq!(world.hub.pulls("me/app").len(), 2);
+}
+
+/// Scenario 2b: one host with `slots: 2` and two issues. Each implement
+/// turn waits until both have started, so they only get past it when the
+/// host runs the two tickets side by side under one root; they then wait
+/// for the test to have looked at `/api/hosts`.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_with_two_slots_works_two_issues_at_the_same_time() {
+    let setup = Setup {
+        daemon: "hosts: {enabled: true, hosts: {mac1: {slots: 2}}}\n",
+        ..HOST_SETUP
+    };
+    let mut world = World::new(&setup).await;
+    let go = two_turns_side_by_side(&world);
+    let numbers = ["Feature one", "Feature two"].map(|title| {
+        world
+            .hub
+            .open_issue("me/app", issue(title, &["amaru"]))
+            .unwrap()
+    });
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    both_hold_the_host(&world).await;
+    std::fs::write(&go, "").unwrap();
+    let (t1, t2) = tokio::join!(
+        world.wait_for(numbers[0], "AWAITING_REVIEW"),
+        world.wait_for(numbers[1], "AWAITING_REVIEW"),
+    );
+    on_their_own_worktrees_on_mac1(&world, &t1, &t2);
+    check_invariants(&world);
+}
+
+/// Hosts on, and the daemon's machine at one ticket at once.
+const ONE_HERE_SETUP: Setup = Setup {
+    daemon: HOSTS_ON,
+    policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, max_parallel: 1",
+    ..DEFAULT
+};
+
+/// Change the policy as the settings page does.
+async fn set_policy(world: &World, changes: &Value) {
+    let (status, body) = call(world, "PUT", "/api/settings/policy", changes).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Scenario 2c: with hosts on and no host online, an issue starts on the
+/// daemon's machine. `max_parallel` goes to 0 while it implements: the
+/// ticket, whose worktree is here, still reaches its pull request and
+/// addresses a review, but a second labelled issue is not taken, since no
+/// machine takes new work. The page says the daemon is finishing one ticket.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn lowered_to_zero_a_ticket_under_way_still_reaches_its_pull_request() {
+    let mut world = World::new(&ONE_HERE_SETUP).await;
+    let (running, go) = gated_implement_then_docs(&world);
+    let first = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]));
+    let first = first.unwrap();
+    world.start();
+    world
+        .until("the implement turn runs", |_| running.exists())
+        .await;
+
+    set_policy(&world, &json!({ "max_parallel": 0 })).await;
+    let (_, policy) = api_json(&world, "GET", "/api/settings/policy").await;
+    assert_eq!(policy["finishing"], 1, "{policy:#}");
+    let second = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]));
+    let second = second.unwrap();
+    std::fs::write(&go, "").unwrap();
+    let ticket = world.wait_for(first, "AWAITING_REVIEW").await;
+    assert!(ticket["host"].is_null(), "it stayed here: {ticket:#}");
+    let pr = opened_from_the_fork(&world, first, &ticket).await;
+    ask_for_docs(&world, pr).await;
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    let tickets = world.tickets().await;
+    let taken = tickets.iter().any(|t| t["number"] == second);
+    assert!(!taken, "a new issue is not taken at 0: {tickets:#?}");
+    check_invariants(&world);
+}
+
+/// Script an implement turn that says it runs, then waits for the gate
+/// file, and an address-review turn; the marker and the gate.
+fn gated_implement_then_docs(world: &World) -> (PathBuf, PathBuf) {
+    let (running, go) = (world.root().join("running"), world.root().join("go"));
+    let gated = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.2; done",
+        running.display(),
+        go.display()
+    );
+    let implement =
+        json!({ "when": "implement", "files": { "feature.txt": "done\n" }, "run": [gated] });
+    let docs = json!({ "when": "address_review", "files": { "docs.txt": "docs\n" } });
+    world.scenario(&json!({ "turns": [implement, docs] }));
+    (running, go)
+}
+
+/// Request changes on `pr`, and wait until the bot answers.
+async fn ask_for_docs(world: &World, pr: u64) {
+    let review = Comment {
+        state: Some("CHANGES_REQUESTED".to_owned()),
+        ..by("me", "Please add documentation")
+    };
+    world.hub.add_review("me/app", pr, review).unwrap();
+    world.answered(pr).await;
+}
+
+/// Change the daemon file, and send the daemon a hangup to read it again;
+/// wait until `/api/hosts` gives `host` the `slots` it now has.
+async fn reload_host_slots(world: &World, host: &str, slots: u64) {
+    let path = world.root().join("daemon.yaml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hosts = format!("hosts: {{enabled: true, hosts: {{{host}: {{slots: {slots}}}}}}}\n");
+    assert!(text.contains(HOSTS_ON), "{text}");
+    std::fs::write(&path, text.replace(HOSTS_ON, &hosts)).unwrap();
+    let pid = world
+        .daemon
+        .as_ref()
+        .unwrap()
+        .child
+        .id()
+        .unwrap()
+        .to_string();
+    let hup = Command::new("kill").args(["-HUP", &pid]).status().await;
+    assert!(hup.unwrap().success());
+    for _ in 0..60 {
+        let listed = hosts_api(world).await;
+        let entry = listed
+            .as_array()
+            .and_then(|l| l.iter().find(|h| h["name"] == host));
+        if entry.is_some_and(|h| h["slots"] == slots) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{host} never got {slots} slots\n{}", world.log());
+}
+
+/// Scenario 2e: a ticket runs on host `mac1`, which is retired to
+/// `slots: 0` while it implements. The ticket, tied to the host, still
+/// reaches its pull request there and addresses a review; `/api/hosts` says
+/// the host is finishing it, and a second labelled issue is not taken, since
+/// no machine takes new work.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_host_lowered_to_zero_finishes_its_ticket() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let (running, go) = gated_implement_then_docs(&world);
+    let first = world
+        .hub
+        .open_issue("me/app", issue("Feature one", &["amaru"]));
+    let first = first.unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world
+        .until("the implement turn runs", |_| running.exists())
+        .await;
+
+    reload_host_slots(&world, "mac1", 0).await;
+    let hosts = hosts_api(&world).await;
+    assert_eq!(hosts[0]["finishing"], 1, "{hosts:#}");
+    let second = world
+        .hub
+        .open_issue("me/app", issue("Feature two", &["amaru"]));
+    let second = second.unwrap();
+    std::fs::write(&go, "").unwrap();
+    let ticket = world.wait_for(first, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+    let pr = opened_from_the_fork(&world, first, &ticket).await;
+    ask_for_docs(&world, pr).await;
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    let tickets = world.tickets().await;
+    let taken = tickets.iter().any(|t| t["number"] == second);
+    assert!(!taken, "a host at 0 takes no new issue: {tickets:#?}");
+    check_invariants(&world);
+}
+
+/// Scenario 2d: a daemon paused in its stored policy claims and starts
+/// nothing, across its start; resumed from the settings API, the labelled
+/// issue goes on to its pull request.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_paused_daemon_starts_nothing_until_it_is_resumed() {
+    let setup = Setup {
+        policy: "poll_interval: 1s, bot_login: bot, guard_enabled: false, paused: true",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    let (_, info) = api_json(&world, "GET", "/api/info").await;
+    assert_eq!(info["daemon"]["paused"], true, "{:#}", info["daemon"]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(world.tickets().await.is_empty(), "nothing is claimed");
+    assert!(world.turns().is_empty(), "no turn ran");
+
+    set_policy(&world, &json!({ "paused": false })).await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
+fn assert_not_blocked(ticket: &Value) {
+    let state = ticket["state"].as_str().unwrap_or("");
+    assert_ne!(state, "BLOCKED", "ticket is blocked: {ticket:#?}");
+}
+
+async fn signal(child: &Child, sig: &str) {
+    let pid = child.id().unwrap().to_string();
+    Command::new("kill")
+        .args([&format!("-{sig}"), &pid])
+        .status()
+        .await
+        .unwrap();
+}
+
+/// Scenario 3: pause a host with SIGSTOP for 30 s (longer than a poll
+/// cycle) during the implement turn, then resume with SIGCONT. The same
+/// turn finishes: exactly one implement turn, no WAITING_FOR_HOST.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_paused_host_resumes_and_finishes() {
+    let mut world = World::new(&HOST_SETUP).await;
+    world.scenario(&json!({ "turns": [{"when":"implement","stall": 60}] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world.wait_for(number, "IMPLEMENTING").await;
+    signal(&world.hosts[0].child, "STOP").await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    signal(&world.hosts[0].child, "CONT").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement"]);
+    assert!(!world.log().contains("WAITING_FOR_HOST"));
+    check_invariants(&world);
+}
+
+/// Scenario 4: stop the host with SIGTERM during the implement turn and
+/// start a new one. SIGTERM (not SIGKILL) is used so the host can kill
+/// the agent; a SIGKILL would leave the agent running in the worktree.
+/// The .instance file makes the new host take over at once.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_stopped_host_is_replaced_and_the_ticket_goes_on() {
+    let mut world = World::new(&HOST_SETUP).await;
+    world.scenario(&json!({ "turns": [{"when":"implement","stall": 60}] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world.wait_for(number, "IMPLEMENTING").await;
+    world
+        .until("the agent stalls", |w| !w.turns().is_empty())
+        .await;
+    // SIGTERM lets the host kill its agent cleanly.
+    signal(&world.hosts[0].child, "TERM").await;
+    world.hosts.remove(0);
+    let start = std::time::Instant::now();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "the restart took {:?}; .instance should make it instant",
+        start.elapsed()
+    );
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    assert_eq!(kinds(&world), ["implement", "implement"]);
+    check_invariants(&world);
+}
+
+/// Scenario 5: the daemon starts with hosts enabled and no slot of its own
+/// (`max_parallel: 0`, from `HOST_SETUP`), so it takes no new ticket. No
+/// work is claimed until a host joins.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn no_work_is_claimed_until_a_host_joins() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    // No host yet — no ticket is claimed.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        world.tickets().await.is_empty(),
+        "no ticket should exist without a host"
+    );
+    // Now start a host: the ticket is claimed and runs.
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    opened_from_the_fork(&world, number, &ticket).await;
+    check_invariants(&world);
+}
+
+async fn send_guidance(world: &World, id: &Value, text: &str) {
+    let status = api(
+        world,
+        "POST",
+        &format!("/api/tickets/{id}/guide"),
+        &json!({ "text": text }),
+    )
+    .await;
+    assert!((200..300).contains(&status), "guide returned {status}");
+}
+
+/// Whether a process exists: `kill -0` succeeds for a live process.
+async fn pid_alive(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// Scenario 6: guidance arrives while the implement turn stalls on the
+/// host. The first agent is killed and a new turn carries the guidance.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn guidance_during_a_host_turn_restarts_the_agent() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let stall = json!({"when":"implement","stall": 60});
+    let guided = json!({"when":"guidance","files":{"feature.txt":"guided\n"}});
+    world.scenario(&json!({ "turns": [stall, guided] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    world
+        .until("the agent starts", |w| !w.turns().is_empty())
+        .await;
+    let ticket = world.wait_for(number, "IMPLEMENTING").await;
+    let first_pid = world.turns()[0]["pid"].as_u64().unwrap();
+    send_guidance(&world, &ticket["id"], "Please use the new API").await;
+    world.until("two turns", |w| w.turns().len() >= 2).await;
+    assert!(!pid_alive(first_pid).await, "first agent still alive");
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_not_blocked(&ticket);
+    let turns = world.turns();
+    let prompt = turns[1]["prompt"].as_str().unwrap_or("");
+    assert!(
+        prompt.contains("Please use the new API"),
+        "guidance not in prompt"
+    );
+    check_invariants(&world);
+}
+
+/// Scenario 7: the host is killed, the daemon restarts, and the PR is merged.
+/// The daemon does not know the host, but the ticket still ends as DONE.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pr_merged_after_a_restart_without_the_host_ends_done() {
+    let mut world = World::new(&HOST_SETUP).await;
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(&world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    let pr = opened_from_the_fork(&world, number, &ticket).await;
+    // Kill the host, then restart the daemon without it.
+    world.hosts[0].child.kill().await.ok();
+    world.hosts.remove(0);
+    world.kill().await;
+    world.start();
+    // Merge the PR: the daemon does not know mac1, but finishes the ticket.
+    world.hub.merge("me/app", pr).await.unwrap();
+    let done = world.wait_for(number, "DONE").await;
+    assert_not_blocked(&done);
+    // The worktree is on the host and cannot be removed: the daemon logs
+    // the error and moves on. The ticket still ends as DONE.
+    check_invariants(&world);
+}
+
+/// A project that reviews Amaru's own pull requests from the second account
+/// `amaru-review`, in at most `rounds` rounds, with verdicts.
+fn amaru_reviews_amaru(rounds: u32) -> Setup {
+    let project = format!(
+        "pr_review: {{enabled: true, labels: [needs-review], own: true, verdict: true, max_rounds: {rounds}, quiet_period: 0}}\n"
+    );
+    Setup {
+        project: Box::leak(project.into_boxed_str()),
+        daemon: "review_token_env: AMARU_REVIEW_TOKEN\n",
+        ..DEFAULT
+    }
+}
+
+/// The reviews `login` posted on `pr`.
+fn reviews_by(world: &World, pr: u64, login: &str) -> Vec<Comment> {
+    let pull = world.hub.item("me/app", pr).unwrap().pr.unwrap();
+    let mut reviews = pull.reviews;
+    reviews.retain(|r| r.user == login);
+    reviews
+}
+
+/// Amaru opens a pull request for an issue, the second account requests
+/// changes, the ticket addresses them, round 2 approves, a person merges, and
+/// both tickets are DONE.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn amaru_reviews_its_own_pull_request_from_a_second_account() {
+    let mut world = World::new(&amaru_reviews_amaru(2)).await;
+    let mut first = reviewer("request_changes", "Add docs.");
+    first["comments"] = json!([{ "path": "feature.txt", "line": 1, "body": "Say more here" }]);
+    let second = reviewer("approve", "Good now.");
+    world.scenario(&json!({ "turns": [first, docs_turn(), second] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    let approved = |w: &World| reviews_by(w, pr, "amaru-review").len() == 2;
+    world.until("round 2 approves", approved).await;
+    let reviews = reviews_by(&world, pr, "amaru-review");
+    assert_eq!(reviews[0].state.as_deref(), Some("CHANGES_REQUESTED"));
+    assert_eq!(reviews[1].state.as_deref(), Some("APPROVED"));
+    assert!(
+        reviews_by(&world, pr, "bot").is_empty(),
+        "the bot posts none"
+    );
+    let fork = world.hub.repo_path("bot/app");
+    let branch = world.hub.item("me/app", pr).unwrap().pr.unwrap().head_ref;
+    assert_eq!(
+        git(&fork, &["show", &format!("{branch}:docs.txt")]).await,
+        "docs"
+    );
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    let done = |t: &Value| t["data"]["goal"] == "review" && t["state"] == "DONE";
+    world.ticket_where(pr, "the review ends", done).await;
+    check_invariants(&world);
+}
+
+/// At the review's round limit, the loop stops: the ticket addresses the one
+/// review, and no other review is posted or pushed for.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn amaru_reviewing_amaru_stops_at_the_round_limit() {
+    let mut world = World::new(&amaru_reviews_amaru(1)).await;
+    let first = reviewer("request_changes", "Add docs.");
+    world.scenario(&json!({ "turns": [first, docs_turn()] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    let addressed = |w: &World| kinds(w).iter().any(|k| k == "address_review");
+    world.until("the review is addressed", addressed).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    let branch = world.hub.item("me/app", pr).unwrap().pr.unwrap().head_ref;
+    let pushed = head(&world, "bot/app", &branch).await;
+    for _ in 0..2 {
+        wait_for_two_polls(&world).await;
+    }
+    assert_eq!(reviews_by(&world, pr, "amaru-review").len(), 1);
+    let now = head(&world, "bot/app", &branch).await;
+    assert_eq!(now, pushed, "nothing more is pushed");
+    assert_eq!(kinds(&world), ["implement", "review_pr", "address_review"]);
     check_invariants(&world);
 }

@@ -14,6 +14,7 @@ mod costs;
 mod cron;
 mod disk;
 mod follow_ups;
+mod host;
 mod insights;
 mod marketplaces;
 mod mcp;
@@ -59,6 +60,8 @@ struct Web {
     svc: Arc<Services>,
     live: Arc<Live>,
     token: Option<String>,
+    /// The token hosts present on `/host/v1/*`, if any.
+    host_token: Option<String>,
     /// Account sign-ins started from the page, by account id.
     logins: Arc<Logins>,
     /// Runtime installs and uninstalls started from the page, by runtime.
@@ -73,6 +76,7 @@ impl Clone for Web {
             svc: self.live.current(),
             live: Arc::clone(&self.live),
             token: self.token.clone(),
+            host_token: self.host_token.clone(),
             logins: Arc::clone(&self.logins),
             installs: Arc::clone(&self.installs),
         }
@@ -96,17 +100,31 @@ pub fn router(svc: Arc<Services>, token: Option<String>) -> Router {
 
 /// Build the routes, with `token` required by the API when set.
 pub fn live_router(live: Arc<Live>, token: Option<String>) -> Router {
+    live_router_with(live, token, host::host_token())
+}
+
+/// Build the routes, with `token` required by the API and `host_token` by
+/// the host routes.
+pub(crate) fn live_router_with(
+    live: Arc<Live>,
+    token: Option<String>,
+    host_token: Option<String>,
+) -> Router {
     let svc = live.current();
     let logins = |of| Arc::new(Logins::telling(svc.store.changes(), of));
     let web = Web {
         live,
         token,
+        host_token,
         logins: logins(Of::SignIns),
         installs: logins(Of::Installs),
         svc,
     };
     let api = areas().layer(middleware::from_fn_with_state(web.clone(), guard));
-    assets::routes().merge(api).with_state(web)
+    assets::routes()
+        .merge(api)
+        .merge(host::routes(web.clone()))
+        .with_state(web)
 }
 
 /// The routes of the API, all behind [`guard`].
@@ -131,6 +149,7 @@ fn areas() -> Router<Web> {
         .merge(costs::routes())
         .merge(insights::routes())
         .merge(changes::routes())
+        .merge(host::api_routes())
 }
 
 /// Listen on `web.listen` and serve the page in the background until `stop`
@@ -143,6 +162,12 @@ pub async fn start(
     let settings = Arc::clone(&svc.settings);
     let listen = settings.daemon.web.listen.clone();
     let addr: SocketAddr = listen.parse().context("invalid web.listen")?;
+    if settings.daemon.hosts.enabled && host::host_token().is_none() {
+        anyhow::bail!(
+            "hosts.enabled needs {}: set it to the token hosts present",
+            host::HOST_TOKEN_ENV
+        );
+    }
     let token = token::choose(&settings.state_dir(), &addr, crate::app::env(TOKEN_ENV))?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -197,5 +222,7 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+#[cfg(test)]
+mod disk_test;
 #[cfg(test)]
 mod tests;

@@ -52,7 +52,7 @@ async fn state(State(web): State<Web>) -> ApiResult<Value> {
 
 /// Run every check; this takes a few seconds.
 async fn checks(State(web): State<Web>) -> Json<Value> {
-    let checks = diagnostics::run(&web.svc.settings).await;
+    let checks = diagnostics::run(&web.svc.settings, web.svc.forge.as_ref()).await;
     Json(json!({ "ready": diagnostics::ready(&checks), "checks": checks }))
 }
 

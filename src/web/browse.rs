@@ -3,12 +3,13 @@
 
 use super::{
     Web,
-    api::{ApiError, ApiResult, TicketView, view},
+    api::{ApiError, ApiResult, TicketView, views},
 };
 use crate::{
     db::{Listed, SortBy, TicketQuery},
     lifecycle::Services,
-    ticket::{Decided, State as TicketState, Ticket},
+    settings::ReviewBy,
+    ticket::{Decided, State as TicketState, Ticket, WaitingOn},
 };
 use axum::{
     Json, Router,
@@ -45,6 +46,8 @@ pub(super) struct ListQuery {
     state: Option<String>,
     origin: Option<String>,
     goal: Option<String>,
+    /// Leave out the tickets with this goal.
+    not_goal: Option<String>,
     kind: Option<String>,
     agent: Option<String>,
     q: Option<String>,
@@ -52,11 +55,17 @@ pub(super) struct ListQuery {
     sort: Option<String>,
     /// `asc` or `desc`.
     dir: Option<String>,
-    /// Only tickets that wait for a person's answer.
+    /// Only the tickets whose move it is of `you` or `others`:
+    /// `Ticket::waiting_on`.
+    waiting_on: Option<String>,
+    /// The older name of `waiting_on=you`, kept for saved links.
     waiting: bool,
     /// `waiting`, `approved` or `changes_requested`.
     decision: Option<String>,
 }
+
+/// The goals a ticket can have.
+const GOALS: [&str; 4] = ["implement", "analyze", "review", "backport"];
 
 const fn bad(message: String) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
@@ -112,8 +121,35 @@ fn sort_by(q: &ListQuery) -> Result<(SortBy, bool), ApiError> {
     Ok((sort, ascending))
 }
 
-fn ticket_query(q: &ListQuery) -> Result<TicketQuery, ApiError> {
+/// The side `waiting_on` names, with `waiting=true` as `you`.
+fn waiting_on(q: &ListQuery) -> Result<Option<WaitingOn>, ApiError> {
+    let side = match one_of("waiting_on", q.waiting_on.as_ref(), &["you", "others"])? {
+        Some(s) if s == "others" => Some(WaitingOn::Others),
+        Some(_) => Some(WaitingOn::You),
+        None => None,
+    };
+    match (q.waiting, side) {
+        (true, Some(WaitingOn::Others)) => Err(bad(
+            "waiting=true means waiting_on=you, not waiting_on=others".into(),
+        )),
+        (true, _) => Ok(Some(WaitingOn::You)),
+        (false, side) => Ok(side),
+    }
+}
+
+/// The projects whose pull requests the user reviews (`review.by: me`).
+fn own_review(svc: &Services) -> Vec<String> {
+    svc.settings
+        .projects
+        .iter()
+        .filter(|p| p.review.by == ReviewBy::Me)
+        .map(|p| p.repo.clone())
+        .collect()
+}
+
+fn ticket_query(svc: &Services, q: &ListQuery) -> Result<TicketQuery, ApiError> {
     let (sort, ascending) = sort_by(q)?;
+    let waiting_on = waiting_on(q)?;
     Ok(TicketQuery {
         repo: given(q.repo.as_ref()),
         states: states(q.state.as_ref())?,
@@ -122,15 +158,17 @@ fn ticket_query(q: &ListQuery) -> Result<TicketQuery, ApiError> {
             q.origin.as_ref(),
             &["manual", "milestone", "autonomous"],
         )?,
-        goal: one_of(
-            "goal",
-            q.goal.as_ref(),
-            &["implement", "analyze", "review", "backport"],
-        )?,
+        goal: one_of("goal", q.goal.as_ref(), &GOALS)?,
+        not_goal: one_of("not_goal", q.not_goal.as_ref(), &GOALS)?,
         kind: one_of("kind", q.kind.as_ref(), &["discussion"])?,
         q: given(q.q.as_ref()),
-        waiting: q.waiting,
         decision: decision(q.decision.as_ref())?,
+        own_review: if waiting_on.is_some() {
+            own_review(svc)
+        } else {
+            Vec::new()
+        },
+        waiting_on,
         sort,
         ascending,
     })
@@ -164,7 +202,7 @@ fn by_agent(
 
 /// One page of the tickets `q` finds, with the number found in all.
 pub(super) fn page(web: &Web, q: &ListQuery, page: i64) -> Result<Value, ApiError> {
-    let query = ticket_query(q)?;
+    let query = ticket_query(&web.svc, q)?;
     let per_page = q
         .per_page
         .unwrap_or(DEFAULT_PER_PAGE)
@@ -179,7 +217,7 @@ pub(super) fn page(web: &Web, q: &ListQuery, page: i64) -> Result<Value, ApiErro
             store.count_tickets(&query)?,
         ),
     };
-    let tickets: Vec<TicketView> = tickets.into_iter().map(|l| view(&web.svc, l)).collect();
+    let tickets: Vec<TicketView> = views(&web.svc, tickets)?;
     Ok(json!({ "tickets": tickets, "total": total, "page": page, "per_page": per_page }))
 }
 
@@ -190,33 +228,77 @@ struct CountQuery {
     /// Count only the tickets of this kind as waiting, as the Discussions
     /// page lists them.
     kind: Option<String>,
+    /// Count only the tickets with this goal, as the Reviews tab lists them.
+    goal: Option<String>,
+    /// Leave out the tickets with this goal.
+    not_goal: Option<String>,
 }
 
-/// Tickets by state, all of them, the unfinished ones by agent and those
-/// that wait for a person's answer (of `kind`, when it is given).
-async fn counts(State(web): State<Web>, Query(q): Query<CountQuery>) -> ApiResult<Value> {
-    let repo = given(q.repo.as_ref());
-    let kind = one_of("kind", q.kind.as_ref(), &["discussion"])?;
-    let by_state = web.svc.store.state_counts(repo.as_deref())?;
-    let total: i64 = by_state.values().sum();
-    let waiting = web.svc.store.count_tickets(&TicketQuery {
-        repo: repo.clone(),
-        kind,
-        waiting: true,
-        ..TicketQuery::default()
-    })?;
+/// Whether a ticket of `goal` is counted: of the goal asked for, if any, and not
+/// of the one left out.
+fn counted(goal: &str, (only, not): (Option<&str>, Option<&str>)) -> bool {
+    only.is_none_or(|g| g == goal) && not != Some(goal)
+}
+
+/// How many tickets of `base` (its project, kind and goals) wait on you, and
+/// how many on others.
+fn waiting_counts(svc: &Services, base: &TicketQuery) -> anyhow::Result<(i64, i64)> {
+    let own_review = own_review(svc);
+    let count = |side| {
+        svc.store.count_tickets(&TicketQuery {
+            waiting_on: Some(side),
+            own_review: own_review.clone(),
+            ..base.clone()
+        })
+    };
+    Ok((count(WaitingOn::You)?, count(WaitingOn::Others)?))
+}
+
+/// How many unfinished tickets, of `repo` or of all and of `goals`, each agent
+/// works on.
+fn agent_counts(
+    svc: &Services,
+    repo: Option<&str>,
+    goals: (Option<&str>, Option<&str>),
+) -> anyhow::Result<BTreeMap<String, i64>> {
     let mut by_agent: BTreeMap<String, i64> = BTreeMap::new();
-    for ticket in web.svc.store.unfinished()? {
-        let other = repo
-            .as_ref()
-            .is_some_and(|r| !ticket.repo.eq_ignore_ascii_case(r));
-        if let (false, Some(agent)) = (other, agent_of(&web.svc, &ticket)) {
+    for ticket in svc.store.unfinished()? {
+        let other = repo.is_some_and(|r| !ticket.repo.eq_ignore_ascii_case(r))
+            || !counted(ticket.goal().as_str(), goals);
+        if let (false, Some(agent)) = (other, agent_of(svc, &ticket)) {
             *by_agent.entry(agent).or_default() += 1;
         }
     }
-    Ok(Json(
-        json!({ "by_state": by_state, "total": total, "by_agent": by_agent, "waiting": waiting }),
-    ))
+    Ok(by_agent)
+}
+
+/// Tickets by state, all of them, the unfinished ones by agent, and those
+/// whose move it is (of `kind`, when it is given): `waiting` for you,
+/// `waiting_others` for others.
+async fn counts(State(web): State<Web>, Query(q): Query<CountQuery>) -> ApiResult<Value> {
+    let repo = given(q.repo.as_ref());
+    let kind = one_of("kind", q.kind.as_ref(), &["discussion"])?;
+    let goal = one_of("goal", q.goal.as_ref(), &GOALS)?;
+    let not_goal = one_of("not_goal", q.not_goal.as_ref(), &GOALS)?;
+    let goals = (goal.as_deref(), not_goal.as_deref());
+    let by_state = web.svc.store.state_counts(repo.as_deref(), goals)?;
+    let total: i64 = by_state.values().sum();
+    let base = TicketQuery {
+        repo: repo.clone(),
+        kind,
+        goal: goal.clone(),
+        not_goal: not_goal.clone(),
+        ..TicketQuery::default()
+    };
+    let (waiting, waiting_others) = waiting_counts(&web.svc, &base)?;
+    let by_agent = agent_counts(&web.svc, repo.as_deref(), goals)?;
+    Ok(Json(json!({
+        "by_state": by_state,
+        "total": total,
+        "by_agent": by_agent,
+        "waiting": waiting,
+        "waiting_others": waiting_others,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

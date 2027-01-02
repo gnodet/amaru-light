@@ -300,6 +300,10 @@ pub struct Feedback {
     /// The web page of the review or comment, when the forge names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// When it was written, as the forge says (RFC 3339), for a `LineComment`;
+    /// `None` for every other kind, and for feedback stored before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_at: Option<String>,
 }
 
 /// What people and checks say about a pull request.
@@ -738,6 +742,9 @@ pub trait Forge: Send + Sync {
     async fn pr(&self, repo: &str, number: u64) -> Result<PullRequest>;
     /// Reviews, comments and failing checks on the pull request.
     async fn feedback(&self, repo: &str, pr: &PullRequest) -> Result<Received>;
+    /// Only the comments on lines of the pull request, in their threads: the
+    /// part of [`Forge::feedback`] that a wait for an author's answers reads.
+    async fn line_threads(&self, repo: &str, pr: &PullRequest) -> Result<Vec<Feedback>>;
     /// Look up a CI run of `repo`, named by [`Feedback::ci_run`].
     async fn ci_run(&self, repo: &str, run: u64) -> Result<CiRun> {
         anyhow::bail!("this forge cannot look up CI run {run} of {repo}")
@@ -846,8 +853,13 @@ pub trait Forge: Send + Sync {
     /// Submit a review on a pull request. A forge refuses a verdict other than
     /// a comment from the account that opened it.
     /// It also refuses the whole review when one of its comments is on a line
-    /// that the diff does not show.
-    async fn submit_review(&self, repo: &str, pr: u64, _review: &NewReview) -> Result<()> {
+    /// that the diff does not show. The review's web page, when the forge says.
+    async fn submit_review(
+        &self,
+        repo: &str,
+        pr: u64,
+        _review: &NewReview,
+    ) -> Result<Option<String>> {
         anyhow::bail!("this forge cannot review {repo}#{pr}")
     }
     /// Every review on a pull request, oldest first.
@@ -1340,6 +1352,20 @@ mod tests {
         let tests = "Tests for https://github.example.com/org/lib/pull/5";
         assert!(pr_addresses("", tests, "org/lib-tests", &external, ghes));
         assert!(!on_dotcom("", tests, "org/lib-tests", &external));
+    }
+
+    #[test]
+    fn fork_prs_close_the_fork_issue() {
+        let issue = IssueRef::Fork {
+            repo: "bot/app".into(),
+            number: 5,
+        };
+        assert_eq!(issue.pr_repo("me/app"), "bot/app");
+        assert!(on_dotcom("", "Fixes #5", "bot/app", &issue));
+        assert!(on_dotcom("", "Closes Bot/App#5", "bot/app", &issue));
+        // The upstream issue with the same number is another issue.
+        assert!(!on_dotcom("", "Fixes me/app#5", "bot/app", &issue));
+        assert!(!on_dotcom("", "Refs #5", "bot/app", &issue));
     }
 
     #[test]

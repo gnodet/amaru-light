@@ -8,7 +8,7 @@ use crate::{
         Feedback, FeedbackKind, PullRequest, Received, ReviewState, Submitted, Target, Verdict,
     },
     settings::{GuardInput, ProjectSettings},
-    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, ReviewWait, State, Ticket},
+    ticket::{Goal, Kind, Owed, PrRef, ReviewDecision, ReviewRound, State, Ticket},
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -354,6 +354,7 @@ fn conflict_with_base(ticket: &Ticket, project_base: &str, pr: &PullRequest) -> 
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     })
 }
 
@@ -588,7 +589,10 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket, head: &str) -> Result<(
 /// regular pass. Best-effort: a store error is logged, not propagated, so it
 /// never skips the caller's own `release`.
 fn wake_dependents(svc: &Services, ticket: &Ticket) {
-    match svc.store.dependents(&ticket.repo, ticket.number) {
+    match svc
+        .store
+        .dependents(&ticket.repo, &ticket.kind, ticket.number)
+    {
         Ok(deps) => {
             for dep in deps {
                 svc.queue_wake(dep.id);
@@ -615,6 +619,9 @@ pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     } else {
         super::stack::drop_integration(svc, ticket).await
     };
+    if ticket.state == State::Done {
+        close_fork_issue(svc, ticket).await;
+    }
     if let Some(worktree) = ticket.worktree.take() {
         // The ticket is let go either way: the sweep deletes a worktree
         // no unfinished ticket uses.
@@ -692,12 +699,18 @@ pub async fn ended_pull(svc: &Services, ticket: &Ticket) -> Result<Option<PullRe
     };
     let pr = svc.forge.pr(&own.repo, own.number).await?;
     let replaced = ticket.superseded_pr() == Some(own);
-    Ok((pr.merged || (!pr.open && !replaced)).then_some(pr))
+    // A merge inside the fork takes nothing upstream: the work goes on.
+    let in_fork = pr.merged && ticket.fork_first_unpromoted();
+    Ok(((pr.merged || (!pr.open && !replaced)) && !in_fork).then_some(pr))
 }
 
 /// End the ticket with its pull request, which is not open any more: done when
-/// it merged, cancelled when it was closed.
+/// it merged, cancelled when it was closed. A fork-first ticket whose pull
+/// request merged inside the fork is not done: it says so and goes on.
 pub async fn end_with_pull(svc: &Services, ticket: &mut Ticket, pr: &PullRequest) -> Result<()> {
+    if pr.merged && ticket.fork_first_unpromoted() {
+        return merged_in_fork(svc, ticket);
+    }
     if pr.merged {
         super::pr_base::take_landing(ticket, pr);
         approval::keep_last_notes(svc, ticket, pr).await;
@@ -733,20 +746,12 @@ pub async fn poll_review_with(
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
+    Box::pin(retry_fork_close(svc, project, &mut ticket)).await?;
     let pr = read_own_pr(svc, &ticket).await?;
     if !pr.open {
         Box::pin(end_with_pull(svc, &mut ticket, &pr)).await?;
     } else if ticket.goal() == Goal::Review {
-        let asked = &pr.requested_reviewers;
-        let round = super::pr_review::next_round(svc, &ticket, &pr.head_sha, asked).await?;
-        if let Some(round) = round {
-            // A person who declines the round is not asked about it again.
-            svc.store.together(|| {
-                svc.store
-                    .event(ticket.id, super::pr_review::ROUND, &round)?;
-                start_addressing(svc, &mut ticket)
-            })?;
-        }
+        Box::pin(poll_pull_review(svc, project, &mut ticket, &pr)).await?;
     } else if dependencies_changed(svc, project, &mut ticket, blocked_by)?
         || Box::pin(base_changed(svc, project, &mut ticket, &pr)).await
         || (ticket.is_stacked() && Box::pin(stacked_base_moved(svc, project, &ticket)).await?)
@@ -762,6 +767,33 @@ pub async fn poll_review_with(
         return Box::pin(handle_feedback(svc, project, ticket, (&own, &pr))).await;
     }
     Ok(ticket)
+}
+
+/// Start the next round of `ticket`, a review of someone's pull request `pr`,
+/// when something is new and the author is done.
+async fn poll_pull_review(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+    pr: &PullRequest,
+) -> Result<()> {
+    use super::pr_review::Next;
+    let before = ticket.review_quiet.clone();
+    let round = super::pr_review::next_round(svc, project, ticket, pr, Utc::now());
+    match Box::pin(round).await? {
+        // A person who declines the round is not asked about it again.
+        Next::Round(round) => svc.store.together(|| {
+            svc.store
+                .event(ticket.id, super::pr_review::ROUND, &round)?;
+            start_addressing(svc, ticket)
+        }),
+        // The wait for the author goes on after a restart.
+        Next::Waits(payload) => svc
+            .store
+            .save_with_event(ticket, None, "ROUND_WAITS", &payload),
+        Next::Nothing if ticket.review_quiet != before => svc.store.save(ticket),
+        Next::Nothing => Ok(()),
+    }
 }
 
 /// Whether the branch has to be rebased because the base of the adopted pull
@@ -852,6 +884,45 @@ fn dependencies_changed(
     Ok(changed)
 }
 
+/// A promoted ticket whose fork pull request could not be closed tries
+/// again: two more GitHub calls per poll until it is closed.
+async fn retry_fork_close(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+) -> Result<()> {
+    let Some(p) = ticket.promotion().filter(|p| !p.fork_pr_closed) else {
+        return Ok(());
+    };
+    let Some(upstream) = p.upstream_pr else {
+        return Ok(());
+    };
+    let closing = super::promote::Closing {
+        fork_pr: p.fork_pr,
+        upstream,
+    };
+    super::promote::close_fork_pr(svc, project, ticket, closing).await
+}
+
+/// The pull request inside the fork was merged there, as by mistake: the
+/// work is not upstream, so the ticket is not done. It keeps waiting for
+/// Promote, and says so once.
+fn merged_in_fork(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+    let own = ticket.pr().context("ticket has no pull request")?;
+    let reason = format!(
+        "the pull request {}#{} was merged inside the fork, which takes nothing upstream; press Promote to open the upstream pull request, and reset the fork's base branch to upstream's, or the next pull request inside the fork cannot be opened",
+        own.repo, own.number
+    );
+    if ticket.reason.as_deref() == Some(reason.as_str()) {
+        return Ok(());
+    }
+    crate::scheduler::log(&format!("{}: {reason}", ticket.reference()));
+    ticket.reason = Some(reason);
+    let payload = json!({ "pr": own.number, "repo": own.repo });
+    svc.store
+        .save_with_event(ticket, None, "FORK_PR_MERGED", &payload)
+}
+
 /// The pull request was closed without merging: cancel the ticket and let go.
 async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.reason = Some("the pull request was closed without merging".into());
@@ -866,7 +937,60 @@ async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     if super::stack::drop_integration(svc, ticket).await {
         svc.store.save(ticket)?;
     }
+    tell_fork_issue_closed(svc, ticket).await;
     release(svc, ticket).await
+}
+
+/// A promoted fork issue's upstream pull request was closed without merging:
+/// say so on the fork issue, which stays open for the person to decide.
+/// The ticket's end is saved already, so a failure is only logged.
+async fn tell_fork_issue_closed(svc: &Services, ticket: &Ticket) {
+    let Some(pr) = ticket.pr().filter(|_| ticket.promoted()) else {
+        return;
+    };
+    if !matches!(ticket.kind, Kind::Fork(_)) {
+        return;
+    }
+    let note = format!(
+        "The upstream pull request {}#{} was closed without merging. This issue stays open.",
+        pr.repo, pr.number
+    );
+    crate::scheduler::log_err(
+        super::comment_on(svc, ticket, &note).await,
+        &format!("{}: cannot comment on the fork issue", ticket.reference()),
+    );
+}
+
+/// A fork issue's work merged upstream: close the fork issue, which no pull
+/// request closes (`Kind::stays_open`), with a link to the upstream pull
+/// request. Only a promoted ticket: an analysis of a fork issue is done too,
+/// and leaves it open. The ticket is done already: a comment that fails does
+/// not keep the issue open, and a close that fails is told on the ticket's
+/// timeline (`FORK_ISSUE_NOT_CLOSED`) for the person to close it.
+async fn close_fork_issue(svc: &Services, ticket: &Ticket) {
+    let Kind::Fork(fork) = &ticket.kind else {
+        return;
+    };
+    let Some(pr) = ticket.pr().filter(|_| ticket.promoted()) else {
+        return;
+    };
+    let reference = ticket.reference();
+    let note = format!("Merged upstream in {}#{}.", pr.repo, pr.number);
+    crate::scheduler::log_err(
+        super::comment_on(svc, ticket, &note).await,
+        &format!("{reference}: cannot comment on the fork issue"),
+    );
+    let Err(e) = svc.forge.close_issue(fork, ticket.number).await else {
+        return;
+    };
+    crate::scheduler::log(&format!("{reference}: cannot close the fork issue: {e:#}"));
+    let issue = format!("{fork}#{}", ticket.number);
+    let payload = json!({ "issue": issue, "error": format!("{e:#}") });
+    crate::scheduler::log_err(
+        svc.store
+            .event(ticket.id, "FORK_ISSUE_NOT_CLOSED", &payload),
+        &format!("{reference}: cannot record the fork issue left open"),
+    );
 }
 
 /// Block a ticket stuck on the same review feedback, naming the stuck ids in
@@ -1058,7 +1182,7 @@ async fn stacked_base_moved(
             return Ok(true);
         }
     }
-    let Some(worktree) = ticket.worktree.clone().filter(|w| w.exists()) else {
+    let Some(worktree) = present_worktree(svc.workspace.site(), ticket).await? else {
         return Ok(false);
     };
     let Some(tips) = parent_tips(svc, project, ticket, &branches).await? else {
@@ -1152,6 +1276,21 @@ async fn given_up_on(
     Ok(true)
 }
 
+/// The ticket's worktree, when it exists. A host that is offline has none for
+/// now: the scheduler loop must not wait on it, and looks at the ticket again
+/// when the host is back.
+pub(super) async fn present_worktree(
+    site: &dyn crate::site::Site,
+    ticket: &Ticket,
+) -> Result<Option<std::path::PathBuf>> {
+    match super::worktree_present(site, ticket.worktree.as_deref()).await {
+        Ok(true) => Ok(ticket.worktree.clone()),
+        Ok(false) => Ok(None),
+        Err(e) if e.is::<crate::site::HostGone>() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Fetch the parent branch's tip, or log and return None so the caller can
 /// fall through instead of stopping review handling (the branch may be gone).
 async fn fetched_tip(
@@ -1174,8 +1313,14 @@ async fn fetched_tip(
 
 /// When the review round of `ticket`, which waits for reviewers to finish
 /// commenting, starts at the latest: none once its state is not
-/// `AwaitingReview` any more.
+/// `AwaitingReview` any more. Of a review of someone's pull request, when its
+/// next round, which waits for the author to stop answering and pushing
+/// (`pr_review.quiet_period`), starts.
 pub fn waits_for_reviewers(project: &ProjectSettings, ticket: &Ticket) -> Option<DateTime<Utc>> {
+    if ticket.goal() == Goal::Review {
+        return super::pr_review::waits_for_author(project, ticket)
+            .filter(|_| ticket.state == State::AwaitingReview);
+    }
     let wait = ticket
         .review_quiet
         .wait
@@ -1223,62 +1368,32 @@ fn hold(
     now: DateTime<Utc>,
 ) -> Hold {
     let decided = last.is_some_and(|last| verdicts > last);
-    if decided || period <= chrono::Duration::zero() || feedback.iter().any(ends_a_wait) {
+    if decided || feedback.iter().any(ends_a_wait) {
         ticket.review_quiet.wait = None;
         return Hold::Start;
     }
-    let pending = |id: &String| feedback.iter().any(|f| &f.id == id);
-    let mut wait = match ticket.review_quiet.wait.take() {
-        // Only the comments still pending keep the wait: one whose comments
-        // are all gone ends, and the new ones start their own.
-        Some(mut wait) if wait.seen.iter().any(pending) => {
-            wait.seen.retain(pending);
-            wait
-        }
-        _ => ReviewWait {
-            since: now,
-            last: now,
-            seen: Vec::new(),
-        },
-    };
-    let new = see(&mut wait, feedback, ticket, now);
-    if wait.seen.is_empty() {
-        return Hold::Start;
-    }
-    let limit = super::quiet::QUIET_LIMIT;
-    match super::quiet::quiet(wait.since, wait.last, period, limit, now) {
-        super::quiet::Quiet::Now => Hold::Start,
-        super::quiet::Quiet::Until(until) => {
-            ticket.review_quiet.wait = Some(wait);
-            Hold::Wait { until, new }
-        }
-    }
-}
-
-/// Add to `wait` the ids in `feedback` it did not see yet and that are new to
-/// `ticket`: no round had them (`review_quiet.offered`, `addressing_feedback`), and
-/// none left them unanswered to offer them again. Seen `now`; return them.
-fn see(
-    wait: &mut ReviewWait,
-    feedback: &[Feedback],
-    ticket: &Ticket,
-    now: DateTime<Utc>,
-) -> Vec<String> {
+    // New to the ticket: no round had it (`review_quiet.offered`,
+    // `addressing_feedback`), and none left it unanswered to offer it again.
     let had = |id: &String| {
         ticket.review_quiet.offered.contains(id)
             || ticket.addressing_feedback.contains(id)
             || ticket.unanswered_feedback.contains(id)
     };
-    let new: Vec<String> = feedback
+    // The first time the daemon sees a comment counts, as before it had times.
+    let pending: Vec<super::quiet::Item> = feedback
         .iter()
         .map(|f| f.id.clone())
-        .filter(|id| !wait.seen.contains(id) && !had(id))
+        .filter(|id| !had(id))
+        .map(|id| (id, now))
         .collect();
-    if !new.is_empty() {
-        wait.last = now;
-        wait.seen.extend(new.iter().cloned());
+    let wait = ticket.review_quiet.wait.take();
+    match super::quiet::hold(wait, &pending, period, now) {
+        super::quiet::Held::Now => Hold::Start,
+        super::quiet::Held::Wait { wait, until, new } => {
+            ticket.review_quiet.wait = Some(wait);
+            Hold::Wait { until, new }
+        }
     }
-    new
 }
 
 /// Whether `item` starts a round at once: a failed check, a conflict, a review
@@ -1432,7 +1547,7 @@ impl Job<'_> {
     /// `prepare_input` wrote the rest of its context.
     pub(super) async fn write_review_context(&mut self, feedback: &[Feedback]) -> Result<()> {
         let worktree = self.worktree()?;
-        let dir = super::context::ensure_dir(&worktree)?;
+        let dir = super::context::ensure_dir(&self.context_root()?)?;
         let has_reviews = feedback
             .iter()
             .any(|f| !matches!(f.kind, FeedbackKind::FailedCheck));
@@ -1451,6 +1566,7 @@ impl Job<'_> {
                 self.context_files.push("pr-diff.md".into());
             }
             Ok(_) => {}
+            Err(e) if e.is::<crate::site::HostGone>() => return Err(e),
             Err(e) => self.skip_context("the diff of the branch", &e)?,
         }
         Ok(())
@@ -2237,6 +2353,7 @@ mod tests {
             ci_run: None,
             review: None,
             url: None,
+            written_at: None,
         }
     }
 

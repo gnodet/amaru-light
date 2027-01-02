@@ -19,6 +19,7 @@ import { Route as InsightsRouteImport } from './routes/insights'
 import { Route as McpRouteImport } from './routes/mcp'
 import { Route as PluginsRouteImport } from './routes/plugins'
 import { Route as ProjectsRouteImport } from './routes/projects'
+import { Route as ReviewsRouteImport } from './routes/reviews'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as AgentsIndexRouteImport } from './routes/agents.index'
@@ -40,6 +41,7 @@ import { Route as AgentsRolesIdRouteImport } from './routes/agents.roles.$id'
 import { Route as McpServersIdRouteImport } from './routes/mcp.servers.$id'
 import { Route as ProjectsOwnerNameRouteImport } from './routes/projects_.$owner.$name'
 import { Route as ProjectsOwnerNameIndexRouteImport } from './routes/projects_.$owner.$name.index'
+import { Route as ProjectsOwnerNameReviewsRouteImport } from './routes/projects_.$owner.$name.reviews'
 import { Route as ProjectsOwnerNameSettingsRouteImport } from './routes/projects_.$owner.$name.settings'
 import { Route as ProjectsOwnerNameTasksRouteImport } from './routes/projects_.$owner.$name.tasks'
 import { Route as TicketsIdRunsRunIdRouteImport } from './routes/tickets/$id_.runs.$runId'
@@ -96,6 +98,11 @@ const PluginsRoute = PluginsRouteImport.update({
 const ProjectsRoute = ProjectsRouteImport.update({
   id: '/projects',
   path: '/projects',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ReviewsRoute = ReviewsRouteImport.update({
+  id: '/reviews',
+  path: '/reviews',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -203,6 +210,12 @@ const ProjectsOwnerNameIndexRoute = ProjectsOwnerNameIndexRouteImport.update({
   path: '/',
   getParentRoute: () => ProjectsOwnerNameRoute,
 } as any)
+const ProjectsOwnerNameReviewsRoute =
+  ProjectsOwnerNameReviewsRouteImport.update({
+    id: '/reviews',
+    path: '/reviews',
+    getParentRoute: () => ProjectsOwnerNameRoute,
+  } as any)
 const ProjectsOwnerNameSettingsRoute =
   ProjectsOwnerNameSettingsRouteImport.update({
     id: '/settings',
@@ -255,6 +268,7 @@ export interface FileRoutesByFullPath {
   '/mcp': typeof McpRouteWithChildren
   '/plugins': typeof PluginsRoute
   '/projects': typeof ProjectsRoute
+  '/reviews': typeof ReviewsRoute
   '/settings': typeof SettingsRoute
   '/setup': typeof SetupRoute
   '/agents/accounts': typeof AgentsAccountsRoute
@@ -275,6 +289,7 @@ export interface FileRoutesByFullPath {
   '/projects/$owner/$name': typeof ProjectsOwnerNameRouteWithChildren
   '/agents/mcp/': typeof AgentsMcpIndexRoute
   '/agents/resources/': typeof AgentsResourcesIndexRoute
+  '/projects/$owner/$name/reviews': typeof ProjectsOwnerNameReviewsRoute
   '/projects/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/tickets/$id/runs/$runId': typeof TicketsIdRunsRunIdRoute
@@ -293,6 +308,7 @@ export interface FileRoutesByTo {
   '/insights': typeof InsightsRoute
   '/plugins': typeof PluginsRoute
   '/projects': typeof ProjectsRoute
+  '/reviews': typeof ReviewsRoute
   '/settings': typeof SettingsRoute
   '/setup': typeof SetupRoute
   '/agents/accounts': typeof AgentsAccountsRoute
@@ -312,6 +328,7 @@ export interface FileRoutesByTo {
   '/mcp/servers/$id': typeof McpServersIdRoute
   '/agents/mcp': typeof AgentsMcpIndexRoute
   '/agents/resources': typeof AgentsResourcesIndexRoute
+  '/projects/$owner/$name/reviews': typeof ProjectsOwnerNameReviewsRoute
   '/projects/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/tickets/$id/runs/$runId': typeof TicketsIdRunsRunIdRoute
@@ -333,6 +350,7 @@ export interface FileRoutesById {
   '/mcp': typeof McpRouteWithChildren
   '/plugins': typeof PluginsRoute
   '/projects': typeof ProjectsRoute
+  '/reviews': typeof ReviewsRoute
   '/settings': typeof SettingsRoute
   '/setup': typeof SetupRoute
   '/agents/accounts': typeof AgentsAccountsRoute
@@ -353,6 +371,7 @@ export interface FileRoutesById {
   '/projects_/$owner/$name': typeof ProjectsOwnerNameRouteWithChildren
   '/agents/mcp/': typeof AgentsMcpIndexRoute
   '/agents/resources/': typeof AgentsResourcesIndexRoute
+  '/projects_/$owner/$name/reviews': typeof ProjectsOwnerNameReviewsRoute
   '/projects_/$owner/$name/settings': typeof ProjectsOwnerNameSettingsRoute
   '/projects_/$owner/$name/tasks': typeof ProjectsOwnerNameTasksRoute
   '/tickets/$id_/runs/$runId': typeof TicketsIdRunsRunIdRoute
@@ -375,6 +394,7 @@ export interface FileRouteTypes {
     | '/mcp'
     | '/plugins'
     | '/projects'
+    | '/reviews'
     | '/settings'
     | '/setup'
     | '/agents/accounts'
@@ -395,6 +415,7 @@ export interface FileRouteTypes {
     | '/projects/$owner/$name'
     | '/agents/mcp/'
     | '/agents/resources/'
+    | '/projects/$owner/$name/reviews'
     | '/projects/$owner/$name/settings'
     | '/projects/$owner/$name/tasks'
     | '/tickets/$id/runs/$runId'
@@ -413,6 +434,7 @@ export interface FileRouteTypes {
     | '/insights'
     | '/plugins'
     | '/projects'
+    | '/reviews'
     | '/settings'
     | '/setup'
     | '/agents/accounts'
@@ -432,6 +454,7 @@ export interface FileRouteTypes {
     | '/mcp/servers/$id'
     | '/agents/mcp'
     | '/agents/resources'
+    | '/projects/$owner/$name/reviews'
     | '/projects/$owner/$name/settings'
     | '/projects/$owner/$name/tasks'
     | '/tickets/$id/runs/$runId'
@@ -452,6 +475,7 @@ export interface FileRouteTypes {
     | '/mcp'
     | '/plugins'
     | '/projects'
+    | '/reviews'
     | '/settings'
     | '/setup'
     | '/agents/accounts'
@@ -472,6 +496,7 @@ export interface FileRouteTypes {
     | '/projects_/$owner/$name'
     | '/agents/mcp/'
     | '/agents/resources/'
+    | '/projects_/$owner/$name/reviews'
     | '/projects_/$owner/$name/settings'
     | '/projects_/$owner/$name/tasks'
     | '/tickets/$id_/runs/$runId'
@@ -493,6 +518,7 @@ export interface RootRouteChildren {
   McpRoute: typeof McpRouteWithChildren
   PluginsRoute: typeof PluginsRoute
   ProjectsRoute: typeof ProjectsRoute
+  ReviewsRoute: typeof ReviewsRoute
   SettingsRoute: typeof SettingsRoute
   SetupRoute: typeof SetupRoute
   CronIdRoute: typeof CronIdRoute
@@ -573,6 +599,13 @@ declare module '@tanstack/react-router' {
       path: '/projects'
       fullPath: '/projects'
       preLoaderRoute: typeof ProjectsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/reviews': {
+      id: '/reviews'
+      path: '/reviews'
+      fullPath: '/reviews'
+      preLoaderRoute: typeof ReviewsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -722,6 +755,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProjectsOwnerNameIndexRouteImport
       parentRoute: typeof ProjectsOwnerNameRoute
     }
+    '/projects_/$owner/$name/reviews': {
+      id: '/projects_/$owner/$name/reviews'
+      path: '/reviews'
+      fullPath: '/projects/$owner/$name/reviews'
+      preLoaderRoute: typeof ProjectsOwnerNameReviewsRouteImport
+      parentRoute: typeof ProjectsOwnerNameRoute
+    }
     '/projects_/$owner/$name/settings': {
       id: '/projects_/$owner/$name/settings'
       path: '/settings'
@@ -822,6 +862,7 @@ const McpRouteChildren: McpRouteChildren = {
 const McpRouteWithChildren = McpRoute._addFileChildren(McpRouteChildren)
 
 interface ProjectsOwnerNameRouteChildren {
+  ProjectsOwnerNameReviewsRoute: typeof ProjectsOwnerNameReviewsRoute
   ProjectsOwnerNameSettingsRoute: typeof ProjectsOwnerNameSettingsRoute
   ProjectsOwnerNameTasksRoute: typeof ProjectsOwnerNameTasksRoute
   ProjectsOwnerNameIndexRoute: typeof ProjectsOwnerNameIndexRoute
@@ -830,6 +871,7 @@ interface ProjectsOwnerNameRouteChildren {
 }
 
 const ProjectsOwnerNameRouteChildren: ProjectsOwnerNameRouteChildren = {
+  ProjectsOwnerNameReviewsRoute: ProjectsOwnerNameReviewsRoute,
   ProjectsOwnerNameSettingsRoute: ProjectsOwnerNameSettingsRoute,
   ProjectsOwnerNameTasksRoute: ProjectsOwnerNameTasksRoute,
   ProjectsOwnerNameIndexRoute: ProjectsOwnerNameIndexRoute,
@@ -851,6 +893,7 @@ const rootRouteChildren: RootRouteChildren = {
   McpRoute: McpRouteWithChildren,
   PluginsRoute: PluginsRoute,
   ProjectsRoute: ProjectsRoute,
+  ReviewsRoute: ReviewsRoute,
   SettingsRoute: SettingsRoute,
   SetupRoute: SetupRoute,
   CronIdRoute: CronIdRoute,

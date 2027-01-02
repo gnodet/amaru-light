@@ -156,7 +156,14 @@ export function describe(e: TicketEvent, zone: string): EventView {
     case 'REOPENED':
       return v('state', `Reopened${by(p)}`)
     case 'CANCELLED':
-      return v('bad', 'Cancelled by the operator')
+      return p.by === 'adoption'
+        ? v('state', 'The review ended: a ticket adopted the pull request')
+        : v('bad', 'Cancelled by the operator')
+    case 'ADOPTED_FROM_REVIEW': {
+      const n = Number(p.findings) || 0
+      const findings = n === 1 ? '1 finding' : `${n} findings`
+      return v('state', `Adopted from the review in ticket ${str(p.review)}, with ${findings}`)
+    }
     case 'REJECTED':
       return v('bad', `Approval rejected${by(p)}, the workflow stops`, {
         detail: str(p.comment) || undefined,
@@ -178,6 +185,8 @@ export function describe(e: TicketEvent, zone: string): EventView {
           ? `Agent switched from ${str(p.from)} to ${str(p.agent)}${by(p)}`
           : `Agent: ${str(p.agent)}`,
       )
+    case 'HOST_ASSIGNED':
+      return v('state', `Runs on host ${str(p.host)}`)
     case 'AGENT_SWITCHED':
       return v(
         'quiet',
@@ -199,11 +208,43 @@ export function describe(e: TicketEvent, zone: string): EventView {
       )
     case 'SKIP_CHECKS':
       return v('operator', `Asked to skip the checks${by(p)}`)
+    case 'FORK_FIRST_CHANGED':
+      return v(
+        'operator',
+        p.fork_first
+          ? `Set to work on ${str(p.fork) || 'the fork'} first${by(p)}`
+          : `Set to work upstream${by(p)}`,
+      )
+    case 'PROMOTE_REQUESTED':
+      return v('operator', `Asked to promote the work upstream${by(p)}: the agent drafts the text`)
+    case 'PROMOTED':
+      return v(
+        'state',
+        `Promoted upstream: pull request #${str(p.upstream_pr)} replaces the fork's #${str(p.fork_pr)}${p.upstream_issue != null ? `, for issue #${str(p.upstream_issue)}` : ''}`,
+      )
+    case 'FORK_PR_MERGED':
+      return v(
+        'bad',
+        `Pull request ${str(p.repo)}#${str(p.pr)} was merged inside the fork, which takes nothing upstream: press Promote, and reset the fork's base branch to upstream's`,
+      )
+    case 'FORK_ISSUE_NOT_CLOSED':
+      return v(
+        'bad',
+        `Could not close the fork issue ${str(p.issue)} after the merge upstream: close it by hand`,
+        { detail: str(p.error) || undefined },
+      )
+    case 'FORK_PR_NOT_CLOSED':
+      return v('bad', `Could not close the fork's pull request ${str(p.pr)}: it is still open`, {
+        detail: str(p.error) || undefined,
+      })
     case 'WAITING_FOR_SLOT': {
       if (typeof p.position === 'number' && typeof p.waiting === 'number') {
         const holders = Array.isArray(p.holders) ? p.holders.map(str) : []
+        const held = holders.length ? `Held by ${holders.join(', ')}` : undefined
+        const paused =
+          p.paused === true ? 'The daemon is paused: no step starts until it is resumed' : undefined
         return v('quiet', `Waiting for a worker slot: ${ordinal(p.position)} of ${p.waiting}`, {
-          detail: holders.length ? `Held by ${holders.join(', ')}` : undefined,
+          detail: [paused, held].filter(Boolean).join('. ') || undefined,
         })
       }
       // Events recorded before the queue named every busy ticket instead.
@@ -243,13 +284,13 @@ export function describe(e: TicketEvent, zone: string): EventView {
     case 'ROUND_WAITS': {
       const ids = Array.isArray(p.feedback) ? p.feedback.map(str) : []
       const until = zonedTime(str(p.until), zone, Date.parse(e.at))
-      return v(
-        'quiet',
-        `The review round waits for reviewers to finish commenting, until ${until}`,
-        {
-          detail: ids.join(', '),
-        },
-      )
+      const who =
+        p.author === true
+          ? 'the author to finish answering and pushing'
+          : 'reviewers to finish commenting'
+      return v('quiet', `The review round waits for ${who}, until ${until}`, {
+        detail: ids.join(', '),
+      })
     }
     case 'FEEDBACK_LEFT_OPEN': {
       const ids = Array.isArray(p.feedback) ? p.feedback.map(str) : []
@@ -539,7 +580,11 @@ export function describe(e: TicketEvent, zone: string): EventView {
         return v('quiet', 'A review round starts', { hidden: true })
       return v(
         'state',
-        p.because === 'request' ? 'Asked for another review' : 'New commits to review',
+        p.because === 'request'
+          ? 'Asked for another review'
+          : p.because === 'replies'
+            ? 'The author answered the review'
+            : 'New commits to review',
       )
     case 'REVIEW_STARTED':
       return v('quiet', 'Reading the pull request', { hidden: true })
@@ -579,12 +624,20 @@ export function describe(e: TicketEvent, zone: string): EventView {
           detail: str(p.error) || undefined,
         },
       )
-    case 'BUILD_CLEANED':
-      return v('quiet', `Freed the build output of the worktree (${size(Number(p.bytes) || 0)})`)
+    case 'BUILD_CLEANED': {
+      // A size that could not be measured is unknown, never 0 B.
+      const freed = typeof p.bytes === 'number' ? size(p.bytes) : 'size unknown'
+      const on = str(p.host) ? ` on ${str(p.host)}` : ''
+      return v('quiet', `Freed the build output of the worktree${on} (${freed})`)
+    }
     case 'BUILD_CLEAN_FAILED':
-      return v('bad', 'Could not free the build output of the worktree', {
-        detail: str(p.error) || undefined,
-      })
+      return v(
+        'bad',
+        `Could not free the build output of the worktree${str(p.host) ? ` on ${str(p.host)}` : ''}`,
+        {
+          detail: str(p.error) || undefined,
+        },
+      )
     case 'CONTEXT_SKIPPED':
       return v('quiet', `Left ${str(p.what)} out of the agent's context`, {
         detail: str(p.error) || undefined,

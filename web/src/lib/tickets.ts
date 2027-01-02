@@ -11,6 +11,7 @@ import type {
   Ticket,
   TicketState,
   UsageLimit,
+  WaitingOn,
 } from './api/types'
 import { plural, zonedTime } from './format'
 
@@ -44,6 +45,12 @@ export function groupOf(state: TicketState, states?: StateInfo[]): Group {
   if (known.terminal) return state === 'DONE' ? 'done' : 'cancelled'
   if (known.active) return 'active'
   return state === 'BLOCKED' ? 'blocked' : 'review'
+}
+
+/** Whether the state is terminal: done or cancelled. */
+export function isFinished(state: TicketState, states?: StateInfo[]): boolean {
+  const group = groupOf(state, states)
+  return group === 'done' || group === 'cancelled'
 }
 
 /** `SELF_REVIEW` reads as "self review". */
@@ -97,9 +104,16 @@ export function restText(
 }
 
 /** What a ticket whose review round waits for reviewers to finish commenting
- *  says next to its state. */
-export function reviewersText(until: string, zone: string, now: number = Date.now()): string {
-  return `Waiting for reviewers to finish commenting, until ${zonedTime(until, zone, now)}`
+ *  says next to its state. A review of someone's pull request waits for its
+ *  author instead, to stop answering and pushing. */
+export function reviewersText(
+  t: Pick<Ticket, 'goal'> & { waits_for_reviewers: string },
+  zone: string,
+  now: number = Date.now(),
+): string {
+  const who =
+    t.goal === 'review' ? 'the author to finish answering' : 'reviewers to finish commenting'
+  return `Waiting for ${who}, until ${zonedTime(t.waits_for_reviewers, zone, now)}`
 }
 
 /** What a ticket that waits for a worker slot says next to its state. */
@@ -113,6 +127,22 @@ export function isHeld(
   t: Pick<Ticket, 'waits_for_slot' | 'waits_for_limit' | 'waits_after_error'>,
 ): boolean {
   return t.waits_for_slot !== null || t.waits_for_limit !== null || t.waits_after_error !== null
+}
+
+/** Whether the ticket awaits review while its pull request is still inside
+ * the fork: `Ticket::fork_first_unpromoted` in src/ticket.rs. */
+export function reviewInFork(t: Pick<Ticket, 'state' | 'fork_first' | 'data'>): boolean {
+  return (
+    t.state === 'AWAITING_REVIEW' &&
+    t.fork_first &&
+    !(t.data.goal === 'implement' && t.data.promotion?.upstream_pr != null)
+  )
+}
+
+/** What a ticket's state badge reads: `review in fork` while it awaits your
+ * review in the fork, else the state. */
+export function badgeLabel(t: Pick<Ticket, 'state' | 'fork_first' | 'data'>): string {
+  return reviewInFork(t) ? 'review in fork' : stateLabel(t.state)
 }
 
 export function isOpen(t: Pick<Ticket, 'state'>): boolean {
@@ -326,12 +356,14 @@ export interface TicketFilters {
   agent?: string
   origin?: Ticket['origin']
   goal?: Ticket['goal']
+  /** Leave out the tickets with this goal, as the Tickets list leaves out reviews. */
+  not_goal?: Ticket['goal']
   /** Only tickets whose open pull request has this review decision. */
   decision?: ReviewVerdict
   /** The ticket kind, used to pin the Discussions page to `discussion`. */
   kind?: Ticket['kind']
-  /** Only tickets whose workflow run waits for your answer. */
-  waiting?: boolean
+  /** Only the tickets whose move is yours, or others'. */
+  waiting_on?: WaitingOn
   page?: number
   per_page?: number
   sort?: SortKey
@@ -364,6 +396,13 @@ export function statesText(names: readonly string[]): string | undefined {
   return [...new Set(names)].sort().join(',') || undefined
 }
 
+/** The filters the daemon gets: the Reviews tab asks for reviews, and the other
+ * lists leave them out unless a goal is chosen. */
+export function shownFilters(filters: TicketFilters, reviews: boolean): TicketFilters {
+  if (reviews) return { ...filters, goal: 'review', not_goal: undefined }
+  return filters.goal ? filters : { ...filters, not_goal: 'review' }
+}
+
 /** The query string of `GET /api/tickets` for one page of `f`. */
 export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
   const params = new URLSearchParams({
@@ -378,6 +417,7 @@ export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
     'agent',
     'origin',
     'goal',
+    'not_goal',
     'kind',
     'decision',
     'sort',
@@ -386,7 +426,7 @@ export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
     const value = f[key]?.trim()
     if (value) params.set(key, value)
   }
-  if (f.waiting) params.set('waiting', 'true')
+  if (f.waiting_on) params.set('waiting_on', f.waiting_on)
   return params.toString()
 }
 

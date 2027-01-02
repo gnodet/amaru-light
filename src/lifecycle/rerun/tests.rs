@@ -25,6 +25,7 @@ fn failed(id: &str, run: Option<u64>) -> Feedback {
         ci_run: run,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 
@@ -262,4 +263,18 @@ async fn a_rerun_ends_a_wait_whose_comments_are_gone() {
     assert_eq!(ticket.review_quiet.wait, None);
     let stored = fake.svc.store.get(ticket.id).unwrap().unwrap();
     assert_eq!(stored.review_quiet.wait, None);
+}
+
+#[tokio::test]
+async fn the_jobs_of_a_pull_request_inside_the_fork_start_again_there() {
+    let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr_repo(), Some("bot/app"));
+    fake.forge.state().ci_runs_repo = Some("bot/app".into());
+    fails(&fake, "check-1", RUN, 1);
+    let ticket = poll_review(&fake.svc, ticket).await.unwrap();
+    assert_eq!(ticket.state, State::AwaitingReview);
+    assert_eq!(ticket.review_rounds, 0);
+    assert_eq!(fake.forge.state().reruns, [RUN]);
 }
