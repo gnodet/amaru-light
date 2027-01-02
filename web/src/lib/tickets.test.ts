@@ -1,6 +1,7 @@
 import { describe as group, expect, it } from 'vitest'
 import type { StateInfo, Ticket } from './api/types'
 import {
+  shownFilters,
   awaitedMode,
   failedBuild,
   canPublish,
@@ -128,8 +129,12 @@ it('says when a ticket is tried again after errors', () => {
 it('says until when a review round waits for reviewers', () => {
   const zone = 'America/Sao_Paulo'
   const now = Date.parse('2026-12-15T17:34:00Z')
-  expect(reviewersText('2026-12-15T17:44:00Z', zone, now)).toBe(
+  const waits = { goal: 'implement' as const, waits_for_reviewers: '2026-12-15T17:44:00Z' }
+  expect(reviewersText(waits, zone, now)).toBe(
     'Waiting for reviewers to finish commenting, until 14:44 (America/Sao_Paulo)',
+  )
+  expect(reviewersText({ ...waits, goal: 'review' }, zone, now)).toBe(
+    'Waiting for the author to finish answering, until 14:44 (America/Sao_Paulo)',
   )
 })
 
@@ -416,5 +421,14 @@ group('effort', () => {
     expect(canSetEffort('PLANNING')).toBe(true)
     expect(canSetEffort('IMPLEMENTING')).toBe(false)
     expect(canSetEffort('DONE')).toBe(false)
+  })
+})
+
+group('shownFilters', () => {
+  it('leaves reviews out of the Tickets list unless a goal is chosen', () => {
+    expect(shownFilters({}, false)).toEqual({ not_goal: 'review' })
+    expect(shownFilters({ goal: 'review' }, false)).toEqual({ goal: 'review' })
+    expect(shownFilters({ q: 'x' }, true)).toEqual({ q: 'x', goal: 'review', not_goal: undefined })
+    expect(ticketParams(shownFilters({}, false))).toContain('not_goal=review')
   })
 })

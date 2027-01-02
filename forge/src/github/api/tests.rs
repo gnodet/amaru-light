@@ -155,3 +155,31 @@ fn reads_the_etag_and_the_body() {
     let got = answer(&request, &ended(1, "gh: HTTP 304"), stdout.into()).unwrap();
     assert_eq!(got, Answer::NotModified);
 }
+
+/// The reviewing account's `gh` signs in with its own token, read when it
+/// calls, and says which variable is missing without a value.
+#[test]
+fn signs_in_with_the_reviewing_token() {
+    let name = "AMARU_TEST_REVIEW_TOKEN";
+    let cli = GhCli::new("gh".into()).signed_in_from(name.into());
+    process::share_env(BTreeMap::new());
+    let error = cli.env().unwrap_err().to_string();
+    assert!(error.contains(name), "{error}");
+    let token = "made-up-review-token";
+    process::share_env(BTreeMap::from([(name.into(), token.into())]));
+    let env = cli.env();
+    process::share_env(BTreeMap::new());
+    let env = env.unwrap();
+    assert_eq!(
+        (
+            env["GH_TOKEN"].as_str(),
+            env["GH_ENTERPRISE_TOKEN"].as_str()
+        ),
+        (token, token)
+    );
+    assert!(!format!("{cli:?}").contains(token));
+    assert!(
+        GhCli::new("gh".into()).env().unwrap().is_empty(),
+        "the bot's own"
+    );
+}

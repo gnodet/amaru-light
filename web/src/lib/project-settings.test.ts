@@ -6,6 +6,7 @@ import {
   cleaned,
   defaultEffort,
   isSpan,
+  maxOpen,
   newProject,
   noAttribution,
   noBackport,
@@ -191,5 +192,13 @@ describe('workspace clean command', () => {
   it('removes it when blank, and has no delay without a command', () => {
     expect(withCleanRun(withCleanRun(plain, 'cargo clean'), '  ').clean).toBeNull()
     expect(withCleanAfter(plain, '1d')).toEqual(plain)
+  })
+})
+
+describe('maxOpen', () => {
+  it('takes a whole number of 1 or more, and no limit for anything else', () => {
+    expect(maxOpen('3')).toBe(3)
+    expect(maxOpen('2.7')).toBe(2)
+    for (const text of ['', ' ', '0', '-1', 'many']) expect(maxOpen(text)).toBeUndefined()
   })
 })

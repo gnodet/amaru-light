@@ -35,6 +35,7 @@ import type {
 } from '@/lib/api/types'
 import { accountRefusal, identityLine, reviewerOptions, scopeLabel } from '@/lib/agents'
 import {
+  maxOpen,
   noAttribution,
   noPrReview,
   person,
@@ -1102,7 +1103,7 @@ export function PrReviewFields({
       <Field
         id="settings-pr-rounds"
         label="Rounds"
-        hint="Each push after a review starts the next one. Asking the bot for a review again always does."
+        hint="Each push after a review, or answer of the author in its threads, starts the next one. Asking the bot for a review again always does."
       >
         <Select
           value={rounds}
@@ -1121,6 +1122,35 @@ export function PrReviewFields({
           </SelectContent>
         </Select>
       </Field>
+      <Pair>
+        <Field
+          id="settings-pr-quiet-period"
+          label="Wait for the author"
+          hint="The next round starts once the author neither answered nor pushed for this long, an hour after the first answer or push at the latest. A review requested from the bot starts it at once. 0 never waits."
+        >
+          <Input
+            id="settings-pr-quiet-period"
+            value={r.quiet_period}
+            disabled={disabled}
+            onChange={(e) => set({ quiet_period: e.target.value })}
+          />
+        </Field>
+        <Field
+          id="settings-pr-max-open"
+          label="Reviews at work at once"
+          hint="Queued, running or blocked; not those waiting for their author. The rest wait for a later poll, and a review you claim is never refused. Empty: no limit."
+        >
+          <Input
+            id="settings-pr-max-open"
+            type="number"
+            min={1}
+            value={r.max_open ?? ''}
+            disabled={disabled}
+            placeholder="No limit"
+            onChange={(e) => set({ max_open: maxOpen(e.target.value) })}
+          />
+        </Field>
+      </Pair>
       <ReviewerList
         value={p}
         reviewers={r.agents}
@@ -1135,6 +1165,14 @@ export function PrReviewFields({
         checked={r.verdict}
         disabled={disabled}
         onChange={(verdict) => set({ verdict })}
+      />
+      <SwitchRow
+        id="settings-pr-own"
+        label="Review Amaru's own pull requests"
+        hint="Needs a reviewing account (review_token_env in the daemon file): GitHub takes no verdict from the account that opened a pull request. The ticket that opened it addresses the review as any reviewer's."
+        checked={r.own}
+        disabled={disabled}
+        onChange={(own) => set({ own })}
       />
       <SwitchRow
         id="settings-pr-read-only"

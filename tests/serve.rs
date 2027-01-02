@@ -23,6 +23,9 @@ use tokio::{
 };
 
 const BOT_TOKEN: &str = "bot-token-of-simhub";
+/// The token of `amaru-review`, the daemon's reviewing account when a scenario
+/// sets `review_token_env: AMARU_REVIEW_TOKEN`.
+const REVIEW_TOKEN: &str = "review-token-of-simhub";
 const JIRA_TOKEN: &str = "jira-token";
 
 /// What the host may set that must not reach the daemon.
@@ -153,6 +156,7 @@ impl World {
         let hub = Simhub::start(dir.path()).await.unwrap();
         hub.add_user("me", "me-token");
         hub.add_user("bot", BOT_TOKEN);
+        hub.add_user("amaru-review", REVIEW_TOKEN);
         hub.add_user("jira-bot", JIRA_TOKEN);
         hub.create_repo("me/app", &[("README", "hi\n")])
             .await
@@ -444,6 +448,7 @@ fn isolate(command: &mut Command, root: &Path, hub: &Simhub) {
         // No machine that tests is there: the daemon's times must follow it.
         ("TZ", ":Asia/Kolkata"),
         ("GH_TOKEN", BOT_TOKEN),
+        ("AMARU_REVIEW_TOKEN", REVIEW_TOKEN),
         ("JIRA_TOKEN", JIRA_TOKEN),
         // A password, not a token simhub knows: Basic auth takes it.
         ("JIRA_PASSWORD", "jira-password"),
@@ -504,7 +509,7 @@ fn write_files(root: &Path, setup: &Setup, hub: &Simhub) {
     };
     let project = format!(
         "repo: me/app\n{fork}agent: {driver}\nintake: {{labels: [amaru]{}}}\n\
-         review: {{reviewers: [me, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
+         review: {{reviewers: [me, amaru-review, \"coderabbitai[bot]\"], resolve_threads: {}, self: {}, quiet_period: \"{}\"{}}}\nchecks:\n  - {{name: check, run: \"{}\", timeout: {}}}\n{}",
         setup.intake,
         setup.resolve_threads,
         setup.review_self,
@@ -7651,7 +7656,7 @@ fn reviews_by_the_bot(world: &World, pr: u64) -> Vec<Comment> {
 }
 
 const REVIEWING: Setup = Setup {
-    project: "pr_review:\n  enabled: true\n  labels: [needs-review]\n  agents: [claude, second]\n  max_rounds: 2\n  verdict: true\n  footers: {approve: 'Approved, @{{author}}', request_changes: 'Your turn, @{{author}}'}\n",
+    project: "pr_review:\n  enabled: true\n  labels: [needs-review]\n  agents: [claude, second]\n  max_rounds: 2\n  quiet_period: 0\n  verdict: true\n  footers: {approve: 'Approved, @{{author}}', request_changes: 'Your turn, @{{author}}'}\n",
     extra_agents: "  second: {driver: codex, command: \"{bin}\"}\n",
     ..DEFAULT
 };
@@ -8153,7 +8158,7 @@ async fn a_push_during_a_review_gets_a_round_of_its_own() {
 #[ignore = "needs gh and simhub-agent; run with make itest"]
 async fn a_pull_request_is_reviewed_or_worked_on_but_never_both() {
     let setup = Setup {
-        project: "pr_review: {max_rounds: unlimited}\n",
+        project: "pr_review: {max_rounds: unlimited, quiet_period: 0}\n",
         ..DEFAULT
     };
     let mut world = World::new(&setup).await;
@@ -8227,7 +8232,7 @@ async fn reviews_a_labelled_pull_request_in_two_rounds() {
 /// it, then approves; what it could read the second time goes to the file.
 async fn comments_on_lines() -> (World, u64, PathBuf) {
     let setup = Setup {
-        project: "pr_review: {enabled: true, labels: [needs-review], max_rounds: 2, verdict: true}\n",
+        project: "pr_review: {enabled: true, labels: [needs-review], max_rounds: 2, verdict: true, quiet_period: 0}\n",
         ..DEFAULT
     };
     let world = World::new(&setup).await;
@@ -8294,6 +8299,230 @@ async fn a_reviewer_comments_on_the_lines_it_means() {
     assert!(read.contains("It is now"), "{read}");
     assert_eq!(reviews_by_the_bot(&world, pr).len(), 2);
     only_reviewed(&world, pr);
+    check_invariants(&world);
+}
+
+/// A review of alice's pull request over `rounds` rounds, whose next round waits
+/// `quiet` for her to finish: the first reviewer asks for changes with a
+/// comment on each of `lines` of `feature.txt`, the second approves, and copies
+/// what it read of the pull request's reviews to the file it gives back.
+async fn alice_is_reviewed(rounds: u32, quiet: &str, lines: &[&str]) -> (World, u64, PathBuf) {
+    let project = format!(
+        "pr_review: {{enabled: true, labels: [needs-review], max_rounds: {rounds}, verdict: true, quiet_period: \"{quiet}\"}}\n"
+    );
+    let setup = Setup {
+        project: Box::leak(project.into_boxed_str()),
+        ..DEFAULT
+    };
+    let world = World::new(&setup).await;
+    let read = world.root().join("read");
+    let mut first = reviewer("request_changes", "Problems.");
+    let comments: Vec<Value> = lines
+        .iter()
+        .map(|body| json!({ "path": "feature.txt", "line": 1, "body": body }))
+        .collect();
+    first["comments"] = json!(comments);
+    let mut second = reviewer("approve", "Settled.");
+    second["run"] = json!([format!(
+        "cp .amaru/context/pr-reviews.md {}",
+        read.display()
+    )]);
+    world.scenario(&json!({ "turns": [first, second] }));
+    let pr = alice_opens_a_pull_request(&world, None).await;
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    (world, pr, read)
+}
+
+/// The bot's comments on lines of `pr`, as it posted them.
+fn bots_line_comments(world: &World, pr: u64) -> Vec<Comment> {
+    let pull = world.hub.item("me/app", pr).unwrap().pr.unwrap();
+    let mut comments = pull.line_comments;
+    comments.retain(|c| c.user == "bot");
+    comments
+}
+
+/// alice answers `comment` of the review in its thread.
+fn alice_answers(world: &World, pr: u64, comment: &Comment, body: &str) {
+    let answer = Comment {
+        user: "alice".into(),
+        body: body.into(),
+        in_reply_to: Some(comment.id),
+        ..comment.clone()
+    };
+    world.hub.add_line_comment("me/app", pr, answer).unwrap();
+}
+
+/// alice answers a finding without pushing: round 2, about the same commit,
+/// reads her answer.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn an_answer_without_a_push_gets_a_round_that_reads_it() {
+    let (mut world, pr, read) = alice_is_reviewed(2, "0", &["@done is not a word"]).await;
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comment = bots_line_comments(&world, pr).remove(0);
+    alice_answers(&world, pr, &comment, "It is one in this project");
+    world.wait_for(pr, "DONE").await;
+    let read = std::fs::read_to_string(read).unwrap();
+    assert!(read.contains("It is one in this project"), "{read}");
+    let reviews = reviews_by_the_bot(&world, pr);
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[1].commit, reviews[0].commit, "nothing was pushed");
+    assert_eq!(reviews[1].state.as_deref(), Some("APPROVED"));
+    check_invariants(&world);
+}
+
+/// alice answers two findings one after the other and pushes, with polls of
+/// the daemon in between, each within the quiet period of the one before: one
+/// round reads all of it. Without the wait the first answer would have a round
+/// of its own, about the commit before the push.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn answers_and_a_push_in_a_row_get_one_round() {
+    let lines = ["@done is not a word", "Say what is done"];
+    let (mut world, pr, read) = alice_is_reviewed(3, "8s", &lines).await;
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comments = bots_line_comments(&world, pr);
+    assert_eq!(comments.len(), 2, "{comments:#?}");
+    alice_answers(&world, pr, &comments[0], "It is one here");
+    wait_for_two_polls(&world).await;
+    alice_answers(&world, pr, &comments[1], "Done now");
+    wait_for_two_polls(&world).await;
+    assert_eq!(reviews_by_the_bot(&world, pr).len(), 1, "waits for alice");
+    let files = [("feature.txt", "the parser is done\n")];
+    let head = world
+        .hub
+        .push("alice/app", ALICE_BRANCH, &files)
+        .await
+        .unwrap();
+    let two = |w: &World| reviews_by_the_bot(w, pr).len() == 2;
+    world.until("round 2 is posted", two).await;
+    wait_for_two_polls(&world).await;
+    let reviews = reviews_by_the_bot(&world, pr);
+    assert_eq!(reviews.len(), 2, "one round for all of it");
+    assert_eq!(reviews[1].commit.as_deref(), Some(head.as_str()));
+    let read = std::fs::read_to_string(read).unwrap();
+    for answer in ["It is one here", "Done now"] {
+        assert!(read.contains(answer), "{answer}: {read}");
+    }
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    check_invariants(&world);
+}
+
+/// alice's pull request, then one of mine, both labelled for a review.
+async fn two_labelled_pull_requests(world: &World) -> (u64, u64) {
+    let first = alice_opens_a_pull_request(world, None).await;
+    let second = me_opens_a_pull_request(world).await;
+    for pr in [first, second] {
+        world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    }
+    (first, second)
+}
+
+/// With one review at work at most, the second labelled pull request waits
+/// until the review of the first is posted.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_limit_of_one_reviews_the_second_once_the_first_is_posted() {
+    let setup = Setup {
+        project: "pr_review: {enabled: true, labels: [needs-review], max_open: 1, max_rounds: 2}\n",
+        ..DEFAULT
+    };
+    let mut world = World::new(&setup).await;
+    let gate = world.root().join("go");
+    let mut held = reviewer("comment", "First.");
+    held["run"] = json!([format!(
+        "while [ ! -f {} ]; do sleep 0.2; done",
+        gate.display()
+    )]);
+    world.scenario(&json!({ "turns": [held, reviewer("comment", "Second.")] }));
+    let (first, second) = two_labelled_pull_requests(&world).await;
+    world.start();
+    let runs = |t: &Value| t["state"] != "QUEUED";
+    world
+        .ticket_where(first, "the first review runs", runs)
+        .await;
+    wait_for_two_polls(&world).await;
+    let tickets = world.tickets().await;
+    assert_eq!(tickets.len(), 1, "{tickets:#?}");
+    std::fs::write(&gate, "").unwrap();
+    world.wait_for(first, "AWAITING_REVIEW").await;
+    world.wait_for(second, "AWAITING_REVIEW").await;
+    assert_eq!(reviews_by_the_bot(&world, first).len(), 1);
+    assert_eq!(reviews_by_the_bot(&world, second).len(), 1);
+    check_invariants(&world);
+}
+
+/// The review of alice's pull request asks for a change on a line and waits
+/// for her next push, and a person adopts the pull request in `mode`: the
+/// review ends with a link to the new ticket, which fixes the finding first.
+/// Gives the pull request, the head of alice's branch, the bot's line comment,
+/// and the new ticket once it waits for reviewers.
+async fn adopted_under_review(mode: &str) -> (World, u64, String, Comment, Value) {
+    let (mut world, pr, _) = alice_is_reviewed(2, "0", &["Say what is done"]).await;
+    let mut first = reviewer("request_changes", "Problems.");
+    first["comments"] = json!([{ "path": "feature.txt", "line": 1, "body": "Say what is done" }]);
+    world.scenario(&json!({ "turns": [first, docs_turn()] }));
+    if mode == "babysit" {
+        world.hub.grant("alice/app", "bot").unwrap();
+    }
+    world.start();
+    world.wait_for(pr, "AWAITING_REVIEW").await;
+    let comment = bots_line_comments(&world, pr).remove(0);
+    let alice_head = head(&world, "alice/app", ALICE_BRANCH).await;
+    claimed(&world, &format!("me/app#{pr}"), mode).await;
+    let what = "the adopting ticket waits for reviewers";
+    let waits = |t: &Value| t["data"]["from_review"].is_number() && t["state"] == "AWAITING_REVIEW";
+    let ticket = world.ticket_where(pr, what, waits).await;
+    let review = world.wait_for(pr, "CANCELLED").await;
+    assert_eq!(review["data"]["adopted_in"], ticket["id"]);
+    assert_eq!(ticket["data"]["from_review"], review["id"]);
+    let reason = format!("adopted in ticket {}", ticket["id"]);
+    assert_eq!(review["reason"], reason.as_str());
+    assert_eq!(
+        kinds(&world)[..2],
+        ["review_pr", "address_review"],
+        "fixes first"
+    );
+    assert_eq!(reviews_by_the_bot(&world, pr).len(), 1, "no review since");
+    (world, pr, alice_head, comment, ticket)
+}
+
+/// Amaru reviews alice's pull request and a person takes it over: the new pull
+/// request holds her commits and the fix, and supersedes hers.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pull_request_under_review_is_taken_over() {
+    let (world, pr, alice_head, comment, ticket) = Box::pin(adopted_under_review("takeover")).await;
+    let new = took_over(&world, pr, &ticket, &alice_head).await;
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(comment.id);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    let branch = format!("{}:docs.txt", new.pr.unwrap().head_ref);
+    assert_eq!(
+        git(&world.hub.repo_path("bot/app"), &["show", &branch]).await,
+        "docs"
+    );
+    check_invariants(&world);
+}
+
+/// The same with a babysit: the fix is on alice's branch, and the thread of the
+/// finding is answered.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_pull_request_under_review_is_babysat() {
+    let (world, pr, _, comment, ticket) = Box::pin(adopted_under_review("babysit")).await;
+    assert_eq!(ticket["pr_number"], pr);
+    let fork = world.hub.repo_path("alice/app");
+    let pushed = format!("{ALICE_BRANCH}:docs.txt");
+    assert_eq!(git(&fork, &["show", &pushed]).await, "docs");
+    let item = world.hub.item("me/app", pr).unwrap();
+    let replies = &item.pr.as_ref().unwrap().line_comments;
+    let in_thread = |c: &Comment| c.user == "bot" && c.in_reply_to == Some(comment.id);
+    assert!(replies.iter().any(in_thread), "{replies:#?}");
+    assert_eq!(world.hub.pulls("me/app").len(), 1, "no new pull request");
     check_invariants(&world);
 }
 
@@ -8549,5 +8778,89 @@ async fn a_project_reviews_with_a_workflow_of_its_own() {
     }
     // The first step's reviewer took no second turn.
     assert_eq!(kinds(&world), ["review_pr"; 3]);
+    check_invariants(&world);
+}
+
+/// A project that reviews Amaru's own pull requests from the second account
+/// `amaru-review`, in at most `rounds` rounds, with verdicts.
+fn amaru_reviews_amaru(rounds: u32) -> Setup {
+    let project = format!(
+        "pr_review: {{enabled: true, labels: [needs-review], own: true, verdict: true, max_rounds: {rounds}, quiet_period: 0}}\n"
+    );
+    Setup {
+        project: Box::leak(project.into_boxed_str()),
+        daemon: "review_token_env: AMARU_REVIEW_TOKEN\n",
+        ..DEFAULT
+    }
+}
+
+/// The reviews `login` posted on `pr`.
+fn reviews_by(world: &World, pr: u64, login: &str) -> Vec<Comment> {
+    let pull = world.hub.item("me/app", pr).unwrap().pr.unwrap();
+    let mut reviews = pull.reviews;
+    reviews.retain(|r| r.user == login);
+    reviews
+}
+
+/// Amaru opens a pull request for an issue, the second account requests
+/// changes, the ticket addresses them, round 2 approves, a person merges, and
+/// both tickets are DONE.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn amaru_reviews_its_own_pull_request_from_a_second_account() {
+    let mut world = World::new(&amaru_reviews_amaru(2)).await;
+    let mut first = reviewer("request_changes", "Add docs.");
+    first["comments"] = json!([{ "path": "feature.txt", "line": 1, "body": "Say more here" }]);
+    let second = reviewer("approve", "Good now.");
+    world.scenario(&json!({ "turns": [first, docs_turn(), second] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    let approved = |w: &World| reviews_by(w, pr, "amaru-review").len() == 2;
+    world.until("round 2 approves", approved).await;
+    let reviews = reviews_by(&world, pr, "amaru-review");
+    assert_eq!(reviews[0].state.as_deref(), Some("CHANGES_REQUESTED"));
+    assert_eq!(reviews[1].state.as_deref(), Some("APPROVED"));
+    assert!(
+        reviews_by(&world, pr, "bot").is_empty(),
+        "the bot posts none"
+    );
+    let fork = world.hub.repo_path("bot/app");
+    let branch = world.hub.item("me/app", pr).unwrap().pr.unwrap().head_ref;
+    assert_eq!(
+        git(&fork, &["show", &format!("{branch}:docs.txt")]).await,
+        "docs"
+    );
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    world.hub.merge("me/app", pr).await.unwrap();
+    world.wait_for(number, "DONE").await;
+    let done = |t: &Value| t["data"]["goal"] == "review" && t["state"] == "DONE";
+    world.ticket_where(pr, "the review ends", done).await;
+    check_invariants(&world);
+}
+
+/// At the review's round limit, the loop stops: the ticket addresses the one
+/// review, and no other review is posted or pushed for.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn amaru_reviewing_amaru_stops_at_the_round_limit() {
+    let mut world = World::new(&amaru_reviews_amaru(1)).await;
+    let first = reviewer("request_changes", "Add docs.");
+    world.scenario(&json!({ "turns": [first, docs_turn()] }));
+    let (number, ticket) = world.issue_to_pull_request().await;
+    let pr = ticket["pr_number"].as_u64().unwrap();
+    world.hub.add_label("me/app", pr, "needs-review").unwrap();
+    let addressed = |w: &World| kinds(w).iter().any(|k| k == "address_review");
+    world.until("the review is addressed", addressed).await;
+    world.wait_for(number, "AWAITING_REVIEW").await;
+    let branch = world.hub.item("me/app", pr).unwrap().pr.unwrap().head_ref;
+    let pushed = head(&world, "bot/app", &branch).await;
+    for _ in 0..2 {
+        wait_for_two_polls(&world).await;
+    }
+    assert_eq!(reviews_by(&world, pr, "amaru-review").len(), 1);
+    let now = head(&world, "bot/app", &branch).await;
+    assert_eq!(now, pushed, "nothing more is pushed");
+    assert_eq!(kinds(&world), ["implement", "review_pr", "address_review"]);
     check_invariants(&world);
 }

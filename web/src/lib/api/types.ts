@@ -146,6 +146,8 @@ export interface ImplementationData {
   supersedes?: number | null
   /** What a ticket about a failed build works on. */
   build?: { name: string; issue: number | null }
+  /** The review ticket whose pull request this ticket adopted. */
+  from_review?: number | null
 }
 
 /** A `Goal::Analyze` ticket carries no extra fields. */
@@ -153,9 +155,36 @@ export interface AnalyzeData {
   goal: 'analyze'
 }
 
-/** A `Goal::Review` ticket carries no extra fields. */
+/** What a `Goal::Review` ticket carries, as `ReviewData` in src/ticket.rs. */
 export interface ReviewData {
   goal: 'review'
+  /** Who opened the pull request; absent on reviews from before it was kept. */
+  author?: string | null
+  /** The ticket that adopted the pull request; the review ended then. */
+  adopted_in?: number | null
+}
+
+/** The verdict a review went out with, as `Verdict` in forge/src/lib.rs. */
+export type PostedVerdict = 'approve' | 'request_changes' | 'comment'
+
+/** A round a review ticket posted, as `PostedRound` in src/lifecycle/pr_review.rs. */
+export interface PostedRound {
+  round: number
+  /** The commit the reviewers read. */
+  head: string
+  verdict: PostedVerdict
+  /** The review on GitHub; `null` when it is not known. */
+  url: string | null
+  /** Comments next to their lines; `null` on rounds from before it was kept. */
+  lines: number | null
+  at: string
+}
+
+/** Another unfinished ticket of the same pull request. */
+export interface PullOwner {
+  id: number
+  goal: Goal
+  state: TicketState
 }
 
 /** A `Goal::Backport` ticket carries no extra fields. */
@@ -227,6 +256,10 @@ export interface Ticket {
   waits_for_reviewers: string | null
   /** `null` unless the ticket works on a pull request that is open. */
   review_decision: ReviewDecision | null
+  /** For a review ticket: who opened the pull request, and the rounds posted. */
+  pr_review?: { author: string | null; rounds: PostedRound[] }
+  /** On the page of one ticket: the other unfinished tickets of its pull request. */
+  pull_owners?: PullOwner[]
 }
 
 /** The rest a ticket takes after an error (src/scheduler/rest.rs). */
@@ -382,10 +415,18 @@ export interface PrReviewSettings {
   /** Runtimes and profiles, in order; empty is the project's review agent. */
   agents: string[]
   max_rounds: number | 'unlimited'
+  /** How long the next round waits for the author to stop answering and
+   *  pushing: `10m`; `0` never. */
+  quiet_period: string
+  /** The most reviews at work at once; absent: no limit. */
+  max_open?: number
   verdict: boolean
   /** What the reviewers may do while they read the pull request. */
   access: 'read_only' | 'full'
   footers: ReviewFooters
+  /** Also review the pull requests Amaru opens; needs the daemon's reviewing
+   *  account (`review_token_env`). */
+  own: boolean
 }
 
 /** Which merged pull requests go to other branches too, as `BackportSettings`. */

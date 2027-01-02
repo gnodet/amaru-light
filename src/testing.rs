@@ -400,6 +400,10 @@ pub struct ForgeState {
     pub pulls: Vec<Pull>,
     /// Reviews submitted, by pull request number.
     pub reviews: Vec<(u64, NewReview)>,
+    /// Who submitted each of `reviews`.
+    pub review_authors: Vec<String>,
+    /// Who posted each of `pr_comments`.
+    pub comment_authors: Vec<String>,
     /// The error a review with a verdict fails with, as GitHub's 422 for an
     /// account that may only comment.
     pub verdict_error: Option<String>,
@@ -512,6 +516,23 @@ pub struct ExternalPr {
 
 impl ForgeState {
     /// Why the forge does not take `review`, as set by a test.
+    /// GitHub's refusal of a verdict from the account that opened the pull
+    /// request: one of Amaru's own, from the bot's account.
+    fn own_verdict(&self, pr: u64, review: &NewReview, me: Option<&str>) -> Option<String> {
+        let me = me?;
+        let theirs = self
+            .pulls
+            .iter()
+            .find(|p| p.number == pr)
+            .map(|p| p.author.clone());
+        let ours = usize::try_from(pr.checked_sub(100)?)
+            .ok()
+            .filter(|i| *i < self.prs.len());
+        let author = theirs.or_else(|| ours.map(|_| self.pr_author.clone()))?;
+        let own = author.eq_ignore_ascii_case(me) && review.verdict != Verdict::Comment;
+        own.then(|| "Review Can not approve your own pull request".to_owned())
+    }
+
     fn refusal(&self, pr: u64, review: &NewReview) -> Option<String> {
         let decides = review.verdict != Verdict::Comment;
         let newest = |p: &Pull| p.number != pr || p.head_sha == review.commit;
@@ -524,8 +545,14 @@ impl ForgeState {
     }
 }
 
+/// GitHub in memory. Copies made with [`FakeForge::acting_as`] share its state
+/// and act as another account.
 #[derive(Debug, Default)]
-pub struct FakeForge(Mutex<ForgeState>);
+pub struct FakeForge {
+    state: Arc<Mutex<ForgeState>>,
+    /// The login this copy acts as, instead of `ForgeState::login`.
+    acting_as: Option<String>,
+}
 
 impl FakeForge {
     /// Put a file in a repository, for `file`.
@@ -535,7 +562,21 @@ impl FakeForge {
     }
 
     pub fn state(&self) -> MutexGuard<'_, ForgeState> {
-        self.0.lock().unwrap()
+        self.state.lock().unwrap()
+    }
+
+    /// The same GitHub, as the account `login`: a second account that posts
+    /// reviews.
+    pub fn acting_as(&self, login: &str) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            acting_as: Some(login.to_owned()),
+        }
+    }
+
+    /// Who this copy acts as.
+    fn me(&self, state: &ForgeState) -> Option<String> {
+        self.acting_as.clone().or_else(|| state.login.clone())
     }
     pub fn add_feedback(&self, f: Feedback) {
         self.state().feedback.push(f);
@@ -731,6 +772,12 @@ impl FakeForge {
     fn their_pr(&self, number: u64) -> Option<PullRequest> {
         let state = self.state();
         let pull = state.pulls.iter().find(|p| p.number == number)?.clone();
+        // As GitHub counts them; the feedback is of every pull request here.
+        let lines = state
+            .feedback
+            .iter()
+            .filter(|f| f.kind == crate::forge::FeedbackKind::LineComment);
+        let review_comments = lines.count() as u64;
         Some(PullRequest {
             number,
             open: pull.open,
@@ -744,7 +791,7 @@ impl FakeForge {
             maintainer_can_modify: false,
             mergeable: Some(true),
             updated_at: String::new(),
-            review_comments: 0,
+            review_comments,
             requested_reviewers: pull.requested_reviewers,
             body: pull.body,
         })
@@ -1033,7 +1080,7 @@ impl Forge for FakeForge {
         state.login_calls += 1;
         state.connected()?;
         state.in_time("login")?;
-        state.login.clone().context("no login set")
+        self.me(&state).context("no login set")
     }
     /// GitHub gives the account `login` the id 7; `nobody` and the
     /// `gone_logins` do not exist.
@@ -1118,19 +1165,26 @@ impl Forge for FakeForge {
         let found = state.pulls.iter().find(|p| p.number == number);
         found.cloned().ok_or_else(not_found)
     }
-    async fn submit_review(&self, _: &str, pr: u64, review: &NewReview) -> Result<()> {
+    async fn submit_review(&self, _: &str, pr: u64, review: &NewReview) -> Result<Option<String>> {
         let mut state = self.state();
-        if let Some(message) = state.refusal(pr, review) {
+        let me = self.me(&state);
+        let message = state
+            .refusal(pr, review)
+            .or_else(|| state.own_verdict(pr, review, me.as_deref()));
+        if let Some(message) = message {
             let status = 422;
             return Err(Refused { status, message }.into());
         }
         state.reviews.push((pr, review.clone()));
+        state.review_authors.push(me.clone().unwrap_or_default());
         // As on GitHub, a review answers the request for it.
-        let me = state.login.clone();
         for pull in state.pulls.iter_mut().filter(|p| p.number == pr) {
             pull.requested_reviewers.retain(|r| Some(r) != me.as_ref());
         }
-        Ok(())
+        let n = state.reviews.len();
+        Ok(Some(format!(
+            "https://example.com/pr/{pr}#pullrequestreview-{n}"
+        )))
     }
     async fn submitted_reviews(&self, _: &str, _: u64) -> Result<Vec<Submitted>> {
         Ok(self.state().submitted.clone())
@@ -1173,6 +1227,12 @@ impl Forge for FakeForge {
             feedback: state.feedback.clone(),
             reviews: state.submitted.clone(),
         })
+    }
+    async fn line_threads(&self, _: &str, _: &PullRequest) -> Result<Vec<Feedback>> {
+        let state = self.state();
+        let mut lines = state.feedback.clone();
+        lines.retain(|f| f.kind == crate::forge::FeedbackKind::LineComment);
+        Ok(lines)
     }
     async fn ci_run(&self, _: &str, run: u64) -> Result<CiRun> {
         let state = self.state();
@@ -1269,7 +1329,10 @@ impl Forge for FakeForge {
         Ok(())
     }
     async fn comment_on_pr(&self, _: &str, pr: u64, body: &str) -> Result<()> {
-        self.state().pr_comments.push((pr, body.into()));
+        let mut state = self.state();
+        let me = self.me(&state).unwrap_or_default();
+        state.pr_comments.push((pr, body.into()));
+        state.comment_authors.push(me);
         Ok(())
     }
     async fn resolve_thread(&self, thread_node_id: &str) -> Result<()> {
@@ -1596,6 +1659,31 @@ fn adopted(config: &Path) -> (Store, Settings) {
     (store, settings)
 }
 
+/// The services of a fake daemon in `dir`, on the in-memory `forge`.
+fn services(dir: &Path, (store, settings): (Store, Settings), forge: &Arc<FakeForge>) -> Services {
+    Services {
+        store: Arc::new(store),
+        workspace: workspace(dir, &settings),
+        settings: Arc::new(settings),
+        source: forge.clone(),
+        pulls: forge.clone(),
+        forge: forge.clone(),
+        reviewer: None,
+        prompts: Prompts::default(),
+        classifier: None,
+        plugin_host: dir.join("plugin-host"),
+        sign_ins: Arc::default(),
+        rights: Arc::default(),
+        retries: Arc::default(),
+        errors: Arc::default(),
+        limit_stops: Arc::default(),
+        cleaning: Arc::default(),
+        wake: Arc::default(),
+        wake_ids: Arc::default(),
+        slots: Arc::default(),
+    }
+}
+
 fn write_settings(root: &Path, check: &str, extra: &str, guard: &str) -> PathBuf {
     let agent = root.join("agent/claude");
     std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
@@ -1731,6 +1819,23 @@ impl Fake {
         .await
     }
 
+    /// The bot is `amaru-bot` (`bot_login`), and the reviews go out from a
+    /// second account, `amaru-review`, whose token is in `AMARU_REVIEW_TOKEN`;
+    /// `extra` is in the project file.
+    pub async fn reviewing_apart(extra: &str) -> Self {
+        let daemon =
+            "guard: {enabled: false}\nbot_login: amaru-bot\nreview_token_env: AMARU_REVIEW_TOKEN\n";
+        let mut fake = Self::build("", extra, daemon).await;
+        fake.forge.state().login = Some("amaru-bot".into());
+        let reviewer = fake.forge.acting_as("amaru-review");
+        let mut svc = Services::clone(&fake.svc);
+        svc.reviewer = Some(Arc::new(crate::lifecycle::Reviewer::new(Arc::new(
+            reviewer,
+        ))));
+        fake.svc = Arc::new(svc);
+        fake
+    }
+
     /// The daemon pushes as `login` (`bot_login`).
     pub async fn with_bot_login(login: &str) -> Self {
         let daemon = format!("guard: {{enabled: false}}\nbot_login: {login}\n");
@@ -1759,26 +1864,7 @@ impl Fake {
         let (store, settings) = without_quiet_period(dir.path(), (check, extra), &guard);
         let forge = Arc::new(FakeForge::default());
         forge.state().remotes = Some(dir.path().join("remotes"));
-        let svc = Arc::new(Services {
-            store: Arc::new(store),
-            workspace: workspace(dir.path(), &settings),
-            settings: Arc::new(settings),
-            source: forge.clone(),
-            pulls: forge.clone(),
-            forge: forge.clone(),
-            prompts: Prompts::default(),
-            classifier: None,
-            plugin_host: dir.path().join("plugin-host"),
-            sign_ins: Arc::default(),
-            rights: Arc::default(),
-            retries: Arc::default(),
-            errors: Arc::default(),
-            limit_stops: Arc::default(),
-            cleaning: Arc::default(),
-            wake: Arc::default(),
-            wake_ids: Arc::default(),
-            slots: Arc::default(),
-        });
+        let svc = Arc::new(services(dir.path(), (store, settings), &forge));
         Self { dir, forge, svc }
     }
 

@@ -37,6 +37,18 @@ const SCREENS: Screen[] = [
   { name: 'ticket-resting-after-errors', path: '/#/tickets/10' },
   { name: 'ticket-held-review', path: '/#/tickets/11' },
   { name: 'ticket-waiting-for-reviewers', path: '/#/tickets/13' },
+  { name: 'reviews', path: '/#/reviews' },
+  { name: 'project-reviews', path: '/#/projects/acme/widgets/reviews' },
+  // A review in its third round, with the Adopt button.
+  { name: 'ticket-review-rounds', path: '/#/tickets/14' },
+  {
+    name: 'ticket-review-adopt',
+    path: '/#/tickets/14',
+    setup: (page) => page.getByRole('button', { name: 'Adopt' }).click(),
+  },
+  // A review that ended when ticket 16 adopted its pull request, and ticket 16.
+  { name: 'ticket-review-adopted', path: '/#/tickets/15' },
+  { name: 'ticket-adopted-from-review', path: '/#/tickets/16' },
   { name: 'discussions', path: '/#/discussions' },
   { name: 'discussion', path: '/#/tickets/12' },
   { name: 'new-discussion', path: '/', setup: openDiscussionDialog },

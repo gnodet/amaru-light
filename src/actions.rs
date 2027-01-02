@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 
+mod adopt_review;
 mod follow_ups;
 pub use follow_ups::{
     dismiss_follow_up, fix_follow_up, follow_up_status, issue_title, issues_in,
@@ -149,7 +150,7 @@ pub async fn claim(svc: &Services, reference: &str, opts: ClaimOpts<'_>) -> Resu
         svc.check_agent_account(r.project, agent)?;
     }
     if let Some(existing) = claimed_already(svc, &r)? {
-        return Box::pin(claimed_again(svc, existing, opts.adopt_mode)).await;
+        return Box::pin(claimed_again(svc, (r.project, &opts), existing)).await;
     }
     Box::pin(claim_new(svc, &r, &opts)).await
 }
@@ -173,7 +174,7 @@ async fn claim_review(svc: &Services, reference: &str, opts: &ClaimOpts<'_>) -> 
         svc.check_agent_account(project, agent)?;
     }
     let pull = open_pull(svc, &project.repo, parsed.number).await?;
-    enqueue_review(svc, &project.repo, &pull, opts, agent)
+    enqueue_review(svc, project, &pull, opts, agent)
 }
 
 async fn open_pull(svc: &Services, repo: &str, number: u64) -> Result<crate::forge::Pull> {
@@ -186,21 +187,26 @@ async fn open_pull(svc: &Services, repo: &str, number: u64) -> Result<crate::for
 
 fn enqueue_review(
     svc: &Services,
-    repo: &str,
+    project: &ProjectSettings,
     pull: &crate::forge::Pull,
     opts: &ClaimOpts<'_>,
     agent: Option<&str>,
 ) -> Result<Claimed> {
+    let repo = project.repo.as_str();
     let new = crate::db::NewReviewTicket {
         repo,
         pull,
         origin: Origin::Manual,
+        beside_work: svc.reviews_beside_work(project),
     };
     if let Some(ticket) = claim_with_choices(svc, opts, agent, || svc.store.claim_review(&new))? {
         return wake_on_queued(svc, Ok(Claimed::Queued(ticket)));
     }
-    // It may be an issue's ticket, which opened or adopted the pull request.
-    let existing = match svc.store.pull_owner(repo, pull.number, 0)? {
+    // It may be an issue's ticket, which opened or adopted the pull request:
+    // the review, when there is one, is what was asked for.
+    let mut owners = svc.store.pull_owners(repo, pull.number, 0)?;
+    owners.sort_by_key(|t| t.goal() != Goal::Review);
+    let existing = match owners.into_iter().next() {
         None => svc
             .store
             .open_ticket(repo, &Kind::PullRequest, pull.number)?,
@@ -328,18 +334,16 @@ fn claimed_already(svc: &Services, r: &Ref<'_>) -> Result<Option<Ticket>> {
 /// A claim of something that already has a ticket. With a mode, it settles
 /// how a blocked ticket adopts the pull request it asked about, and lets it
 /// go on. Only a ticket that asked (`awaiting_mode`) changes: one already
-/// adopted keeps its mode.
+/// adopted keeps its mode. A review ticket hands its pull request over to a
+/// new ticket that adopts it in that mode.
 async fn claimed_again(
     svc: &Services,
+    (project, opts): (&ProjectSettings, &ClaimOpts<'_>),
     mut ticket: Ticket,
-    mode: Option<AdoptMode>,
 ) -> Result<Claimed> {
-    if mode.is_some() && ticket.goal() == Goal::Review {
-        bail!(
-            "ticket {} reviews {}: cancel it to have Amaru work on the pull request",
-            ticket.id,
-            ticket.reference()
-        );
+    let mode = opts.adopt_mode;
+    if let (Some(mode), Goal::Review) = (mode, ticket.goal()) {
+        return Box::pin(adopt_review::adopt(svc, project, ticket, mode, opts)).await;
     }
     let awaiting = ticket.awaiting_mode().is_some();
     let Some(mode) = mode.filter(|_| awaiting) else {
@@ -453,7 +457,6 @@ fn is_not_found(result: &Result<Claimed>) -> bool {
     result.as_ref().is_err_and(crate::forge::is_not_found)
 }
 
-#[allow(clippy::too_many_lines)]
 async fn claim_pr(
     svc: &Services,
     project: &ProjectSettings,
@@ -469,15 +472,20 @@ async fn claim_pr(
         return Ok(Claimed::Exists(Box::new(existing)));
     }
     let pr = svc.forge.pr(repo, pr_number).await?;
-    if !pr.open {
-        bail!("{repo}#{pr_number} is not an open pull request");
-    }
-    if pr.merged {
-        bail!("{repo}#{pr_number} is already merged");
-    }
-    let Some(mode) = opts.adopt_mode else {
-        bail!("{repo}#{pr_number} is a pull request — choose babysit or takeover");
-    };
+    let adopt = adoption(svc, project, &pr, opts.adopt_mode).await?;
+    enqueue_adopted(svc, &adopt, opts, agent)
+}
+
+/// The adoption of `pr` in `mode`, once the pull request is open, a mode was
+/// chosen, and, for a babysit, the daemon can push to its branch.
+async fn adoption(
+    svc: &Services,
+    project: &ProjectSettings,
+    pr: &crate::forge::PullRequest,
+    mode: Option<AdoptMode>,
+) -> Result<crate::db::AdoptPr> {
+    let (repo, pr_number) = (&project.repo, pr.number);
+    let mode = adoptable(repo, pr, mode)?;
     let title = resolve_title(svc, repo, pr_number).await;
     let branch = format!("{}adopt-{pr_number}", project.branch_prefix);
     let head_ref = if mode == AdoptMode::Babysit && !pr.head_ref.is_empty() {
@@ -486,18 +494,11 @@ async fn claim_pr(
         None
     };
     let push_to = if mode == AdoptMode::Babysit {
-        let Some(target) = push_target(svc, project, &pr).await? else {
-            bail!(
-                "{repo}#{pr_number} comes from {} and the daemon cannot push there; \
-                 use takeover instead",
-                pr.head_repo
-            );
-        };
-        target
+        babysit_target(svc, project, pr).await?
     } else {
         None
     };
-    let adopt = crate::db::AdoptPr {
+    Ok(crate::db::AdoptPr {
         repo: project.repo.clone(),
         number: pr_number,
         title,
@@ -510,8 +511,42 @@ async fn claim_pr(
         adopt_mode: mode,
         head_ref,
         push_to,
+    })
+}
+
+/// The mode `pr` of `repo` is adopted in, once it is open and one was chosen.
+fn adoptable(
+    repo: &str,
+    pr: &crate::forge::PullRequest,
+    mode: Option<AdoptMode>,
+) -> Result<AdoptMode> {
+    let pr_number = pr.number;
+    if !pr.open {
+        bail!("{repo}#{pr_number} is not an open pull request");
+    }
+    if pr.merged {
+        bail!("{repo}#{pr_number} is already merged");
+    }
+    mode.with_context(|| {
+        format!("{repo}#{pr_number} is a pull request — choose babysit or takeover")
+    })
+}
+
+/// Where a babysit of `pr` pushes (see [`push_target`]), or why it cannot.
+async fn babysit_target(
+    svc: &Services,
+    project: &ProjectSettings,
+    pr: &crate::forge::PullRequest,
+) -> Result<Option<String>> {
+    let Some(target) = push_target(svc, project, pr).await? else {
+        bail!(
+            "{}#{} comes from {} and the daemon cannot push there; use takeover instead",
+            project.repo,
+            pr.number,
+            pr.head_repo
+        );
     };
-    enqueue_adopted(svc, &adopt, opts, agent)
+    Ok(target)
 }
 
 async fn resolve_title(svc: &Services, repo: &str, pr_number: u64) -> String {
@@ -816,15 +851,21 @@ fn refuse_reviewed_and_worked_on(svc: &Services, ticket: &Ticket) -> Result<()> 
     let Some(pr) = ticket.pr() else {
         return Ok(());
     };
-    let Some(other) = svc.store.pull_owner(&pr.repo, pr.number, ticket.id)? else {
+    let beside = svc
+        .settings
+        .project(&pr.repo)
+        .is_some_and(|p| svc.reviews_beside_work(p));
+    let owners = svc.store.pull_owners(&pr.repo, pr.number, ticket.id)?;
+    let clash = |o: &&Ticket| !crate::db::may_share_pull(beside, ticket, o);
+    let Some(other) = owners.iter().find(clash) else {
         return Ok(());
     };
     let reviews = |t: &Ticket| t.goal() == Goal::Review;
-    if reviews(ticket) || reviews(&other) {
+    if reviews(ticket) || reviews(other) {
         bail!(
             "ticket {} {} pull request #{}: cancel it first",
             other.id,
-            if reviews(&other) {
+            if reviews(other) {
                 "reviews"
             } else {
                 "works on"

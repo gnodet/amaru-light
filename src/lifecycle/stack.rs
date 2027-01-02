@@ -69,9 +69,11 @@ pub fn parent_ticket(
     if own.is_some() || kind != Kind::GitHub {
         return Ok(own);
     }
-    let owner = svc.store.pull_owner(&project.repo, dependency, 0)?;
+    let owners = svc.store.pull_owners(&project.repo, dependency, 0)?;
     let other = |t: &Ticket| matches!(t.goal(), Goal::Review | Goal::Backport);
-    Ok(owner.filter(|t| t.kind != Kind::Build && !other(t)))
+    Ok(owners
+        .into_iter()
+        .find(|t| t.kind != Kind::Build && !other(t)))
 }
 
 /// Whether `ticket` takes over a pull request, and still has that one: it opens

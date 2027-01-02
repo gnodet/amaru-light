@@ -3,6 +3,7 @@ import { Link, Outlet, useLocation } from '@tanstack/react-router'
 import {
   ExternalLink,
   FolderGit2,
+  GitPullRequest,
   LayoutDashboard,
   ListTodo,
   Settings2,
@@ -24,6 +25,12 @@ import { ProjectContext } from './project-context'
 const TABS = [
   { value: 'overview', label: 'Overview', icon: LayoutDashboard, to: '/projects/$owner/$name' },
   { value: 'tasks', label: 'Tasks', icon: ListTodo, to: '/projects/$owner/$name/tasks' },
+  {
+    value: 'reviews',
+    label: 'Reviews',
+    icon: GitPullRequest,
+    to: '/projects/$owner/$name/reviews',
+  },
   {
     value: 'workflows',
     label: 'Workflows',

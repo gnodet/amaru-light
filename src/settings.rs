@@ -194,6 +194,18 @@ impl EndpointSettings {
     }
 }
 
+/// The reviewing account's variable must name one, and not one of the bot's own
+/// tokens: that account would review its own pull requests.
+fn validate_review_token_env(name: &str) -> Result<()> {
+    if !is_env_name(name) {
+        bail!("review_token_env '{name}' must be a variable name: letters, digits and _");
+    }
+    if crate::lifecycle::secrets::GITHUB_TOKENS.contains(&name) {
+        bail!("review_token_env must name the token of another account than the bot's {name}");
+    }
+    Ok(())
+}
+
 /// Whether `name` can be an environment variable: letters, digits and `_`,
 /// not starting with a digit.
 fn is_env_name(name: &str) -> bool {
@@ -429,6 +441,12 @@ pub struct DaemonSettings {
     /// `https://<host>/`, `gh` gets it as `GH_HOST`, and links point to it.
     #[serde(default = "default_github_host")]
     pub github_host: String,
+    /// The variable, of the daemon's environment or stored on the web page,
+    /// that holds the token of a second GitHub account that posts the reviews
+    /// of pull requests (`pr_review`). Only the reviews go out from it; the rest
+    /// stays on the bot's account. `None`: the bot's account posts them.
+    #[serde(default)]
+    pub review_token_env: Option<String>,
     /// The bot account, used by the assignee selector. Policy.
     #[serde(skip_deserializing)]
     pub bot_login: Option<String>,
@@ -496,6 +514,7 @@ impl Default for DaemonSettings {
             max_parallel: default_parallel(),
             gh: default_gh(),
             github_host: default_github_host(),
+            review_token_env: None,
             bot_login: None,
             timezone: None,
             agents: BTreeMap::new(),
@@ -1639,6 +1658,9 @@ impl Settings {
             );
         }
         validate_github_host(&self.daemon.github_host)?;
+        if let Some(name) = &self.daemon.review_token_env {
+            validate_review_token_env(name)?;
+        }
         self.daemon.wanaku.validate()
     }
 
@@ -1665,9 +1687,17 @@ impl Settings {
         Ok(())
     }
 
-    /// Check a project: itself, and that the runtimes it names are there.
+    /// Check a project: itself, that the runtimes it names are there, and that
+    /// the daemon has the account its reviews of Amaru's own pull requests need.
     pub fn validate_project(&self, project: &ProjectSettings) -> Result<()> {
         validate_project_itself(project)?;
+        if project.pr_review.own.0 && self.daemon.review_token_env.is_none() {
+            bail!(
+                "{}: pr_review.own needs a reviewing account (review_token_env in the daemon file): \
+                 GitHub takes no verdict from the account that opened the pull request",
+                project.repo
+            );
+        }
         project.check_runtimes(&self.daemon.agents)
     }
 }
@@ -1823,6 +1853,33 @@ mod tests {
                 "{bad}: {error:#}"
             );
         }
+    }
+
+    /// `pr_review.own` needs the reviewing account, whose variable cannot be the
+    /// bot's own token.
+    #[test]
+    fn reviews_of_the_bots_own_pull_requests_need_a_reviewing_account() {
+        let own = format!("{PROJECT}pr_review: {{enabled: true, own: true}}\n");
+        let error = format!("{:#}", load(DAEMON, &own).unwrap_err());
+        assert!(
+            error.contains("pr_review.own needs a reviewing account"),
+            "{error}"
+        );
+        let apart = format!("review_token_env: AMARU_REVIEW_TOKEN\n{DAEMON}");
+        let settings = load(&apart, &own).unwrap();
+        assert_eq!(
+            settings.daemon.review_token_env.as_deref(),
+            Some("AMARU_REVIEW_TOKEN")
+        );
+        assert!(settings.project("me/demo").unwrap().pr_review.own.0);
+        for (bad, says) in [("GH_TOKEN", "another account"), ("'A B'", "variable name")] {
+            let daemon = format!("review_token_env: {bad}\n{DAEMON}");
+            let error = format!("{:#}", load(&daemon, PROJECT).unwrap_err());
+            assert!(error.contains(says), "{bad}: {error}");
+        }
+        let settings = load(DAEMON, PROJECT).unwrap();
+        assert!(settings.daemon.review_token_env.is_none());
+        assert!(!settings.project("me/demo").unwrap().pr_review.own.0);
     }
 
     #[test]

@@ -149,8 +149,11 @@ pub(super) fn take_known(
         let at = all.iter().position(|f| f.id == feedback.id);
         // As it reads now, unless it was deleted meanwhile.
         let now = at.map(|i| all.remove(i));
+        // Where it was posted, as kept, when it came from another pull request.
+        let on_pr = now.as_ref().and_then(|n| n.on_pr).or(feedback.on_pr);
         let note = Feedback {
             review: feedback.review,
+            on_pr,
             ..now.unwrap_or(feedback)
         };
         if status == FollowUpStatus::Fix && !ticket.handled_feedback.contains(&note.id) {

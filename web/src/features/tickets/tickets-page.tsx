@@ -15,7 +15,8 @@ export function TicketsPage({
   onFilters: (next: TicketFilters) => void
 }) {
   const { data: info } = useQuery(infoQuery)
-  const { data: counts } = useQuery(ticketCountsQuery())
+  // The reviews have a tab of their own: they are not counted here.
+  const { data: counts } = useQuery(ticketCountsQuery(undefined, undefined, { not_goal: 'review' }))
 
   return (
     <>

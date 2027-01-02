@@ -32,6 +32,7 @@ import {
   slotText,
   type SortKey,
 } from '@/lib/tickets'
+import { authorText, lastRound, startedText, verdictText } from '@/lib/reviews'
 import { useTimeZone } from '@/lib/time-zone'
 import { cn } from '@/lib/utils'
 import { TicketLink } from './ticket-link'
@@ -67,7 +68,7 @@ function WaitsUntil({ ticket: t }: { ticket: Ticket }) {
       ) : null}
       {t.waits_for_reviewers ? (
         <span className="line-clamp-1 text-label font-normal text-muted-foreground">
-          {reviewersText(t.waits_for_reviewers, zone)}
+          {reviewersText({ ...t, waits_for_reviewers: t.waits_for_reviewers }, zone)}
         </span>
       ) : null}
     </>
@@ -164,7 +165,58 @@ const columns = column.columns([
   }),
 ])
 
+/** What the Reviews tab shows besides: who opened the pull request, the round,
+ * the last verdict and how the review started. */
+const reviewOnly = column.columns([
+  column.display({
+    id: 'author',
+    header: 'Author',
+    cell: ({ row: { original: t } }) => (
+      <span className="truncate font-mono text-label">{authorText(t)}</span>
+    ),
+  }),
+  column.display({
+    id: 'round',
+    header: 'Round',
+    cell: ({ row: { original: t } }) => (
+      <span className="font-mono text-label">{lastRound(t)?.round ?? '—'}</span>
+    ),
+  }),
+  column.display({
+    id: 'verdict',
+    header: 'Last verdict',
+    cell: ({ row: { original: t } }) => {
+      const last = lastRound(t)
+      return (
+        <span className="text-label text-muted-foreground">
+          {last ? verdictText(last.verdict) : 'None yet'}
+        </span>
+      )
+    },
+  }),
+  column.display({
+    id: 'started',
+    header: 'Started',
+    cell: ({ row: { original: t } }) => (
+      <span className="text-label text-muted-foreground">{startedText(t.origin)}</span>
+    ),
+  }),
+])
+
+/** The columns of the Reviews tab: the ticket, then what its review did. */
+const reviewColumns = column.columns([
+  columns[0],
+  columns[1],
+  ...reviewOnly,
+  columns[2],
+  columns[3],
+])
+
 const WIDTH: Record<string, string> = {
+  author: 'w-32 hidden lg:table-cell',
+  round: 'w-16 hidden sm:table-cell',
+  verdict: 'w-36 hidden md:table-cell',
+  started: 'w-32 hidden lg:table-cell',
   id: 'w-14',
   title: 'max-w-0 w-full',
   state: 'w-40 hidden sm:table-cell',
@@ -181,16 +233,19 @@ export function TicketsTable({
   tickets,
   sort,
   onSort,
+  reviews = false,
 }: {
   tickets: Ticket[]
   sort: TicketSort
   onSort: (next: TicketSort) => void
+  /** The Reviews tab's columns. */
+  reviews?: boolean
 }) {
   const sortedColumn = sort.sort ? COLUMN_OF[sort.sort] : undefined
   const sorting: SortingState = sortedColumn ? [{ id: sortedColumn, desc: sort.dir !== 'asc' }] : []
   const table = useTable({
     features,
-    columns,
+    columns: reviews ? reviewColumns : columns,
     data: tickets,
     getRowId: (t) => String(t.id),
     manualSorting: true,

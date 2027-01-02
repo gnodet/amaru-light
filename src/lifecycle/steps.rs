@@ -6,7 +6,7 @@ use super::{
 };
 use crate::workflow::{
     builtin,
-    model::Graph,
+    model::{Graph, SystemAction},
     plan::RunStatus,
     records::{Run, item_of},
 };
@@ -247,14 +247,15 @@ impl Job<'_> {
         // same in its own.
         let store = &self.svc.store;
         let saved = store.save_with(&mut self.ticket, None, |t| {
-            match store.pull_owner(&t.repo, pr.number, t.id)? {
-                Some(other) if other.goal() == Goal::Review => Err(blocked(format!(
+            let owners = store.pull_owners(&t.repo, pr.number, t.id)?;
+            match owners.into_iter().find(|o| o.goal() == Goal::Review) {
+                Some(other) => Err(blocked(format!(
                     // Says what happens, not what to do: see `block_comment`.
                     "ticket {} reviews PR #{}: this ticket can go on, once unblocked, after \
                      that review is over or cancelled",
                     other.id, pr.number
                 ))),
-                _ => Ok(()),
+                None => Ok(()),
             }
         });
         if let Err(e) = saved {
@@ -349,6 +350,18 @@ impl Job<'_> {
         )))
     }
 
+    /// Whether the ticket took over a review whose findings it has to fix
+    /// first (`Store::hand_over`).
+    fn has_findings(&self) -> Result<bool> {
+        if self.ticket.adopted_review().is_none() {
+            return Ok(false);
+        }
+        let follow_ups = self.svc.store.follow_ups(self.ticket.id)?;
+        Ok(follow_ups
+            .iter()
+            .any(|f| f.status == crate::db::FollowUpStatus::Fix))
+    }
+
     fn start_adopt_workflow(&self) -> Result<()> {
         let store = &self.svc.store;
         let query = crate::db::RunQuery {
@@ -357,6 +370,17 @@ impl Job<'_> {
             ..crate::db::RunQuery::default()
         };
         if store.runs(&query)?.1 > 0 {
+            return Ok(());
+        }
+        if self.has_findings()? {
+            // It starts by fixing what the review it took over found: the
+            // checks and a takeover's pull request come after.
+            let fix = |graph: &Graph| {
+                let mut nodes = graph.nodes.iter();
+                let node = nodes.find(|n| n.kind.action() == Some(SystemAction::AddressReview));
+                node.map(|n| n.id.clone())
+            };
+            self.start_run_at(builtin::ADOPT_ID, &fix)?;
             return Ok(());
         }
         if let Some(workflow) = store.workflow(builtin::ADOPT_ID)?
@@ -1420,6 +1444,10 @@ impl Job<'_> {
         if known {
             let described = self.update_description((&own, &pr)).await?;
             self.answer_review((&own, &pr), described).await?;
+        } else if self.ticket.review.is_some() {
+            // A takeover that started with the findings of the review it ended:
+            // they are answered on the pull request they were posted on.
+            self.answer_review((&own, &pr), false).await?;
         }
         self.ticket.checks_skipped_by = None;
         self.ticket.flaky_checks.clear();

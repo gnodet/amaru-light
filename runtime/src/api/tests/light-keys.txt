@@ -57,6 +57,9 @@ pr_review.labels              project: pullRequestReview.labels
 pr_review.requested_from      project: pullRequestReview.requestedFrom
 pr_review.agents              project: pullRequestReview.reviewerProfileIds
 pr_review.max_rounds          project: pullRequestReview.maxRounds
+pr_review.quiet_period        dropped: Runtime has no wait for the author to finish answering yet
+pr_review.max_open            dropped: Runtime has no limit on open reviews yet
+pr_review.own                 dropped: Runtime has no reviewing account of its own yet
 pr_review.verdict             project: pullRequestReview.verdict
 pr_review.access              project: pullRequestReview.access
 pr_review.footers.approve     project: pullRequestReview.footers.approve
@@ -101,6 +104,7 @@ profiles                      other: profiles (#527)
 projects                      other: the project records
 gh                            other: the settings file of Runtime, with the GitHub adapter (#538)
 github_host                   other: the settings file of Runtime, with the GitHub adapter (#538)
+review_token_env              other: the settings file of Runtime, with the GitHub adapter (#538)
 guard.command                 other: the settings file of Runtime, with the prompt guard (#530)
 guard.config                  other: the settings file of Runtime, with the prompt guard (#530)
 wanaku                        other: MCP servers (#543)

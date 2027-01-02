@@ -59,6 +59,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
         source: make_source(&file),
         pulls: Arc::clone(&github) as Arc<dyn TicketSource>,
         forge: github,
+        reviewer: reviewer(&file, &web),
         settings: Arc::new(file.clone()),
         classifier: None,
         plugin_host: crate::plugins::host::program(),
@@ -81,6 +82,14 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
 fn github(file: &Settings, web: &str) -> Arc<GitHub> {
     crate::process::share_github_host(&file.daemon.github_host);
     Arc::new(GitHub::new(file.daemon.gh.clone()).with_web(web.to_owned()))
+}
+
+/// The second account that posts the reviews, when the daemon file names its
+/// token. Its `gh` reads the token at each call.
+fn reviewer(file: &Settings, web: &str) -> Option<Arc<crate::lifecycle::Reviewer>> {
+    let name = file.daemon.review_token_env.clone()?;
+    let github = GitHub::signed_in_from(file.daemon.gh.clone(), name).with_web(web.to_owned());
+    Some(Arc::new(crate::lifecycle::Reviewer::new(Arc::new(github))))
 }
 
 /// Builds the ticket trackers again each time the settings change.

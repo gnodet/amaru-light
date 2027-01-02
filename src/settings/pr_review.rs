@@ -1,11 +1,12 @@
 //! The review of the pull requests people open (`pr_review` in a project).
 
+use super::Span;
 use crate::forge::Verdict;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// How Amaru reviews the pull requests that others open on the project.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrReviewSettings {
     /// Take the pull requests people open. Off, a review starts only when
@@ -27,9 +28,21 @@ pub struct PrReviewSettings {
     /// Empty is the project's review agent.
     pub agents: Vec<String>,
     /// How many times one pull request is reviewed: each new push after a
-    /// review starts the next round. A review requested from the bot's account
-    /// starts one too, also when none is left.
+    /// review, and each answer of its author in the threads of the review,
+    /// starts the next round. A review requested from the bot's account starts
+    /// one too, also when none is left.
     pub max_rounds: Rounds,
+    /// How long the next round waits for the author to stop answering and
+    /// pushing: each answer or push starts the wait again, which lasts an hour
+    /// at most. A review requested from the bot's account does not wait. `0`
+    /// starts the round at the first answer or push.
+    pub quiet_period: Span,
+    /// The most reviews of the project at work at once: queued, running or
+    /// blocked. One that waits for its author does not count. The intake takes
+    /// no more pull requests at the limit, and a person who claims one still
+    /// can. `None`, as by default, has no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_open: Option<u32>,
     /// Let the review approve the pull request or request changes. Off, it
     /// only comments.
     pub verdict: bool,
@@ -37,7 +50,17 @@ pub struct PrReviewSettings {
     pub access: ReviewAccess,
     /// What the review ends with, by the verdict it goes out with.
     pub footers: ReviewFooters,
+    /// Also review the pull requests that Amaru opens on the project.
+    pub own: OwnPulls,
 }
+
+/// Whether the project reviews the pull requests Amaru opens on it, as well as
+/// those of others. It needs the daemon's reviewing account
+/// (`review_token_env`), whose reviews the ticket that opened the pull request
+/// then addresses as any reviewer's. Written as `true` or `false`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct OwnPulls(pub bool);
 
 /// The rights of the reviewers of a pull request, whose text and code someone
 /// else wrote and can use to direct them.
@@ -69,6 +92,24 @@ const AUTHOR: &str = "{{author}}";
 /// The longest footer, in characters: a review has little room besides the
 /// reviewers' texts.
 const MAX_FOOTER: usize = 500;
+
+impl Default for PrReviewSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            labels: Vec::new(),
+            requested_from: Vec::new(),
+            agents: Vec::new(),
+            max_rounds: Rounds::default(),
+            quiet_period: Span::secs(10 * 60),
+            max_open: None,
+            verdict: false,
+            access: ReviewAccess::default(),
+            footers: ReviewFooters::default(),
+            own: OwnPulls(false),
+        }
+    }
+}
 
 impl ReviewFooters {
     /// The footer of a review with this verdict on a pull request that `author`
@@ -115,6 +156,13 @@ impl PrReviewSettings {
         }
         if self.requested_from.iter().any(|l| l.trim().is_empty()) {
             bail!("pr_review.requested_from must not hold an empty login");
+        }
+        if self.quiet_period.0 > std::time::Duration::from_secs(3_600) {
+            // A wait for the author lasts an hour at most (`lifecycle::quiet`).
+            bail!("pr_review.quiet_period is at most 1h");
+        }
+        if self.max_open == Some(0) {
+            bail!("pr_review.max_open must be 1 or more; leave it out for no limit");
         }
         for (i, agent) in self.agents.iter().enumerate() {
             if self.agents.iter().take(i).any(|a| a == agent) {
@@ -217,6 +265,18 @@ mod tests {
             "no label asks for every pull request"
         );
         assert_eq!(settings.access, ReviewAccess::ReadOnly);
+        assert_eq!(settings.quiet_period, Span::secs(600));
+        assert_eq!(settings.max_open, None, "no limit");
+    }
+
+    #[test]
+    fn a_wait_is_an_hour_at_most_and_a_limit_one_or_more() {
+        assert_eq!(read("quiet_period: 0").unwrap().quiet_period, Span::secs(0));
+        assert!(read("quiet_period: 1h").is_ok());
+        assert!(read("quiet_period: 61m").is_err());
+        assert_eq!(read("max_open: 2").unwrap().max_open, Some(2));
+        assert!(read("max_open: 0").is_err());
+        assert!(read("max_open: -1").is_err());
     }
 
     #[test]

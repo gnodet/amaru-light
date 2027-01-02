@@ -36,12 +36,14 @@ const SECRET_NAMES: [&str; 5] = ["TOKEN", "KEY", "SECRET", "PASSWORD", "TOKEN_BE
 const SHORTEST: usize = 12;
 
 impl Services {
-    /// The variables with the tokens the daemon acts with: on GitHub, on the
-    /// projects' other trackers, and on its own web page.
+    /// The variables with the tokens the daemon acts with: on GitHub, as the
+    /// bot and as the account that posts reviews, on the projects' other
+    /// trackers, and on its own web page.
     pub(super) fn own_tokens(&self) -> Vec<String> {
         let projects = self.settings.projects.iter();
         let trackers = projects.filter_map(|p| Some(p.provider().account()?.token_env.to_owned()));
         let mut names: Vec<String> = GITHUB_TOKENS.map(String::from).to_vec();
+        names.extend(self.settings.daemon.review_token_env.clone());
         names.push(TOKEN_ENV.to_owned());
         names.extend(trackers);
         names
@@ -54,6 +56,8 @@ impl Services {
     /// tracker tokens stay withheld even then, since the test-writing prompt
     /// does not need them.
     pub(super) fn withheld_tokens(&self, writes_tests: bool) -> Vec<String> {
+        // The reviewing account's token is not one of `GITHUB_TOKENS`: it stays
+        // withheld from a turn that writes tests too.
         let mut names = self.own_tokens();
         if writes_tests {
             names.retain(|n| !GITHUB_TOKENS.contains(&n.as_str()));
@@ -237,6 +241,28 @@ mod tests {
         assert!(!tests.iter().any(|n| n == "GH_TOKEN"), "{tests:?}");
         assert!(tests.iter().any(|n| n == TOKEN_ENV), "{tests:?}");
         assert!(tests.contains(&jira), "{tests:?}");
+    }
+
+    /// The reviewing account's token is one of the daemon's own: no turn gets
+    /// it, one that writes tests neither, and it is cut out of what is posted.
+    #[tokio::test]
+    async fn the_reviewing_token_is_withheld_and_redacted() {
+        let fake = crate::testing::Fake::reviewing_apart("").await;
+        for writes_tests in [false, true] {
+            let withheld = fake.svc.withheld_tokens(writes_tests);
+            assert!(
+                withheld.iter().any(|n| n == "AMARU_REVIEW_TOKEN"),
+                "{withheld:?}"
+            );
+        }
+        let token = "made-up-review-token";
+        fake.svc
+            .store
+            .set_secret("AMARU_REVIEW_TOKEN", token)
+            .unwrap();
+        let (out, removed) = fake.svc.redact_secrets(&format!("it is {token}")).unwrap();
+        assert!(!out.contains(token), "{out}");
+        assert_eq!(removed, ["AMARU_REVIEW_TOKEN"]);
     }
 
     #[test]

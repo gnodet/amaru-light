@@ -33,6 +33,7 @@ fn feedback() -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 
