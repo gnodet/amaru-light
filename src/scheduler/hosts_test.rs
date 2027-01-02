@@ -1193,3 +1193,40 @@ async fn a_job_learns_that_it_stops_for_the_pause() {
     set_policy(&scheduler, serde_json::json!({ "paused": false }));
     assert_eq!(ask(&ticket), None);
 }
+
+/// A host lost between `online_hosts()` and its pass freeing build output
+/// ends that pass, logged as skipped, and the daemon's machine is still
+/// freed. Fails if the lost host stops the daemon's own pass, or if its
+/// pass never ends.
+#[tokio::test]
+async fn a_host_lost_before_its_clean_is_skipped_and_this_machine_is_still_freed() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 0s}\n";
+    let fake = Fake::with_project("", extra).await;
+    let local = fake.drive(fake.claim(1).await).await.worktree.unwrap();
+    std::fs::create_dir_all(local.join("target")).unwrap();
+    let (hub, scheduler) = hosted(&fake);
+    // Host `a` says hello again at its first call: the call is lost.
+    let restart = restarting(&hub, say_hello(&hub, "a"));
+
+    scheduler.free_build();
+    let done = || !local.join("target").exists() && lock(&scheduler.freeing).is_empty();
+    for _ in 0..200 {
+        if done() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!local.join("target").exists(), "this machine was not freed");
+    assert!(lock(&scheduler.freeing).is_empty(), "a pass did not end");
+    restart.await.unwrap();
+
+    // What the log says of a host gone before its pass.
+    let lost = pass_on(scheduler.svc(), Some("gone"), Vec::new()).await;
+    let lost = lost.unwrap_err();
+    assert!(lost.is::<HostGone>(), "{lost:#}");
+    let lines = pass_lines(Some("gone"), &Err(lost));
+    assert!(
+        lines[0].starts_with("freeing build output skipped host gone: offline"),
+        "{lines:?}"
+    );
+}

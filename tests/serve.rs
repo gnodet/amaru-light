@@ -8822,6 +8822,85 @@ async fn a_host_takes_an_issue_to_a_merged_pull_request() {
     check_invariants(&world);
 }
 
+/// An issue taken to a pull request waiting for review on host `mac1`,
+/// whose implement turn leaves build output: the ticket and its worktree.
+async fn reviewed_on_mac1(world: &mut World) -> (Value, PathBuf) {
+    world.scenario(&json!({ "turns": [build_output_turns()["turns"][0].clone()] }));
+    let number = world
+        .hub
+        .open_issue("me/app", issue("Add a feature", &["amaru"]))
+        .unwrap();
+    world.start();
+    world.start_host("mac1").await;
+    wait_host_online(world, "mac1").await;
+    let ticket = world.wait_for(number, "AWAITING_REVIEW").await;
+    assert_eq!(ticket["host"], "mac1");
+    assert_work_on_host(world, "mac1", &ticket);
+    let worktree = PathBuf::from(ticket["worktree"].as_str().unwrap());
+    assert!(worktree.join("build-out/big").exists());
+    (ticket, worktree)
+}
+
+/// The worktree of host `host` the Disk page lists, which it offers to
+/// free the build output of.
+async fn cleanable_on(world: &World, host: &str) -> Value {
+    let (status, page) = call(world, "GET", "/api/worktrees", &Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let listed: Vec<&Value> = (page["worktrees"].as_array().unwrap().iter())
+        .filter(|w| w["host"] == host)
+        .collect();
+    assert_eq!(listed.len(), 1, "{page}");
+    assert_eq!(listed[0]["build"]["cleanable"], true, "{page}");
+    listed[0].clone()
+}
+
+/// The payloads of the ticket's events of `kind`.
+async fn payloads(world: &World, ticket: &Value, kind: &str) -> Vec<Value> {
+    let events = format!("/api/tickets/{}/events?after=0", ticket["id"]);
+    let (_, page) = call(world, "GET", &events, &Value::Null).await;
+    (page["events"].as_array().unwrap().iter())
+        .filter(|e| e["kind"] == kind)
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+/// The build output of a worktree kept for review on a host is freed there
+/// when a person asks from the Disk page, and nothing else: the checkout,
+/// the branch and the scratch file stay. Fails if the request only covers
+/// the daemon's machine, or acts on a path of the daemon's disk.
+#[tokio::test]
+#[ignore = "needs gh and simhub-agent; run with make itest"]
+async fn a_hosts_reviewed_worktree_has_its_build_output_freed_on_request() {
+    // An hour idle: the daemon does not free it by itself during the test.
+    let setup = Setup {
+        project: "workspace:\n  clean: {run: \"rm -rf build-out\", after: 1h}\n",
+        ..HOST_SETUP
+    };
+    let mut world = World::new(&setup).await;
+    let (ticket, worktree) = reviewed_on_mac1(&mut world).await;
+    let listed = cleanable_on(&world, "mac1").await;
+
+    let request = json!({
+        "build": true,
+        "worktrees": [{ "host": "mac1", "path": listed["path"] }],
+    });
+    let (status, freed) = call(&world, "POST", "/api/worktrees/clean", &request).await;
+    assert_eq!(status, 200, "{freed}");
+    assert_eq!(freed["freed"][0]["host"], "mac1", "{freed}");
+    assert_eq!(freed["offline"], json!([]), "{freed}");
+    assert!(!worktree.join("build-out").exists());
+    let scratch = std::fs::read_to_string(worktree.join("scratch.txt")).unwrap();
+    assert_eq!(scratch, "kept\n");
+    assert!(worktree.join("feature.txt").exists());
+    assert!(worktree.join(".amaru/build-cleaned").exists());
+    let branch = git(&worktree, &["branch", "--show-current"]).await;
+    assert_eq!(branch, ticket["branch"].as_str().unwrap());
+    let cleaned = payloads(&world, &ticket, "BUILD_CLEANED").await;
+    assert_eq!(cleaned.len(), 1, "{cleaned:?}");
+    assert_eq!(cleaned[0]["host"], "mac1");
+    check_invariants(&world);
+}
+
 async fn assert_worktree_gone(world: &World, before: &Value) {
     let log = world.log();
     assert!(

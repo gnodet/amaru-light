@@ -676,3 +676,10 @@ it('reads build output freed, or not', () => {
   expect(failed.tone).toBe('bad')
   expect(failed.detail).toBe('exit 3')
 })
+
+it('names the host build output was freed on, and never shows an unknown size as 0 B', () => {
+  const freed = describe(event('BUILD_CLEANED', { path: '/w/a', host: 'mac', bytes: null }))
+  expect(freed.text).toBe('Freed the build output of the worktree on mac (size unknown)')
+  const failed = describe(event('BUILD_CLEAN_FAILED', { path: '/w/a', host: 'mac', error: 'x' }))
+  expect(failed.text).toContain('on mac')
+})

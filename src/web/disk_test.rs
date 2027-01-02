@@ -116,29 +116,102 @@ async fn lists_an_online_hosts_worktrees_with_their_ticket_and_usage() {
     client.abort();
 }
 
-#[tokio::test]
-async fn a_hosts_worktree_offers_no_build_output_to_free() {
-    let dir = tempfile::tempdir().unwrap();
-    let (hub, client) = connected(dir.path()).await;
-    // The project frees build output, and the ticket waits for a review:
-    // on the daemon's machine its worktree would be offered.
-    let extra = "workspace:\n  clean: {run: \"true\", after: 0s}\n";
-    let fake = Fake::with_project("", extra).await;
-    let root = hub.root("mac").unwrap();
-    let path = worktree_in(&root, "amaru-1-fix", 1024);
-    let mut ticket = on_host(&fake, 1, "mac", &path).await;
+/// POST `body` to `path`, as the page does.
+async fn post(app: &Router, path: &str, body: &Value) -> (StatusCode, Value) {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header(super::ACTION_HEADER, "1")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A project that frees its build output with `rm -rf target`.
+async fn cleaning() -> Fake {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 1h}\n";
+    Fake::with_project("", extra).await
+}
+
+/// Ticket `number` waiting for a review on `host`, in `worktree`, which has
+/// build output.
+async fn reviewed_on(fake: &Fake, number: u64, host: &str, worktree: &Path) -> Ticket {
+    let mut ticket = on_host(fake, number, host, worktree).await;
     ticket.state = crate::ticket::State::AwaitingReview;
     fake.svc.store.save(&mut ticket).unwrap();
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+    std::fs::write(worktree.join("target/big"), vec![0u8; 8192]).unwrap();
+    ticket
+}
+
+fn kinds(fake: &Fake, ticket: &Ticket) -> Vec<String> {
+    let events = fake.svc.store.events(ticket.id, 0).unwrap();
+    events.into_iter().map(|e| e.kind).collect()
+}
+
+#[tokio::test]
+async fn a_hosts_worktree_has_its_build_output_freed_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, client) = connected(dir.path()).await;
+    let fake = cleaning().await;
+    let root = hub.root("mac").unwrap();
+    let path = worktree_in(&root, "amaru-1-fix", 1024);
+    let ticket = reviewed_on(&fake, 1, "mac", &path).await;
     let app = router(Arc::new(hosted(&fake, &hub)), None);
 
     let (status, body) = call(&app, "/api/worktrees").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let found = entries(&body, Some("mac"));
-    assert_eq!(found.len(), 1, "{body}");
-    assert_eq!(found[0]["usage"], "active");
-    // The pass runs on the daemon's machine only, which cannot read the
-    // host's marker: the page offers nothing it would not do.
-    assert_eq!(found[0]["build"], Value::Null, "{body}");
+    assert_eq!(found[0]["build"]["cleanable"], true, "{body}");
+    assert_eq!(found[0]["build"]["cleaned_at"], Value::Null, "{body}");
+
+    let request = serde_json::json!({
+        "build": true,
+        "worktrees": [{ "host": "mac", "path": path }],
+    });
+    let (status, body) = post(&app, "/api/worktrees/clean", &request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"][0]["ticket"], ticket.id, "{body}");
+    assert_eq!(body["freed"][0]["host"], "mac");
+    assert_eq!(body["offline"], serde_json::json!([]));
+    assert!(body["freed_bytes"].as_u64().unwrap() >= 8192, "{body}");
+    assert!(path.join("big").exists() && !path.join("target").exists());
+    assert!(path.join(".amaru/build-cleaned").exists());
+    assert!(kinds(&fake, &ticket).contains(&cleanup::BUILD_CLEANED.to_owned()));
+
+    let (_, body) = call(&app, "/api/worktrees").await;
+    let found = entries(&body, Some("mac"));
+    assert_eq!(found[0]["build"]["cleanable"], false, "{body}");
+    assert!(found[0]["build"]["cleaned_at"].is_string(), "{body}");
+    client.abort();
+}
+
+#[tokio::test]
+async fn a_request_frees_exactly_the_worktrees_it_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, client) = connected(dir.path()).await;
+    let fake = cleaning().await;
+    let root = hub.root("mac").unwrap();
+    let listed = worktree_in(&root, "amaru-1-fix", 16);
+    let unlisted = worktree_in(&root, "amaru-2-fix", 16);
+    reviewed_on(&fake, 1, "mac", &listed).await;
+    reviewed_on(&fake, 2, "mac", &unlisted).await;
+    let app = router(Arc::new(hosted(&fake, &hub)), None);
+
+    let request = serde_json::json!({
+        "build": true,
+        "worktrees": [{ "host": "mac", "path": listed }],
+    });
+    let (status, body) = post(&app, "/api/worktrees/clean", &request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"].as_array().unwrap().len(), 1, "{body}");
+    assert!(!listed.join("target").exists());
+    assert!(unlisted.join("target/big").exists());
     client.abort();
 }
 
@@ -303,5 +376,104 @@ async fn a_worktree_listed_as_left_over_is_one_the_sweep_deletes() {
     assert_eq!(here.iter().map(|r| &r.path).collect::<Vec<_>>(), [&path]);
     let on = svc.on_host("mac", QUICK_WAIT).unwrap();
     assert!(cleanup::sweep(&on, &dry).await.unwrap().is_empty());
+    client.abort();
+}
+
+/// A ticket waiting for review on the daemon's machine, with build output,
+/// and one on the host `away`, which stopped polling: the tickets and their
+/// worktrees.
+async fn reviewed_here_and_away(fake: &Fake) -> (Ticket, PathBuf, Ticket, PathBuf) {
+    let local = fake.drive(fake.claim(1).await).await;
+    let here = local.worktree.clone().unwrap();
+    std::fs::create_dir_all(here.join("target")).unwrap();
+    let there = PathBuf::from("/nowhere/repos/me/app/worktrees/amaru-2-fix");
+    let mut ticket = on_host(fake, 2, "away", &there).await;
+    ticket.state = crate::ticket::State::AwaitingReview;
+    fake.svc.store.save(&mut ticket).unwrap();
+    (local, here, ticket, there)
+}
+
+#[tokio::test]
+async fn an_offline_host_is_reported_and_the_server_is_still_freed() {
+    let fake = cleaning().await;
+    let (local, here, ticket, there) = reviewed_here_and_away(&fake).await;
+    let app = router(Arc::new(hosted(&fake, &away().await)), None);
+
+    let request = serde_json::json!({
+        "build": true,
+        "worktrees": [{ "host": null, "path": here }, { "host": "away", "path": there }],
+    });
+    let started = std::time::Instant::now();
+    let (status, body) = post(&app, "/api/worktrees/clean", &request).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["freed"][0]["ticket"], local.id, "{body}");
+    assert_eq!(body["freed"][0]["host"], Value::Null);
+    assert!(!here.join("target").exists());
+    let offline = &body["offline"][0];
+    assert_eq!(offline["host"], "away", "{body}");
+    assert!(offline["error"].is_string());
+    assert_eq!(offline["worktrees"][0], there.to_string_lossy().as_ref());
+    let recorded = kinds(&fake, &ticket);
+    assert!(
+        !recorded.iter().any(|k| k.starts_with("BUILD_CLEAN")),
+        "{recorded:?}"
+    );
+
+    // Without a list, every machine that is online: not the offline host.
+    let all = serde_json::json!({ "build": true });
+    let (status, body) = post(&app, "/api/worktrees/clean", &all).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["offline"], serde_json::json!([]), "{body}");
+}
+
+/// A ticket waiting for review on host `mac`, in a project whose clean
+/// command waits while the worktree holds a `gate` file, which it does: the
+/// services, the ticket and its worktree.
+async fn gated_on_mac(hub: &Arc<Hub>) -> (Fake, Ticket, PathBuf) {
+    let run = "while [ -e gate ]; do sleep 0.05; done; rm -rf target";
+    let extra = format!("workspace:\n  clean: {{run: \"{run}\", after: 1h}}\n");
+    let fake = Fake::with_project("", &extra).await;
+    let path = worktree_in(&hub.root("mac").unwrap(), "amaru-1-fix", 16);
+    let ticket = reviewed_on(&fake, 1, "mac", &path).await;
+    std::fs::write(path.join("gate"), "").unwrap();
+    (fake, ticket, path)
+}
+
+/// A request whose pass fails on the daemon's machine still waits for the
+/// hosts' passes: answering at once would drop them, and a pass aborted in
+/// its clean lets go of the ticket while the command goes on. Fails if the
+/// request answers before the host's clean is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_on_the_server_waits_for_the_hosts_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, client) = connected(dir.path()).await;
+    let (fake, ticket, path) = gated_on_mac(&hub).await;
+    // The server cannot list its worktrees: its pass fails.
+    let here = fake.svc.workspace.root().to_path_buf();
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::set_permissions(&here, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let app = router(Arc::new(hosted(&fake, &hub)), None);
+
+    let all = serde_json::json!({ "build": true });
+    let request = tokio::spawn(async move { post(&app, "/api/worktrees/clean", &all).await });
+    let claimed = || crate::scheduler::lock(&fake.svc.cleaning).contains(&ticket.id);
+    while !claimed() && !request.is_finished() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let early = request.is_finished();
+    std::fs::remove_file(path.join("gate")).unwrap();
+    let (status, body) = request.await.unwrap();
+    std::fs::set_permissions(&here, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !early,
+        "the request answered during the host's clean: {body}"
+    );
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(!claimed());
+    assert!(!path.join("target").exists() && path.join(".amaru/build-cleaned").exists());
+    assert!(kinds(&fake, &ticket).contains(&cleanup::BUILD_CLEANED.to_owned()));
     client.abort();
 }

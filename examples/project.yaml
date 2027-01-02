@@ -109,6 +109,10 @@ workspace:
   # and uncommitted work stay; a review round that resumes builds again.
   # Never run in the checkout of a pull request Amaru reviews, which nobody
   # vouched for. A failed command waits for the ticket to move, or 6 hours.
+  # It runs with `sh -c` in the worktree, on whichever machine holds it: the
+  # daemon's or a remote host, Linux or macOS. Written once for all of them,
+  # it has to be portable: no GNU-only flags. A host that is offline is
+  # skipped, and its worktrees are freed once it is back.
   # clean:
   #   run: cargo clean       # e.g. mvn -q clean, or rm -rf node_modules dist
   #   timeout: 10m           # stop the command after this long

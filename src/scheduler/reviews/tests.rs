@@ -931,12 +931,12 @@ async fn reviewing_and_cleaning() -> (Fake, Arc<Scheduler>) {
 /// has ended.
 async fn freed(scheduler: &Scheduler) {
     for _ in 0..PATIENCE {
-        if !scheduler.freeing.load(std::sync::atomic::Ordering::SeqCst) {
+        if crate::scheduler::lock(&scheduler.freeing).is_empty() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let ended = !scheduler.freeing.load(std::sync::atomic::Ordering::SeqCst);
+    let ended = crate::scheduler::lock(&scheduler.freeing).is_empty();
     assert!(ended, "the pass freeing build output did not end");
 }
 

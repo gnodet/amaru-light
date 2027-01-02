@@ -7,6 +7,7 @@ import {
   byMachine,
   bySize,
   cleanable,
+  freedText,
   measuring,
   progress,
   type Sizes,
@@ -161,5 +162,14 @@ describe('worktrees on several machines', () => {
       createElement(SizeValue, { worktree: { host: null, path: '/w/b' }, sizes: s }),
     )
     expect(mine).not.toContain('Size unknown')
+  })
+})
+
+describe('freedText', () => {
+  it('says "at least" when some sizes are unknown, never 0 B for them', () => {
+    expect(freedText({ freed_bytes: 2048, unknown_sizes: 0 })).toBe('Freed 2.0 KB.')
+    expect(freedText({ freed_bytes: 2048, unknown_sizes: 1 })).toBe(
+      'Freed at least 2.0 KB; 1 of unknown size.',
+    )
   })
 })

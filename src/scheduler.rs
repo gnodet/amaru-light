@@ -5,11 +5,8 @@ pub(crate) use amaru_support::lock;
 pub use amaru_support::log;
 use anyhow::{Result, bail};
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -104,9 +101,10 @@ pub struct Scheduler {
     wake_ids: Mutex<Vec<i64>>,
     /// Held while the projects' access is checked, one round at a time.
     checking_access: Arc<tokio::sync::Mutex<()>>,
-    /// Whether a pass freeing build output runs: it can take minutes, so it
-    /// runs beside the loop, one at a time.
-    freeing: Arc<AtomicBool>,
+    /// The machines with a pass freeing build output running, `None` for the
+    /// daemon's: a pass can take minutes, so it runs beside the loop, one at
+    /// a time on each machine, and the machines never wait for one another.
+    freeing: Arc<Mutex<HashSet<Option<String>>>>,
     /// The settings `resize` last followed: a reload makes new ones.
     followed: Mutex<Option<Arc<crate::settings::Settings>>>,
 }
@@ -133,25 +131,89 @@ fn rank(issue: &Issue, priority: &[String]) -> (usize, String, String) {
     (level, due, issue.created_at.clone())
 }
 
-/// Holds `Scheduler::freeing` raised while a pass frees build output.
-struct Freeing(Arc<AtomicBool>);
+/// Holds a machine in `Scheduler::freeing` while its pass frees build
+/// output; dropped when the pass ends, a panic included, so a failed pass
+/// does not stop the next ones.
+struct Freeing {
+    passes: Arc<Mutex<HashSet<Option<String>>>>,
+    host: Option<String>,
+}
 
-impl Drop for Freeing {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+impl Freeing {
+    /// `None` when the machine's pass runs already.
+    fn claim(passes: &Arc<Mutex<HashSet<Option<String>>>>, host: Option<String>) -> Option<Self> {
+        if !lock(passes).insert(host.clone()) {
+            return None;
+        }
+        Some(Self {
+            passes: Arc::clone(passes),
+            host,
+        })
     }
 }
 
-fn log_freed(all: &[crate::cleanup::Freed]) {
-    for freed in all {
-        let path = freed.path.display();
-        match &freed.error {
-            Some(e) => log(&format!("cannot free the build output of {path}: {e}")),
-            None => log(&format!(
-                "freed the build output of {path} ({})",
-                amaru_support::disk::human(freed.bytes)
-            )),
+impl Drop for Freeing {
+    fn drop(&mut self) {
+        lock(&self.passes).remove(&self.host);
+    }
+}
+
+/// One machine's pass of [`Scheduler::free_build`]: `host`, or the daemon's
+/// machine for `None`, logged. A host that is offline or lost is logged as
+/// skipped and left for a later round.
+async fn free_on(svc: Arc<Services>, host: Option<String>, running: Vec<i64>) {
+    let done = pass_on(svc, host.as_deref(), running).await;
+    for line in pass_lines(host.as_deref(), &done) {
+        log(&line);
+    }
+}
+
+/// One machine's pass, run.
+async fn pass_on(
+    svc: Arc<Services>,
+    host: Option<&str>,
+    running: Vec<i64>,
+) -> Result<Vec<crate::cleanup::Freed>> {
+    let options = crate::cleanup::Free {
+        running,
+        ..Default::default()
+    };
+    let svc = match host {
+        Some(host) => svc.on_host(host, crate::cleanup::CLEAN_WAIT)?,
+        None => svc,
+    };
+    crate::cleanup::free_build(&svc, &options).await
+}
+
+/// What the log says of one machine's pass.
+fn pass_lines(host: Option<&str>, done: &Result<Vec<crate::cleanup::Freed>>) -> Vec<String> {
+    let on = machine(host);
+    match done {
+        Ok(all) => all.iter().map(freed_line).collect(),
+        Err(e) if e.is::<crate::site::HostGone>() => {
+            vec![format!(
+                "freeing build output skipped {on}: offline ({e:#})"
+            )]
         }
+        Err(e) => vec![format!("freeing build output on {on} failed: {e:#}")],
+    }
+}
+
+/// "this machine" or "host mac", for the log.
+fn machine(host: Option<&str>) -> String {
+    host.map_or_else(|| "this machine".to_owned(), |h| format!("host {h}"))
+}
+
+/// What the log says of one worktree a pass freed, or could not.
+fn freed_line(freed: &crate::cleanup::Freed) -> String {
+    let path = freed.path.display();
+    let on = machine(freed.host.as_deref());
+    match &freed.error {
+        Some(e) => format!("cannot free the build output of {path} on {on}: {e}"),
+        None => format!(
+            "freed the build output of {path} on {on} ({})",
+            crate::cleanup::human_opt(freed.bytes)
+        ),
     }
 }
 
@@ -345,35 +407,39 @@ impl Scheduler {
 
     /// Free, beside the loop, the build output of the worktrees kept for a
     /// review or blocked, in the projects that set `workspace.clean`, once
-    /// they have been untouched for `clean.after`. Tickets dispatched while
+    /// they have been untouched for `clean.after`: on the daemon's machine
+    /// and on each online host, in a pass of its own for each, so a slow
+    /// host holds up neither the loop nor the other machines. An offline
+    /// host is left for a round where it is back. Tickets dispatched while
     /// it runs are safe: `dispatch` skips those being freed, and the pass
     /// reads each ticket again once it holds it.
-    fn free_build(self: &Arc<Self>) {
+    ///
+    /// A pass takes no worker slot and no host slot, as on the daemon's
+    /// machine: the ticket's claim in `Services::cleaning` already keeps a
+    /// build off its worktree, and a host lowered to 0 slots, or full of
+    /// work, is the one whose disk needs it.
+    pub(super) fn free_build(self: &Arc<Self>) {
         let svc = self.svc();
         let wanted = svc
             .settings
             .projects
             .iter()
             .any(|p| p.workspace.clean.is_some());
-        if !wanted || self.freeing.swap(true, Ordering::SeqCst) {
+        if !wanted {
             return;
         }
-        let me = Arc::clone(self);
-        // Lowered when the task ends, a panic included, so a failed pass does
-        // not stop the next ones.
-        let pass = Freeing(Arc::clone(&self.freeing));
-        tokio::spawn(async move {
-            let _pass = pass;
-            let running = lock(&me.running).keys().copied().collect();
-            let options = crate::cleanup::Free {
-                running,
-                ..Default::default()
+        let machines = std::iter::once(None).chain(self.online_hosts().into_iter().map(Some));
+        for host in machines {
+            let Some(pass) = Freeing::claim(&self.freeing, host.clone()) else {
+                continue;
             };
-            match crate::cleanup::free_build(&svc, &options).await {
-                Ok(all) => log_freed(&all),
-                Err(e) => log(&format!("freeing build output failed: {e:#}")),
-            }
-        });
+            let running = lock(&self.running).keys().copied().collect();
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let _pass = pass;
+                free_on(svc, host, running).await;
+            });
+        }
     }
 
     async fn poll(self: &Arc<Self>) -> Result<()> {
