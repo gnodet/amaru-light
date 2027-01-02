@@ -26,6 +26,8 @@ import type {
   ProjectEvents,
   Role,
   ResolvedRef,
+  PostedRound,
+  PostedVerdict,
   Ticket,
   TicketCostView,
   TicketCounts,
@@ -530,7 +532,61 @@ const tickets: Ticket[] = [
     pr_url: `https://github.com/${REPO}/pull/216`,
     waits_for_reviewers: at(-4),
   }),
+  // A review of a contributor's pull request, in its third round.
+  review(14, 'AWAITING_REVIEW', 'Stream the export instead of buffering it', 3, {
+    rounds: [
+      round(1, 'a1b2c3d4e5', 'request_changes', 4),
+      round(2, 'b2c3d4e5f6', 'request_changes', 1),
+      round(3, 'c3d4e5f6a7', 'comment', 0),
+    ],
+  }),
+  // A review a person adopted: it ended, and ticket 16 took the pull request over.
+  review(15, 'CANCELLED', 'Accept gzip uploads', 50, {
+    rounds: [round(1, 'd4e5f6a7b8', 'request_changes', 2)],
+    adopted_in: 16,
+  }),
+  ticket(16, 'IMPLEMENTING', 'Accept gzip uploads', 45, {
+    origin: 'adopted',
+    kind: 'pull_request',
+    number: 231,
+    reference: `${REPO}#231`,
+    issue_url: `https://github.com/${REPO}/pull/231`,
+    pr_number: 232,
+    pr_url: `https://github.com/${REPO}/pull/232`,
+    data: { goal: 'implement', from_review: 15 },
+  }),
 ]
+
+/** A posted review round; `lines` line comments. */
+function round(n: number, head: string, verdict: PostedVerdict, lines: number): PostedRound {
+  const url = `https://github.com/${REPO}/pull/2${n}#pullrequestreview-${n}`
+  return { round: n, head, verdict, url, lines, at: at(60 * (4 - n)) }
+}
+
+/** A review of pull request `200 + id` by `octo-contrib`, with the rounds it posted. */
+function review(
+  id: number,
+  state: TicketState,
+  title: string,
+  minutesAgo: number,
+  { rounds, adopted_in = null }: { rounds: PostedRound[]; adopted_in?: number | null },
+): Ticket {
+  const number = 200 + id
+  return ticket(id, state, title, minutesAgo, {
+    goal: 'review',
+    kind: 'pull_request',
+    origin: id % 2 ? 'manual' : 'autonomous',
+    number,
+    reference: `${REPO}#${number}`,
+    issue_url: `https://github.com/${REPO}/pull/${number}`,
+    pr_number: number,
+    pr_url: `https://github.com/${REPO}/pull/${number}`,
+    labels: ['needs-review'],
+    data: { goal: 'review', author: 'octo-contrib', adopted_in },
+    pr_review: { author: 'octo-contrib', rounds },
+    review_rounds: rounds.length,
+  })
+}
 
 const counts: TicketCounts = {
   by_state: {
@@ -2044,7 +2100,14 @@ export const ANSWERS: Record<string, Answer> = {
   '/api/insights': insights,
   '/api/tickets': (url: URL) => {
     const states = url.searchParams.get('state')?.split(',')
-    const found = states ? tickets.filter((t) => states.includes(t.state)) : tickets
+    const goal = url.searchParams.get('goal')
+    const notGoal = url.searchParams.get('not_goal')
+    const found = tickets.filter(
+      (t) =>
+        (!states || states.includes(t.state)) &&
+        (!goal || t.goal === goal) &&
+        (!notGoal || t.goal !== notGoal),
+    )
     return { ...page, tickets: found, total: found.length }
   },
   '/api/tickets/counts': counts,

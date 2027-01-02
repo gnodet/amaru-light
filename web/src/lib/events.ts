@@ -156,7 +156,14 @@ export function describe(e: TicketEvent, zone: string): EventView {
     case 'REOPENED':
       return v('state', `Reopened${by(p)}`)
     case 'CANCELLED':
-      return v('bad', 'Cancelled by the operator')
+      return p.by === 'adoption'
+        ? v('state', 'The review ended: a ticket adopted the pull request')
+        : v('bad', 'Cancelled by the operator')
+    case 'ADOPTED_FROM_REVIEW': {
+      const n = Number(p.findings) || 0
+      const findings = n === 1 ? '1 finding' : `${n} findings`
+      return v('state', `Adopted from the review in ticket ${str(p.review)}, with ${findings}`)
+    }
     case 'REJECTED':
       return v('bad', `Approval rejected${by(p)}, the workflow stops`, {
         detail: str(p.comment) || undefined,

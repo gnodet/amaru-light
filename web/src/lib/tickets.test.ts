@@ -1,6 +1,7 @@
 import { describe as group, expect, it } from 'vitest'
 import type { StateInfo, Ticket } from './api/types'
 import {
+  shownFilters,
   awaitedMode,
   failedBuild,
   canPublish,
@@ -420,5 +421,14 @@ group('effort', () => {
     expect(canSetEffort('PLANNING')).toBe(true)
     expect(canSetEffort('IMPLEMENTING')).toBe(false)
     expect(canSetEffort('DONE')).toBe(false)
+  })
+})
+
+group('shownFilters', () => {
+  it('leaves reviews out of the Tickets list unless a goal is chosen', () => {
+    expect(shownFilters({}, false)).toEqual({ not_goal: 'review' })
+    expect(shownFilters({ goal: 'review' }, false)).toEqual({ goal: 'review' })
+    expect(shownFilters({ q: 'x' }, true)).toEqual({ q: 'x', goal: 'review', not_goal: undefined })
+    expect(ticketParams(shownFilters({}, false))).toContain('not_goal=review')
   })
 })

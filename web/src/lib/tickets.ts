@@ -333,6 +333,8 @@ export interface TicketFilters {
   agent?: string
   origin?: Ticket['origin']
   goal?: Ticket['goal']
+  /** Leave out the tickets with this goal, as the Tickets list leaves out reviews. */
+  not_goal?: Ticket['goal']
   /** Only tickets whose open pull request has this review decision. */
   decision?: ReviewVerdict
   /** The ticket kind, used to pin the Discussions page to `discussion`. */
@@ -371,6 +373,13 @@ export function statesText(names: readonly string[]): string | undefined {
   return [...new Set(names)].sort().join(',') || undefined
 }
 
+/** The filters the daemon gets: the Reviews tab asks for reviews, and the other
+ * lists leave them out unless a goal is chosen. */
+export function shownFilters(filters: TicketFilters, reviews: boolean): TicketFilters {
+  if (reviews) return { ...filters, goal: 'review', not_goal: undefined }
+  return filters.goal ? filters : { ...filters, not_goal: 'review' }
+}
+
 /** The query string of `GET /api/tickets` for one page of `f`. */
 export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
   const params = new URLSearchParams({
@@ -385,6 +394,7 @@ export function ticketParams(f: TicketFilters, states?: StateInfo[]): string {
     'agent',
     'origin',
     'goal',
+    'not_goal',
     'kind',
     'decision',
     'sort',

@@ -52,3 +52,19 @@ async fn lists_reviews_apart_with_their_rounds() {
     assert_eq!(one["pull_owners"], json!([]));
     assert!(others["tickets"][0].get("pr_review").is_none());
 }
+
+#[tokio::test]
+async fn counts_the_reviews_or_the_other_tickets() {
+    let fake = Fake::new("").await;
+    let app = router(Arc::clone(&fake.svc), None);
+    reviewed_and_worked_on(&fake, &app).await;
+
+    let (_, reviews) = call(&app, get("/api/tickets/counts?goal=review")).await;
+    assert_eq!(reviews["total"], 1, "{reviews}");
+    let (_, others) = call(&app, get("/api/tickets/counts?not_goal=review")).await;
+    assert_eq!(others["total"], 1, "{others}");
+    let (_, all) = call(&app, get("/api/tickets/counts")).await;
+    assert_eq!(all["total"], 2, "{all}");
+    let (status, _) = call(&app, get("/api/tickets/counts?goal=nothing")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}

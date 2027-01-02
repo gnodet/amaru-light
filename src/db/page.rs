@@ -249,15 +249,17 @@ impl Store {
     pub fn state_counts(
         &self,
         repo: Option<&str>,
-        not_goal: Option<&str>,
+        (goal, not_goal): (Option<&str>, Option<&str>),
     ) -> Result<BTreeMap<String, i64>> {
         let sql = "SELECT state, COUNT(*) FROM tickets
                    WHERE (?1 IS NULL OR repo = ?1 COLLATE NOCASE)
                    AND (?2 IS NULL OR coalesce(json_extract(data, '$.data.goal'), 'implement') <> ?2)
+                   AND (?3 IS NULL OR coalesce(json_extract(data, '$.data.goal'), 'implement') = ?3)
                    GROUP BY state";
         self.with(|c| {
             let mut stmt = c.prepare(sql)?;
-            let rows = stmt.query_map([repo, not_goal], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let args = [repo, not_goal, goal];
+            let rows = stmt.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }

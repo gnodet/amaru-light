@@ -668,3 +668,13 @@ it('reads build output freed, or not', () => {
   expect(failed.tone).toBe('bad')
   expect(failed.detail).toBe('exit 3')
 })
+
+it('says a review ended because a ticket adopted its pull request', () => {
+  expect(describe(event('CANCELLED', { by: 'adoption' })).text).toBe(
+    'The review ended: a ticket adopted the pull request',
+  )
+  expect(describe(event('CANCELLED', {})).text).toBe('Cancelled by the operator')
+  expect(describe(event('ADOPTED_FROM_REVIEW', { review: 7, findings: 2 })).text).toBe(
+    'Adopted from the review in ticket 7, with 2 findings',
+  )
+})

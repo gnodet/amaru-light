@@ -39,6 +39,7 @@ import { FeedbackItem, FeedbackPanel } from './feedback-panel'
 import { FollowUpsPanel } from './follow-ups-panel'
 import { GuideForm } from './guide-form'
 import { PendingPanel } from './pending-panel'
+import { ReviewPanel } from './review-panel'
 import { TicketActions } from './ticket-actions'
 import { TicketDetails } from './ticket-details'
 import { Timeline } from './timeline'
@@ -227,6 +228,7 @@ export function TicketPage({ id }: { id: number }) {
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-6">
           <DescriptionPanel body={t.body} />
+          <ReviewPanel ticket={t} />
           <TicketRunCard ticket={t.id} waits={isHeld(t)} />
           <PendingPanel id={t.id} />
           {isDiscussion(t) ? null : <FeedbackPanel ticket={t} />}
