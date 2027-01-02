@@ -132,7 +132,8 @@ pub struct Services {
     /// The tickets a usage limit stopped, by id.
     pub limit_stops: Arc<Mutex<HashMap<i64, LimitStop>>>,
     /// Ticket ids whose build output is being freed: the scheduler starts no
-    /// job on them until it is done (see [`crate::cleanup::free_build`]).
+    /// job on them, and a waiting job that gets its slot waits, until it is
+    /// done (see [`crate::cleanup::free_build`]).
     pub cleaning: Arc<Mutex<HashSet<i64>>>,
     /// Wakes the scheduler loop when a ticket needs attention now.
     pub wake: Arc<Notify>,

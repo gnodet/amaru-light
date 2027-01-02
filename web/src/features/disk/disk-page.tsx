@@ -192,7 +192,10 @@ function CleanCard({
   )
 }
 
-/** Free the build output of the worktrees kept for review or blocked, keeping the worktrees. */
+/**
+ * Free the build output of the worktrees kept for review, blocked, or waiting for a slot,
+ * keeping the worktrees.
+ */
 function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
   const free = useFreeBuild()
   const bound = upTo(ready, sizes)
@@ -200,7 +203,7 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
   return (
     <Card className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
       <p className="text-body-sm">
-        Free the build output of the worktrees kept for review or blocked.{' '}
+        Free the build output of the worktrees kept for review, blocked, or waiting for a slot.{' '}
         <span className="text-muted-foreground">
           Each project&apos;s <code className="font-mono">workspace.clean</code> command runs in
           them; the checkout, the branch and uncommitted work stay.
@@ -219,8 +222,8 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
           <div className="flex flex-col gap-2">
             <AlertDialogTitle>Free the build output of these worktrees?</AlertDialogTitle>
             <AlertDialogDescription>
-              The worktrees stay; the next review round builds again. Sizes are of the whole
-              worktree, so this frees at most {bound === null ? 'their total' : size(bound)}.
+              The worktrees stay; the next step of their tickets builds again. Sizes are of the
+              whole worktree, so this frees at most {bound === null ? 'their total' : size(bound)}.
             </AlertDialogDescription>
           </div>
           <ul className="max-h-56 overflow-auto rounded-md border border-border bg-canvas text-label">
@@ -341,7 +344,7 @@ function WorktreeTable({
                 <TableCell className="w-28">
                   <div className="flex flex-col items-start gap-0.5">
                     <Badge tone={usage.tone}>{usage.label}</Badge>
-                    {w.build?.cleaned_at ? (
+                    {w.build?.freed && w.build.cleaned_at ? (
                       <span
                         className="text-caption text-muted-foreground"
                         title={w.build.cleaned_at}

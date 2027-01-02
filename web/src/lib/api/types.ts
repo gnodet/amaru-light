@@ -980,9 +980,14 @@ export interface Worktree {
 }
 
 export interface WorktreeBuild {
-  /** Waiting for review or blocked, and not freed since its ticket last changed. */
+  /**
+   * Waiting for review, blocked, or its job waits for a worker slot, and not
+   * freed since its ticket last changed.
+   */
   cleanable: boolean
-  /** When its build output was last freed. */
+  /** Freed, and nothing happened on the ticket since: the worktree is still clean. */
+  freed: boolean
+  /** When its build output was last freed, even if the ticket built again since. */
   cleaned_at: string | null
 }
 

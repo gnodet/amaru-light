@@ -85,7 +85,11 @@ describe('freeing build output', () => {
   const kept = (path: string, ready: boolean): Worktree => ({
     ...wt(path),
     usage: 'active',
-    build: { cleanable: ready, cleaned_at: ready ? null : '2026-12-01T09:00:00Z' },
+    build: {
+      cleanable: ready,
+      freed: !ready,
+      cleaned_at: ready ? null : '2026-12-01T09:00:00Z',
+    },
   })
   const ws = [kept('a', true), kept('b', false), wt('c'), kept('d', true)]
 

@@ -886,7 +886,7 @@ export function useClean() {
   })
 }
 
-/** Free the build output of the worktrees kept for review or blocked. */
+/** Free the build output of the worktrees kept for review, blocked or waiting for a slot. */
 export function useFreeBuild() {
   const client = useQueryClient()
   return useMutation({

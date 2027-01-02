@@ -3650,6 +3650,91 @@ async fn tick_and_free(scheduler: &Arc<Scheduler>) {
     eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
 }
 
+/// Drive issue `number` to its review, give its worktree build output, then
+/// put it back in `CHECKING` and dispatch it: its job waits for the slot
+/// held by someone else.
+async fn waiting_with_build_output(
+    fake: &Fake,
+    scheduler: &Arc<Scheduler>,
+    number: u64,
+) -> (i64, std::path::PathBuf) {
+    let mut ticket = fake.drive(fake.claim(number).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    let path = ticket.worktree.clone().unwrap();
+    std::fs::create_dir_all(path.join("target")).unwrap();
+    std::fs::write(path.join("target/big"), vec![0u8; 4096]).unwrap();
+    ticket.state = State::Checking;
+    fake.svc.store.save(&mut ticket).unwrap();
+    scheduler.dispatch().unwrap();
+    eventually(|| scheduler.slots.only_waits(ticket.id)).await;
+    assert!(scheduler.slots.only_waits(ticket.id));
+    (ticket.id, path)
+}
+
+/// The daemon's pass frees the build output of a ticket whose job waits for a
+/// slot, although the job counts as running.
+#[tokio::test]
+async fn a_tick_frees_the_build_output_of_a_ticket_waiting_for_a_slot() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\", after: 0s}\n";
+    let (fake, scheduler) = one_slot("", extra).await;
+    let (_holder, _slot) = hold_slot(&fake, &scheduler, 9).await;
+    let (id, path) = waiting_with_build_output(&fake, &scheduler, 1).await;
+    assert!(scheduler.is_running(id));
+    tick_and_free(&scheduler).await;
+    assert!(path.exists() && !path.join("target").exists());
+    assert_eq!(events_of(&fake, id, crate::cleanup::BUILD_CLEANED).len(), 1);
+    assert!(scheduler.slots.only_waits(id));
+}
+
+/// Free build output as the Disk page asks: no running jobs known, and no
+/// idle delay.
+fn ask_to_free(fake: &Fake) -> tokio::task::JoinHandle<Result<Vec<crate::cleanup::Freed>>> {
+    let svc = Arc::clone(&fake.svc);
+    let asked = crate::cleanup::Free {
+        idle: crate::cleanup::Idle::Ignore,
+        ..Default::default()
+    };
+    tokio::spawn(async move { crate::cleanup::free_build(&svc, &asked).await })
+}
+
+/// A ticket that gets its slot while its build output is being freed starts
+/// only after the clean. Fails if the job works as soon as it has the slot:
+/// it moves the ticket on, and the clean then records nothing.
+#[tokio::test]
+async fn a_ticket_granted_its_slot_during_the_clean_starts_after_it() {
+    let extra = "workspace:\n  clean: {run: \"sleep 1; rm -rf target\", after: 0s}\n";
+    let (fake, scheduler) = one_slot("", extra).await;
+    // Held before the ticket is dispatched: it waits.
+    let (_holder, slot) = hold_slot(&fake, &scheduler, 9).await;
+    let (id, path) = waiting_with_build_output(&fake, &scheduler, 1).await;
+    let last = || fake.svc.store.events(id, 0).unwrap().last().map(|e| e.id);
+
+    let pass = ask_to_free(&fake);
+    let cleaning = || lock(&fake.svc.cleaning).contains(&id);
+    eventually(cleaning).await;
+    assert!(cleaning());
+    let before = last();
+    drop(slot);
+    eventually(|| scheduler.slots.holds(id)).await;
+    assert!(scheduler.slots.holds(id));
+    // The clean goes on for most of a second: the job does nothing meanwhile.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(cleaning());
+    assert_eq!(last(), before);
+    assert_eq!(open(&fake, 1).unwrap().state, State::Checking);
+
+    let freed = pass.await.unwrap().unwrap();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    assert_eq!(freed[0].error, None);
+    assert!(path.exists() && !path.join("target").exists());
+    let cleaned = events_of(&fake, id, crate::cleanup::BUILD_CLEANED);
+    assert_eq!(cleaned.len(), 1);
+    // Then the job works: the ticket moves on.
+    let moved = || open(&fake, 1).is_none_or(|t| t.state != State::Checking);
+    eventually(moved).await;
+    assert!(moved());
+}
+
 /// A clean command that fails is not run again at every poll: the daemon
 /// waits for the ticket to move, while a person's request tries at once.
 /// Fails if each tick runs it again.
