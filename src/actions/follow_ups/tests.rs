@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     forge::{FeedbackKind, ReviewState},
     testing::Fake,
-    ticket::State,
+    ticket::{Promotion, State},
 };
 
 fn note(body: &str) -> Feedback {
@@ -99,6 +99,28 @@ async fn an_issue_names_the_pull_request_its_note_was_left_on() {
     let pull = |n: u64| format!("https://github.com/me/app/pull/{n}");
     assert_eq!(named_after_a_second_pull_request(false).await, pull(9));
     assert_eq!(named_after_a_second_pull_request(true).await, pull(12));
+}
+
+/// A note left on the pull request inside the fork names it there, before
+/// and after the promotion that replaced it upstream.
+#[tokio::test]
+async fn an_issue_names_the_pull_request_inside_the_fork() {
+    let fake = Fake::new("").await;
+    let (mut ticket, _) = with_note(&fake).await;
+    ticket.impl_data_mut_or_err().unwrap().fork_first = true;
+    ticket.push_to = Some("bot/app".into());
+    let note = fake.svc.store.follow_ups(ticket.id).unwrap().remove(0);
+    let fork_pull = "https://github.com/bot/app/pull/9\n";
+    let body = issue_body(&fake.svc, &ticket, &note);
+    assert!(body.contains(fork_pull), "{body}");
+    ticket.impl_data_mut_or_err().unwrap().promotion = Some(Box::new(Promotion {
+        fork_pr: 9,
+        upstream_pr: Some(12),
+        ..Promotion::default()
+    }));
+    ticket.work_on_pull(12);
+    let body = issue_body(&fake.svc, &ticket, &note);
+    assert!(body.contains(fork_pull), "{body}");
 }
 
 #[tokio::test]

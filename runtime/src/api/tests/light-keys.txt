@@ -13,6 +13,7 @@
 repo                          other: the repository of the project
 base_branch                   project: baseBranch
 fork                          project: fork
+promote                       dropped: the contract has no promotion of fork-first work yet
 branch_prefix                 project: branchPrefix
 delete_merged_branches        project: deleteMergedBranches
 attribution.author            project: attribution.author
@@ -32,6 +33,7 @@ intake.skip_labels            project: intake.skipLabels
 intake.priority_labels        project: intake.priorityLabels
 intake.analyze_label          project: intake.analyzeLabel
 intake.broken_builds          project: intake.brokenBuilds
+intake.fork_issues            dropped: the contract has no tickets from the issues of a fork yet
 agent                         project: defaultProfileId
 step_timeout                  project: stepTimeout
 idle_timeout                  project: idleTimeout
@@ -52,6 +54,7 @@ review.reaction               project: review.reaction
 review.rerequest              project: review.requestReviewAgain
 review.comments               dropped: Runtime has no comment-author trust setting yet
 review.quiet_period           dropped: Runtime has no wait for reviewers to finish commenting yet
+review.by                     dropped: the contract has no list of what waits for whom yet
 pr_review.enabled             project: pullRequestReview.enabled
 pr_review.labels              project: pullRequestReview.labels
 pr_review.requested_from      project: pullRequestReview.requestedFrom

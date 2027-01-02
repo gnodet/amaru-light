@@ -139,7 +139,7 @@ fn issue_body(svc: &Services, ticket: &Ticket, follow_up: &FollowUp) -> String {
     };
     let web = svc.settings.daemon.github_url();
     let on = |number| PrRef {
-        repo: ticket.repo.clone(),
+        repo: pull_repo(ticket, number),
         number,
     };
     let kept_on = follow_up.pr_number.map(on).or_else(|| ticket.pr());
@@ -153,6 +153,19 @@ fn issue_body(svc: &Services, ticket: &Ticket, follow_up: &FollowUp) -> String {
         quoted.join("\n"),
         note.author
     )
+}
+
+/// The repository of pull request `number` of the ticket: the fork for the
+/// one it had inside the fork, before or after its promotion.
+fn pull_repo(ticket: &Ticket, number: u64) -> String {
+    if let Some(pr) = ticket.pr().filter(|pr| pr.number == number) {
+        return pr.repo;
+    }
+    let promoted_from = ticket.promotion().is_some_and(|p| p.fork_pr == number);
+    match ticket.fork().filter(|_| promoted_from) {
+        Some(fork) => fork.to_owned(),
+        None => ticket.repo.clone(),
+    }
 }
 
 /// A title for the issue of a note: its first line with words, without Markdown

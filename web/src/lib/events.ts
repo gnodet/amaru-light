@@ -199,6 +199,35 @@ export function describe(e: TicketEvent, zone: string): EventView {
       )
     case 'SKIP_CHECKS':
       return v('operator', `Asked to skip the checks${by(p)}`)
+    case 'FORK_FIRST_CHANGED':
+      return v(
+        'operator',
+        p.fork_first
+          ? `Set to work on ${str(p.fork) || 'the fork'} first${by(p)}`
+          : `Set to work upstream${by(p)}`,
+      )
+    case 'PROMOTE_REQUESTED':
+      return v('operator', `Asked to promote the work upstream${by(p)}: the agent drafts the text`)
+    case 'PROMOTED':
+      return v(
+        'state',
+        `Promoted upstream: pull request #${str(p.upstream_pr)} replaces the fork's #${str(p.fork_pr)}${p.upstream_issue != null ? `, for issue #${str(p.upstream_issue)}` : ''}`,
+      )
+    case 'FORK_PR_MERGED':
+      return v(
+        'bad',
+        `Pull request ${str(p.repo)}#${str(p.pr)} was merged inside the fork, which takes nothing upstream: press Promote, and reset the fork's base branch to upstream's`,
+      )
+    case 'FORK_ISSUE_NOT_CLOSED':
+      return v(
+        'bad',
+        `Could not close the fork issue ${str(p.issue)} after the merge upstream: close it by hand`,
+        { detail: str(p.error) || undefined },
+      )
+    case 'FORK_PR_NOT_CLOSED':
+      return v('bad', `Could not close the fork's pull request ${str(p.pr)}: it is still open`, {
+        detail: str(p.error) || undefined,
+      })
     case 'WAITING_FOR_SLOT': {
       if (typeof p.position === 'number' && typeof p.waiting === 'number') {
         const holders = Array.isArray(p.holders) ? p.holders.map(str) : []

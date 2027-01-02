@@ -574,13 +574,8 @@ impl Job<'_> {
         if self.run_events()?.iter().any(recorded) {
             return Ok(None);
         }
-        let store = &self.svc.store;
-        let from = store.step(step)?.and_then(|s| s.from_step);
-        let from = from.map(|id| store.step(id)).transpose()?.flatten();
-        let outputs = from.and_then(|s| s.outcome).map(|o| o.outputs);
-        let rejected = outputs.filter(|o| o.get("approved") == Some(&json!(false)));
-        let comment = rejected.and_then(|o| Some(o.get("comment")?.as_str()?.trim().to_owned()));
-        Ok(comment.filter(|c| !c.is_empty()))
+        let from = self.svc.store.step(step)?.and_then(|s| s.from_step);
+        super::graph::rejection_comment(self.svc, from)
     }
 
     /// The prompt of a reviewer: what it wrote `before` its step started

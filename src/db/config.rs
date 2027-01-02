@@ -75,6 +75,7 @@ const PROJECT: &Columns = &[
     ("pr_review", Kind::Json),
     ("attribution", Kind::Json),
     ("backport", Kind::Json),
+    ("promote", Kind::Text),
 ];
 
 /// A setting as its column holds it.

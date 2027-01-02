@@ -1212,7 +1212,8 @@ async fn waits_for_a_ticket_whose_branch_cannot_be_stacked_on() {
     taken.impl_data_mut_or_err().unwrap().supersedes = Some(50);
     fake.svc.store.save(&mut taken).unwrap();
     let project = fake.svc.settings.project("me/app").unwrap();
-    let reason = super::steps::waiting_for(&fake.svc, project, &[1]).await;
+    let reason =
+        super::steps::waiting_for(&fake.svc, project, &crate::ticket::Kind::GitHub, &[1]).await;
     let expected = format!(
         "waiting for {}, which this issue depends on, to have a pull request",
         link("me/app#1")
@@ -1231,7 +1232,8 @@ async fn a_jira_number_is_not_the_number_of_a_pull_request() {
     parent.work_on_pull(50);
     parent.impl_data_mut_or_err().unwrap().supersedes = Some(50);
     fake.svc.store.save(&mut parent).unwrap();
-    let reason = super::steps::waiting_for(&fake.svc, project, &[50]).await;
+    let reason =
+        super::steps::waiting_for(&fake.svc, project, &crate::ticket::Kind::Jira, &[50]).await;
     let expected = format!(
         "waiting for [APP-50](#/tickets/{}), which this issue depends on, to have a pull request",
         parent.id
@@ -1289,7 +1291,9 @@ async fn does_not_stack_on_a_backport() {
     let mut other = fake.claim(1).await;
     other.work_on_pull(60);
     fake.svc.store.save(&mut other).unwrap();
-    let parent = || super::stack::parent_ticket(&fake.svc, project, 60).unwrap();
+    let parent = || {
+        super::stack::parent_ticket(&fake.svc, project, &crate::ticket::Kind::GitHub, 60).unwrap()
+    };
     assert!(parent().is_some());
     let mut backport = other.clone();
     backport.data = crate::ticket::TicketData::Backport;
@@ -1392,6 +1396,7 @@ async fn claim_with(
         effort: None,
         plan: None,
         workflow: None,
+        promote: None,
     };
     crate::actions::claim(&fake.svc, "me/app#1", opts)
         .await
@@ -1594,6 +1599,7 @@ async fn claim_takeover(fake: &Fake) -> Ticket {
             effort: None,
             plan: None,
             workflow: None,
+            promote: None,
         },
     )
     .await
@@ -1678,6 +1684,7 @@ async fn reclaim_pr_100(fake: &Fake, mode: crate::ticket::AdoptMode) -> crate::a
             effort: None,
             plan: None,
             workflow: None,
+            promote: None,
         },
     )
     .await
@@ -5213,6 +5220,7 @@ async fn adopt_pr_on(fake: &Fake) -> Ticket {
             effort: None,
             plan: None,
             workflow: None,
+            promote: None,
         },
     )
     .await
@@ -6452,6 +6460,7 @@ async fn claim_adopted(fake: &Fake, url: &str, mode: crate::ticket::AdoptMode) -
         effort: None,
         plan: None,
         workflow: None,
+        promote: None,
     };
     let crate::actions::Claimed::Queued(t) =
         crate::actions::claim(&fake.svc, url, opts).await.unwrap()
@@ -8065,6 +8074,7 @@ async fn a_persons_effort_and_plan_skip_triage() {
         effort: Some(Level::Max),
         plan: Some(true),
         workflow: None,
+        promote: None,
     };
     let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
         unreachable!("a new issue is queued");
@@ -8094,6 +8104,7 @@ async fn a_persons_level_still_triages_the_plan() {
         effort: Some(Level::Max),
         plan: None,
         workflow: None,
+        promote: None,
     };
     let Claimed::Queued(ticket) = actions::claim(&fake.svc, "me/app#7", opts).await.unwrap() else {
         unreachable!("a new issue is queued");
@@ -8605,7 +8616,8 @@ async fn does_not_stack_on_a_stack_that_sits_on_a_release_branch() {
     let parent = poll_review(&fake.svc, parent).await.unwrap();
     assert_eq!(parent.state, State::Done);
     let project = fake.svc.settings.project("me/app").unwrap();
-    let reason = super::steps::waiting_for(&fake.svc, project, &[above]).await;
+    let reason =
+        super::steps::waiting_for(&fake.svc, project, &crate::ticket::Kind::GitHub, &[above]).await;
     assert_eq!(reason.unwrap(), Some(expected));
 }
 
@@ -10103,7 +10115,11 @@ async fn a_dependency_added_after_publication_joins_the_branch() {
     );
     assert!(has_event(&fake, &third, "INTEGRATION_REBUILT"));
     // #5's publish wakes the ticket, and the next poll stacks it on #5 too.
-    let waiting = fake.svc.store.dependents("me/app", 5).unwrap();
+    let waiting = fake
+        .svc
+        .store
+        .dependents("me/app", &crate::ticket::Kind::GitHub, 5)
+        .unwrap();
     let waiting: Vec<u64> = waiting.iter().map(|t| t.number).collect();
     assert_eq!(waiting, [3]);
     parent_with(&fake, 5, "five.txt").await;
@@ -10300,7 +10316,11 @@ async fn dependencies_without_a_pull_request_alone_keep_the_parents_until_one_ha
         "it stays on its integration branch"
     );
     assert_eq!(third.dependencies(), Some(&[5][..]));
-    let woken = fake.svc.store.dependents("me/app", 5).unwrap();
+    let woken = fake
+        .svc
+        .store
+        .dependents("me/app", &crate::ticket::Kind::GitHub, 5)
+        .unwrap();
     assert_eq!(woken.iter().map(|t| t.number).collect::<Vec<_>>(), [3]);
     parent_with(&fake, 5, "five.txt").await;
     let third = Box::pin(republished(&fake, third)).await;
@@ -10987,4 +11007,66 @@ async fn a_note_a_person_asked_to_fix_does_not_wait_for_reviewers() {
     assert_eq!(ticket.state, State::AddressingReview);
     assert_eq!(ticket.addressing_feedback, ["review-1"]);
     assert!(round_waits(&fake, &ticket).is_empty());
+}
+
+/// How many workflow runs the ticket has had.
+fn runs_of(fake: &Fake, id: i64) -> Vec<crate::workflow::records::Run> {
+    let query = crate::db::RunQuery {
+        ticket: Some(id),
+        limit: 10,
+        ..crate::db::RunQuery::default()
+    };
+    fake.svc.store.runs(&query).unwrap().0
+}
+
+/// The page switches a fork-first ticket to work upstream after its job read
+/// it and before the job starts its workflow: the job starts no Contributor
+/// run for the old choice, gives way, and the next job works upstream with
+/// the Default workflow.
+#[tokio::test]
+async fn a_switch_to_upstream_during_preparation_starts_no_contributor_run() {
+    let fake = Fake::with_project("", "fork: bot/app\npromote: on_ready\n").await;
+    let held = fake.claim(1).await;
+    assert!(held.fork_first());
+    crate::actions::set_fork_first(&fake.svc, held.id, false, "web").unwrap();
+    drive(&fake, held.clone()).await;
+    assert!(
+        runs_of(&fake, held.id).is_empty(),
+        "no run for the old choice"
+    );
+    let stored = fake.svc.store.get(held.id).unwrap().unwrap();
+    assert!(!stored.fork_first(), "the switch stands");
+    assert_eq!(stored.push_to, None);
+
+    let ticket = drive(&fake, stored).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr().unwrap().repo, "me/app");
+    let runs = runs_of(&fake, held.id);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].workflow_id, crate::workflow::builtin::DEFAULT_ID);
+}
+
+/// The page switches a ticket to the fork after its job read it: the job's
+/// own save gives way without undoing the switch, and the next job runs the
+/// Contributor workflow inside the fork.
+#[tokio::test]
+async fn a_switch_to_the_fork_during_preparation_stands() {
+    let fake = Fake::with_project("", "fork: bot/app\n").await;
+    let held = fake.claim(1).await;
+    assert!(!held.fork_first());
+    crate::actions::set_fork_first(&fake.svc, held.id, true, "web").unwrap();
+    drive(&fake, held.clone()).await;
+    let stored = fake.svc.store.get(held.id).unwrap().unwrap();
+    assert!(stored.fork_first(), "the switch stands");
+    assert_eq!(stored.push_to.as_deref(), Some("bot/app"));
+
+    let ticket = drive(&fake, stored).await;
+    assert_eq!(ticket.state, State::AwaitingReview, "{:?}", ticket.reason);
+    assert_eq!(ticket.pr().unwrap().repo, "bot/app");
+    let runs = runs_of(&fake, held.id);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].workflow_id,
+        crate::workflow::builtin::CONTRIBUTOR_ID
+    );
 }

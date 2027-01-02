@@ -3,6 +3,7 @@
 repo: my-user/my-project
 base_branch: main
 # fork: my-bot/my-project   # push to a fork and open pull requests upstream
+# promote: on_ready         # with a fork: work in a pull request inside the fork, open the upstream one once promoted and approved
 branch_prefix: amaru/
 delete_merged_branches: true  # delete the pushed branch once its pull request merges
 # Who new commits are by. The bot still makes them, and is their committer. A
@@ -34,6 +35,7 @@ intake:
   priority_labels: [priority:high, priority:medium]
   # analyze_label: amaru:analyze  # pick up issues with this label too, and only post an analysis
   broken_builds: false     # true: work on the GitHub Actions workflows that fail on the base branch; the assigned workflow says how
+  # fork_issues: true      # with a fork: also take the fork's issues; promoting one opens the upstream issue too
 
 # A profile. A runtime's name (`claude`) stands for that runtime's plain
 # profile, which is made when it is missing. So for review.reviewer_agent.
@@ -68,6 +70,7 @@ review:
   reaction: thumbs_up      # emoji on each comment picked up; off for none
   rerequest: true          # re-request a review from people whose feedback was addressed
   quiet_period: 10m        # a reviewer's single comments wait this long for more before a round starts (an hour at most); 0 starts at the first
+  by: others               # me | others: who reviews pull requests in the project's repository; only changes what the page lists as waiting for you
 
 # Review the pull requests that other people open, and post one review on each.
 # The project's Workflows page says which workflow does it, also one of your own.

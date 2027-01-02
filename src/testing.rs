@@ -147,7 +147,7 @@ case "$prompt" in
   *'"contract": 2'*) d=$(which_diff)
     if [ -n "$d" ]; then files=$(diff_change "$d")
       echo "{\"contract\":2,\"outcome\":\"completed\",\"summary\":\"Made the change\",\"files\":$files}" > .amaru/result.json
-    else if [ ! -f "$dir/no-commit" ]; then echo step >> feature.txt; c add feature.txt; c commit -qm step; fi
+    else if [ ! -f "$dir/no-commit" ] && [ ! -f "$dir/no-step-commit" ]; then echo step >> feature.txt; c add feature.txt; c commit -qm step; fi
       next=$(ls "$dir"/step-* 2>/dev/null | sort | head -n 1)
       if weak weak-insists-step; then cp "$dir/weak-insists-step" .amaru/result.json
       elif [ -n "$next" ]; then cp "$next" .amaru/result.json; rm "$next"
@@ -340,6 +340,9 @@ pub struct ForgeState {
     pub reactions: Vec<String>,
     /// The CI runs `ci_run` knows, by id.
     pub ci_runs: std::collections::BTreeMap<u64, CiRun>,
+    /// When set, the repository the runs of `ci_runs` belong to: `ci_run` and
+    /// `rerun_failed_jobs` find none of them in another, as GitHub does.
+    pub ci_runs_repo: Option<String>,
     /// The newest run of each workflow on the base branch. Their status is
     /// here and not in `ci_runs`.
     pub builds: Vec<Build>,
@@ -497,8 +500,27 @@ pub struct ForgeState {
     /// GitHub does. `ensure_fork` adds
     /// the forks it makes, which GitHub creates without issues.
     pub issues_disabled: Vec<String>,
+    /// Issues of another repository than the project's, such as its fork,
+    /// with their repository. `eligible`, `issue` and `close_issue` for a
+    /// repository that has any read only these there, so that its `#1` is
+    /// not the project's `#1` in `issues`.
+    pub repo_issues: Vec<(String, Issue)>,
+    /// Pull requests of another repository than the project's, such as its
+    /// fork: `issue` refuses their numbers and `resolve` names them pull
+    /// requests, as GitHub does.
+    pub repo_prs: Vec<(String, u64)>,
+    /// Every comment on an issue or pull request, with its repository.
+    pub commented: Vec<(String, u64, String)>,
     /// Fork branches `sync_fork` brought up to upstream, as `(fork, branch)`.
     pub synced_forks: Vec<(String, String)>,
+    /// Calls that fail once, as a daemon that stops at that point sees it:
+    /// `open_pr`, `close_pr`, `comment`, `open_issue` and `close_issue` fail before they
+    /// act, `open_pr:after`, `close_pr:after`, `comment:after` and
+    /// `open_issue:after` after (the answer was lost). The comment `close_pr`
+    /// posts fails with `close_pr`.
+    pub fail_once: Vec<&'static str>,
+    /// Issues that refuse comments, as GitHub refuses them on a locked one.
+    pub locked_issues: Vec<(String, u64)>,
 }
 
 /// A pull request the forge knows about, opened outside Amaru, with the title
@@ -640,6 +662,56 @@ impl FakeForge {
         state.issues.retain(|i| i.number != number);
         state.issues.push(issue);
     }
+    /// Open an issue on another repository than the project's: see
+    /// `ForgeState::repo_issues`.
+    pub fn add_repo_issue(&self, repo: &str, number: u64, title: &str) {
+        let issue = Issue {
+            number,
+            title: title.into(),
+            body: "Please add it".into(),
+            open: true,
+            ..Issue::default()
+        };
+        self.state().repo_issues.push((repo.to_owned(), issue));
+    }
+    pub fn add_repo_pr(&self, repo: &str, number: u64) {
+        self.state().repo_prs.push((repo.to_owned(), number));
+    }
+    fn is_repo_pr(&self, repo: &str, number: u64) -> bool {
+        let state = self.state();
+        let mut prs = state.repo_prs.iter();
+        prs.any(|(r, n)| r.eq_ignore_ascii_case(repo) && *n == number)
+    }
+    /// The issues of `repo` when it is another repository than the
+    /// project's: see `ForgeState::repo_issues`.
+    fn other_repo(&self, repo: &str) -> Option<Vec<Issue>> {
+        let state = self.state();
+        let mut found = state.repo_issues.iter();
+        let mine: Vec<Issue> = found
+            .by_ref()
+            .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+            .map(|(_, i)| i.clone())
+            .collect();
+        (!mine.is_empty()).then_some(mine)
+    }
+    /// What `issue` answers for `number` of another repository than the
+    /// project's, `None` for the project's.
+    fn repo_issue(&self, repo: &str, number: u64) -> Option<Result<Issue>> {
+        if self.is_repo_pr(repo, number) {
+            return Some(Err(NotAnIssue(format!("{repo}#{number}")).into()));
+        }
+        let issues = self.other_repo(repo)?;
+        let issue = issues.into_iter().find(|i| i.number == number);
+        Some(issue.with_context(|| format!("{repo}#{number}: Not Found (HTTP 404)")))
+    }
+    /// The comments on `repo`'s issue or pull request `number`.
+    pub fn comments_on(&self, repo: &str, number: u64) -> Vec<String> {
+        let state = self.state();
+        let on = state.commented.iter();
+        on.filter(|(r, n, _)| r.eq_ignore_ascii_case(repo) && *n == number)
+            .map(|(_, _, c)| c.clone())
+            .collect()
+    }
     pub fn lookup(&self, number: u64) -> Issue {
         let known = self
             .state()
@@ -659,12 +731,41 @@ impl FakeForge {
         })
     }
     /// Mark a pull request the forge knows closed without merging it.
-    fn close_known_pr(&self, repo: &str, number: u64) -> Result<()> {
+    /// Fail `call` if a test asked it to fail once.
+    fn fault(&self, call: &str) -> Result<()> {
         let mut state = self.state();
-        let own = number
+        if let Some(at) = state.fail_once.iter().position(|c| *c == call) {
+            state.fail_once.remove(at);
+            bail!("{call} failed (HTTP 502)");
+        }
+        Ok(())
+    }
+    /// Whether the pull request at `index` is in `repo`, as GitHub numbers
+    /// each repository's own: one Amaru opened is in its target's upstream,
+    /// one added by a test in any repository.
+    fn in_repo(&self, index: usize, repo: &str) -> bool {
+        let state = self.state();
+        let target = state.pr_states.get(index).and_then(|s| s.target.as_ref());
+        target.is_none_or(|t| t.upstream.eq_ignore_ascii_case(repo))
+    }
+    /// The index of pull request `number` among those Amaru opened, if it is
+    /// one; Not Found when it is one, but not in `repo`.
+    fn own_index(&self, repo: &str, number: u64) -> Result<Option<usize>> {
+        let index = number
             .checked_sub(100)
-            .and_then(|i| usize::try_from(i).ok())
-            .filter(|i| *i < state.pr_states.len());
+            .and_then(|i| usize::try_from(i).ok());
+        if let Some(index) = index.filter(|i| *i < self.state().prs.len()) {
+            anyhow::ensure!(
+                self.in_repo(index, repo),
+                "{repo}#{number}: Not Found (HTTP 404)"
+            );
+        }
+        Ok(index)
+    }
+    fn close_known_pr(&self, repo: &str, number: u64) -> Result<()> {
+        let index = self.own_index(repo, number)?;
+        let mut state = self.state();
+        let own = index.filter(|i| *i < state.pr_states.len());
         if let Some(index) = own {
             let ending = &mut state.pr_states[index].ending;
             if *ending == Ending::Merged {
@@ -821,7 +922,10 @@ fn merged_refusal(repo: &str, number: u64) -> anyhow::Error {
 
 #[async_trait]
 impl TicketSource for FakeForge {
-    async fn eligible(&self, _: &str, _: &Selector) -> Result<Vec<Issue>> {
+    async fn eligible(&self, repo: &str, _: &Selector) -> Result<Vec<Issue>> {
+        if let Some(issues) = self.other_repo(repo) {
+            return Ok(issues.into_iter().filter(|i| i.open).collect());
+        }
         let state = self.state();
         Ok(state
             .issues
@@ -850,6 +954,9 @@ impl TicketSource for FakeForge {
         if self.state().missing.contains(&number) {
             return Err(not_found());
         }
+        if let Some(found) = self.repo_issue(repo, number) {
+            return found;
+        }
         if !self.state().pull_requests && self.is_pr(number) {
             return Err(NotAnIssue(format!("{repo}#{number}")).into());
         }
@@ -863,11 +970,22 @@ impl TicketSource for FakeForge {
         );
         Ok(issue)
     }
-    async fn comment(&self, _: &str, number: u64, body: &str) -> Result<()> {
-        let mut state = self.state();
-        state.connected()?;
-        state.comments.push((number, body.into()));
-        Ok(())
+    async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        self.fault("comment")?;
+        {
+            let mut state = self.state();
+            state.connected()?;
+            let locked = |(r, n): &(String, u64)| r.eq_ignore_ascii_case(repo) && *n == number;
+            if state.locked_issues.iter().any(locked) {
+                bail!(Refused {
+                    status: 403,
+                    message: "Unable to create comment because issue is locked.".into(),
+                });
+            }
+            state.comments.push((number, body.into()));
+            state.commented.push((repo.to_owned(), number, body.into()));
+        }
+        self.fault("comment:after")
     }
     async fn add_label(&self, _: &str, number: u64, label: &str) -> Result<()> {
         let gate = {
@@ -908,13 +1026,27 @@ impl TicketSource for FakeForge {
             url: format!("https://github.com/{repo}/issues/{number}"),
         })
     }
+    /// Like GitHub, also the comments Amaru posted, after the ones a test
+    /// added. It posts from an ordinary account, whose comments GitHub does
+    /// not mark as a bot's.
     async fn all_comments(&self, _: &str, number: u64) -> Result<Vec<IssueComment>> {
         let state = self.state();
         if state.missing.contains(&number) {
             return Err(not_found());
         }
         let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
-        Ok(on.map(|(_, c)| c.clone()).collect())
+        let mut all: Vec<IssueComment> = on.map(|(_, c)| c.clone()).collect();
+        // A pull request's comments are those of the issue with its number.
+        let posted = state.comments.iter().chain(&state.pr_comments);
+        let posted = posted.filter(|(n, _)| *n == number);
+        all.extend(posted.enumerate().map(|(i, (_, body))| IssueComment {
+            id: format!("posted-{i}"),
+            author: "amaru-bot".into(),
+            body: body.clone(),
+            created_at: String::new(),
+            author_is_bot: false,
+        }));
+        Ok(all)
     }
     async fn signed_in_as(&self, _: &str) -> Result<Option<String>> {
         Ok(self.state().tracker_login.clone())
@@ -924,7 +1056,15 @@ impl TicketSource for FakeForge {
         let on = state.issue_comments.iter().filter(|(n, _)| *n == number);
         Ok(on.map(|(_, c)| c.clone()).collect())
     }
-    async fn resolve(&self, _: &str, number: u64) -> Result<ResolvedRef> {
+    async fn resolve(&self, repo: &str, number: u64) -> Result<ResolvedRef> {
+        if self.is_repo_pr(repo, number) {
+            return Ok(ResolvedRef {
+                kind: RefKind::PullRequest,
+                title: format!("PR #{number}"),
+                open: true,
+                ..Default::default()
+            });
+        }
         Ok(self
             .their_ref(number)
             .unwrap_or_else(|| self.resolve_ref(number)))
@@ -953,6 +1093,14 @@ fn refuse_bad_fork(target: &Target, fork_unusable: bool) -> Result<()> {
 }
 
 impl ForgeState {
+    /// Whether the runs of `ci_runs` can be found in `repo` (`ci_runs_repo`).
+    fn ci_run_in(&self, repo: &str) -> Result<()> {
+        match &self.ci_runs_repo {
+            Some(theirs) if !theirs.eq_ignore_ascii_case(repo) => Err(not_found()),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether this read of a pull request fails (`pr_failures`).
     fn fail_pr(&mut self) -> bool {
         let fails = self.pr_failures > 0;
@@ -1046,9 +1194,13 @@ impl Forge for FakeForge {
             email: format!("7+{login}@users.noreply.github.com"),
         }))
     }
-    async fn find_pr(&self, _: &Target, branch: &str) -> Result<Option<PullRequest>> {
-        // The newest, as GitHub lists them.
-        let index = self.state().prs.iter().rposition(|p| p.branch == branch);
+    /// Like GitHub, the newest pull request of the branch in the target's
+    /// upstream.
+    async fn find_pr(&self, target: &Target, branch: &str) -> Result<Option<PullRequest>> {
+        let count = self.state().prs.len();
+        let index = (0..count)
+            .rev()
+            .find(|i| self.state().prs[*i].branch == branch && self.in_repo(*i, &target.upstream));
         Ok(index.map(|i| self.pr_for(i)))
     }
     /// Like GitHub, make the fork as a copy of the upstream repository when
@@ -1084,6 +1236,7 @@ impl Forge for FakeForge {
         Ok(())
     }
     async fn open_pr(&self, target: &Target, pr: &NewPullRequest) -> Result<PullRequest> {
+        self.fault("open_pr")?;
         let (index, gate) = {
             let mut state = self.state();
             let index = state.prs.len();
@@ -1098,6 +1251,7 @@ impl Forge for FakeForge {
         if let Some(gate) = gate {
             gate.acquire().await?.forget();
         }
+        self.fault("open_pr:after")?;
         Ok(self.pr_for(index))
     }
     async fn open_pulls(&self, _: &str) -> Result<Vec<Pull>> {
@@ -1141,13 +1295,14 @@ impl Forge for FakeForge {
         let last = asked.find(|(n, who, _)| *n == pr && who.eq_ignore_ascii_case(login));
         Ok(last.map(|(_, _, at)| at.clone()))
     }
-    async fn pr(&self, _: &str, number: u64) -> Result<PullRequest> {
+    async fn pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         if self.state().fail_pr() {
             bail!("HTTP 502: Bad gateway");
         }
         if let Some(pr) = self.their_pr(number) {
             return Ok(pr);
         }
+        self.own_index(repo, number)?;
         if let Some(e) = self
             .state()
             .external_prs
@@ -1174,14 +1329,16 @@ impl Forge for FakeForge {
             reviews: state.submitted.clone(),
         })
     }
-    async fn ci_run(&self, _: &str, run: u64) -> Result<CiRun> {
+    async fn ci_run(&self, repo: &str, run: u64) -> Result<CiRun> {
         let state = self.state();
+        state.ci_run_in(repo)?;
         state.ci_runs.get(&run).copied().context("no such run")
     }
     /// Like GitHub, takes only a completed run, and lists its failed checks no
     /// more: the new try reports its own.
-    async fn rerun_failed_jobs(&self, _: &str, run: u64) -> Result<()> {
+    async fn rerun_failed_jobs(&self, repo: &str, run: u64) -> Result<()> {
         let mut state = self.state();
+        state.ci_run_in(repo)?;
         if let Some(message) = state.rerun_error.clone() {
             return Err(Refused {
                 status: 403,
@@ -1235,29 +1392,48 @@ impl Forge for FakeForge {
     }
     async fn open_issue(&self, repo: &str, text: (&str, &str), mark: &str) -> Result<u64> {
         self.take_issues(repo)?;
+        self.fault("open_issue")?;
         let (title, body) = text;
-        let mut state = self.state();
-        let same = state
-            .issues
-            .iter()
-            .find(|i| i.open && i.body.contains(mark));
-        if let Some(issue) = same {
-            return Ok(issue.number);
-        }
-        let number = 50 + state.issues_opened.len() as u64;
-        state.issues_opened.push(number);
-        state.issues.push(Issue {
-            number,
-            title: title.into(),
-            body: body.into(),
-            open: true,
-            ..Issue::default()
-        });
-        // Without a label, the intake does not list it.
-        state.unlisted.push(number);
+        let number = {
+            let mut state = self.state();
+            let same = state
+                .issues
+                .iter()
+                .find(|i| i.open && i.body.contains(mark));
+            if let Some(issue) = same {
+                return Ok(issue.number);
+            }
+            let number = 50 + state.issues_opened.len() as u64;
+            state.issues_opened.push(number);
+            state.issues.push(Issue {
+                number,
+                title: title.into(),
+                body: body.into(),
+                open: true,
+                ..Issue::default()
+            });
+            // Without a label, the intake does not list it.
+            state.unlisted.push(number);
+            number
+        };
+        self.fault("open_issue:after")?;
         Ok(number)
     }
-    async fn close_issue(&self, _: &str, number: u64) -> Result<()> {
+    /// Like GitHub, on `repo`: an issue of another repository than the
+    /// project's (see `ForgeState::repo_issues`) is closed there, never the
+    /// project's issue with the same number.
+    async fn close_issue(&self, repo: &str, number: u64) -> Result<()> {
+        self.fault("close_issue")?;
+        let mut state = self.state();
+        let other = state
+            .repo_issues
+            .iter_mut()
+            .find(|(r, i)| r.eq_ignore_ascii_case(repo) && i.number == number);
+        if let Some((_, issue)) = other {
+            issue.open = false;
+            return Ok(());
+        }
+        drop(state);
         self.update_issue(number, |i| i.open = false);
         Ok(())
     }
@@ -1395,7 +1571,9 @@ impl Forge for FakeForge {
     }
     /// Like GitHub: the comment is posted, then the pull request closed.
     async fn close_pr(&self, repo: &str, number: u64) -> Result<()> {
-        self.close_known_pr(repo, number)
+        self.fault("close_pr")?;
+        self.close_known_pr(repo, number)?;
+        self.fault("close_pr:after")
     }
     /// Bring the fork's bare repository branch up to the one of the
     /// repository it was cloned from, as the GitHub adapter does: a branch
@@ -1806,6 +1984,22 @@ impl Fake {
             issue: &issue,
             goal: crate::ticket::Goal::Implement,
             origin: Origin::Manual,
+            fork_first: project.fork.clone().filter(|_| project.promote.is_some()),
+        };
+        self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
+    }
+
+    /// Claim issue `number` of the project's fork `bot/app`, as the intake
+    /// does with `intake.fork_issues`.
+    pub async fn claim_fork(&self, number: u64) -> Ticket {
+        let issue = self.forge.issue("bot/app", number).await.unwrap();
+        let kind = crate::ticket::Kind::Fork("bot/app".into());
+        let new = crate::db::NewIssue {
+            kind: &kind,
+            issue: &issue,
+            goal: crate::ticket::Goal::Implement,
+            origin: Origin::Manual,
+            fork_first: None,
         };
         self.svc.store.claim_issue("me/app", &new).unwrap().unwrap()
     }
@@ -1928,6 +2122,33 @@ impl Fake {
             .filter(|a| !a.starts_with("other "))
             .collect();
         !args[0].contains("--resume") && args[1..].iter().all(|a| a.contains("--resume sess-1"))
+    }
+
+    /// Commit `content` to `file` on `main` of the fork `bot/app`, which
+    /// upstream then lacks: as a pull request merged inside the fork would.
+    pub async fn fork_commit(&self, file: &str, content: &str) {
+        let root = self.dir.path();
+        let (bare, work) = (root.join("remotes/bot/app.git"), root.join("fork-work"));
+        if !work.exists() {
+            let (bare, work) = (bare.to_string_lossy(), work.to_string_lossy());
+            git(root, &["clone", "-q", &bare, &work]).await;
+        }
+        git(&work, &["pull", "-q"]).await;
+        std::fs::write(work.join(file), content).unwrap();
+        git(&work, &["add", file]).await;
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(&work, &[&id[..], &["commit", "-qm", "fork only"]].concat()).await;
+        git(&work, &["push", "-q", "origin", "main"]).await;
+    }
+
+    /// Reset `main` of the fork `bot/app` to upstream's, as a person does by
+    /// hand once the fork diverged.
+    pub async fn reset_fork_main(&self) {
+        let root = self.dir.path();
+        let bare = root.join("remotes/bot/app.git");
+        let upstream = root.join("remotes/me/app.git");
+        git(&bare, &["fetch", "-q", &upstream.to_string_lossy(), "main"]).await;
+        git(&bare, &["update-ref", "refs/heads/main", "FETCH_HEAD"]).await;
     }
 
     /// Commit `content` to `file` on `main` of the upstream repository, as
@@ -2211,7 +2432,7 @@ mod tests {
     async fn refuses_pull_request_numbers_as_issues_like_github() {
         let fake = Fake::new("").await;
         let ticket = published(&fake).await;
-        let pr = ticket.pr().unwrap().number;
+        let pr = ticket.pr_number().unwrap();
         let err = fake.forge.issue("me/app", pr).await.unwrap_err();
         assert_eq!(err.to_string(), format!("me/app#{pr} is not an issue"));
         let external = PullRequest {
@@ -2287,7 +2508,7 @@ mod tests {
     #[tokio::test]
     async fn closing_a_merged_pull_request_keeps_it_merged() {
         let fake = Fake::new("").await;
-        let pr = published(&fake).await.pr().unwrap().number;
+        let pr = published(&fake).await.pr_number().unwrap();
         fake.forge.merge().await;
         let error = fake.forge.close_pr("me/app", pr).await.unwrap_err();
         let refused = error.downcast_ref::<crate::forge::Refused>();
@@ -2297,21 +2518,6 @@ mod tests {
 
     /// Commit `content` to `file` on `main` of the fork `bot/app`, as
     /// someone pushing to it.
-    async fn commit_on_fork(fake: &Fake, file: &str, content: &str) {
-        let root = fake.dir.path();
-        let (bare, work) = (root.join("remotes/bot/app.git"), root.join("fork-work"));
-        if !work.exists() {
-            let (bare, work) = (bare.to_string_lossy(), work.to_string_lossy());
-            git(root, &["clone", "-q", &bare, &work]).await;
-        }
-        git(&work, &["pull", "-q"]).await;
-        std::fs::write(work.join(file), content).unwrap();
-        git(&work, &["add", file]).await;
-        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
-        git(&work, &[&id[..], &["commit", "-qm", "fork only"]].concat()).await;
-        git(&work, &["push", "-q", "origin", "main"]).await;
-    }
-
     /// A fake with the fork `bot/app` of `me/app`, and the fork's bare
     /// repository.
     async fn forked() -> (Fake, PathBuf) {
@@ -2357,7 +2563,7 @@ mod tests {
     #[tokio::test]
     async fn a_diverged_fork_blocks_on_every_call_and_keeps_its_commit() {
         let (fake, fork) = forked().await;
-        commit_on_fork(&fake, "fork.txt", "mine\n").await;
+        fake.fork_commit("fork.txt", "mine\n").await;
         fake.upstream_commit("new.txt", "new\n").await;
         blocks_twice(&fake, &fork).await;
     }
@@ -2366,7 +2572,7 @@ mod tests {
     async fn a_fork_ahead_but_not_behind_blocks_too() {
         // Its own commits would show in a pull request from it.
         let (fake, fork) = forked().await;
-        commit_on_fork(&fake, "fork.txt", "mine\n").await;
+        fake.fork_commit("fork.txt", "mine\n").await;
         blocks_twice(&fake, &fork).await;
     }
 

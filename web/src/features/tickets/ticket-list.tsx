@@ -75,6 +75,7 @@ export function TicketList({
         fixedRepo={fixedRepo}
         fixedGoal={fixedGoal}
         waiting={counts?.waiting}
+        waitingOthers={counts?.waiting_others}
         onChange={(next) => onFilters({ ...next, page: undefined })}
       />
       {!data && page.isError ? (

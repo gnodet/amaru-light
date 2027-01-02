@@ -14,7 +14,7 @@ use crate::{
     contract::Status,
     forge::Target,
     settings::ProjectSettings,
-    ticket::{BranchName, Goal, Integration, Kind, Origin, StackConflict, Ticket},
+    ticket::{BranchName, Goal, Integration, Kind, KindIn, Origin, StackConflict, Ticket},
     worktree::{Merged, Started},
 };
 use anyhow::Result;
@@ -62,11 +62,11 @@ struct Clash {
 pub fn parent_ticket(
     svc: &Services,
     project: &ProjectSettings,
+    kind: &Kind,
     dependency: u64,
 ) -> Result<Option<Ticket>> {
-    let kind = project.provider().kind();
-    let own = svc.store.open_ticket(&project.repo, &kind, dependency)?;
-    if own.is_some() || kind != Kind::GitHub {
+    let own = svc.store.open_ticket(&project.repo, kind, dependency)?;
+    if own.is_some() || *kind != Kind::GitHub {
         return Ok(own);
     }
     let owner = svc.store.pull_owner(&project.repo, dependency, 0)?;
@@ -129,17 +129,19 @@ pub(super) fn stack_branch(
 
 /// The dependencies of `blocked_by` that are tickets of the project with a
 /// pull request to stack on, as their ticket's number and branch, in order.
-/// Dependencies are looked up with the project's own kind of issue, or as a
-/// pull request (`parent_ticket`). An issue whose pull request is not a
-/// ticket's only lifts the wait (`waiting_for`).
+/// Dependencies are looked up with `kind`, the child's siblings
+/// (`Kind::siblings`): the project's own kind of issue, or the fork's for a
+/// fork issue, or as a pull request (`parent_ticket`). An issue whose pull
+/// request is not a ticket's only lifts the wait (`waiting_for`).
 pub(super) fn stackable_parents(
     svc: &Services,
     project: &ProjectSettings,
+    kind: &Kind,
     blocked_by: &[u64],
 ) -> Result<Vec<(u64, String)>> {
     let mut parents: Vec<(u64, String)> = Vec::new();
     for &dependency in blocked_by {
-        let Some(parent) = parent_ticket(svc, project, dependency)? else {
+        let Some(parent) = parent_ticket(svc, project, kind, dependency)? else {
             continue;
         };
         // An issue and its pull request can both be named.
@@ -190,16 +192,17 @@ pub(super) fn parents_wanted(
         }
     }
     let report = ticket.dependencies() != Some(blocked_by);
+    let kind = ticket.kind.siblings(project);
     let wanted = without_cycles(
         svc,
         ticket,
-        stackable_parents(svc, project, blocked_by)?,
+        stackable_parents(svc, project, &kind, blocked_by)?,
         report,
     )?;
     let (mut a, mut b) = (kept, wanted.clone());
     a.sort();
     b.sort();
-    if a == b || (wanted.is_empty() && pending(svc, project, blocked_by)?) {
+    if a == b || (wanted.is_empty() && pending(svc, project, &kind, blocked_by)?) {
         return Ok(None);
     }
     Ok(Some(wanted))
@@ -257,10 +260,16 @@ fn reaches(svc: &Services, repo: &str, (number, branch): (u64, &str), id: i64) -
     Ok(false)
 }
 
-/// Whether one of `blocked_by` waits for its pull request (`waits_for_pull`).
-fn pending(svc: &Services, project: &ProjectSettings, blocked_by: &[u64]) -> Result<bool> {
+/// Whether one of `blocked_by`, issues of `kind`, waits for its pull request
+/// (`waits_for_pull`).
+fn pending(
+    svc: &Services,
+    project: &ProjectSettings,
+    kind: &Kind,
+    blocked_by: &[u64],
+) -> Result<bool> {
     for &dependency in blocked_by {
-        if waits_for_pull(svc, project, dependency)? {
+        if waits_for_pull(svc, project, kind, dependency)? {
             return Ok(true);
         }
     }
@@ -271,18 +280,24 @@ fn pending(svc: &Services, project: &ProjectSettings, blocked_by: &[u64]) -> Res
 /// issue or its pull request as `parent_ticket` does, is open without one,
 /// or it has no ticket yet and none that merged or was cancelled. In a
 /// GitHub project, a number that a ticket had as its pull request names one,
-/// so it never waits for one.
-fn waits_for_pull(svc: &Services, project: &ProjectSettings, dependency: u64) -> Result<bool> {
-    if let Some(ticket) = parent_ticket(svc, project, dependency)? {
+/// so it never waits for one. `dependency` is an issue of `kind`: a fork
+/// issue's dependencies are fork issues.
+fn waits_for_pull(
+    svc: &Services,
+    project: &ProjectSettings,
+    kind: &Kind,
+    dependency: u64,
+) -> Result<bool> {
+    if let Some(ticket) = parent_ticket(svc, project, kind, dependency)? {
         return Ok(!ticket.has_pr());
     }
-    let (repo, kind) = (&project.repo, project.provider().kind());
-    if svc.store.was_done(repo, &kind, dependency)?
-        || svc.store.was_cancelled(repo, &kind, dependency)?
+    let repo = &project.repo;
+    if svc.store.was_done(repo, kind, dependency)?
+        || svc.store.was_cancelled(repo, kind, dependency)?
     {
         return Ok(false);
     }
-    Ok(kind != Kind::GitHub || !svc.store.had_pull(repo, dependency)?)
+    Ok(*kind != Kind::GitHub || !svc.store.had_pull(repo, dependency)?)
 }
 
 /// The numbers in `a` that are not in `b`.
@@ -345,7 +360,8 @@ pub async fn stack_conflict_holds(
     let Some(conflict) = &ticket.stack_conflict else {
         return Ok(false);
     };
-    let parents = stackable_parents(svc, project, blocked_by)?;
+    let kind = ticket.kind.siblings(project);
+    let parents = stackable_parents(svc, project, &kind, blocked_by)?;
     if !same_parents(&ticket.stacked_on, &ticket.stacked_branches, &parents) {
         return Ok(false);
     }
@@ -875,8 +891,11 @@ impl Job<'_> {
     pub(super) fn pending_retarget(&self, old: Option<String>) -> Option<Box<BranchName>> {
         let t = &self.ticket;
         let own = t.has_pr() && t.pr() != t.superseded_pr();
+        // A fork project's pull requests target the base branch already,
+        // except one inside the fork, which targets its parent's branch there.
         let on_parent =
-            (self.project.fork.is_none() || t.origin == Origin::Adopted) && !t.pr_on_base();
+            (self.project.fork.is_none() || t.origin == Origin::Adopted || self.pr_in_fork())
+                && !t.pr_on_base();
         old.filter(|_| own && on_parent).map(BranchName::boxed)
     }
 

@@ -70,7 +70,10 @@ impl Job<'_> {
     /// The context for a ticket that works from an issue: the issue itself,
     /// the comments the agent may read and the issues they reference.
     async fn write_issue_input(&mut self, worktree: &Path, pr: Option<&PullRequest>) -> Result<()> {
-        let repo = self.ticket.repo.clone();
+        // `#N` names an issue of the issue's own repository: the fork's for a
+        // fork issue.
+        let item = self.ticket.forge_item();
+        let repo = item.map_or_else(|| self.ticket.repo.clone(), |i| i.repo);
         let issue = self.svc.issue_of(&self.ticket).await?;
         Box::pin(self.screen_issue(&issue)).await?;
         let comments = self.issue_comments().await?;

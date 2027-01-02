@@ -22,6 +22,7 @@ mod plan;
 mod pr_base;
 mod pr_review;
 mod profile;
+mod promote;
 mod quiet;
 mod read_only;
 mod rerun;
@@ -66,7 +67,8 @@ pub(crate) use build::{describe as describe_build, poll as poll_build};
 pub use graph::disagreement;
 pub use graph::{
     ReviewEnd, Taken, answer, deliver_guidance, end_retry, end_review, give_runs, go_on,
-    resume_run, run_graph, start as start_run, stopped_in, take_stopped, waits_on_page,
+    promotion_blocked, request_promotion, resume_run, run_graph, start as start_run, stopped_in,
+    take_stopped, waits_on_page,
 };
 pub use item::comment_on;
 use item::{add_label_on, remove_label_on};
@@ -75,6 +77,7 @@ pub use mcp::McpChoice;
 pub use notice::is_bot_notice;
 pub use plan::PLAN_FILE;
 pub use pr_review::asked_again;
+pub use promote::parent_not_done;
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
 pub use review::{
@@ -686,6 +689,25 @@ impl<'a> Job<'a> {
         self.ticket.goal() != Goal::Review && !self.ticket.is_discussion()
     }
 
+    /// Where the ticket's pull request is opened: inside the fork, from a
+    /// branch of the fork, for a fork-first ticket not promoted yet;
+    /// otherwise [`Job::target`]. `target` itself stays the real upstream:
+    /// the remotes and `freshen` rebase on upstream's base either way.
+    fn pr_target(&self) -> Target {
+        match self.ticket.fork() {
+            Some(fork) if self.ticket.fork_first_unpromoted() => Target {
+                upstream: fork.to_owned(),
+                fork: None,
+            },
+            _ => self.target(),
+        }
+    }
+
+    /// Whether the ticket's pull request is the one inside the fork.
+    fn pr_in_fork(&self) -> bool {
+        self.pr_target() != self.target()
+    }
+
     /// Make sure the project's fork exists, creating it when it is missing.
     /// The daemon decides this, never the agent: a fork it cannot use stops
     /// the ticket with the reason.
@@ -822,11 +844,12 @@ impl<'a> Job<'a> {
     /// Someone else saved the ticket while the job held it. Only an operator
     /// changes a ticket a job holds: they cancelled it, and maybe retried it
     /// since, or answered what it had just stopped for, or set its effort on
-    /// the page while it was preparing or planning. Their state stands, and a
-    /// person's effort stands too, but the job's copy keeps what the job did
-    /// that the stored one lacks, such as a pull request it opened or an
-    /// agent session. The job then ends; the scheduler starts it again if
-    /// the ticket still needs work.
+    /// the page while it was preparing or planning, or switched a ticket that
+    /// had not started between the fork and upstream
+    /// (`actions::set_fork_first`). Their change stands, but the job's copy
+    /// keeps what the job did that the stored one lacks, such as a pull
+    /// request it opened or an agent session. The job then ends; the
+    /// scheduler starts it again if the ticket still needs work.
     async fn give_way(&mut self, why: &str) -> Result<()> {
         self.log(&format!("{why}; stopping to let that change stand"));
         let stored = self
@@ -837,6 +860,7 @@ impl<'a> Job<'a> {
         if stored.state == State::Cancelled {
             return Box::pin(self.end_cancelled()).await;
         }
+        self.keep_fork_switch(&stored);
         self.ticket.version = stored.version;
         self.ticket.state = stored.state;
         self.ticket.reason = stored.reason;
@@ -853,6 +877,22 @@ impl<'a> Job<'a> {
             self.ticket.effort = stored.effort;
         }
         self.save()
+    }
+
+    /// Take the stored ticket's choice of working on the fork first, and the
+    /// fork it pins, unless the job adopted a pull request meanwhile: the
+    /// adopted pull request says where the work lives, whatever the switch.
+    fn keep_fork_switch(&mut self, stored: &Ticket) {
+        if self.ticket.origin == crate::ticket::Origin::Adopted {
+            return;
+        }
+        let Some(fork_first) = stored.impl_data().map(|d| d.fork_first) else {
+            return;
+        };
+        if let Some(d) = self.ticket.impl_data_mut() {
+            d.fork_first = fork_first;
+            self.ticket.push_to.clone_from(&stored.push_to);
+        }
     }
 
     /// End the job on a cancelled ticket. When the operator cancelled it,

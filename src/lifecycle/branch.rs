@@ -77,7 +77,8 @@ pub(super) async fn delete_merged(svc: &Services, ticket: &mut Ticket, first: bo
         ticket.branch_to_delete = None;
         return svc.store.save(ticket);
     };
-    // No upstream pull request can be based on a branch in a fork.
+    // No upstream pull request can be based on a branch in a fork, but a
+    // pull request still inside the fork can (`Store::branch_in_use`).
     let in_fork = repo != project.repo;
     if svc
         .store

@@ -205,6 +205,21 @@ pub struct NewIssue<'a> {
     pub issue: &'a crate::forge::Issue,
     pub goal: Goal,
     pub origin: Origin,
+    /// Work on this fork first and be promoted upstream (implementations
+    /// only): the project's fork when claimed, pinned in `push_to` so that a
+    /// settings change never moves the ticket's pull request halfway.
+    pub fork_first: Option<String>,
+}
+
+impl NewIssue<'_> {
+    /// The fork the ticket works on first: a fork issue's own repository
+    /// always, else `fork_first`.
+    fn fork(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Fork(repo) => Some(repo),
+            _ => self.fork_first.as_deref(),
+        }
+    }
 }
 
 /// A failed build of the base branch ([`Store::claim_build`]).
@@ -308,6 +323,17 @@ fn join<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T
     }
     out
 }
+
+/// A fork-first ticket whose pull request is still inside the fork:
+/// `Ticket::fork_first_unpromoted`, from the implementation payload
+/// (`fork_first`, `promotion.upstream_pr`) and the `kind` column (every fork
+/// issue works on the fork first). Never NULL, so that it can be negated.
+/// Its `pr_number` is a pull request of the fork, not of the ticket's `repo`.
+const IN_FORK: &str = "coalesce(
+    coalesce(json_extract(data, '$.data.goal'), 'implement') = 'implement'
+    AND (json_extract(data, '$.data.fork_first') = 1
+         OR substr(coalesce(kind, ''), 1, 5) = 'fork:')
+    AND json_extract(data, '$.data.promotion.upstream_pr') IS NULL, 0)";
 
 fn terminal_states() -> String {
     State::ALL
@@ -676,12 +702,13 @@ impl Store {
 
     /// The unfinished ticket that has pull request `pr` of `repo`, whatever its
     /// own number names: it opened it, adopted it or reviews it. Not ticket
-    /// `but`.
+    /// `but`, and not one whose pull request is still inside the fork
+    /// ([`IN_FORK`]): that number is the fork's.
     pub fn pull_owner(&self, repo: &str, pr: u64, but: i64) -> Result<Option<Ticket>> {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
              AND json_extract(data, '$.pr_number') = ?2 AND id <> ?3
-             AND state NOT IN ({}) ORDER BY id LIMIT 1",
+             AND state NOT IN ({}) AND NOT {IN_FORK} ORDER BY id LIMIT 1",
             terminal_states()
         );
         let row: Option<(String, i64)> = self.with(|c| {
@@ -761,8 +788,14 @@ impl Store {
         ticket.key.clone_from(&new.issue.key);
         if new.goal == Goal::Analyze {
             ticket.set_analyze();
+        } else if let Some(fork) = new.fork() {
+            ticket.impl_data_mut_or_err()?.fork_first = true;
+            ticket.push_to = Some(fork.to_owned());
         }
-        let claimed = serde_json::json!({ "origin": new.origin, "goal": new.goal.as_str() });
+        let fork_first = new.goal != Goal::Analyze && new.fork().is_some();
+        let claimed = serde_json::json!({
+            "origin": new.origin, "goal": new.goal.as_str(), "fork_first": fork_first,
+        });
         Ok(self.insert(&mut ticket, &claimed)?.then_some(ticket))
     }
 
@@ -963,22 +996,32 @@ impl Store {
             .transpose()
     }
 
-    /// Unfinished tickets stacked on a given issue number, as any of their
-    /// parents, or following it as a dependency of their integration branch
-    /// that is not a parent yet (`Ticket::dependencies`), so that its
-    /// publish wakes them. `json_each` reads a row saved with one number as
-    /// that number, and one saved with null as no parent.
-    pub fn dependents(&self, repo: &str, number: u64) -> Result<Vec<Ticket>> {
+    /// Unfinished tickets stacked on the issue `number` of this kind, as any
+    /// of their parents, or following it as a dependency of their integration
+    /// branch that is not a parent yet (`Ticket::dependencies`), so that its
+    /// publish wakes them. A child may stack on a ticket of another kind: an
+    /// issue on the pull request ticket that adopted what it depends on, an
+    /// adopted pull request on the issue that owns its base branch. Only fork
+    /// issues stay apart, since their numbers are another repository's: a
+    /// fork issue's children are not an upstream issue's with the same
+    /// number. A ticket whose kind is not settled yet matches any kind, as in
+    /// [`Store::open_ticket`]. `json_each` reads a row
+    /// saved with one number as that number, and one saved with null as no
+    /// parent.
+    pub fn dependents(&self, repo: &str, kind: &Kind, number: u64) -> Result<Vec<Ticket>> {
         let sql = format!(
             "SELECT data, version FROM tickets WHERE repo = ?1 COLLATE NOCASE
-             AND (EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?2)
-                  OR EXISTS (SELECT 1 FROM json_each(data, '$.integrating.dependencies') WHERE value = ?2))
+             AND (kind IS NULL OR kind = ?2
+                  OR (substr(?2, 1, 5) <> 'fork:' AND substr(kind, 1, 5) <> 'fork:'))
+             AND (EXISTS (SELECT 1 FROM json_each(data, '$.stacked_on') WHERE value = ?3)
+                  OR EXISTS (SELECT 1 FROM json_each(data, '$.integrating.dependencies') WHERE value = ?3))
              AND state NOT IN ({}) ORDER BY id",
             terminal_states()
         );
         let rows: Vec<(String, i64)> = self.with(|c| {
             let mut stmt = c.prepare(&sql)?;
-            let rows = stmt.query_map(params![repo, number], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let args = params![repo, kind.name(), number];
+            let rows = stmt.query_map(args, |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         rows.iter().map(|(d, v)| decode(d, *v)).collect()
@@ -1034,16 +1077,14 @@ impl Store {
         })
     }
 
-    /// Whether a ticket of `repo`, finished or not, had pull request `pr`.
+    /// Whether a ticket of `repo`, finished or not, had pull request `pr`;
+    /// not one whose pull request is still inside the fork ([`IN_FORK`]).
     pub fn had_pull(&self, repo: &str, pr: u64) -> Result<bool> {
-        self.with(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE
-                 AND json_extract(data, '$.pr_number') = ?2)",
-                params![repo, pr],
-                |r| r.get(0),
-            )?)
-        })
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM tickets WHERE repo = ?1 COLLATE NOCASE
+             AND json_extract(data, '$.pr_number') = ?2 AND NOT {IN_FORK})"
+        );
+        self.with(|c| Ok(c.query_row(&sql, params![repo, pr], |r| r.get(0))?))
     }
 
     /// The latest ticket for the item that is DONE with a pull request, which a
@@ -1159,7 +1200,8 @@ impl Store {
     ///   request still has on the forge (`retarget_pending`);
     /// - a cancelled ticket stacked on it with a pull request of its own:
     ///   cancelling leaves that pull request open, and deleting its base
-    ///   would close it. Not when the branch is in a fork (`in_fork`): no
+    ///   would close it. When the branch is in a fork (`in_fork`), only one
+    ///   whose pull request is still inside the fork ([`IN_FORK`]): no
     ///   upstream pull request can be based on it;
     /// - a cancelled ticket on the same branch claimed after `merged`: the
     ///   branch holds its unmerged work.
@@ -1175,7 +1217,7 @@ impl Store {
                (state NOT IN ({terminal}) AND (json_extract(data, '$.branch') = ?2
                   OR json_extract(data, '$.base') = ?2
                   OR json_extract(data, '$.retarget_pending') = ?2))
-               OR (state = ?4 AND NOT ?5 AND json_extract(data, '$.pr_number') IS NOT NULL
+               OR (state = ?4 AND (NOT ?5 OR {IN_FORK}) AND json_extract(data, '$.pr_number') IS NOT NULL
                   AND (json_extract(data, '$.base') = ?2
                        OR json_extract(data, '$.retarget_pending') = ?2))
                OR (state = ?4 AND id > ?3 AND json_extract(data, '$.branch') = ?2)))",
@@ -1713,12 +1755,30 @@ mod tests {
         two.stacked_on = vec![1, 2];
         store.save(&mut two).unwrap();
         let found = |n| -> Vec<u64> {
-            let deps = store.dependents("me/app", n).unwrap();
+            let deps = store.dependents("me/app", &Kind::GitHub, n).unwrap();
             deps.iter().map(|t| t.number).collect()
         };
         assert_eq!(found(1), [3]);
         assert_eq!(found(2), [3], "found through its second parent");
         assert!(found(3).is_empty());
+    }
+
+    /// An issue stacked on the pull request ticket that adopted what it
+    /// depends on is that ticket's dependent, and the other way round; a
+    /// fork issue's dependents stay apart.
+    #[test]
+    fn dependents_cross_kinds_except_fork_issues() {
+        let (_dir, store) = store();
+        let mut child = store
+            .claim("me/app", 3, "Child", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        child.stacked_on = vec![50];
+        store.save(&mut child).unwrap();
+        let found = |kind: &Kind| store.dependents("me/app", kind, 50).unwrap().len();
+        assert_eq!(found(&Kind::PullRequest), 1, "an adopted parent");
+        assert_eq!(found(&Kind::GitHub), 1);
+        assert_eq!(found(&Kind::Fork("bot/app".into())), 0, "a fork issue");
     }
 
     #[test]
@@ -1731,7 +1791,7 @@ mod tests {
         both.stacked_on = vec![1, 2];
         both.follow(&[1, 2, 5]);
         store.save(&mut both).unwrap();
-        let found = |n| store.dependents("me/app", n).unwrap().len();
+        let found = |n| store.dependents("me/app", &Kind::GitHub, n).unwrap().len();
         assert_eq!(found(5), 1, "found through a dependency not stacked on yet");
         assert_eq!(found(1), 1, "listed once when it is both");
         assert_eq!(found(6), 0);
@@ -1759,7 +1819,7 @@ mod tests {
             .unwrap()
             .unwrap();
         store.save(&mut old).unwrap();
-        let found = |n| store.dependents("me/app", n).unwrap().len();
+        let found = |n| store.dependents("me/app", &Kind::GitHub, n).unwrap().len();
         store_stacked_on(&store, "2");
         assert_eq!(found(2), 1, "an old row with one number");
         assert_eq!(store.get(old.id).unwrap().unwrap().stacked_on, [2]);
@@ -1854,6 +1914,25 @@ mod tests {
         assert!(!in_use(&store));
     }
 
+    /// A cancelled ticket stacked on a branch of the fork keeps it while its
+    /// pull request is still inside the fork, which deleting its base closes.
+    #[test]
+    fn a_fork_branch_is_in_use_by_a_cancelled_pull_request_inside_the_fork() {
+        let (_dir, store) = store();
+        let branch = "amaru/1-fix";
+        let (parent, mut child) = merged_and(&store, 2);
+        child.base = Some(branch.into());
+        child.work_on_pull(101);
+        child.state = State::Cancelled;
+        store.save(&mut child).unwrap();
+        let in_fork = |s: &Store| s.branch_in_use("me/app", branch, parent.id, true).unwrap();
+        assert!(!in_fork(&store));
+        child.impl_data_mut_or_err().unwrap().fork_first = true;
+        child.push_to = Some("bot/app".into());
+        store.save(&mut child).unwrap();
+        assert!(in_fork(&store));
+    }
+
     #[test]
     fn a_branch_is_in_use_by_a_later_ticket_on_it_even_cancelled() {
         let (_dir, store) = store();
@@ -1925,6 +2004,7 @@ mod tests {
             issue: &issue,
             goal: Goal::Analyze,
             origin: Origin::Manual,
+            fork_first: None,
         };
         store.claim_issue("me/app", &new).unwrap()
     }
@@ -2164,6 +2244,7 @@ mod tests {
                     issue: &issue,
                     goal: Goal::Implement,
                     origin: Origin::Manual,
+                    fork_first: None,
                 },
             )
             .unwrap()
@@ -2239,6 +2320,7 @@ mod tests {
                 issue: &issue,
                 goal: Goal::Implement,
                 origin: Origin::Manual,
+                fork_first: None,
             },
         );
         let claimed = claimed.unwrap().unwrap();
@@ -2313,6 +2395,7 @@ mod tests {
                 issue: &issue,
                 goal: Goal::Implement,
                 origin: Origin::Manual,
+                fork_first: None,
             },
         );
         assert!(again.unwrap().is_none());
@@ -2342,16 +2425,14 @@ mod tests {
             number: 4,
             ..crate::forge::Issue::default()
         };
-        let done = store.claim_issue(
-            "me/tests",
-            &NewIssue {
-                kind: &lib,
-                issue: &issue,
-                goal: Goal::Implement,
-                origin: Origin::Manual,
-            },
-        );
-        let mut done = done.unwrap().unwrap();
+        let new = NewIssue {
+            kind: &lib,
+            issue: &issue,
+            goal: Goal::Implement,
+            origin: Origin::Manual,
+            fork_first: None,
+        };
+        let mut done = store.claim_issue("me/tests", &new).unwrap().unwrap();
         done.state = State::Done;
         store.save(&mut done).unwrap();
         assert!(store.was_done("me/tests", &lib, 4).unwrap());
@@ -2678,6 +2759,39 @@ mod tests {
         done.state = State::Done;
         store.save(&mut done).unwrap();
         assert!(store.claim_pr(&adopt("Again".into())).unwrap().is_some());
+    }
+
+    /// A fork-first ticket of `me/app` whose pull request is `bot/app#5`,
+    /// before it is promoted.
+    fn in_fork_pull_5(store: &Store) -> Ticket {
+        let mut ticket = store
+            .claim("me/app", 9, "In the fork", Origin::Manual)
+            .unwrap()
+            .unwrap();
+        ticket.impl_data_mut_or_err().unwrap().fork_first = true;
+        ticket.push_to = Some("bot/app".into());
+        ticket.work_on_pull(5);
+        ticket.state = State::AwaitingReview;
+        store.save(&mut ticket).unwrap();
+        ticket
+    }
+
+    #[test]
+    fn a_pull_request_inside_the_fork_is_not_upstreams() {
+        let (_dir, store) = store();
+        let mut ticket = in_fork_pull_5(&store);
+        assert!(store.pull_owner("me/app", 5, 0).unwrap().is_none());
+        assert!(!store.had_pull("me/app", 5).unwrap());
+        ticket.impl_data_mut_or_err().unwrap().promotion =
+            Some(Box::new(crate::ticket::Promotion {
+                fork_pr: 5,
+                upstream_pr: Some(5),
+                ..Default::default()
+            }));
+        store.save(&mut ticket).unwrap();
+        let owner = store.pull_owner("me/app", 5, 0).unwrap();
+        assert_eq!(owner.map(|t| t.id), Some(ticket.id));
+        assert!(store.had_pull("me/app", 5).unwrap());
     }
 
     #[test]

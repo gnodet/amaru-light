@@ -8,7 +8,7 @@ use crate::{
         Feedback, FeedbackKind, PullRequest, Received, ReviewState, Submitted, Target, Verdict,
     },
     settings::{GuardInput, ProjectSettings},
-    ticket::{Goal, Owed, PrRef, ReviewDecision, ReviewRound, ReviewWait, State, Ticket},
+    ticket::{Goal, Kind, Owed, PrRef, ReviewDecision, ReviewRound, ReviewWait, State, Ticket},
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -588,7 +588,10 @@ pub async fn finish(svc: &Services, ticket: &mut Ticket, head: &str) -> Result<(
 /// regular pass. Best-effort: a store error is logged, not propagated, so it
 /// never skips the caller's own `release`.
 fn wake_dependents(svc: &Services, ticket: &Ticket) {
-    match svc.store.dependents(&ticket.repo, ticket.number) {
+    match svc
+        .store
+        .dependents(&ticket.repo, &ticket.kind, ticket.number)
+    {
         Ok(deps) => {
             for dep in deps {
                 svc.queue_wake(dep.id);
@@ -615,6 +618,9 @@ pub(super) async fn release(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     } else {
         super::stack::drop_integration(svc, ticket).await
     };
+    if ticket.state == State::Done {
+        close_fork_issue(svc, ticket).await;
+    }
     if let Some(worktree) = ticket.worktree.take() {
         // The ticket is let go either way: the sweep deletes a worktree
         // no unfinished ticket uses.
@@ -692,12 +698,18 @@ pub async fn ended_pull(svc: &Services, ticket: &Ticket) -> Result<Option<PullRe
     };
     let pr = svc.forge.pr(&own.repo, own.number).await?;
     let replaced = ticket.superseded_pr() == Some(own);
-    Ok((pr.merged || (!pr.open && !replaced)).then_some(pr))
+    // A merge inside the fork takes nothing upstream: the work goes on.
+    let in_fork = pr.merged && ticket.fork_first_unpromoted();
+    Ok(((pr.merged || (!pr.open && !replaced)) && !in_fork).then_some(pr))
 }
 
 /// End the ticket with its pull request, which is not open any more: done when
-/// it merged, cancelled when it was closed.
+/// it merged, cancelled when it was closed. A fork-first ticket whose pull
+/// request merged inside the fork is not done: it says so and goes on.
 pub async fn end_with_pull(svc: &Services, ticket: &mut Ticket, pr: &PullRequest) -> Result<()> {
+    if pr.merged && ticket.fork_first_unpromoted() {
+        return merged_in_fork(svc, ticket);
+    }
     if pr.merged {
         super::pr_base::take_landing(ticket, pr);
         approval::keep_last_notes(svc, ticket, pr).await;
@@ -720,6 +732,21 @@ pub async fn poll_review(svc: &Services, ticket: Ticket) -> Result<Ticket> {
     Box::pin(poll_review_with(svc, ticket, None)).await
 }
 
+/// A review ticket starts a round when the pull request asks for one.
+async fn review_round(svc: &Services, ticket: &mut Ticket, pr: &PullRequest) -> Result<()> {
+    let asked = &pr.requested_reviewers;
+    let round = super::pr_review::next_round(svc, ticket, &pr.head_sha, asked).await?;
+    if let Some(round) = round {
+        // A person who declines the round is not asked about it again.
+        svc.store.together(|| {
+            svc.store
+                .event(ticket.id, super::pr_review::ROUND, &round)?;
+            start_addressing(svc, ticket)
+        })?;
+    }
+    Ok(())
+}
+
 /// [`poll_review`], with the issue's dependencies as just read, `blocked_by`,
 /// for a ticket on an integration branch to follow (`dependencies_changed`).
 /// The caller passes those of the issue it already fetched, so following
@@ -733,20 +760,12 @@ pub async fn poll_review_with(
         .settings
         .project(&ticket.repo)
         .context("unknown project")?;
+    Box::pin(retry_fork_close(svc, project, &mut ticket)).await?;
     let pr = read_own_pr(svc, &ticket).await?;
     if !pr.open {
         Box::pin(end_with_pull(svc, &mut ticket, &pr)).await?;
     } else if ticket.goal() == Goal::Review {
-        let asked = &pr.requested_reviewers;
-        let round = super::pr_review::next_round(svc, &ticket, &pr.head_sha, asked).await?;
-        if let Some(round) = round {
-            // A person who declines the round is not asked about it again.
-            svc.store.together(|| {
-                svc.store
-                    .event(ticket.id, super::pr_review::ROUND, &round)?;
-                start_addressing(svc, &mut ticket)
-            })?;
-        }
+        review_round(svc, &mut ticket, &pr).await?;
     } else if dependencies_changed(svc, project, &mut ticket, blocked_by)?
         || Box::pin(base_changed(svc, project, &mut ticket, &pr)).await
         || (ticket.is_stacked() && Box::pin(stacked_base_moved(svc, project, &ticket)).await?)
@@ -852,6 +871,45 @@ fn dependencies_changed(
     Ok(changed)
 }
 
+/// A promoted ticket whose fork pull request could not be closed tries
+/// again: two more GitHub calls per poll until it is closed.
+async fn retry_fork_close(
+    svc: &Services,
+    project: &ProjectSettings,
+    ticket: &mut Ticket,
+) -> Result<()> {
+    let Some(p) = ticket.promotion().filter(|p| !p.fork_pr_closed) else {
+        return Ok(());
+    };
+    let Some(upstream) = p.upstream_pr else {
+        return Ok(());
+    };
+    let closing = super::promote::Closing {
+        fork_pr: p.fork_pr,
+        upstream,
+    };
+    super::promote::close_fork_pr(svc, project, ticket, closing).await
+}
+
+/// The pull request inside the fork was merged there, as by mistake: the
+/// work is not upstream, so the ticket is not done. It keeps waiting for
+/// Promote, and says so once.
+fn merged_in_fork(svc: &Services, ticket: &mut Ticket) -> Result<()> {
+    let own = ticket.pr().context("ticket has no pull request")?;
+    let reason = format!(
+        "the pull request {}#{} was merged inside the fork, which takes nothing upstream; press Promote to open the upstream pull request, and reset the fork's base branch to upstream's, or the next pull request inside the fork cannot be opened",
+        own.repo, own.number
+    );
+    if ticket.reason.as_deref() == Some(reason.as_str()) {
+        return Ok(());
+    }
+    crate::scheduler::log(&format!("{}: {reason}", ticket.reference()));
+    ticket.reason = Some(reason);
+    let payload = json!({ "pr": own.number, "repo": own.repo });
+    svc.store
+        .save_with_event(ticket, None, "FORK_PR_MERGED", &payload)
+}
+
 /// The pull request was closed without merging: cancel the ticket and let go.
 async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     ticket.reason = Some("the pull request was closed without merging".into());
@@ -866,7 +924,60 @@ async fn cancel_closed(svc: &Services, ticket: &mut Ticket) -> Result<()> {
     if super::stack::drop_integration(svc, ticket).await {
         svc.store.save(ticket)?;
     }
+    tell_fork_issue_closed(svc, ticket).await;
     release(svc, ticket).await
+}
+
+/// A promoted fork issue's upstream pull request was closed without merging:
+/// say so on the fork issue, which stays open for the person to decide.
+/// The ticket's end is saved already, so a failure is only logged.
+async fn tell_fork_issue_closed(svc: &Services, ticket: &Ticket) {
+    let Some(pr) = ticket.pr().filter(|_| ticket.promoted()) else {
+        return;
+    };
+    if !matches!(ticket.kind, Kind::Fork(_)) {
+        return;
+    }
+    let note = format!(
+        "The upstream pull request {}#{} was closed without merging. This issue stays open.",
+        pr.repo, pr.number
+    );
+    crate::scheduler::log_err(
+        super::comment_on(svc, ticket, &note).await,
+        &format!("{}: cannot comment on the fork issue", ticket.reference()),
+    );
+}
+
+/// A fork issue's work merged upstream: close the fork issue, which no pull
+/// request closes (`Kind::stays_open`), with a link to the upstream pull
+/// request. Only a promoted ticket: an analysis of a fork issue is done too,
+/// and leaves it open. The ticket is done already: a comment that fails does
+/// not keep the issue open, and a close that fails is told on the ticket's
+/// timeline (`FORK_ISSUE_NOT_CLOSED`) for the person to close it.
+async fn close_fork_issue(svc: &Services, ticket: &Ticket) {
+    let Kind::Fork(fork) = &ticket.kind else {
+        return;
+    };
+    let Some(pr) = ticket.pr().filter(|_| ticket.promoted()) else {
+        return;
+    };
+    let reference = ticket.reference();
+    let note = format!("Merged upstream in {}#{}.", pr.repo, pr.number);
+    crate::scheduler::log_err(
+        super::comment_on(svc, ticket, &note).await,
+        &format!("{reference}: cannot comment on the fork issue"),
+    );
+    let Err(e) = svc.forge.close_issue(fork, ticket.number).await else {
+        return;
+    };
+    crate::scheduler::log(&format!("{reference}: cannot close the fork issue: {e:#}"));
+    let issue = format!("{fork}#{}", ticket.number);
+    let payload = json!({ "issue": issue, "error": format!("{e:#}") });
+    crate::scheduler::log_err(
+        svc.store
+            .event(ticket.id, "FORK_ISSUE_NOT_CLOSED", &payload),
+        &format!("{reference}: cannot record the fork issue left open"),
+    );
 }
 
 /// Block a ticket stuck on the same review feedback, naming the stuck ids in

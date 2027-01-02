@@ -3,7 +3,7 @@
 use crate::{
     contract::Reply,
     forge::{Feedback, IssueProvider},
-    settings::{Level, ProjectSettings},
+    settings::{Level, ProjectSettings, ReviewBy},
 };
 pub use amaru_forge::{IssueRef, Kind};
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,72 @@ pub enum Origin {
     Adopted,
 }
 
+/// Whose move a ticket is: see [`Ticket::waiting_on`]. Computed for the
+/// page, never stored.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingOn {
+    /// The user: a request of its workflow run is open, or its pull request
+    /// waits for their review (inside the fork, or in a project whose
+    /// `review.by` is `me`).
+    You,
+    /// Someone else reviews its pull request.
+    Others,
+}
+
+impl WaitingOn {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::You => "you",
+            Self::Others => "others",
+        }
+    }
+}
+
+/// What a ticket's kind says in a project: the kind its dependencies have,
+/// and how its issues are named and reached. A fork issue's are on the fork;
+/// every other ticket's go through the project's tracker.
+pub trait KindIn {
+    /// The kind of the issues a ticket of this kind depends on and stacks
+    /// on: a fork issue's `Depends on #N` names another fork issue, every
+    /// other ticket's names an issue of the project's tracker.
+    fn siblings(&self, project: &ProjectSettings) -> Kind;
+
+    /// The issue `number` of this kind, as its tracker knows it: see
+    /// [`ProjectSettings::issue_ref`] for the project's own.
+    fn issue_ref(&self, project: &ProjectSettings, number: u64) -> IssueRef;
+
+    /// How people name the issue `number` of this kind: see
+    /// [`ProjectSettings::issue_name`] for the project's own.
+    fn issue_name(&self, project: &ProjectSettings, number: u64) -> String;
+}
+
+impl KindIn for Kind {
+    fn siblings(&self, project: &ProjectSettings) -> Kind {
+        match self {
+            Self::Fork(_) => self.clone(),
+            _ => project.provider().kind(),
+        }
+    }
+
+    fn issue_ref(&self, project: &ProjectSettings, number: u64) -> IssueRef {
+        match self {
+            Self::Fork(repo) => IssueRef::Fork {
+                repo: repo.clone(),
+                number,
+            },
+            _ => project.issue_ref(number),
+        }
+    }
+
+    fn issue_name(&self, project: &ProjectSettings, number: u64) -> String {
+        match self {
+            Self::Fork(repo) => format!("{repo}#{number}"),
+            _ => project.issue_name(number),
+        }
+    }
+}
+
 /// What a ticket works on, with the identifier its tracker knows it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subject {
@@ -192,7 +258,9 @@ impl Subject {
         match self {
             Self::Issue(IssueRef::GitHub(n)) | Self::PullRequest(n) => format!("{repo}#{n}"),
             Self::Issue(IssueRef::Jira(key)) => key.clone(),
-            Self::Issue(IssueRef::External { repo, number }) => format!("{repo}#{number}"),
+            Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
+                format!("{repo}#{number}")
+            }
             Self::Backport { number, onto } => format!("{repo}#{number} (backport to {onto})"),
             Self::Build { run, .. } => format!("{repo} CI run {run}"),
             Self::Discussion(n) => format!("{repo} ~ {n}"),
@@ -207,7 +275,9 @@ impl Subject {
             | Self::PullRequest(n)
             | Self::Backport { number: n, .. } => format!("#{n}"),
             Self::Issue(IssueRef::Jira(key)) => key.clone(),
-            Self::Issue(IssueRef::External { repo, number }) => format!("{repo}#{number}"),
+            Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
+                format!("{repo}#{number}")
+            }
             Self::Build { run, .. } => format!("CI run {run}"),
             Self::Discussion(n) => format!("~{n}"),
         }
@@ -242,7 +312,7 @@ impl Subject {
                 format!("{web}/{repo}/pull/{n}")
             }
             Self::Issue(IssueRef::Jira(key)) => provider?.page(key)?,
-            Self::Issue(IssueRef::External { repo, number }) => {
+            Self::Issue(IssueRef::External { repo, number } | IssueRef::Fork { repo, number }) => {
                 format!("{web}/{repo}/issues/{number}")
             }
             Self::Build { url, .. } => url.clone(),
@@ -313,7 +383,9 @@ impl Subject {
     /// The word a pull request body puts before the link; `tests` when the
     /// pull request holds the tests for another repository's item. `Closes`
     /// closes a GitHub issue on merge, of the same repository or, as
-    /// `owner/name#N`, of another one; the others close nothing.
+    /// `owner/name#N`, of another one; the others close nothing. A fork
+    /// issue's pull requests never use it: the fork pull request says
+    /// `Refs`, the upstream one fixes the upstream issue.
     pub const fn closing_word(&self, complete: bool, tests: bool) -> &'static str {
         match (self, complete) {
             (Self::Issue(IssueRef::External { .. }), _) if tests => "Tests for",
@@ -515,6 +587,38 @@ pub struct ImplementationData {
     /// The failed build, for a ticket about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Box<BuildData>>,
+    /// Work on the fork first and be promoted upstream: set when the ticket is
+    /// claimed and fixed once its workflow starts, so neither a settings change
+    /// nor the page moves a ticket halfway through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_first: bool,
+    /// Set from the first Promote attempt; each field is saved as soon as
+    /// the forge call that makes it returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<Box<Promotion>>,
+}
+
+/// How far promoting a fork-first ticket's work upstream got: see
+/// `Job::promote_step`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Promotion {
+    /// The pull request inside the fork that the upstream one replaces.
+    pub fork_pr: u64,
+    /// The upstream issue created for a ticket from a fork issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_issue: Option<u64>,
+    /// The upstream pull request, once open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_pr: Option<u64>,
+    /// Whether the fork pull request was closed.
+    #[serde(default)]
+    pub fork_pr_closed: bool,
+    /// Why closing it failed, once it did: said only the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_close_error: Option<String>,
+    /// Whether the upstream issue was told about the upstream pull request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub announced: bool,
 }
 
 /// Where an agent session lives: see `Ticket::session_pin`.
@@ -1069,6 +1173,26 @@ impl Ticket {
         self.decision = None;
     }
 
+    /// Leave a pull request that closed without merging, to start over: as
+    /// [`Self::leave_pull`], and a promoted ticket goes back inside the fork.
+    /// Its promotion keeps only the upstream issue it created, so the next
+    /// pull request opens in the fork and waits for Promote and an approval
+    /// again, and the next promotion closes the new fork pull request.
+    pub fn leave_closed_pull(&mut self) {
+        self.leave_pull();
+        if let TicketData::Implement(d) = &mut self.data
+            && let Some(p) = d.promotion.as_deref().filter(|p| p.upstream_pr.is_some())
+        {
+            d.promotion = p.upstream_issue.map(|issue| {
+                Box::new(Promotion {
+                    fork_pr: p.fork_pr,
+                    upstream_issue: Some(issue),
+                    ..Promotion::default()
+                })
+            });
+        }
+    }
+
     /// Forget the text the guard stopped the ticket on, without letting it
     /// through: a later stop is not about it, and it is screened again.
     pub fn forget_rejected(&mut self) {
@@ -1194,12 +1318,90 @@ impl Ticket {
 
     /// The ticket's pull request, once it has one: the one it opened, the
     /// adopted one it babysits, or for a takeover the one it supersedes until
-    /// it opens its own. Always in the ticket's repository for now.
+    /// it opens its own. In [`Ticket::pr_repo`].
     pub fn pr(&self) -> Option<PrRef> {
-        self.pr_number.map(|number| PrRef {
-            repo: self.repo.clone(),
+        let number = self.pr_number?;
+        Some(PrRef {
+            repo: self.pr_repo()?.to_owned(),
             number,
         })
+    }
+
+    /// The repository `pr_number` lives in; never read `pr_number` without
+    /// it. While a fork-first ticket is not promoted its pull request is
+    /// inside the fork it was claimed with (`push_to`), whatever the settings
+    /// say now: `None` if it has none, never the upstream repository, where
+    /// that number is somebody else's. Else the ticket's repository.
+    pub fn pr_repo(&self) -> Option<&str> {
+        if self.fork_first_unpromoted() {
+            return self.push_to.as_deref();
+        }
+        Some(&self.repo)
+    }
+
+    /// The fork a fork-first ticket works in, pinned when it was claimed.
+    pub fn fork(&self) -> Option<&str> {
+        self.push_to.as_deref().filter(|_| self.fork_first())
+    }
+
+    /// Whether the ticket works on the fork first and is promoted upstream.
+    /// Always, for an implementation of a fork issue: nothing clears it, as
+    /// its work has no upstream issue to go to otherwise.
+    pub fn fork_first(&self) -> bool {
+        self.impl_data()
+            .is_some_and(|d| d.fork_first || matches!(self.kind, Kind::Fork(_)))
+    }
+
+    /// Whether the ticket's pull request is still the one inside the fork.
+    pub fn fork_first_unpromoted(&self) -> bool {
+        self.fork_first() && !self.promoted()
+    }
+
+    /// Whose move the ticket is, the first rule that matches: none once it
+    /// ended; `you` while its workflow run has a request open for a person
+    /// (`open_request`); awaiting review, `you` for a discussion (it
+    /// awaits the user's next message) and while its pull request is
+    /// still inside the fork, else the project's `review.by`; none in any
+    /// other state, `BLOCKED` and `ADDRESSING_REVIEW` included.
+    /// `Store::tickets_page` filters with the same rule in SQL.
+    pub fn waiting_on(&self, review_by: ReviewBy, open_request: bool) -> Option<WaitingOn> {
+        if self.state.is_terminal() {
+            return None;
+        }
+        if open_request {
+            return Some(WaitingOn::You);
+        }
+        if self.state != State::AwaitingReview {
+            return None;
+        }
+        // A discussion awaits the user's next message, and a pull request
+        // still inside the fork waits for them to promote it.
+        if self.is_discussion() || self.fork_first_unpromoted() {
+            return Some(WaitingOn::You);
+        }
+        Some(match review_by {
+            ReviewBy::Me => WaitingOn::You,
+            ReviewBy::Others => WaitingOn::Others,
+        })
+    }
+
+    /// How far promoting the ticket got, once it started.
+    pub fn promotion(&self) -> Option<&Promotion> {
+        self.impl_data().and_then(|d| d.promotion.as_deref())
+    }
+
+    /// Whether the upstream pull request of a fork-first ticket is open.
+    pub fn promoted(&self) -> bool {
+        self.promotion().is_some_and(|p| p.upstream_pr.is_some())
+    }
+
+    /// The upstream issue the work is for: the one promotion created, else
+    /// the ticket's own GitHub issue.
+    pub fn upstream_issue(&self) -> Option<u64> {
+        if let Some(n) = self.promotion().and_then(|p| p.upstream_issue) {
+            return Some(n);
+        }
+        (self.kind == Kind::GitHub).then_some(self.number)
     }
 
     /// The pull request a takeover continues, which its own pull request
@@ -1230,12 +1432,17 @@ impl Ticket {
     /// The issue or pull request the ticket is about, where comments and
     /// labels on the ticket go and its issue is read from: a GitHub issue or
     /// a pull request (adopted, or one a backport puts on another branch) of
-    /// the ticket's repository, or a Jira or `tickets_from` issue reached
-    /// through the project's repository. `None` for a failed build that no
-    /// issue reports.
+    /// the ticket's repository, a Jira or `tickets_from` issue reached
+    /// through the project's repository, or an issue of the fork, in the fork
+    /// (no ticket source claims the fork, so the default GitHub one answers).
+    /// `None` for a failed build that no issue reports.
     pub fn forge_item(&self) -> Option<ForgeItem> {
+        let repo = match &self.kind {
+            Kind::Fork(fork) => fork.clone(),
+            _ => self.repo.clone(),
+        };
         self.item().map(|number| ForgeItem {
-            repo: self.repo.clone(),
+            repo,
             number,
             pull: self.on_pull(),
         })
@@ -1402,6 +1609,10 @@ impl Ticket {
                 repo: repo.clone(),
                 number: self.number,
             }),
+            Kind::Fork(repo) => Some(IssueRef::Fork {
+                repo: repo.clone(),
+                number: self.number,
+            }),
             Kind::Build => self.item().map(IssueRef::GitHub),
             Kind::PullRequest | Kind::Backport(_) | Kind::Discussion => None,
         }
@@ -1413,9 +1624,13 @@ impl Ticket {
         self.subject().display(&self.repo)
     }
 
-    /// What branch names and pull request titles start with: the issue
-    /// number, or the Jira key.
+    /// What branch names start with: the issue number, the Jira key, or
+    /// `fork-` and the number for a fork issue, so that its branch is not the
+    /// one of the upstream issue with the same number.
     pub fn label(&self) -> String {
+        if let Kind::Fork(_) = self.kind {
+            return format!("fork-{}", self.number);
+        }
         self.key.clone().unwrap_or_else(|| self.number.to_string())
     }
 
@@ -1490,7 +1705,7 @@ pub fn slug(title: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{forge::provider::JiraIssues, settings::JiraSettings};
 
@@ -1545,7 +1760,7 @@ mod tests {
         assert_eq!(saved["stacked_on"], serde_json::json!([3]));
     }
 
-    fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
+    pub(crate) fn ticket(kind: Kind, key: Option<&str>) -> Ticket {
         Ticket {
             repo: "me/app".into(),
             number: 12,
@@ -1553,6 +1768,123 @@ mod tests {
             key: key.map(str::to_owned),
             ..Ticket::default()
         }
+    }
+
+    /// A ticket awaiting review, with what it waits on under `review.by:
+    /// others` and `review.by: me`.
+    pub(crate) type Sample = (&'static str, Ticket, [Option<WaitingOn>; 2]);
+
+    fn awaiting(kind: Kind, key: Option<&str>) -> Ticket {
+        Ticket {
+            state: State::AwaitingReview,
+            ..ticket(kind, key)
+        }
+    }
+
+    /// A fork-first ticket of an upstream issue, before or after its
+    /// upstream pull request opened.
+    fn fork_first(promoted: bool) -> Ticket {
+        let mut t = awaiting(Kind::GitHub, None);
+        t.data = TicketData::Implement(Box::new(ImplementationData {
+            fork_first: true,
+            promotion: Some(Box::new(Promotion {
+                fork_pr: 7,
+                upstream_pr: promoted.then_some(30),
+                ..Promotion::default()
+            })),
+            ..ImplementationData::default()
+        }));
+        t
+    }
+
+    /// A ticket of a fork issue, fork-first by its kind alone.
+    fn fork_issue(promoted: bool) -> Ticket {
+        let mut t = awaiting(Kind::Fork("me/app-fork".into()), None);
+        if promoted {
+            t.data = TicketData::Implement(Box::new(ImplementationData {
+                promotion: Some(Box::new(Promotion {
+                    fork_pr: 7,
+                    upstream_issue: Some(40),
+                    upstream_pr: Some(41),
+                    ..Promotion::default()
+                })),
+                ..ImplementationData::default()
+            }));
+        }
+        t
+    }
+
+    /// A ticket awaiting review of each kind the page can list.
+    pub(crate) fn awaiting_review_samples() -> Vec<Sample> {
+        use WaitingOn::{Others, You};
+        let mut adopted = awaiting(Kind::PullRequest, None);
+        adopted.origin = Origin::Adopted;
+        let upstream = [Some(Others), Some(You)];
+        let external = awaiting(Kind::External("them/lib".into()), None);
+        vec![
+            ("github issue", awaiting(Kind::GitHub, None), upstream),
+            ("fork-first, in the fork", fork_first(false), [Some(You); 2]),
+            ("fork-first, promoted", fork_first(true), upstream),
+            ("fork issue, in the fork", fork_issue(false), [Some(You); 2]),
+            ("fork issue, promoted", fork_issue(true), upstream),
+            ("jira", awaiting(Kind::Jira, Some("APP-12")), upstream),
+            ("tickets_from", external, upstream),
+            ("adopted pull request", adopted, upstream),
+            (
+                "discussion",
+                awaiting(Kind::Discussion, None),
+                [Some(You); 2],
+            ),
+        ]
+    }
+
+    const BY: [ReviewBy; 2] = [ReviewBy::Others, ReviewBy::Me];
+
+    /// Rows 1 and 2: an ended ticket waits on nobody, an open request is
+    /// the user's, whatever the state.
+    #[test]
+    fn waiting_on_puts_an_end_and_an_open_request_first() {
+        use WaitingOn::You;
+        let in_fork = fork_first(false);
+        for (state, expected) in [
+            (State::Done, [None, None]),
+            (State::Cancelled, [None, None]),
+            (State::Blocked, [Some(You), Some(You)]),
+            (State::AwaitingReview, [Some(You), Some(You)]),
+            (State::Implementing, [Some(You), Some(You)]),
+        ] {
+            let t = Ticket {
+                state,
+                ..in_fork.clone()
+            };
+            let got = BY.map(|b| t.waiting_on(b, true));
+            assert_eq!(got, expected, "{state} with an open request");
+        }
+    }
+
+    /// Rows 3 to 5: awaiting review, in the fork it is the user's, else the
+    /// project's `review.by`; any other state waits on nobody.
+    #[test]
+    fn waiting_on_a_review_follows_where_the_pull_request_is() {
+        let samples = awaiting_review_samples();
+        for (name, t, expected) in &samples {
+            let got = BY.map(|b| t.waiting_on(b, false));
+            assert_eq!(&got, expected, "{name}");
+        }
+        for state in [State::Blocked, State::AddressingReview, State::Queued] {
+            for (name, t, _) in &samples {
+                let t = Ticket { state, ..t.clone() };
+                let got = BY.map(|b| t.waiting_on(b, false));
+                assert_eq!(got, [None, None], "{name} {state}");
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_on_reads_as_the_api_names_it() {
+        assert_eq!(serde_json::to_value(WaitingOn::You).unwrap(), "you");
+        assert_eq!(serde_json::to_value(WaitingOn::Others).unwrap(), "others");
+        assert_eq!(WaitingOn::Others.as_str(), "others");
     }
 
     /// How a ticket's subject reads: in logs, in prompts, as a link, and
@@ -1635,7 +1967,55 @@ mod tests {
         assert_eq!(tests.external_repo(), Some("org/lib"));
         assert_eq!(github.external_repo(), None);
         assert!(Kind::Jira.stays_open() && Kind::External("org/lib".into()).stays_open());
+        assert!(Kind::Fork("bot/app".into()).stays_open());
         assert!(!Kind::GitHub.stays_open() && !Kind::PullRequest.stays_open());
+    }
+
+    #[test]
+    fn a_fork_issue_is_named_linked_and_reached_in_the_fork() {
+        let mut t = ticket(Kind::Fork("bot/app".into()), None);
+        let link = "https://github.com/bot/app/issues/12";
+        assert_eq!(
+            names(&t),
+            ["bot/app#12", "bot/app#12", link, "bot/app#12"].map(String::from)
+        );
+        assert_eq!(t.subject().external_repo(), None);
+        let item = t.forge_item().unwrap();
+        assert_eq!((item.repo.as_str(), item.number), ("bot/app", 12));
+        assert_eq!(t.label(), "fork-12");
+        // Its pull request is in the fork until promoted, and nothing clears
+        // fork-first: adopting sets the flag off on other tickets.
+        t.push_to = Some("bot/app".into());
+        t.work_on_pull(3);
+        assert!(t.fork_first() && t.fork() == Some("bot/app"));
+        assert_eq!(t.pr().unwrap().repo, "bot/app");
+        t.impl_data_mut_or_err().unwrap().fork_first = false;
+        assert!(t.fork_first());
+        // No upstream issue until promotion creates one.
+        assert_eq!(t.upstream_issue(), None);
+        let d = t.impl_data_mut_or_err().unwrap();
+        d.promotion = Some(Box::new(Promotion {
+            fork_pr: 3,
+            upstream_issue: Some(40),
+            ..Promotion::default()
+        }));
+        assert_eq!(t.upstream_issue(), Some(40));
+    }
+
+    #[test]
+    fn a_fork_issue_depends_on_fork_issues() {
+        let project: ProjectSettings = serde_yaml::from_str(
+            "repo: me/app\nagent: claude\nfork: bot/app\nintake: {fork_issues: true}\n",
+        )
+        .unwrap();
+        let fork = Kind::Fork("bot/app".into());
+        assert_eq!(fork.siblings(&project), fork);
+        assert_eq!(Kind::PullRequest.siblings(&project), Kind::GitHub);
+        let dep = fork.issue_ref(&project, 4);
+        assert_eq!(dep.pr_repo("me/app"), "bot/app");
+        assert_eq!(fork.issue_name(&project, 4), "bot/app#4");
+        assert_eq!(Kind::GitHub.issue_ref(&project, 4), IssueRef::GitHub(4));
+        assert_eq!(IssueRef::GitHub(4).pr_repo("me/app"), "me/app");
     }
 
     fn item(repo: &str, number: u64, pull: bool) -> Option<ForgeItem> {
@@ -1699,6 +2079,107 @@ mod tests {
         assert_eq!(read.pr(), pr("me/app", 50));
     }
 
+    /// A fork-first ticket's pull request is inside the fork it was claimed
+    /// with until it is promoted, then upstream; never upstream before.
+    #[test]
+    fn a_fork_first_pull_request_moves_upstream_on_promotion() {
+        let mut t = ticket(Kind::GitHub, None);
+        t.work_on_pull(3);
+        assert_eq!(t.pr(), pr("me/app", 3), "not fork-first");
+        t.impl_data_mut_or_err().unwrap().fork_first = true;
+        assert_eq!(t.pr(), None, "no fork pinned: not the upstream #3");
+        assert_eq!(t.fork(), None);
+        t.push_to = Some("bot/app".into());
+        assert_eq!(t.pr_repo(), Some("bot/app"));
+        assert_eq!(t.pr(), pr("bot/app", 3));
+        assert_eq!(t.fork(), Some("bot/app"));
+        let mut promotion = Promotion {
+            fork_pr: 3,
+            ..Promotion::default()
+        };
+        t.impl_data_mut_or_err().unwrap().promotion = Some(Box::new(promotion.clone()));
+        assert!(!t.promoted());
+        assert_eq!(t.pr_repo(), Some("bot/app"), "promotion started only");
+        promotion.upstream_pr = Some(9);
+        t.impl_data_mut_or_err().unwrap().promotion = Some(Box::new(promotion));
+        t.work_on_pull(9);
+        assert!(t.promoted());
+        assert_eq!(t.pr(), pr("me/app", 9));
+        assert_eq!(
+            t.fork(),
+            Some("bot/app"),
+            "the fork pull request stays closable"
+        );
+    }
+
+    /// Leaving a closed upstream pull request takes the ticket back inside
+    /// the fork and keeps only the upstream issue its promotion created.
+    #[test]
+    fn leaving_a_closed_upstream_pull_request_goes_back_to_the_fork() {
+        let mut t = ticket(Kind::Fork("bot/app".into()), None);
+        t.push_to = Some("bot/app".into());
+        t.work_on_pull(9);
+        t.impl_data_mut_or_err().unwrap().promotion = Some(Box::new(Promotion {
+            fork_pr: 3,
+            upstream_issue: Some(40),
+            upstream_pr: Some(9),
+            fork_pr_closed: true,
+            fork_close_error: Some("gone".into()),
+            announced: true,
+        }));
+        t.leave_closed_pull();
+        assert_eq!(t.pr(), None);
+        assert!(t.fork_first_unpromoted());
+        let kept = Promotion {
+            fork_pr: 3,
+            upstream_issue: Some(40),
+            ..Promotion::default()
+        };
+        assert_eq!(t.promotion(), Some(&kept));
+        // Without an upstream issue, nothing of the promotion is left.
+        let mut t = ticket(Kind::GitHub, None);
+        t.impl_data_mut_or_err().unwrap().promotion = Some(Box::new(Promotion {
+            upstream_pr: Some(9),
+            ..Promotion::default()
+        }));
+        t.leave_closed_pull();
+        assert_eq!(t.promotion(), None);
+    }
+
+    #[test]
+    fn the_upstream_issue_of_each_kind() {
+        assert_eq!(ticket(Kind::GitHub, None).upstream_issue(), Some(12));
+        for kind in [
+            Kind::Jira,
+            Kind::External("org/lib".into()),
+            Kind::PullRequest,
+        ] {
+            assert_eq!(ticket(kind, Some("APP-12")).upstream_issue(), None);
+        }
+        let mut created = ticket(Kind::PullRequest, None);
+        created.impl_data_mut_or_err().unwrap().promotion = Some(Box::new(Promotion {
+            upstream_issue: Some(40),
+            ..Promotion::default()
+        }));
+        assert_eq!(created.upstream_issue(), Some(40));
+    }
+
+    /// A ticket saved before fork-first existed reads as not fork-first,
+    /// and is saved without the new fields.
+    #[test]
+    fn a_ticket_saved_before_fork_first_reads_as_before() {
+        let old = r#"{"id":1,"repo":"me/app","number":12,"title":"T","origin":"manual",
+            "state":"AWAITING_REVIEW","reason":null,"branch":"b","base":"main",
+            "stacked_on":null,"worktree":null,"session_id":null,"pr_number":5,
+            "data":{"goal":"implement"},"fix_rounds":0,"review_rounds":0,
+            "handled_feedback":[],"blocked_at":null}"#;
+        let t: Ticket = serde_json::from_str(old).unwrap();
+        assert!(!t.fork_first() && t.promotion().is_none());
+        assert_eq!(t.pr(), pr("me/app", 5));
+        let data = serde_json::to_value(&t.data).unwrap();
+        assert_eq!(data, serde_json::json!({ "goal": "implement" }));
+    }
+
     /// A Jira issue has a key: without one, the number is a GitHub issue's.
     #[test]
     fn a_jira_ticket_without_a_key_is_a_github_issue() {
@@ -1713,6 +2194,7 @@ mod tests {
             Kind::GitHub,
             Kind::Jira,
             Kind::External("org/lib".into()),
+            Kind::Fork("bot/app".into()),
             Kind::PullRequest,
             Kind::Discussion,
         ] {
@@ -1724,6 +2206,9 @@ mod tests {
         let tests = Kind::External("Org/Lib".into());
         assert_eq!(serde_json::to_value(tests).unwrap(), "external:org/lib");
         assert!(serde_json::from_value::<Kind>("external:".into()).is_err());
+        let fork = Kind::Fork("Bot/App".into());
+        assert_eq!(serde_json::to_value(fork).unwrap(), "fork:bot/app");
+        assert!(serde_json::from_value::<Kind>("fork:".into()).is_err());
         assert!(serde_json::from_value::<Kind>("gitlab".into()).is_err());
         assert_eq!(
             serde_json::to_value(Kind::PullRequest).unwrap(),
