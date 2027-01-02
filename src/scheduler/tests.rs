@@ -3635,7 +3635,7 @@ async fn a_tick_frees_the_build_output_of_reviewed_worktrees() {
     eventually(|| !worktree.join("target").exists()).await;
     assert!(!worktree.join("target").exists());
     assert!(worktree.join("notes.txt").exists());
-    eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
+    eventually(|| lock(&scheduler.freeing).is_empty()).await;
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
     assert!(
         events
@@ -3644,10 +3644,90 @@ async fn a_tick_frees_the_build_output_of_reviewed_worktrees() {
     );
 }
 
+/// A scheduler of `fake`'s services with `hub`, whose host `mac` has the
+/// project's agent signed in, as the check after a hello says.
+fn hosted_on_mac(fake: &Fake, hub: &Arc<crate::host::Hub>) -> Arc<Scheduler> {
+    let mut svc = (*fake.svc).clone();
+    svc.hub = Some(Arc::clone(hub));
+    let mut scheduler = Scheduler::new(Arc::new(svc), Intake::Manual);
+    scheduler.retry_pauses = vec![Duration::ZERO; 4];
+    let project = fake.svc.settings.project("me/app").unwrap();
+    let agent = fake.svc.project_agents(project).unwrap();
+    let ready = crate::login::Readiness {
+        ready: true,
+        detail: String::new(),
+        checked_at: crate::db::now(),
+        cloud_fingerprint: None,
+    };
+    let key = sign_in_key(Some("mac"), &agent[0]);
+    fake.svc.sign_ins.record(&key, "default:claude", ready);
+    Arc::new(scheduler)
+}
+
+/// Two tickets waiting for review, with build output in their worktrees:
+/// the first on host `mac`, which works in the daemon's directory so that
+/// its worktree is the one the ticket made, the second on the daemon's
+/// machine. The clean command waits while a worktree holds a `gate` file.
+async fn reviewed_here_and_on_mac() -> (Fake, crate::ticket::Ticket, crate::ticket::Ticket) {
+    let run = "while [ -e gate ]; do sleep 0.05; done; rm -rf target";
+    let extra = format!("workspace:\n  clean: {{run: \"{run}\", after: 0s}}\n");
+    let fake = Fake::with_project("", &extra).await;
+    let mut there = fake.drive(fake.claim(1).await).await;
+    let here = fake.drive(fake.claim(2).await).await;
+    assert_eq!(
+        (there.state, here.state),
+        (State::AwaitingReview, State::AwaitingReview)
+    );
+    there.set_host(Some("mac"));
+    fake.svc.store.save(&mut there).unwrap();
+    for ticket in [&there, &here] {
+        std::fs::create_dir_all(ticket.worktree.clone().unwrap().join("target")).unwrap();
+    }
+    (fake, there, here)
+}
+
+/// A host ticket whose build output is being freed is not started under
+/// the clean, even once a review woke it: it starts at the dispatch after.
+/// The host's pass runs beside the daemon's own, which a slow host does not
+/// hold up. Fails if `dispatch` starts it during the clean, or if the
+/// machines' passes run one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_ticket_woken_during_its_clean_starts_only_after_it() {
+    let (fake, ticket, here) = reviewed_here_and_on_mac().await;
+    let root = fake.svc.workspace.root().parent().unwrap();
+    let (hub, client) = crate::host::remote_test::connected_at(&root.canonicalize().unwrap()).await;
+    let (worktree, local) = (ticket.worktree.clone().unwrap(), here.worktree.unwrap());
+    std::fs::write(worktree.join("gate"), "").unwrap();
+    let scheduler = hosted_on_mac(&fake, &hub);
+
+    scheduler.free_build();
+    let cleaning = || lock(&fake.svc.cleaning).contains(&ticket.id);
+    eventually(cleaning).await;
+    assert!(cleaning(), "the host's pass did not claim the ticket");
+    // The daemon's own pass is done while the host's still runs.
+    eventually(|| !local.join("target").exists()).await;
+    assert!(!local.join("target").exists());
+    assert!(cleaning() && worktree.join("target").exists());
+    // A review came in: the ticket has work to do.
+    let mut woken = open(&fake, 1).unwrap();
+    woken.state = State::AddressingReview;
+    fake.svc.store.save(&mut woken).unwrap();
+    scheduler.dispatch().unwrap();
+    assert!(!scheduler.is_running(ticket.id), "started under the clean");
+
+    std::fs::remove_file(worktree.join("gate")).unwrap();
+    eventually(|| !cleaning()).await;
+    assert!(!cleaning());
+    eventually(|| lock(&scheduler.freeing).is_empty()).await;
+    scheduler.dispatch().unwrap();
+    assert!(scheduler.is_running(ticket.id));
+    client.abort();
+}
+
 /// A tick, and the pass freeing build output that it spawns.
 async fn tick_and_free(scheduler: &Arc<Scheduler>) {
     scheduler.tick().await.unwrap();
-    eventually(|| !scheduler.freeing.load(Ordering::SeqCst)).await;
+    eventually(|| lock(&scheduler.freeing).is_empty()).await;
 }
 
 /// Drive issue `number` to its review, give its worktree build output, then

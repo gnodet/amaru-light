@@ -890,7 +890,12 @@ export function useClean() {
 export function useFreeBuild() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: () => api.post<BuildFreed>('/api/worktrees/clean', { build: true }),
+    // Exactly the worktrees the page listed, each on its machine.
+    mutationFn: (worktrees: readonly Pick<Worktree, 'host' | 'path'>[]) =>
+      api.post<BuildFreed>('/api/worktrees/clean', {
+        build: true,
+        worktrees: worktrees.map(({ host, path }) => ({ host, path })),
+      }),
     // The sizes are under `keys.worktrees` too: they are measured again.
     onSettled: () => client.invalidateQueries({ queryKey: keys.worktrees }),
   })

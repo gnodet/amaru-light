@@ -39,6 +39,7 @@ import {
   byMachine,
   bySize,
   cleanable,
+  freedText,
   type Machine,
   measuring,
   progress,
@@ -193,10 +194,21 @@ function CleanCard({
 }
 
 /**
+/**
  * Free the build output of the worktrees kept for review, blocked, or waiting for a slot,
- * keeping the worktrees.
+ * keeping the worktrees: on the daemon's machine and on the hosts, exactly those the
+ * dialog lists.
  */
-function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
+function FreeBuildCard({
+  ready,
+  sizes,
+  hosts,
+}: {
+  ready: Worktree[]
+  sizes: Sizes
+  /** Show the machine each worktree is on. */
+  hosts: boolean
+}) {
   const free = useFreeBuild()
   const bound = upTo(ready, sizes)
   const most = bound === null ? '' : ` (≤ ${size(bound)})`
@@ -206,7 +218,8 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
         Free the build output of the worktrees kept for review, blocked, or waiting for a slot.{' '}
         <span className="text-muted-foreground">
           Each project&apos;s <code className="font-mono">workspace.clean</code> command runs in
-          them; the checkout, the branch and uncommitted work stay.
+          them{hosts ? ', on the machine each one is on' : ''}; the checkout, the branch and
+          uncommitted work stay.
         </span>
       </p>
       <AlertDialog>
@@ -232,9 +245,25 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
                 key={worktreeKey(w)}
                 className="flex items-center justify-between gap-3 border-b border-border px-3 py-2 last:border-0"
               >
-                <span className="min-w-0 truncate font-mono" title={w.path}>
-                  {w.reference ?? w.path.split('/').pop()}
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="truncate font-mono" title={w.path}>
+                    {w.reference ?? w.path.split('/').pop()}
+                  </span>
+                  {/* On narrow screens the machine badge is hidden: say it here. */}
+                  {hosts ? (
+                    <span className="truncate text-caption text-muted-foreground sm:hidden">
+                      {machineName(w.host)}
+                    </span>
+                  ) : null}
                 </span>
+                {hosts ? (
+                  <Badge
+                    tone="neutral"
+                    className="ml-auto hidden max-w-32 shrink-0 truncate sm:inline-flex"
+                  >
+                    {machineName(w.host)}
+                  </Badge>
+                ) : null}
                 <span className="shrink-0 text-muted-foreground tabular-nums">
                   ≤ <SizeValue worktree={w} sizes={sizes} />
                 </span>
@@ -245,16 +274,23 @@ function FreeBuildCard({ ready, sizes }: { ready: Worktree[]; sizes: Sizes }) {
             <AlertDialogCancel>Not now</AlertDialogCancel>
             <AlertDialogAction
               onClick={() =>
-                free.mutate(undefined, {
+                free.mutate(ready, {
                   onSuccess: (r) => {
-                    if (r.freed.length || !r.failed.length) {
+                    if (r.freed.length || (!r.failed.length && !r.offline.length)) {
                       toast.success(
                         `Freed ${plural(r.freed.length, 'build output', 'build outputs')}`,
-                        `Freed ${size(r.freed_bytes)}.`,
+                        freedText(r),
                       )
                     }
                     for (const f of r.failed) {
                       toast.error(`Could not free ${f.reference}`, f.error ?? undefined)
+                    }
+                    for (const o of r.offline) {
+                      const left = plural(o.worktrees.length, 'worktree', 'worktrees')
+                      toast.error(
+                        `Could not reach ${o.host}`,
+                        `${left} left as they are: ${o.error}`,
+                      )
                     }
                   },
                   onError: (e) => toast.error('Could not free the build output', errorText(e)),
@@ -432,12 +468,13 @@ export function DiskPage() {
   const all = data ? bySize(data.worktrees, sizes) : []
   const hosts = Boolean(data?.hosts.length)
   const machines = data ? byMachine(data, all) : []
-  // The clean and build cards act on the daemon's machine only.
+  // The clean card deletes on the daemon's machine only; the daemon deletes the
+  // hosts' left-over worktrees itself. Build output is freed on every machine.
   const mine = all.filter((w) => w.host === null)
   const leftover = mine.filter((w) => w.usage === 'leftover')
   const blocked = mine.filter((w) => w.usage === 'blocked')
-  const ready = cleanable(mine)
-  const freeable = mine.some((w) => w.build)
+  const ready = cleanable(all)
+  const freeable = all.some((w) => w.build)
   const inProgress = measuring(all, sizes)
   const busy = query.isFetching || inProgress
 
@@ -475,7 +512,7 @@ export function DiskPage() {
             <MachineTiles machine={here(data.disk, all)} sizes={sizes} />
           )}
           <CleanCard leftover={leftover} blocked={blocked} sizes={sizes} hosts={hosts} />
-          {freeable ? <FreeBuildCard ready={ready} sizes={sizes} /> : null}
+          {freeable ? <FreeBuildCard ready={ready} sizes={sizes} hosts={hosts} /> : null}
           <Retention />
           {inProgress ? <Measuring {...progress(all, sizes)} /> : null}
           {all.length ? (

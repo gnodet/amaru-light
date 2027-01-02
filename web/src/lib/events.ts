@@ -613,12 +613,20 @@ export function describe(e: TicketEvent, zone: string): EventView {
           detail: str(p.error) || undefined,
         },
       )
-    case 'BUILD_CLEANED':
-      return v('quiet', `Freed the build output of the worktree (${size(Number(p.bytes) || 0)})`)
+    case 'BUILD_CLEANED': {
+      // A size that could not be measured is unknown, never 0 B.
+      const freed = typeof p.bytes === 'number' ? size(p.bytes) : 'size unknown'
+      const on = str(p.host) ? ` on ${str(p.host)}` : ''
+      return v('quiet', `Freed the build output of the worktree${on} (${freed})`)
+    }
     case 'BUILD_CLEAN_FAILED':
-      return v('bad', 'Could not free the build output of the worktree', {
-        detail: str(p.error) || undefined,
-      })
+      return v(
+        'bad',
+        `Could not free the build output of the worktree${str(p.host) ? ` on ${str(p.host)}` : ''}`,
+        {
+          detail: str(p.error) || undefined,
+        },
+      )
     case 'CONTEXT_SKIPPED':
       return v('quiet', `Left ${str(p.what)} out of the agent's context`, {
         detail: str(p.error) || undefined,

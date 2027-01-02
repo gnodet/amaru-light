@@ -114,6 +114,13 @@ const SCREENS: Screen[] = [
   { name: 'settings', path: '/#/settings' },
   // With remote hosts: one online, with a size it could not measure, and one offline.
   { name: 'disk-hosts', path: '/#/disk', answers: HOSTED_DISK },
+  // Freeing build output on both machines: the dialog names each one's machine.
+  {
+    name: 'disk-hosts-free-build',
+    path: '/#/disk',
+    answers: HOSTED_DISK,
+    setup: (page) => page.getByRole('button', { name: /^Free 2 build outputs/ }).click(),
+  },
   // The policy card with the pause switched on, before it is saved.
   {
     name: 'settings-pause',

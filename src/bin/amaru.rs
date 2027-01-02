@@ -157,7 +157,8 @@ enum Command {
         /// uncommitted work stay. It cannot see the jobs of a running daemon:
         /// it relies on the tickets' states alone, and leaves alone the
         /// tickets waiting for a worker slot. Prefer the Disk page while one
-        /// runs: it frees those too.
+        /// runs: it frees those too. It covers only this machine: the daemon,
+        /// and its Disk page, free the build output on remote hosts.
         #[arg(long, conflicts_with = "blocked")]
         build: bool,
         /// List what would be deleted or freed, and change nothing.
@@ -716,8 +717,9 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Free the build output of the worktrees kept for review or blocked. This
-/// process has no queue of its own, so tickets waiting for a slot in a
+/// Free the build output of the worktrees kept for review or blocked, on
+/// this machine: without the daemon there is no connection to the hosts.
+/// This process has no queue of its own, so tickets waiting for a slot in a
 /// running daemon are left alone.
 async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
     let options = cleanup::Free {
@@ -729,7 +731,7 @@ async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
     let (failed, freed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let verb = if dry_run { "would free ≤" } else { "freed" };
     for done in &freed {
-        let size = amaru_support::disk::human(done.bytes);
+        let size = cleanup::human_opt(done.bytes);
         println!("{verb} {size:>9}  {}", done.path.display());
     }
     for kept in &failed {
@@ -739,12 +741,23 @@ async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
             kept.path.display()
         );
     }
-    let total = amaru_support::disk::human(freed.iter().map(|r| r.bytes).sum());
+    let total = cleanup::human_freed(&freed);
     println!("{verb} {total} in {} worktree(s)", freed.len());
+    only_here(svc);
     if !failed.is_empty() {
         bail!("{} worktree(s) could not be freed", failed.len());
     }
     Ok(())
+}
+
+/// With hosts on, say that `amaru clean --build` covered only this machine.
+fn only_here(svc: &Services) {
+    if svc.settings.daemon.hosts.enabled {
+        println!(
+            "only this machine: the daemon frees the build output on remote hosts \
+             (Disk page, \"Free build output\")"
+        );
+    }
 }
 
 /// Check the tools, accounts and settings the daemon needs.

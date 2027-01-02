@@ -973,7 +973,7 @@ export interface Worktree {
   reference: string | null
   state: TicketState | null
   usage: WorktreeUsage
-  /** Its build output, when its project sets `workspace.clean` and the worktree stays on the daemon's machine. */
+  /** Its build output, when its project sets `workspace.clean`; on the daemon's machine or a host. */
   build: WorktreeBuild | null
   /** The remote host it is on; `null` for the daemon's machine. */
   host: string | null
@@ -1034,15 +1034,29 @@ export interface Freed {
   path: string
   ticket: number
   reference: string
-  /** Freed; in a dry run, the whole worktree (an upper bound). */
-  bytes: number
+  /** Freed; in a dry run, the whole worktree (an upper bound). `null` when it could not be measured. */
+  bytes: number | null
   error: string | null
+  /** The remote host it is on; `null` for the daemon's machine. */
+  host: string | null
+}
+
+/** A host whose build output a request could not free: offline, or lost during the pass. */
+export interface BuildOffline {
+  host: string
+  error: string
+  /** The worktrees the request named there. */
+  worktrees: string[]
 }
 
 export interface BuildFreed {
   freed: Freed[]
   failed: Freed[]
+  offline: BuildOffline[]
+  /** The bytes freed whose size is known. */
   freed_bytes: number
+  /** How many worktrees freed have no known size. */
+  unknown_sizes: number
   dry_run: boolean
 }
 

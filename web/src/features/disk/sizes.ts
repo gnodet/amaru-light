@@ -1,6 +1,7 @@
 import { useQueries } from '@tanstack/react-query'
 import { worktreeSizeQuery } from '@/lib/api/queries'
-import type { DiskSpace, Worktree, Worktrees } from '@/lib/api/types'
+import type { BuildFreed, DiskSpace, Worktree, Worktrees } from '@/lib/api/types'
+import { size } from '@/lib/format'
 
 /**
  * What names a worktree: its machine and its path, since two machines can
@@ -108,6 +109,16 @@ export function byMachine(data: Worktrees, ws: readonly Worktree[]): Machine[] {
 /** The worktrees whose build output can be freed now. */
 export function cleanable(ws: readonly Worktree[]): Worktree[] {
   return ws.filter((w) => w.build?.cleanable)
+}
+
+/**
+ * What freeing build output gave, in words: "Freed 2.0 KB.", or "at least"
+ * when some sizes could not be measured, which never count as 0 B.
+ */
+export function freedText(r: Pick<BuildFreed, 'freed_bytes' | 'unknown_sizes'>): string {
+  return r.unknown_sizes
+    ? `Freed at least ${size(r.freed_bytes)}; ${r.unknown_sizes} of unknown size.`
+    : `Freed ${size(r.freed_bytes)}.`
 }
 
 /**

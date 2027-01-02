@@ -1300,7 +1300,7 @@ const hostedWorktrees: Worktrees = {
       reference: `${REPO}#104`,
       state: 'AWAITING_REVIEW',
       usage: 'active',
-      build: null,
+      build: { cleanable: true, cleaned_at: null },
       host: 'studio-mac',
     },
     {
