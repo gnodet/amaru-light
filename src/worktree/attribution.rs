@@ -2,10 +2,7 @@
 //! and the `Co-authored-by` lines of those the agent and Amaru made.
 
 use super::{GIT_TIMEOUT, Workspace, git};
-use crate::{
-    forge::Identity,
-    process::{self, Spec},
-};
+use crate::{forge::Identity, process::Spec, site::Site};
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -77,7 +74,7 @@ impl Commit {
 }
 
 /// The commits `revs` select, parents first.
-async fn commits(worktree: &Path, revs: &[String]) -> Result<Vec<Commit>> {
+async fn commits(site: &dyn Site, worktree: &Path, revs: &[String]) -> Result<Vec<Commit>> {
     let mut args = vec![
         "log",
         "--no-show-signature",
@@ -88,12 +85,17 @@ async fn commits(worktree: &Path, revs: &[String]) -> Result<Vec<Commit>> {
     ];
     args.extend(revs.iter().map(String::as_str));
     args.push("--");
-    let out = git(worktree, &args).await?;
+    let out = git(site, worktree, &args).await?;
     out.lines().map(Commit::read).collect()
 }
 
 /// `message` with a line for each of `people` among its trailers.
-async fn with_co_authors(worktree: &Path, message: String, people: &[&Identity]) -> Result<String> {
+async fn with_co_authors(
+    site: &dyn Site,
+    worktree: &Path,
+    message: String,
+    people: &[&Identity],
+) -> Result<String> {
     if people.is_empty() {
         return Ok(message);
     }
@@ -109,38 +111,39 @@ async fn with_co_authors(worktree: &Path, message: String, people: &[&Identity])
         timeout: GIT_TIMEOUT,
         ..Spec::default()
     };
-    process::capture_spec(&spec).await
+    crate::site::capture_spec(site, &spec).await
 }
 
 /// The message of the commit `id`.
-async fn message(worktree: &Path, id: &str) -> Result<String> {
+async fn message(site: &dyn Site, worktree: &Path, id: &str) -> Result<String> {
     let args = ["show", "-s", "--no-show-signature", "--format=%B", id];
-    let message = git(worktree, &args).await?;
+    let message = git(site, worktree, &args).await?;
     Ok(format!("{}\n", message.trim_end()))
 }
 
 /// Whether Git is set to sign commits here, which `commit-tree` ignores.
-async fn signs(worktree: &Path) -> Result<bool> {
+async fn signs(site: &dyn Site, worktree: &Path) -> Result<bool> {
     let args = ["config", "--type=bool", "--default=false", "--get"];
-    let value = git(worktree, &[&args[..], &["commit.gpgSign"]].concat()).await?;
+    let value = git(site, worktree, &[&args[..], &["commit.gpgSign"]].concat()).await?;
     Ok(value.trim() == "true")
 }
 
 /// Make `commit` again on `parents`, with a line for each of `people`: the
 /// same files, author and date, signed if Git signs commits.
 async fn commit_again(
+    site: &dyn Site,
     worktree: &Path,
     commit: &Commit,
     parents: &[String],
     people: &[&Identity],
 ) -> Result<String> {
-    let message = message(worktree, &commit.id).await?;
-    let message = with_co_authors(worktree, message, people).await?;
+    let message = message(site, worktree, &commit.id).await?;
+    let message = with_co_authors(site, worktree, message, people).await?;
     let mut args = vec!["commit-tree".to_owned(), format!("{}^{{tree}}", commit.id)];
     for parent in parents {
         args.extend(["-p".to_owned(), parent.clone()]);
     }
-    if signs(worktree).await? {
+    if signs(site, worktree).await? {
         args.push("-S".to_owned());
     }
     let mut env = author_env(&commit.author);
@@ -154,11 +157,14 @@ async fn commit_again(
         timeout: GIT_TIMEOUT,
         ..Spec::default()
     };
-    Ok(process::capture_spec(&spec).await?.trim().to_owned())
+    Ok(crate::site::capture_spec(site, &spec)
+        .await?
+        .trim()
+        .to_owned())
 }
 
 /// Commit what is staged.
-pub(super) async fn commit(worktree: &Path, new: NewCommit<'_>) -> Result<()> {
+pub(super) async fn commit(site: &dyn Site, worktree: &Path, new: NewCommit<'_>) -> Result<()> {
     let args = ["commit", "--quiet", "-m", new.message];
     let spec = Spec {
         program: "git".into(),
@@ -168,7 +174,7 @@ pub(super) async fn commit(worktree: &Path, new: NewCommit<'_>) -> Result<()> {
         timeout: GIT_TIMEOUT,
         ..Spec::default()
     };
-    process::capture_spec(&spec).await?;
+    crate::site::capture_spec(site, &spec).await?;
     Ok(())
 }
 
@@ -176,6 +182,7 @@ pub(super) async fn commit(worktree: &Path, new: NewCommit<'_>) -> Result<()> {
 /// they are. One that has every line is the daemon's: when the agent rewrites it
 /// and drops them, they come back.
 async fn went_out(
+    site: &dyn Site,
     worktree: &Path,
     base: &str,
     known: &[String],
@@ -186,7 +193,7 @@ async fn went_out(
         return Ok(HashSet::new());
     }
     let revs = [known, &[base.to_owned()]].concat();
-    let pushed = commits(worktree, &revs).await?;
+    let pushed = commits(site, worktree, &revs).await?;
     let without = pushed.iter().filter(|c| !c.missing(people).is_empty());
     Ok(without.map(Commit::origin).collect())
 }
@@ -194,6 +201,7 @@ async fn went_out(
 /// Make the commits `new` again with what each is missing of `people`, except
 /// `kept` ones, and those on top of a changed one; the new ids by the old.
 async fn rewrite(
+    site: &dyn Site,
     worktree: &Path,
     new: &[Commit],
     kept: &HashSet<(String, String)>,
@@ -208,7 +216,7 @@ async fn rewrite(
         let moved = |p: &String| again.get(p).unwrap_or(p).clone();
         let parents: Vec<String> = commit.parents.iter().map(moved).collect();
         if !lines.is_empty() || parents != commit.parents {
-            let id = commit_again(worktree, commit, &parents, &lines).await?;
+            let id = commit_again(site, worktree, commit, &parents, &lines).await?;
             again.insert(commit.id.clone(), id);
         }
     }
@@ -230,6 +238,7 @@ impl Workspace {
         known: &[String],
         people: &[Identity],
     ) -> Result<bool> {
+        let site = &*self.site;
         let base = format!("^{base_ref}");
         let mut there = Vec::new();
         for rev in known {
@@ -237,17 +246,22 @@ impl Workspace {
                 there.push(rev.clone());
             }
         }
-        let kept = went_out(worktree, &base, &there, people).await?;
+        let kept = went_out(site, worktree, &base, &there, people).await?;
         let mut revs = vec!["--first-parent".to_owned(), "HEAD".to_owned(), base];
         revs.extend(there.iter().map(|rev| format!("^{rev}")));
-        let new = commits(worktree, &revs).await?;
-        let again = rewrite(worktree, &new, &kept, people).await?;
+        let new = commits(site, worktree, &revs).await?;
+        let again = rewrite(site, worktree, &new, &kept, people).await?;
         let old = self.head(worktree).await?;
         let Some(head) = again.get(&old) else {
             return Ok(false);
         };
         let why = "amaru: name the co-authors";
-        git(worktree, &["update-ref", "-m", why, "HEAD", head, &old]).await?;
+        git(
+            site,
+            worktree,
+            &["update-ref", "-m", why, "HEAD", head, &old],
+        )
+        .await?;
         Ok(true)
     }
 }

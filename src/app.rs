@@ -71,6 +71,7 @@ pub fn live(config: Option<&Path>) -> Result<Arc<Live>> {
         wake: Arc::default(),
         wake_ids: Arc::default(),
         slots: Arc::default(),
+        hub: file.daemon.hosts.enabled.then(crate::host::Hub::new),
     };
     let live = Live::with_sources(svc, file, make_source);
     skip_first_setup(live.reload()?.as_ref())?;

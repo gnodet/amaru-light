@@ -242,6 +242,46 @@ async fn the_policy_applies_after_a_reload_and_does_not_poll_too_often() {
     assert_eq!(daemon.poll_interval, Span::secs(5));
 }
 
+/// The pause is a policy key like the others: stored from the page, it
+/// applies after a reload, with or without hosts, and `null` resumes.
+#[tokio::test]
+async fn a_pause_is_stored_and_applies_after_a_reload() {
+    let fake = Fake::new("").await;
+    let live = Live::new(Services::clone(&fake.svc));
+    let svc = live.current();
+    let save =
+        |changes: serde_json::Value| save_policy(&svc, changes.as_object().cloned().unwrap());
+    save(json!({ "paused": true })).unwrap();
+    assert_eq!(svc.store.policy().unwrap().paused, Some(true));
+    assert!(live.reload().unwrap().settings.daemon.paused);
+    assert!(save(json!({ "paused": "yes" })).is_err());
+    save(json!({ "paused": null })).unwrap();
+    assert!(!live.reload().unwrap().settings.daemon.paused);
+}
+
+/// Without hosts the page cannot store `max_parallel: 0`, as before hosts
+/// existed: nothing would run a ticket. With hosts it may.
+#[tokio::test]
+async fn the_policy_refuses_no_slot_without_hosts() {
+    let fake = Fake::new("").await;
+    let none = || {
+        serde_json::json!({ "max_parallel": 0 })
+            .as_object()
+            .cloned()
+            .unwrap()
+    };
+    let error = save_policy(&fake.svc, none()).unwrap_err();
+    assert_eq!(format!("{error:#}"), "max_parallel must be between 1 and 4");
+    assert_eq!(fake.svc.store.policy().unwrap().max_parallel, None);
+
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.enabled = true;
+    svc.settings = std::sync::Arc::new(settings);
+    save_policy(&svc, none()).unwrap();
+    assert_eq!(svc.store.policy().unwrap().max_parallel, Some(0));
+}
+
 #[tokio::test]
 async fn secrets_are_named_like_variables() {
     let fake = Fake::new("").await;

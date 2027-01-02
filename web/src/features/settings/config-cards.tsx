@@ -50,6 +50,7 @@ function formOf(view: PolicyView): Form {
   return {
     poll_interval: e.poll_interval,
     max_parallel: e.max_parallel,
+    paused: e.paused,
     bot_login: e.bot_login ?? '',
     guard_enabled: e.guard_enabled,
     guard_inputs: e.guard_inputs,
@@ -63,7 +64,22 @@ function changesOf({ bot_login, ...edits }: Partial<Form>): PolicyChanges {
   return bot_login === undefined ? edits : { ...edits, bot_login: bot_login.trim() || null }
 }
 
-function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) => void }) {
+function PolicyFields({
+  form,
+  set,
+  hostsEnabled,
+  finishing,
+}: {
+  form: Form
+  set: (edit: Partial<Form>) => void
+  hostsEnabled: boolean
+  finishing: number
+}) {
+  const atZero = hostsEnabled
+    ? `0 to 4. 0 takes no new ticket here: the tickets already here finish, new ones go to a host.${
+        finishing ? ` Here now: ${finishing}.` : ''
+      }`
+    : '1 to 4.'
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-4 sm:flex-row">
@@ -74,7 +90,7 @@ function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) =>
             onChange={(e) => set({ poll_interval: e.target.value })}
           />
         </Field>
-        <Field id="p-parallel" label="Tickets at once" hint="1 to 4.">
+        <Field id="p-parallel" label="Tickets at once" hint={atZero}>
           <Select
             value={String(form.max_parallel)}
             onValueChange={(v) => set({ max_parallel: Number(v) })}
@@ -83,6 +99,7 @@ function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) =>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
+              {hostsEnabled ? <SelectItem value="0">0</SelectItem> : null}
               <SelectItem value="1">1</SelectItem>
               <SelectItem value="2">2</SelectItem>
               <SelectItem value="3">3</SelectItem>
@@ -90,6 +107,20 @@ function PolicyFields({ form, set }: { form: Form; set: (edit: Partial<Form>) =>
             </SelectContent>
           </Select>
         </Field>
+      </div>
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center gap-3">
+          <span className="text-control">Pause</span>
+          <Switch
+            aria-label="Pause"
+            className="ml-auto"
+            checked={form.paused}
+            onCheckedChange={(on) => set({ paused: on })}
+          />
+        </div>
+        <p className="text-label font-normal text-muted-foreground">
+          Start no step on any machine. Running steps end, and each ticket stops at its next step.
+        </p>
       </div>
       <Field id="p-bot" label="Bot login" hint="Empty: the account gh acts as.">
         <Input
@@ -170,6 +201,8 @@ export function PolicyCard() {
             <PolicyFields
               form={{ ...formOf(view), ...edits }}
               set={(edit) => setEdits({ ...edits, ...edit })}
+              hostsEnabled={view.hosts_enabled}
+              finishing={view.finishing}
             />
             <div className="flex justify-end gap-2">
               {edits ? <Button onClick={() => setEdits(null)}>Discard</Button> : null}

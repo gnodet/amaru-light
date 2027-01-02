@@ -35,7 +35,7 @@ impl Job<'_> {
             }
             let resolved = self.svc.resolve(a)?;
             let refused = self.svc.account_refusal(self.project, &resolved.account)?;
-            if refused.is_some() || !self.signed_in_now(a, &resolved).await {
+            if refused.is_some() || !self.signed_in_now(a, &resolved).await? {
                 continue;
             }
             let rejected = self.svc.sign_ins.rejected_unseen(&resolved.login());
@@ -51,18 +51,20 @@ impl Job<'_> {
     /// scheduler's last check does not tell: it covers only the agents that
     /// projects and tickets name, by that name, and one that they no longer
     /// name is not checked again.
-    async fn signed_in_now(&self, agent: &str, resolved: &Resolved) -> bool {
-        let found = login::readiness(&resolved.settings).await;
+    /// On a host's ticket the status command runs on the host, where the
+    /// second opinion would run; a host that went away is an error.
+    async fn signed_in_now(&self, agent: &str, resolved: &Resolved) -> Result<bool> {
+        let found = login::readiness_at(self.site(), &resolved.settings).await?;
         let why = if !found.ready {
             found.detail.lines().next().unwrap_or_default()
         } else if self.svc.sign_ins.rejected(&resolved.login(), &found) {
             // The status command does not see it.
             "its credentials were rejected"
         } else {
-            return true;
+            return Ok(true);
         };
         self.log(&format!("not asking {agent} for a second opinion: {why}"));
-        false
+        Ok(false)
     }
 
     fn second_opinion_prompt(&self, failure: &checks::Failure) -> String {

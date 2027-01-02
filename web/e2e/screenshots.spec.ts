@@ -3,7 +3,7 @@
 // answer fails the screenshot, so add one when a page needs new data.
 
 import { expect, test, type Page } from '@playwright/test'
-import { NOW } from './fixtures'
+import { type Answer, HOSTED_DISK, NOW } from './fixtures'
 import { mockApi } from './mock-api'
 
 /** The screens to capture, as hash addresses. Add a screen a change adds or alters. */
@@ -40,6 +40,10 @@ const SCREENS: Screen[] = [
   { name: 'discussions', path: '/#/discussions' },
   { name: 'discussion', path: '/#/tickets/12' },
   { name: 'new-discussion', path: '/', setup: openDiscussionDialog },
+  // Still in progress on a host that went offline: the warning badge.
+  { name: 'ticket-host-offline', path: '/#/tickets/3' },
+  // Finished on a host the daemon has not seen since it started.
+  { name: 'ticket-host-unknown', path: '/#/tickets/5' },
   { name: 'projects', path: '/#/projects' },
   { name: 'project', path: '/#/projects/acme/widgets' },
   { name: 'workflows', path: '/#/projects/acme/widgets/workflows' },
@@ -101,6 +105,14 @@ const SCREENS: Screen[] = [
   { name: 'disk', path: '/#/disk' },
   // The daemon file still declares what the database holds.
   { name: 'settings', path: '/#/settings' },
+  // With remote hosts: one online, with a size it could not measure, and one offline.
+  { name: 'disk-hosts', path: '/#/disk', answers: HOSTED_DISK },
+  // The policy card with the pause switched on, before it is saved.
+  {
+    name: 'settings-pause',
+    path: '/#/settings',
+    setup: (page) => page.getByRole('switch', { name: 'Pause' }).click(),
+  },
   { name: 'cron', path: '/#/cron' },
   { name: 'cron-job', path: '/#/cron/1' },
   { name: 'accounts', path: '/#/agents/accounts' },
@@ -284,6 +296,8 @@ interface Screen {
   name: string
   path: string
   setup?: (page: Page) => Promise<void>
+  /** Answers in place of the fixtures' for the same paths. */
+  answers?: Record<string, Answer>
 }
 
 const VARIANTS = [
@@ -411,7 +425,7 @@ for (const screen of SCREENS.filter((s) => !only.length || only.includes(s.name)
       await page.setViewportSize(variant.viewport)
       await page.clock.setFixedTime(NOW)
       await page.addInitScript((theme) => localStorage.setItem('amaru-theme', theme), variant.theme)
-      const missing = await mockApi(page)
+      const missing = await mockApi(page, screen.answers)
 
       await page.goto(screen.path)
       await page.waitForLoadState('networkidle')

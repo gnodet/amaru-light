@@ -33,7 +33,7 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 # The name of this machine's time zone. Already in the tree through chrono.
 iana-time-zone = "0.1"
-nix = { version = "0.32.0", features = ["signal", "process"] }
+nix = { version = "0.32.0", features = ["fs", "signal", "process"] }
 # A lock its holder can take again, for store calls inside a transaction
 # (`Store::together`). Already in the tree through cel.
 parking_lot = "0.12"
@@ -48,6 +48,7 @@ serde_yaml = "0.9"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "signal", "fs"] }
 # Reads the `tools` parameter of a configured Exa MCP URL, as omp does.
 url = "2"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 
 [features]
 default = ["download-binaries"]
@@ -65,6 +66,8 @@ amaru-guard = { path = "guard", default-features = false, features = ["stand-in"
 amaru-plugin = { path = "plugin", features = ["stand-in"] }
 simhub = { path = "simhub" }
 tempfile = "3"
+# Pauses the clock in the hub tests.
+tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

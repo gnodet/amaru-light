@@ -383,6 +383,30 @@ async fn a_swept_worktree_reads_as_no_plan() {
     );
 }
 
+/// The plan of a ticket on a host is in the host's worktree, read through
+/// the ticket's site, never at the same path on the daemon's machine. A host
+/// that is not there has no plan to show: null, not an error.
+#[tokio::test]
+async fn a_plan_on_an_absent_host_reads_as_no_plan() {
+    let fake = Fake::new("").await;
+    let mut svc = (*fake.svc).clone();
+    svc.hub = Some(crate::host::Hub::new());
+    let app = router(Arc::new(svc), None);
+    let (_, body) = call(&app, post("/api/tickets", r#"{"issue":"me/app#4"}"#)).await;
+    let id = body["ticket"]["id"].as_i64().unwrap();
+    // A plan at the same path here, which the endpoint must not show.
+    let dir = plan_worktree();
+    let mut ticket = fake.svc.store.get(id).unwrap().unwrap();
+    ticket.worktree = Some(dir.path().to_path_buf());
+    ticket.set_host(Some("mac"));
+    fake.svc.store.save(&mut ticket).unwrap();
+    let (status, body) = call(&app, get(&format!("/api/tickets/{id}/plan"))).await;
+    assert_eq!(
+        (status, body["plan"].clone()),
+        (StatusCode::OK, Value::Null)
+    );
+}
+
 #[tokio::test]
 async fn shows_the_settings_files_without_secrets() {
     let fake = Fake::new("").await;
@@ -436,10 +460,21 @@ async fn reports_settings_and_serves_the_page() {
         json!(["profile:claude"])
     );
     assert_eq!(info["agents"]["profile:claude"]["ready"], false);
+    assert_places_name_the_local_machine(&info);
     let response = app.clone().oneshot(get("/")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let policy = response.headers().get(header::CONTENT_SECURITY_POLICY);
     assert!(policy.is_some());
+}
+
+/// The places say WHERE the agent is signed out, which a single flag
+/// cannot: without a hub there is one, the daemon's own machine.
+fn assert_places_name_the_local_machine(info: &serde_json::Value) {
+    let places = &info["projects"][0]["agent_places"]["profile:claude"];
+    assert_eq!(places[0]["name"], "local");
+    assert_eq!(places[0]["ready"], false);
+    assert_eq!(places[0]["detail"], "Not logged in");
+    assert_eq!(places.as_array().unwrap().len(), 1, "no hub, no host");
 }
 
 #[tokio::test]
@@ -922,6 +957,7 @@ async fn a_finished_sign_in_clears_the_rejections_of_its_login() {
     // fails while it is signed out.
     let agent = settings.daemon.agents.get_mut("claude").unwrap();
     agent.login = Some(vec!["auth".into(), "status".into()]);
+    crate::testing::off_the_cloud(agent);
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     let app = router(Arc::clone(&fake.svc), None);
     let resolved = fake.svc.resolve("claude").unwrap();
@@ -1014,6 +1050,9 @@ async fn measures_the_worktrees_listed_one_by_one() {
     std::fs::write(worktree.join("big"), vec![0u8; 4096]).unwrap();
     let (_, body) = call(&app, get("/api/worktrees")).await;
     assert!(body["worktrees"][0].get("bytes").is_none());
+    // Without hosts, every worktree is the daemon's and no host is listed.
+    assert_eq!(body["worktrees"][0]["host"], Value::Null);
+    assert_eq!(body["hosts"], json!([]));
     let path = body["worktrees"][0]["path"].as_str().unwrap().to_owned();
     let (status, body) = call(&app, get(&size_of(&path))).await;
     assert_eq!(status, StatusCode::OK);
@@ -1059,6 +1098,7 @@ async fn lists_and_cleans_worktrees() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["deleted"].as_array().unwrap().len(), 1);
     assert!(body["freed_bytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(body["unknown_sizes"], 0);
     assert!(!worktree.exists());
     let (_, body) = call(&app, get("/api/worktrees")).await;
     assert_eq!(body["worktrees"].as_array().unwrap().len(), 0);
@@ -2253,4 +2293,102 @@ async fn a_dropped_request_does_not_stop_freeing_build_output() {
         .iter()
         .filter(|e| e.kind == crate::cleanup::BUILD_CLEANED);
     assert_eq!(cleaned.count(), 1);
+}
+
+/// With `max_parallel: 0` the daemon's machine runs no ticket, so the page
+/// counts it out as the scheduler does: an agent signed in only there
+/// leaves the project paused. A host that said hello but was never checked
+/// takes no work yet, and is not ready either.
+#[tokio::test]
+async fn the_places_follow_the_scheduler_with_no_slot_here() {
+    let fake = Fake::new("").await;
+    let hub = crate::host::Hub::new();
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.enabled = true;
+    settings.daemon.max_parallel = 0;
+    svc.settings = Arc::new(settings);
+    svc.hub = Some(Arc::clone(&hub));
+    let app = router(Arc::new(svc), None);
+    let (_, info) = call(&app, get("/api/info")).await;
+    let project = &info["projects"][0];
+    assert_eq!(project["agent_places"]["profile:claude"], json!([]));
+    assert_eq!(project["waiting_for_sign_in"], json!(["profile:claude"]));
+
+    say_hello(&hub, "mac");
+    let (_, info) = call(&app, get("/api/info")).await;
+    let places = &info["projects"][0]["agent_places"]["profile:claude"];
+    assert_eq!(places[0]["name"], "mac");
+    assert_eq!(places[0]["ready"], false);
+    assert_eq!(places[0]["detail"], "not checked yet");
+    assert_eq!(
+        info["projects"][0]["waiting_for_sign_in"],
+        json!(["profile:claude"])
+    );
+}
+
+/// At `max_parallel: 0` the page learns how many tickets the daemon's
+/// machine is still finishing (those whose worktree is there), and whether
+/// the daemon is paused. A host at 0 slots takes no new ticket, so it is no
+/// place for the agent either.
+#[tokio::test]
+async fn the_page_says_what_a_machine_at_zero_is_finishing() {
+    let fake = Fake::new("").await;
+    let hub = crate::host::Hub::new();
+    let app = at_zero_and_paused(&fake, &hub).await;
+    say_hello(&hub, "mac");
+    let (_, info) = call(&app, get("/api/info")).await;
+    assert_eq!(info["daemon"]["finishing"], 1, "{:#}", info["daemon"]);
+    assert_eq!(info["daemon"]["paused"], true);
+    let places = &info["projects"][0]["agent_places"]["profile:claude"];
+    assert_eq!(places, &json!([]), "mac at 0 takes no new ticket");
+    let (_, policy) = call(&app, get("/api/settings/policy")).await;
+    assert_eq!(policy["finishing"], 1);
+    assert_eq!(policy["effective"]["paused"], true);
+}
+
+/// The page of a daemon at `max_parallel: 0`, paused, with host `mac` at 0
+/// slots: ticket 1 has its worktree here, ticket 2 is on mac, and ticket 3
+/// has not started.
+async fn at_zero_and_paused(fake: &Fake, hub: &Arc<crate::host::Hub>) -> axum::Router {
+    for number in 1..=3 {
+        fake.forge.update_issue(number, |_| {});
+        let mut ticket = fake.claim(number).await;
+        match number {
+            1 => ticket.worktree = Some("/work/1".into()),
+            2 => {
+                ticket.worktree = Some("/work/2".into());
+                ticket.set_host(Some("mac"));
+            }
+            // Not started: tied to no machine.
+            _ => {}
+        }
+        fake.svc.store.save(&mut ticket).unwrap();
+    }
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.enabled = true;
+    settings.daemon.max_parallel = 0;
+    settings.daemon.paused = true;
+    let mac = crate::settings::HostSettings {
+        slots: 0,
+        ..Default::default()
+    };
+    settings.daemon.hosts.hosts.insert("mac".into(), mac);
+    svc.settings = Arc::new(settings);
+    svc.hub = Some(Arc::clone(hub));
+    router(Arc::new(svc), None)
+}
+
+/// Host `name` says hello to `hub`.
+fn say_hello(hub: &crate::host::Hub, name: &str) {
+    let hello = crate::host::protocol::Hello {
+        protocol: 1,
+        name: name.into(),
+        instance: "i1".into(),
+        root: "/root".into(),
+        platform: "test".into(),
+        version: "0".into(),
+    };
+    hub.hello(hello).unwrap();
 }

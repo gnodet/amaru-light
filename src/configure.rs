@@ -201,7 +201,9 @@ pub fn tickets_on(svc: &Services, runtime: &str) -> Result<Vec<Ticket>> {
         let agent = svc.ticket_agent(p, &t)?;
         // An agent that no longer resolves runs on no runtime.
         if svc
-            .resolve_pinned(&agent, t.session_pin.as_deref())
+            // The runtime is the same in every place: a host only
+            // overrides how it is run, never which one it is.
+            .resolve_pinned(&agent, t.session_pin.as_deref(), None)
             .is_ok_and(|r| r.runtime == runtime)
         {
             found.push(t);
@@ -456,6 +458,10 @@ pub fn save_policy(svc: &Services, changes: Map<String, Value>) -> Result<()> {
     svc.store.together(|| {
         let before = svc.store.policy()?;
         let policy = before.with(changes)?;
+        // `Policy::validate` sees one key at a time; 0 also needs the hosts.
+        if let Some(n) = policy.max_parallel {
+            crate::settings::check_max_parallel(n, svc.settings.daemon.hosts.enabled)?;
+        }
         policy.validate()?;
         // One that was stored before, as from the daemon file, may be shorter.
         let polls = policy.poll_interval != before.poll_interval;

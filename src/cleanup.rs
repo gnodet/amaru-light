@@ -3,7 +3,9 @@
 //! runs the project's `workspace.clean` command in the worktrees that stay
 //! for a review, or blocked, so their build output goes and their checkout,
 //! branch and uncommitted work remain. The daemon does both on every poll;
-//! `amaru clean` and the Disk page do them by hand.
+//! `amaru clean` and the Disk page do them by hand. On a remote host the
+//! sizes and the free space come from `du` and `df` run there through
+//! `Op::Run`: the daemon cannot walk another machine's files.
 
 use crate::{
     changes::Notice,
@@ -11,17 +13,28 @@ use crate::{
     lifecycle::Services,
     scheduler::lock,
     settings::CleanSettings,
+    site::{self, Site},
     ticket::{Goal, State, Ticket},
     worktree::{disk_usage, measure_usage},
 };
-use anyhow::Result;
+use amaru_support::disk;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
+use tokio::sync::Semaphore;
+
+/// The longest `du` may take on a host for the Disk page.
+pub const MEASURE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The same for `sweep`, which runs in the main loop: past it the size of a
+/// worktree it deletes on a host is unknown.
+const SWEEP_MEASURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What to delete besides the worktrees of finished tickets.
 #[derive(Clone, Debug, Default)]
@@ -41,7 +54,9 @@ pub struct Sweep {
 pub struct Removed {
     pub repo: String,
     pub path: PathBuf,
-    pub bytes: u64,
+    /// `None` when it could not be measured, as on a host that did not
+    /// answer: never passed off as 0.
+    pub bytes: Option<u64>,
     /// Why it could not be deleted.
     pub error: Option<String>,
 }
@@ -73,15 +88,14 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
     // List the directories before reading the tickets: a ticket records its
     // branch before its worktree is created, so a worktree that exists now
     // belongs to a ticket the read below sees.
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     let keep = in_use(svc, options)?;
     let mut removed = Vec::new();
     for (repo, path) in found {
         if keep.contains(&key(&path)) {
             continue;
         }
-        let measured = path.clone();
-        let bytes = tokio::task::spawn_blocking(move || disk_usage(&measured)).await?;
+        let bytes = swept_bytes(svc, &path).await?;
         let error = if options.dry_run {
             None
         } else {
@@ -101,11 +115,89 @@ pub async fn sweep(svc: &Services, options: &Sweep) -> Result<Vec<Removed>> {
     Ok(removed)
 }
 
+/// Bytes a worktree that `sweep` deletes takes. On a remote site `du` runs
+/// on the host; when it fails or the host does not answer the size is
+/// `None`, and the worktree still goes.
+async fn swept_bytes(svc: &Services, path: &Path) -> Result<Option<u64>> {
+    let site = svc.workspace.site();
+    if let Some(host) = site.host() {
+        return Ok(match du(site, path, SWEEP_MEASURE_TIMEOUT).await {
+            Ok(bytes) => Some(bytes),
+            // The worktree still goes: its size only goes into the log.
+            Err(e) => {
+                let at = path.display();
+                crate::scheduler::log(&format!("size of {at} on host {host} unknown: {e:#}"));
+                None
+            }
+        });
+    }
+    let measured = path.to_path_buf();
+    Ok(Some(
+        tokio::task::spawn_blocking(move || disk_usage(&measured)).await?,
+    ))
+}
+
+/// The bytes `du -sk` gives for one worktree on `site`, run in the worktree
+/// itself so that a host refuses a path outside its root. `du` counts the
+/// blocks the files take, so it can differ a little from the walk on the
+/// daemon's machine, which adds up file lengths. Like the walk there, a
+/// file deleted during the walk (a build running in the worktree) counts as
+/// 0; any other failure, such as a directory it cannot read, gives no size.
+async fn du(site: &dyn Site, path: &Path, timeout: Duration) -> Result<u64> {
+    let spec = crate::process::Spec {
+        program: "du".into(),
+        args: vec!["-sk".into(), ".".into()],
+        cwd: path.to_path_buf(),
+        timeout,
+        ..crate::process::Spec::default()
+    };
+    let mut out = String::new();
+    let output = site
+        .run_watched(&spec, None, &mut |line| {
+            out.push_str(line);
+            out.push('\n');
+            crate::process::Line::Progress
+        })
+        .await?;
+    du_size(output.success(), &out, &output.stderr)
+        .with_context(|| format!("du gave no size for {}", path.display()))
+}
+
+/// The size a `du -sk` run gives: its total when it succeeded, or when it
+/// failed only because entries vanished during its walk.
+fn du_size(success: bool, stdout: &str, stderr: &str) -> Result<u64> {
+    let vanished = |line: &str| line.trim_end().ends_with("No such file or directory");
+    let mut errors = stderr.lines().filter(|l| !l.trim().is_empty()).peekable();
+    let only_vanished = errors.peek().is_some() && errors.all(vanished);
+    if !success && !only_vanished {
+        anyhow::bail!("du failed: {}", stderr.trim());
+    }
+    parse_du(stdout).context("no total in its output")
+}
+
+/// The first field of `du -sk`, in KiB, as bytes.
+fn parse_du(out: &str) -> Option<u64> {
+    let kib: u64 = out
+        .lines()
+        .next()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
 /// The worktree paths to keep. With `options.blocked`, blocked tickets give
 /// theirs up, and forget them.
+/// Only the tickets of the machine being swept count, as in [`survey`]: a
+/// worktree the Disk page lists as left over is one this deletes.
 fn in_use(svc: &Services, options: &Sweep) -> Result<HashSet<String>> {
+    let here = svc.workspace.site().host();
     let mut keep = HashSet::new();
     for ticket in svc.store.unfinished()? {
+        if machine_of(svc, &ticket) != here {
+            continue;
+        }
         let running = options.running.contains(&ticket.id);
         let forget = options.blocked && ticket.state == State::Blocked && !running;
         if forget
@@ -116,7 +208,9 @@ fn in_use(svc: &Services, options: &Sweep) -> Result<HashSet<String>> {
         keep.extend(paths(svc, &ticket));
     }
     for id in &options.running {
-        if let Some(ticket) = svc.store.get(*id)? {
+        if let Some(ticket) = svc.store.get(*id)?
+            && machine_of(svc, &ticket) == here
+        {
             keep.extend(paths(svc, &ticket));
         }
     }
@@ -337,8 +431,12 @@ impl Drop for Cleaning<'_> {
 /// worktree, and the others still go; the daemon runs it there again once
 /// the ticket moved, or after [`RETRY_FAILED`], while a person's request
 /// tries at once.
+///
+/// Only the worktrees of `svc.workspace` are freed: on the daemon's own
+/// services, those on its machine. The command and the sizes run on local
+/// paths, so a remote host's worktrees keep their build output.
 pub async fn free_build(svc: &Services, options: &Free) -> Result<Vec<Freed>> {
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     // Only unfinished tickets are ever freed: the others need not be read.
     let owners = unfinished_owners(svc)?;
     let now = Utc::now();
@@ -512,8 +610,10 @@ pub struct Worktree {
     pub state: Option<State>,
     pub usage: Usage,
     /// Its build output, when its project says how to free it and the
-    /// worktree stays.
+    /// worktree stays on the daemon's machine.
     pub build: Option<Build>,
+    /// The host it is on; `None` for the daemon's machine.
+    pub host: Option<String>,
 }
 
 /// Whether a kept worktree's build output can be freed.
@@ -528,11 +628,23 @@ pub struct Build {
     pub cleaned_at: Option<String>,
 }
 
+/// The machine a ticket works on: its host when hosts are on, else the
+/// daemon's machine.
+fn machine_of<'a>(svc: &Services, ticket: &'a Ticket) -> Option<&'a str> {
+    ticket.host().filter(|_| svc.hub.is_some())
+}
+
 /// The unfinished ticket of each worktree path. Cheap enough for every
-/// poll: it reads only unfinished tickets.
+/// poll: it reads only unfinished tickets. Only the tickets of the machine
+/// `svc` works on count, so that two machines with the same root never take
+/// each other's tickets.
 fn unfinished_owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
+    let here = svc.workspace.site().host();
     let mut owners = HashMap::new();
     for ticket in svc.store.unfinished()? {
+        if machine_of(svc, &ticket) != here {
+            continue;
+        }
         for path in paths(svc, &ticket) {
             owners.insert(path, ticket.clone());
         }
@@ -544,8 +656,12 @@ fn unfinished_owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
 /// else the newest, so a reused branch names its latest ticket. It reads
 /// every ticket: for the Disk page, not for every poll.
 fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
+    let here = svc.workspace.site().host();
     let mut owners = unfinished_owners(svc)?;
     for ticket in svc.store.recent(i64::MAX)? {
+        if machine_of(svc, &ticket) != here {
+            continue;
+        }
         for path in paths(svc, &ticket) {
             owners.entry(path).or_insert_with(|| ticket.clone());
         }
@@ -557,6 +673,11 @@ fn owners(svc: &Services) -> Result<HashMap<String, Ticket>> {
 /// be read shows no build state rather than failing the whole page; the
 /// error goes to the log, and `free_build` reports it for that worktree.
 fn build_or_log(svc: &Services, owner: &Ticket, path: &Path) -> Option<Build> {
+    // The build-output pass runs on the daemon's machine only, and the
+    // marker is read there: a host's worktree has no build state.
+    if svc.workspace.site().host().is_some() {
+        return None;
+    }
     build_of(svc, owner, path).unwrap_or_else(|e| {
         crate::scheduler::log(&format!("{}: {e:#}", path.display()));
         None
@@ -574,10 +695,13 @@ fn build_of(svc: &Services, owner: &Ticket, path: &Path) -> Result<Option<Build>
 /// Every worktree on disk with its ticket, whether a cleanup would delete
 /// it, and whether its build output can be freed. Quick: it reads
 /// directories, the store and a marker file, not the files in the
-/// worktrees; [`measure`] sizes them one by one.
+/// worktrees; [`measure`] sizes them one by one. It lists the machine of
+/// `svc`'s workspace; on a remote host it gives no build state, since the
+/// build-output pass runs on the daemon's machine only.
 pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
-    let found = svc.workspace.worktrees()?;
+    let found = svc.workspace.worktrees().await?;
     let owners = owners(svc)?;
+    let host = svc.workspace.site().host().map(str::to_owned);
     let mut all = Vec::new();
     for (repo, path) in found {
         let owner = owners.get(&key(&path));
@@ -598,6 +722,7 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
             state: owner.map(|t| t.state),
             usage,
             build,
+            host: host.clone(),
         });
     }
     Ok(all)
@@ -606,21 +731,34 @@ pub async fn survey(svc: &Services) -> Result<Vec<Worktree>> {
 /// Walks over worktree files at once for [`measure`]: more only make the
 /// disk seek. `sweep` measures what it deletes outside this limit, so that
 /// a cleanup never waits behind the Disk page.
-static MEASURING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static MEASURING: Semaphore = Semaphore::const_new(4);
+
+/// `du` runs at once on each host for [`measure`].
+const HOST_MEASURES: usize = 2;
+
+/// The limit of `du` runs on each host, by host name.
+static HOST_MEASURING: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> =
+    LazyLock::new(Mutex::default);
 
 /// The size in bytes of one worktree on disk; `None` when `path` is not one
 /// of the worktrees [`survey`] lists, or is gone by the time its walk starts
 /// (a cleanup deleted it). A file that cannot be read fails the measure
 /// rather than giving a partial size. It walks over every file, so it is
-/// slow on large build trees: call it when asked, not on every poll.
+/// slow on large build trees: call it when asked, not on every poll. On a
+/// remote host's site it runs `du` there, a few at a time per host.
 pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
     let known = svc
         .workspace
-        .worktrees()?
+        .worktrees()
+        .await?
         .into_iter()
         .any(|(_, p)| p == path);
     if !known {
         return Ok(None);
+    }
+    let site = svc.workspace.site();
+    if let Some(host) = site.host() {
+        return measure_on_host(site, host, path).await.map(Some);
     }
     let measured = path.to_path_buf();
     match walk(&MEASURING, move || measure_usage(&measured)).await? {
@@ -628,6 +766,26 @@ pub async fn measure(svc: &Services, path: &Path) -> Result<Option<u64>> {
         // Only the root reports `NotFound`: the worktree is gone.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::Error::new(e).context(format!("measuring {}", path.display()))),
+    }
+}
+
+/// [`measure`] on a host: `du` once one of the host's permits is free. The
+/// wait starts then, not in the queue.
+async fn measure_on_host(site: &dyn Site, host: &str, path: &Path) -> Result<u64> {
+    let limit = {
+        let mut limits = crate::scheduler::lock(&HOST_MEASURING);
+        let limit = limits.entry(host.to_owned());
+        Arc::clone(limit.or_insert_with(|| Arc::new(Semaphore::new(HOST_MEASURES))))
+    };
+    let _permit = limit.acquire().await?;
+    let wait = MEASURE_TIMEOUT + Duration::from_secs(15);
+    match tokio::time::timeout(wait, du(site, path, MEASURE_TIMEOUT)).await {
+        Ok(bytes) => bytes,
+        Err(_) => anyhow::bail!(
+            "measuring {} on host {host} timed out after {} s",
+            path.display(),
+            wait.as_secs()
+        ),
     }
 }
 
@@ -648,9 +806,40 @@ async fn walk<T: Send + 'static>(
 }
 
 /// The size and free space, in bytes, of the file system that holds the
-/// worktrees; `None` when `df` cannot tell.
+/// worktrees; `None` when `df` cannot tell. On a remote host `df` runs
+/// there, in the host's root.
 pub async fn disk(svc: &Services) -> Option<(u64, u64)> {
-    amaru_support::disk::space(svc.workspace.root()).await
+    let site = svc.workspace.site();
+    if site.host().is_none() {
+        return disk::space(svc.workspace.root()).await;
+    }
+    // An empty directory is the host's root.
+    let timeout = Duration::from_secs(10);
+    let out = site::capture(site, "df", &["-Pk", "."], Path::new(""), timeout)
+        .await
+        .ok()?;
+    disk::read(&out)
+}
+
+/// A size that may be unknown, for the log and the command line.
+pub fn human_opt(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "size unknown".to_owned(), disk::human)
+}
+
+/// The bytes of the worktrees in `removed` whose size is known, and how
+/// many have none.
+pub fn known_total(removed: &[Removed]) -> (u64, usize) {
+    let bytes = removed.iter().filter_map(|r| r.bytes).sum();
+    let unknown = removed.iter().filter(|r| r.bytes.is_none()).count();
+    (bytes, unknown)
+}
+
+/// [`known_total`] in words: "1.5 KB", or "1.5 KB, 2 of unknown size".
+pub fn human_total(removed: &[Removed]) -> String {
+    match known_total(removed) {
+        (bytes, 0) => disk::human(bytes),
+        (bytes, unknown) => format!("{}, {unknown} of unknown size", disk::human(bytes)),
+    }
 }
 
 #[cfg(test)]
@@ -696,7 +885,7 @@ mod tests {
         let listed = sweep(&fake.svc, &dry).await.unwrap();
         assert_eq!(listed.len(), 2);
         assert!(gone.exists() && stray.exists());
-        assert!(listed.iter().any(|r| r.path == gone && r.bytes >= 4096));
+        assert!((listed.iter()).any(|r| r.path == gone && r.bytes.is_some_and(|b| b >= 4096)));
 
         let removed = sweep(&fake.svc, &Sweep::default()).await.unwrap();
         assert!(removed.iter().all(|r| r.error.is_none()));
@@ -1039,6 +1228,47 @@ mod tests {
         assert!(path.join("target").exists());
         let all = survey(&fake.svc).await.unwrap();
         assert_eq!(all[0].build, None);
+    }
+
+    #[test]
+    fn prints_sizes_that_may_be_unknown() {
+        assert_eq!(human_opt(None), "size unknown");
+        assert_eq!(human_opt(Some(512)), "512 B");
+    }
+
+    #[test]
+    fn reads_du() {
+        assert_eq!(parse_du("12\t.\n"), Some(12 * 1024));
+        assert_eq!(parse_du(""), None);
+        assert_eq!(parse_du("du: cannot read\n"), None);
+    }
+    #[test]
+    fn du_tolerates_entries_that_vanish_during_its_walk() {
+        assert_eq!(du_size(true, "8\t.\n", "").unwrap(), 8192);
+        // GNU and BSD wording for a file a build deleted under du.
+        let gnu = "du: cannot access './target/x.o': No such file or directory\n";
+        let bsd = "du: ./target/x.o: No such file or directory\n";
+        assert_eq!(du_size(false, "8\t.\n", gnu).unwrap(), 8192);
+        assert_eq!(du_size(false, "8\t.\n", bsd).unwrap(), 8192);
+        // A directory it cannot read gives no size, even beside a vanished file.
+        let denied = format!("{gnu}du: cannot read directory './locked': Permission denied\n");
+        assert!(du_size(false, "8\t.\n", &denied).is_err());
+        assert!(du_size(false, "8\t.\n", "").is_err());
+        assert!(du_size(true, "", "").is_err());
+    }
+
+    #[test]
+    fn totals_count_only_known_sizes() {
+        let removed = |bytes| Removed {
+            repo: "me/app".into(),
+            path: PathBuf::from("/w"),
+            bytes,
+            error: None,
+        };
+        let all = [removed(Some(1024)), removed(None), removed(Some(512))];
+        assert_eq!(known_total(&all), (1536, 1));
+        assert_eq!(human_total(&all), "1.5 KB, 1 of unknown size");
+        assert_eq!(human_total(&all[..1]), "1.0 KB");
     }
 
     /// Walks that block until the gate opens, counting how many run at once.

@@ -3,16 +3,21 @@
 use super::{Cancelled, Job, Resolved, UsageLimited, blocked};
 use crate::{
     agent::{Agent, AgentEvent, Turn, TurnResult, Workplace},
+    agents::DEFAULT_ACCOUNT_PREFIX,
     contract::{self, Report, StepReport},
     db::SessionTotals,
     login,
     process::Exit,
     process::tail,
     settings::GuardInput,
+    site::Site,
 };
 use anyhow::Result;
 use serde_json::json;
-use std::pin::Pin;
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 /// How many times a turn that ran out of time is resumed before the ticket
 /// stops.
@@ -70,6 +75,14 @@ fn mcp_failure(server: &str, status: &str) -> String {
     )
 }
 
+/// Whether `resolved` signs in with an account of its own on a remote host,
+/// where the CLI's own sign-in is all there is.
+pub(super) fn names_account_on_host(site: &dyn Site, resolved: &Resolved) -> bool {
+    site.host().is_some()
+        && resolved.profile.is_some()
+        && !resolved.account.starts_with(DEFAULT_ACCOUNT_PREFIX)
+}
+
 /// What the agent last said about retrying, to explain a turn that never ended.
 fn last_notice(result: &TurnResult) -> String {
     result
@@ -93,11 +106,41 @@ fn one_line(text: &str, limit: usize) -> String {
     }
 }
 
+impl<'s> Job<'s> {
+    /// Where a turn of this ticket runs, what it goes without, and who its
+    /// commits are by.
+    async fn place<'a>(
+        &self,
+        cwd: &'a std::path::Path,
+        without: Vec<String>,
+    ) -> Result<Workplace<'a>>
+    where
+        's: 'a,
+    {
+        Ok(Workplace {
+            site: self.svc.workspace.site(),
+            cwd,
+            timeout: self.timeout.unwrap_or(self.project.step_timeout.0),
+            idle: Some(self.project.idle_timeout.0).filter(|d| !d.is_zero()),
+            report: Some(contract::RESULT_FILE),
+            cancel: self.cancel.clone(),
+            without,
+            env: self.author_env().await?,
+        })
+    }
+}
+
 impl Job<'_> {
     /// The settings `agent` runs with, once its account may run on this
     /// project. A refused account blocks the ticket before anything runs.
     fn allowed(&self, agent: &str, session: Option<&str>) -> Result<Box<Resolved>> {
         let resolved = self.resolved(agent, session)?;
+        if names_account_on_host(self.site(), &resolved) {
+            return Err(blocked(format!(
+                "agent {agent} cannot run here: hosts use the CLI's own sign-in, \
+                 and its profile names an account"
+            )));
+        }
         if let Some(why) = self.svc.account_refusal(self.project, &resolved.account)? {
             self.event(
                 "ACCOUNT_NOT_ALLOWED",
@@ -121,24 +164,6 @@ impl Job<'_> {
     /// need them.
     fn withheld(&self) -> Vec<String> {
         self.svc.withheld_tokens(self.tested_repo().is_some())
-    }
-
-    /// Where a turn of this ticket runs, what it goes without, and who its
-    /// commits are by.
-    async fn place<'a>(
-        &self,
-        cwd: &'a std::path::Path,
-        without: Vec<String>,
-    ) -> Result<Workplace<'a>> {
-        Ok(Workplace {
-            cwd,
-            timeout: self.timeout.unwrap_or(self.project.step_timeout.0),
-            idle: Some(self.project.idle_timeout.0).filter(|d| !d.is_zero()),
-            report: Some(contract::RESULT_FILE),
-            cancel: self.cancel.clone(),
-            without,
-            env: self.author_env().await?,
-        })
     }
 
     /// Run one turn of the CLI. A login without usage left fails it with
@@ -534,6 +559,13 @@ impl Job<'_> {
             .await
     }
 
+    /// The settings `agent` runs with in the ticket's session, and the login
+    /// its sign-in is kept under.
+    fn settings_and_login(&self, agent: &str) -> Result<(crate::settings::AgentSettings, String)> {
+        let resolved = self.resolved(agent, self.ticket.session_id.as_deref())?;
+        Ok((resolved.settings.clone(), resolved.login()))
+    }
+
     /// After a failed turn, ask the CLI whether it is still signed in. A
     /// signed-out agent is not the ticket's fault: the error is not a block,
     /// and the scheduler starts the ticket again once the agent signs in.
@@ -541,11 +573,10 @@ impl Job<'_> {
         if result.succeeded() || result.exit == Some(Exit::Cancelled) {
             return Ok(());
         }
-        let (settings, login) = {
-            let resolved = self.resolved(agent, self.ticket.session_id.as_deref())?;
-            (resolved.settings.clone(), resolved.login())
-        };
-        let found = login::readiness(&settings).await;
+        let (settings, login) = self.settings_and_login(agent)?;
+        // Asked where the turn ran, and kept under the host's key there.
+        let key = crate::scheduler::sign_in_key(self.site().host(), agent);
+        let found = login::readiness_at(self.site(), &settings).await?;
         let detail = if found.ready {
             // The status command can still report a cloud runtime as configured
             // after its credentials stop working. An auth error in the turn's
@@ -561,10 +592,10 @@ impl Job<'_> {
             };
             self.svc
                 .sign_ins
-                .reject(agent, &login, detail.clone(), found.cloud_fingerprint);
+                .reject(&key, &login, detail.clone(), found.cloud_fingerprint);
             detail
         } else {
-            self.found_signed_out(agent, &login, found)
+            self.found_signed_out(&key, &login, found)
         };
         self.svc.tell_sign_ins();
         let detail = detail.lines().next().unwrap_or_default();
@@ -599,7 +630,7 @@ impl Job<'_> {
     pub(super) fn resolved(&self, agent: &str, session: Option<&str>) -> Result<Resolved> {
         let own = session.is_some() && self.ticket.session_agent.as_deref() == Some(agent);
         let pin = self.ticket.session_pin.as_deref().filter(|_| own);
-        self.svc.resolve_pinned(agent, pin)
+        self.svc.resolve_pinned(agent, pin, self.site().host())
     }
 
     /// The agent whose session the ticket has: a session from before
@@ -828,7 +859,12 @@ impl Job<'_> {
             ));
         }
         let report = self
-            .turn_reading(agent, &prompt, mode, contract::read)
+            .turn_reading(
+                agent,
+                &prompt,
+                mode,
+                contract::Reader::Result(contract::read),
+            )
             .await?;
         Ok(self.with_files(report))
     }
@@ -853,7 +889,12 @@ impl Job<'_> {
     ) -> Result<Report> {
         let saved = self.turn_dir.replace(dir);
         let report = self
-            .turn_reading(agent, prompt, Session::Separate, contract::read)
+            .turn_reading(
+                agent,
+                prompt,
+                Session::Separate,
+                contract::Reader::Result(contract::read),
+            )
             .await;
         self.turn_dir = saved;
         report
@@ -876,7 +917,7 @@ impl Job<'_> {
 
     /// Where a turn runs: the ticket's worktree, unless `turn_in` runs it
     /// elsewhere.
-    fn turn_cwd(&self) -> Result<std::path::PathBuf> {
+    pub(super) fn turn_cwd(&self) -> Result<std::path::PathBuf> {
         match &self.turn_dir {
             Some(dir) => Ok(dir.clone()),
             None => self.worktree(),
@@ -892,7 +933,12 @@ impl Job<'_> {
         mode: Session,
     ) -> Result<StepReport> {
         let report = self
-            .turn_reading(agent, prompt, mode, contract::read_step)
+            .turn_reading(
+                agent,
+                prompt,
+                mode,
+                contract::Reader::Result(contract::read_step),
+            )
             .await?;
         self.remember_files(&report.files);
         Ok(report)
@@ -903,7 +949,12 @@ impl Job<'_> {
     /// same re-ask path as a missing result.
     pub(super) async fn triage_turn(&mut self, agent: &str, prompt: &str) -> Result<StepReport> {
         let report = self
-            .turn_reading(agent, prompt, Session::Separate, contract::read_triage)
+            .turn_reading(
+                agent,
+                prompt,
+                Session::Separate,
+                contract::Reader::Result(contract::read_triage),
+            )
             .await?;
         self.remember_files(&report.files);
         Ok(report)
@@ -921,7 +972,7 @@ impl Job<'_> {
                 agent,
                 prompt,
                 Session::Separate,
-                contract::read_review_triage,
+                contract::Reader::Result(contract::read_review_triage),
             )
             .await?;
         self.remember_files(&report.files);
@@ -932,7 +983,12 @@ impl Job<'_> {
     /// with the plan it wrote.
     pub(super) async fn plan_turn(&mut self, agent: &str, prompt: &str) -> Result<StepReport> {
         let report = self
-            .turn_reading(agent, prompt, Session::Separate, contract::read_step)
+            .turn_reading(
+                agent,
+                prompt,
+                Session::Separate,
+                contract::Reader::Result(contract::read_step),
+            )
             .await?;
         self.remember_files(&report.files);
         Ok(report)
@@ -945,8 +1001,13 @@ impl Job<'_> {
         agent: &str,
         prompt: &str,
     ) -> Result<contract::Reviewed> {
-        self.turn_reading(agent, prompt, Session::Separate, contract::read_review)
-            .await
+        self.turn_reading(
+            agent,
+            prompt,
+            Session::Separate,
+            contract::Reader::Review(contract::read_review),
+        )
+        .await
     }
 
     /// Run a turn and read its result file with `read`, asking the agent
@@ -957,7 +1018,7 @@ impl Job<'_> {
         agent: &str,
         prompt: &str,
         mode: Session,
-        read: fn(&std::path::Path) -> Result<T>,
+        read: contract::Reader<T>,
     ) -> Result<T> {
         let ran = self.turn_and_read(agent, prompt, mode, read).await;
         match &ran {
@@ -976,15 +1037,11 @@ impl Job<'_> {
         agent: &str,
         prompt: &str,
         mode: Session,
-        read: fn(&std::path::Path) -> Result<T>,
+        read: contract::Reader<T>,
     ) -> Result<T> {
-        self.know_the_source().await?;
-        let worktree = self.turn_cwd()?;
-        self.ensure_remotes().await?;
-        contract::clear(&worktree)?;
-        let prompt = self.with_profile(agent, prompt, mode, &worktree)?;
+        let (worktree, prompt) = self.prepare_turn(agent, prompt, mode).await?;
         let first = self.attempt(agent, &prompt, mode).await?;
-        let mut error = match read(&worktree) {
+        let mut error = match contract::load(self.site(), &worktree, read).await? {
             Ok(report) => return Ok(report),
             Err(error) => error,
         };
@@ -996,7 +1053,7 @@ impl Job<'_> {
                 .render("missing_result", &[("error", &format!("{error:#}"))]);
             let retry = Box::pin(self.run_agent(agent, &ask, session.as_deref(), mode)).await?;
             self.signed_in(agent, &retry).await?;
-            match read(&worktree) {
+            match contract::load(self.site(), &worktree, read).await? {
                 Ok(report) => return Ok(report),
                 Err(e) => error = e,
             }
@@ -1005,6 +1062,31 @@ impl Job<'_> {
             "the agent did not report its result: {error:#}{}",
             self.no_result_hint()
         )))
+    }
+
+    /// Make the worktree ready for a turn of `agent`: its remotes, no result
+    /// left from an earlier turn, and the context where the agent runs. The
+    /// worktree, and the prompt with the agent's profile.
+    async fn prepare_turn(
+        &mut self,
+        agent: &str,
+        prompt: &str,
+        mode: Session,
+    ) -> Result<(PathBuf, String)> {
+        self.know_the_source().await?;
+        let worktree = self.turn_cwd()?;
+        self.ensure_remotes().await?;
+        contract::clear(self.site(), &worktree).await?;
+        let root = self.context_root()?;
+        let prompt = self.with_profile(agent, prompt, mode, &root)?;
+        self.send_context(&worktree, &root).await?;
+        Ok((worktree, prompt))
+    }
+
+    /// On a remote host, copy the context staged on the server to the
+    /// host's worktree; see [`super::context::send`].
+    async fn send_context(&self, worktree: &Path, root: &Path) -> Result<()> {
+        super::context::send(self.site(), worktree, root).await
     }
 
     /// The ticket's own turns while implementing start with the agent's role:

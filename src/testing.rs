@@ -1,5 +1,6 @@
 //! Test doubles shared by the lifecycle and scheduler tests: an in-memory
-//! forge, a scripted agent CLI and local git remotes.
+//! forge, a scripted agent CLI, local git remotes, and a `MemorySite` that
+//! stores files in a `HashMap` instead of on disk.
 
 use crate::{
     changes::{Notice, Reader},
@@ -1630,6 +1631,15 @@ fn write_settings(root: &Path, check: &str, extra: &str, guard: &str) -> PathBuf
     root.join("daemon.yaml")
 }
 
+/// Switch `agent`'s cloud back ends off in its own environment, which wins over
+/// the daemon's: a test run where `CLAUDE_CODE_USE_VERTEX` is set, as in an
+/// agent's session, must not make the runtime wait for cloud credentials.
+pub fn off_the_cloud(agent: &mut crate::settings::AgentSettings) {
+    for switch in agent.driver.cli().cloud {
+        agent.env.insert((*switch).to_owned(), "0".to_owned());
+    }
+}
+
 /// How often a test looks, every 50 ms, for what must happen before it gives
 /// up. Only a hang takes that long: a ticket starts more than a hundred
 /// processes, which takes many seconds on a busy machine that scans each one.
@@ -1757,8 +1767,7 @@ impl Fake {
         write_guard(&dir.path().join("guard"));
         let guard = guard.replace("{root}", &dir.path().display().to_string());
         let (store, settings) = without_quiet_period(dir.path(), (check, extra), &guard);
-        let forge = Arc::new(FakeForge::default());
-        forge.state().remotes = Some(dir.path().join("remotes"));
+        let forge = forge_in(dir.path());
         let svc = Arc::new(Services {
             store: Arc::new(store),
             workspace: workspace(dir.path(), &settings),
@@ -1778,6 +1787,7 @@ impl Fake {
             wake: Arc::default(),
             wake_ids: Arc::default(),
             slots: Arc::default(),
+            hub: None,
         });
         Self { dir, forge, svc }
     }
@@ -2388,4 +2398,80 @@ mod tests {
         assert!(one.open && one.mergeable.is_none());
         assert!(!two.open && !two.merged && two.mergeable == Some(false));
     }
+}
+
+/// An in-memory Site double: files live in a HashMap, not on the server's
+/// disk. Missing reads return `Ok(None)`, removing a missing file succeeds.
+/// Process calls delegate to `LocalSite`.
+#[derive(Debug, Default)]
+pub struct MemorySite {
+    files: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::site::Site for MemorySite {
+    fn run_watched<'a>(
+        &'a self,
+        spec: &'a crate::process::Spec,
+        cancel: Option<crate::process::Cancel>,
+        on_line: &'a mut (dyn FnMut(&str) -> crate::process::Line + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<crate::process::Output>> + Send + 'a>,
+    > {
+        crate::site::LocalSite.run_watched(spec, cancel, on_line)
+    }
+
+    async fn exists(&self, path: &std::path::Path) -> anyhow::Result<bool> {
+        Ok(self.files.lock().unwrap().contains_key(path))
+    }
+
+    async fn read(&self, path: &std::path::Path) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.files.lock().unwrap().get(path).cloned())
+    }
+
+    async fn write(&self, path: &std::path::Path, data: &[u8], _mode: u32) -> anyhow::Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), data.to_vec());
+        Ok(())
+    }
+
+    async fn remove(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    async fn make_dir(&self, _path: &std::path::Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn replace_dir(
+        &self,
+        dir: &std::path::Path,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> anyhow::Result<()> {
+        let mut map = self.files.lock().unwrap();
+        map.retain(|k, _| !k.starts_with(dir));
+        for (name, data) in files {
+            map.insert(dir.join(name), data);
+        }
+        Ok(())
+    }
+
+    async fn subdirs(&self, _dir: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    fn host(&self) -> Option<&str> {
+        Some("memory-host")
+    }
+}
+
+/// A fake forge whose remotes are under `dir`, and the URL base of its
+/// clones.
+fn forge_in(dir: &Path) -> Arc<FakeForge> {
+    let forge = Arc::new(FakeForge::default());
+    forge.state().remotes = Some(dir.join("remotes"));
+    forge
 }

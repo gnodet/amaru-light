@@ -19,6 +19,59 @@ fn project(repo: &str, agent: &str) -> ProjectSettings {
     .unwrap()
 }
 
+/// A daemon file with hosts on, so 0 tickets at once is allowed.
+fn hosted() -> (tempfile::TempDir, Settings) {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = format!("{DAEMON}hosts:\n  enabled: true\n");
+    std::fs::write(dir.path().join("amaru.yaml"), daemon).unwrap();
+    std::fs::write(dir.path().join("demo.yaml"), PROJECT).unwrap();
+    let settings = Settings::load(&dir.path().join("amaru.yaml")).unwrap();
+    (dir, settings)
+}
+
+#[test]
+fn the_page_may_hand_every_ticket_to_the_hosts() {
+    let (_dir, settings) = hosted();
+    let stored = Stored {
+        policy: Policy {
+            max_parallel: Some(0),
+            ..Policy::default()
+        },
+        ..Stored::default()
+    };
+    let all = settings.compose(&stored);
+    assert!(
+        all.sources.problems.is_empty(),
+        "{:?}",
+        all.sources.problems
+    );
+    assert_eq!(all.daemon.max_parallel, 0);
+}
+
+#[test]
+fn the_page_cannot_leave_a_daemon_with_no_place_to_run() {
+    // `Policy::validate` sees one key at a time: 0 is a valid number, and
+    // only the pair with the hosts says it would run nothing.
+    let (_dir, settings) = file();
+    let stored = Stored {
+        policy: Policy {
+            max_parallel: Some(0),
+            ..Policy::default()
+        },
+        ..Stored::default()
+    };
+    let all = settings.compose(&stored);
+    assert_eq!(all.daemon.max_parallel, 2, "the default is kept");
+    assert!(
+        all.sources
+            .problems
+            .iter()
+            .any(|p| p.contains("nothing would run a ticket")),
+        "{:?}",
+        all.sources.problems
+    );
+}
+
 #[test]
 fn the_file_records_what_it_still_declares() {
     let (_dir, settings) = file();
@@ -62,6 +115,7 @@ fn stored_entries_are_laid_on_the_bootstrap_settings() {
         policy: Policy {
             poll_interval: Some(Span::secs(600)),
             max_parallel: Some(1),
+            paused: Some(true),
             guard_on_error: Some(GuardOnError::Block),
             ..Policy::default()
         },
@@ -74,9 +128,11 @@ fn stored_entries_are_laid_on_the_bootstrap_settings() {
     assert_eq!(all.daemon.poll_interval, Span::secs(600));
     assert_eq!(all.daemon.guard.on_error, GuardOnError::Block);
     assert_eq!(all.daemon.max_parallel, 1);
+    assert!(all.daemon.paused);
     // A key taken out of the policy has its default again.
     let none = all.compose(&Stored::default());
     assert_eq!(none.daemon.max_parallel, 2);
+    assert!(!none.daemon.paused);
 }
 
 #[test]

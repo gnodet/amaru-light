@@ -14,6 +14,29 @@ use std::time::Duration;
 /// itself.
 const HELD: &str = "sleep 120";
 
+async fn wait_for_file(path: &std::path::Path) {
+    for _ in 0..200 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(path.exists(), "{} never appeared", path.display());
+}
+
+/// The open ticket for issue `number` once it is in `state`.
+async fn wait_for_state(fake: &Fake, number: u64, state: State) -> crate::ticket::Ticket {
+    for _ in 0..200 {
+        if let Some(ticket) = open(fake, number).filter(|t| t.state == state) {
+            return ticket;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ticket = open(fake, number).unwrap();
+    assert_eq!(ticket.state, state);
+    ticket
+}
+
 pub(super) fn scheduler(fake: &Fake, intake: Intake) -> Arc<Scheduler> {
     let mut scheduler = Scheduler::new(Arc::clone(&fake.svc), intake);
     scheduler.retry_pauses = vec![Duration::ZERO; 4];
@@ -548,28 +571,30 @@ async fn guidance_stops_a_running_agent_and_restarts_it_with_the_guidance() {
 
 #[tokio::test]
 async fn skipping_checks_stops_them_and_the_ticket_goes_on() {
-    let fake = Fake::new(HELD).await;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("check-running");
+    let check = format!("touch {}; {HELD}", marker.display());
+    let fake = Fake::new(&check).await;
     fake.forge.update_issue(1, |_| {});
     let scheduler = scheduler(&fake, Intake::Autonomous);
     scheduler.tick().await.unwrap();
-    let mut ticket = None;
-    for _ in 0..PATIENCE {
-        ticket = open(&fake, 1);
-        if ticket.as_ref().is_some_and(|t| t.state == State::Checking) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let ticket = ticket.unwrap();
-    assert_eq!(ticket.state, State::Checking);
+    let ticket = wait_for_state(&fake, 1, State::Checking).await;
+    wait_for_file(&marker).await;
     crate::actions::skip_checks(&fake.svc, ticket.id, "web")
         .await
         .unwrap();
-    // This poll stops the checks; the next one goes on without them.
+    // This poll stops the checks; the next one goes on without them. When the
+    // stopped job ends before the same poll dispatches, that poll goes on
+    // already, so the ticket may be past the checks after the first.
     settle(&scheduler).await;
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
     assert!(events.iter().any(|e| e.kind == "INTERRUPTED"));
-    assert_eq!(states(&fake), [(1, State::Checking)]);
+    let after = states(&fake);
+    let stopped = [(1, State::Checking)];
+    assert!(
+        after == stopped || after == [(1, State::AwaitingReview)],
+        "{after:?}"
+    );
     settle(&scheduler).await;
     assert_eq!(states(&fake), [(1, State::AwaitingReview)]);
     let events = fake.svc.store.events(ticket.id, 0).unwrap();
@@ -2716,7 +2741,12 @@ async fn hold_slot(
     number: u64,
 ) -> (i64, slots::SlotGuard) {
     let holder = claim_in(fake, number, State::AwaitingReview).await;
-    match scheduler.slots.acquire(holder.id, State::Implementing, 4) {
+    match scheduler.slots.acquire(slots::Request {
+        id: holder.id,
+        state: State::Implementing,
+        rank: 4,
+        resident: true,
+    }) {
         slots::Take::Now(guard) => (holder.id, guard),
         slots::Take::Wait(..) => unreachable!("the slot was taken"),
     }
@@ -2982,7 +3012,12 @@ async fn a_ticket_with_a_slot_does_not_wait_for_a_usage_limit() {
         let path = format!("/api/tickets/{}", working.id);
         !api(&fake, &path).await["waits_for_limit"].is_null()
     };
-    let slot = scheduler.slots.acquire(working.id, State::Implementing, 4);
+    let slot = scheduler.slots.acquire(slots::Request {
+        id: working.id,
+        state: State::Implementing,
+        rank: 4,
+        resident: true,
+    });
     assert!(!waits().await);
     drop(slot);
     assert!(waits().await);

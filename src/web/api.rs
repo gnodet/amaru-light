@@ -11,8 +11,9 @@ use crate::{
     lifecycle::Services,
     scheduler::{Place, Resting},
     settings::{AgentSettings, DaemonSettings, Level, ProjectSettings, span_text},
-    ticket::State as TicketState,
+    ticket::{State as TicketState, Ticket},
 };
+use anyhow::Context as _;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -313,14 +314,27 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
     let svc = &web.svc;
     let agent = svc.default_agent(p).unwrap_or_else(|_| p.agent.clone());
     let agents = svc.project_agents(p).unwrap_or_default();
-    let waiting: Vec<&String> = agents.iter().filter(|a| !svc.sign_ins.ready(a)).collect();
+    let places: serde_json::Map<String, Value> = agents
+        .iter()
+        .map(|a| (a.clone(), json!(agent_places(svc, a))))
+        .collect();
+    let waiting: Vec<&String> = agents.iter().filter(|a| !agent_ready(svc, a)).collect();
+    let mut view = project_settings(web, p, &agent);
+    view["waiting_for_sign_in"] = json!(waiting);
+    view["agent_places"] = Value::Object(places);
+    view
+}
+
+/// The project's settings as the page reads them, without the sign-in view.
+fn project_settings(web: &Web, p: &ProjectSettings, agent: &str) -> Value {
+    let svc = &web.svc;
     json!({
         "repo": p.repo,
         "fork": p.fork,
         "jira": p.jira.as_ref().map(|j| format!("{} ({})", j.project, j.url)),
         "tickets_from": p.tickets_from,
         "base_branch": p.base_branch,
-        "agent_detail": super::profiles::detail(svc, &agent),
+        "agent_detail": super::profiles::detail(svc, agent),
         "agent": agent,
         "configured_agent": p.agent,
         "own_accounts_only": p.own_accounts_only,
@@ -332,12 +346,63 @@ pub(super) fn project(web: &Web, p: &ProjectSettings) -> Value {
         "reviewers": p.review.reviewers,
         "plan": p.plan,
         "effort": p.effort,
-        "waiting_for_sign_in": waiting,
         "usage_limits": or_none(svc.project_limits(p)),
         "jira_token_set": p.jira.as_ref().is_some_and(|j| j.token().is_some()),
         "access": web.live.access(svc, p),
         "settings": p,
     })
+}
+
+/// Whether `agent` can take work anywhere: on the daemon's machine, or on
+/// an online host. Hosts are capacity on top of the daemon's machine, so a
+/// host that is asleep or has no CLI does not make the agent unavailable.
+fn agent_ready(svc: &Services, agent: &str) -> bool {
+    agent_places(svc, agent).iter().any(|p| p.ready)
+}
+
+/// Where `agent` stands in each place that can take a new ticket, by the
+/// scheduler's rules (`Scheduler::ready_somewhere`): the daemon's machine
+/// first, unless it takes no new ticket (`max_parallel: 0`), then every
+/// online host that takes new tickets (`slots` above 0). The daemon's machine counts as ready until its first check;
+/// a host does not, since it takes no work before that check. The page
+/// names the place a sign-in is missing in, which a single flag cannot say.
+fn agent_places(svc: &Services, agent: &str) -> Vec<AgentPlace> {
+    let read = |name: &str, key: &str, unchecked: bool| {
+        let found = svc.sign_ins.found(key);
+        AgentPlace {
+            name: name.to_owned(),
+            ready: found.as_ref().map_or(unchecked, |r| r.ready),
+            detail: found.map_or_else(
+                || if unchecked { "" } else { "not checked yet" }.to_owned(),
+                |r| r.detail,
+            ),
+        }
+    };
+    let mut places = Vec::new();
+    if svc.settings.daemon.max_parallel > 0 {
+        places.push(read(LOCAL_PLACE, agent, true));
+    }
+    if let Some(hub) = &svc.hub {
+        let hosts = &svc.settings.daemon.hosts;
+        for host in (hub.hosts().iter()).filter(|h| h.online && hosts.slots(&h.name) > 0) {
+            let key = crate::scheduler::sign_in_key(Some(&host.name), agent);
+            places.push(read(&host.name, &key, false));
+        }
+    }
+    places
+}
+
+/// The name the page gives the daemon's own machine among the places.
+const LOCAL_PLACE: &str = "local";
+
+/// One place an agent may be signed in: the daemon's machine, or a host.
+#[derive(Debug, Serialize)]
+struct AgentPlace {
+    name: String,
+    ready: bool,
+    /// What the last check said; empty when it has not run yet.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
 }
 
 /// An agent's settings, with the names of its environment variables but
@@ -354,8 +419,10 @@ fn agent_settings(a: &AgentSettings) -> Value {
     })
 }
 
-/// The daemon's settings, as far as the page shows them.
-fn daemon(d: &DaemonSettings) -> Value {
+/// The daemon's settings, as far as the page shows them, and the number of
+/// unfinished tickets tied to its machine (`finishing`), which it still
+/// finishes at `max_parallel: 0`.
+fn daemon(d: &DaemonSettings, finishing: usize) -> Value {
     let agents: serde_json::Map<String, Value> = d
         .agents
         .iter()
@@ -365,6 +432,9 @@ fn daemon(d: &DaemonSettings) -> Value {
         "state_dir": d.state_dir,
         "poll_interval": span_text(d.poll_interval.0),
         "max_parallel": d.max_parallel,
+        "paused": d.paused,
+        "finishing": finishing,
+        "hosts_enabled": d.hosts.enabled,
         "gh": d.gh,
         "github_host": d.github_host,
         "bot_login": d.bot_login,
@@ -386,6 +456,15 @@ fn states() -> Vec<Value> {
 
 async fn info(State(web): State<Web>) -> Json<Value> {
     let settings = &web.svc.settings;
+    // Only a count the page shows: a failed read shows none, and the next
+    // request reads it again.
+    let finishing = super::host::Finishing::read(&web.svc).map_or_else(
+        |e| {
+            crate::scheduler::log(&format!("cannot count the tickets here: {e:#}"));
+            0
+        },
+        |tied| tied.here,
+    );
     let projects: Vec<Value> = settings.projects.iter().map(|p| project(&web, p)).collect();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -399,7 +478,7 @@ async fn info(State(web): State<Web>) -> Json<Value> {
         "agent_names": settings.daemon.agents.keys().collect::<Vec<_>>(),
         "agent_options": super::profiles::options(&web.svc),
         "states": states(),
-        "daemon": daemon(&settings.daemon),
+        "daemon": daemon(&settings.daemon, finishing),
         "sources": settings.sources,
         "setup_needed": super::setup::needed(&web),
         // The link to the Admin UI, shown only while Wanaku is on.
@@ -490,27 +569,49 @@ async fn plan(State(web): State<Web>, Path(id): Path<i64>) -> ApiResult<Value> {
         .store
         .get(id)?
         .ok_or_else(|| ApiError::not_found(id))?;
-    // A cancelled ticket keeps its `worktree` field after the sweep deleted the
-    // directory; a gone worktree is "no plan", like a missing file, not an error.
-    let text = match ticket.worktree.as_ref().filter(|w| w.exists()) {
-        // A plan the branch tracks (or under a directory linked elsewhere) is
-        // someone else's file on an adopted or reviewed pull request, not the
-        // plan Amaru wrote, like `attempt_details` in escalate.rs.
-        Some(w) if crate::worktree::tracks(w, crate::lifecycle::PLAN_FILE).await? => None,
-        // tokio::fs so the read never blocks a worker thread.
-        Some(w) => match tokio::fs::read_to_string(w.join(crate::lifecycle::PLAN_FILE)).await {
-            Ok(plan) => Some(plan).filter(|p| !p.trim().is_empty()),
-            // No plan written yet, or a recreated worktree lost it: the normal
-            // "no plan" case, like Job::read_plan.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            // A real read error (permissions, invalid UTF-8) is not "no plan":
-            // surface it instead of hiding it behind an empty plan.
-            Err(e) => return Err(anyhow::Error::new(e).context("cannot read the plan").into()),
-        },
-        None => None,
+    // The worktree may be on a host: read it through the ticket's site. A
+    // host that is offline or does not answer soon has no plan to show now;
+    // the page asks again on its next refresh, so "no plan" is safe here.
+    let text = match plan_text(&web, &ticket).await {
+        Ok(text) => text,
+        Err(e) if e.is::<crate::site::HostGone>() => {
+            crate::scheduler::log(&format!("{}: plan not read: {e:#}", ticket.reference()));
+            None
+        }
+        Err(e) => return Err(e.into()),
     };
     Ok(Json(json!({ "plan": text })))
 }
+
+/// The plan in the ticket's worktree, read through the ticket's site.
+async fn plan_text(web: &Web, ticket: &Ticket) -> anyhow::Result<Option<String>> {
+    let Some(w) = ticket.worktree.as_ref() else {
+        return Ok(None);
+    };
+    let svc = web.svc.for_ticket(ticket, PLAN_WAIT)?;
+    let site = svc.workspace.site();
+    // A cancelled ticket keeps its `worktree` field after the sweep deleted the
+    // directory; a gone worktree is "no plan", like a missing file, not an error.
+    if !site.exists(w).await? {
+        return Ok(None);
+    }
+    // A plan the branch tracks (or under a directory linked elsewhere) is
+    // someone else's file on an adopted or reviewed pull request, not the
+    // plan Amaru wrote, like `attempt_details` in escalate.rs.
+    if crate::worktree::tracks(site, w, crate::lifecycle::PLAN_FILE).await? {
+        return Ok(None);
+    }
+    // No plan written yet, or a recreated worktree lost it: the normal "no
+    // plan" case, like Job::read_plan. Invalid UTF-8 is an error, not "no plan".
+    let Some(bytes) = site.read(&w.join(crate::lifecycle::PLAN_FILE)).await? else {
+        return Ok(None);
+    };
+    let plan = String::from_utf8(bytes).context("cannot read the plan")?;
+    Ok(Some(plan).filter(|p| !p.trim().is_empty()))
+}
+
+/// How long the plan endpoint waits for a ticket's host to answer.
+const PLAN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct ClaimBody {
