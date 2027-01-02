@@ -27,6 +27,7 @@ import type {
   Deleted,
   EffortLevel,
   FollowUps,
+  HostView,
   Info,
   InstallResult,
   McpCatalogEntry,
@@ -55,6 +56,7 @@ import type {
   TicketCounts,
   TicketPage,
   TicketEvents,
+  Worktree,
   Worktrees,
   WorktreeSize,
 } from './types'
@@ -85,6 +87,7 @@ export const keys = {
   followUps: (id: number) => ['tickets', id, 'follow-ups'] as const,
   runtimes: ['runtimes'] as const,
   installs: ['install'] as const,
+  hosts: ['hosts'] as const,
   install: (name: string) => ['install', name] as const,
   accounts: ['accounts'] as const,
   accountStatuses: ['account-status'] as const,
@@ -104,7 +107,8 @@ export const keys = {
   wanaku: ['wanaku'] as const,
   worktrees: ['worktrees'] as const,
   worktreeList: ['worktrees', 'list'] as const,
-  worktreeSize: (path: string) => ['worktrees', 'size', path] as const,
+  worktreeSize: (host: string | null, path: string) =>
+    ['worktrees', 'size', host ?? '', path] as const,
   cronJobs: ['cron-jobs'] as const,
   cronLogsAll: ['cron-logs'] as const,
   cronLogs: (id: number) => ['cron-logs', id] as const,
@@ -124,6 +128,16 @@ const enc = encodeURIComponent
 export const infoQuery = queryOptions({
   queryKey: keys.info,
   queryFn: () => api.get<Info>('/api/info'),
+})
+
+/** The daemon sends no notice when a host comes or goes, so the hosts poll. */
+const HOSTS_POLL_MS = 10_000
+
+/** The remote hosts that said hello since the daemon started; `[]` with hosts disabled. */
+export const hostsQuery = queryOptions({
+  queryKey: keys.hosts,
+  queryFn: () => api.get<HostView[]>('/api/hosts'),
+  refetchInterval: HOSTS_POLL_MS,
 })
 
 /** One page of tickets; `params` from `ticketParams`. The old page stays up while the next loads. */
@@ -426,17 +440,18 @@ export const worktreesQuery = queryOptions({
 const measuring = limiter(4)
 
 /**
- * The size of one worktree. Measuring walks every file: only on demand. The
- * request is cancelled when no page shows the size any more.
+ * The size of one worktree, measured on the machine it is on. Measuring walks
+ * every file: only on demand. The request is cancelled when no page shows the
+ * size any more.
  */
-export const worktreeSizeQuery = (path: string) =>
+export const worktreeSizeQuery = (w: Pick<Worktree, 'host' | 'path'>) =>
   queryOptions({
-    queryKey: keys.worktreeSize(path),
+    queryKey: keys.worktreeSize(w.host, w.path),
     queryFn: ({ signal }) =>
-      measuring(
-        () => api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(path)}`, signal),
-        signal,
-      ),
+      measuring(() => {
+        const on = w.host === null ? '' : `&host=${enc(w.host)}`
+        return api.get<WorktreeSize>(`/api/worktrees/size?path=${enc(w.path)}${on}`, signal)
+      }, signal),
     staleTime: Infinity,
     retry: false,
     meta: ON_DEMAND,

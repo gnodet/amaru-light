@@ -8,6 +8,7 @@ use amaru_light::{
     configure::{self, Document},
     diagnostics::{self, Status},
     guard::{Guard, Loaded},
+    host::client,
     lifecycle::Services,
     live::Live,
     scheduler::{Intake, Scheduler},
@@ -164,6 +165,20 @@ enum Command {
     },
     /// Check the tools and credentials the daemon needs.
     Doctor,
+    /// Run as a remote host for a daemon: connect out to it, and run the
+    /// processes and file operations it sends, inside one root directory.
+    /// The token comes from the environment variable AMARU_HOST_TOKEN.
+    Host {
+        /// The daemon's address; `http://` only for a loopback address.
+        #[arg(long)]
+        url: String,
+        /// This host's name.
+        #[arg(long)]
+        name: String,
+        /// The only directory calls may touch; created when missing.
+        #[arg(long, default_value = "~/.amaru-host")]
+        root: PathBuf,
+    },
     /// Write the runtimes, projects and policy to a file, or take them from
     /// one.
     #[command(subcommand)]
@@ -241,6 +256,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
     if matches!(cli.command, Command::Doctor) {
         return doctor(config).await;
     }
+    if let Command::Host { url, name, root } = &cli.command {
+        return host(url, name, root).await;
+    }
     let live = live(config)?;
     let svc = live.current();
     match cli.command {
@@ -258,9 +276,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Clean {
             blocked, dry_run, ..
         } => clean(&svc, blocked, dry_run).await,
-        Command::Doctor => Ok(()),
+        Command::Doctor | Command::Host { .. } => Ok(()),
         other => operate(&svc, other).await,
     }
+}
+
+/// Serve a daemon's calls on this machine. It needs no settings or database.
+async fn host(url: &str, name: &str, root: &std::path::Path) -> Result<()> {
+    let token = std::env::var("AMARU_HOST_TOKEN").context("AMARU_HOST_TOKEN is not set")?;
+    let config = client::Config::new(url, name, root, &token)?;
+    client::run(config).await
 }
 
 /// The commands that act on one ticket or project for the operator.
@@ -394,6 +419,9 @@ fn reload_on_hangup(live: Arc<Live>, config: Option<PathBuf>) -> Result<()> {
 /// done, or Ctrl-C is pressed or SIGTERM comes.
 async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
     warn_deprecated(&live.current());
+    if !web {
+        amaru_light::scheduler::refuse_without_web(&live.current().settings, &intake)?;
+    }
     prepare_guard(&live).await;
     let svc = live.current();
     let file = svc.settings.sources.file.clone();
@@ -413,13 +441,24 @@ async fn run(live: Arc<Live>, intake: Intake, web: bool) -> Result<()> {
     reconcile_wanaku(&svc);
     start_cron(Arc::clone(&live), stop_rx.clone());
     stop_on_signal(stop.clone())?;
-    let result = Box::pin(Arc::new(Scheduler::live(live, intake)).run(stop_rx)).await;
+    let result = Box::pin(Arc::new(Scheduler::live(Arc::clone(&live), intake)).run(stop_rx)).await;
+    shutdown(live, stop, server).await;
+    result
+}
+
+async fn shutdown(
+    live: Arc<Live>,
+    stop: watch::Sender<bool>,
+    server: Option<tokio::task::JoinHandle<()>>,
+) {
     let _ = stop.send(true);
+    if let Some(hub) = &live.current().hub {
+        hub.close();
+    }
     if let Some(server) = server {
         // The server ends with the stop signal; a panic in it is not ours.
         let _ = server.await;
     }
-    result
 }
 
 /// Put Wanaku's forwards in step with the MCP servers, while Wanaku is on;
@@ -507,6 +546,9 @@ async fn claim(
     opts: actions::ClaimOpts<'_>,
 ) -> Result<()> {
     let svc = live.current();
+    if now {
+        amaru_light::scheduler::refuse_without_web(&svc.settings, &Intake::Manual)?;
+    }
     print_claim(&actions::claim(&svc, reference, opts).await?);
     if now {
         return run(live, Intake::Manual, false).await;
@@ -658,14 +700,14 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     let (failed, removed): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.error.is_some());
     let verb = if dry_run { "would delete" } else { "deleted" };
     for gone in &removed {
-        let size = amaru_support::disk::human(gone.bytes);
+        let size = cleanup::human_opt(gone.bytes);
         println!("{verb} {size:>9}  {}", gone.path.display());
     }
     for kept in &failed {
         let error = kept.error.as_deref().unwrap_or_default();
         eprintln!("cannot delete {}: {error}", kept.path.display());
     }
-    let total = amaru_support::disk::human(removed.iter().map(|r| r.bytes).sum());
+    let total = cleanup::human_total(&removed);
     println!("{verb} {} worktree(s), {total}", removed.len());
     if !failed.is_empty() {
         bail!("{} worktree(s) could not be deleted", failed.len());

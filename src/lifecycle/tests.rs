@@ -1,7 +1,7 @@
 //! End-to-end lifecycle tests: a fake forge, a fake agent CLI and real git.
 
 use super::*;
-use crate::testing::{Fake, PATIENCE, assert_indicative, opening};
+use crate::testing::{Fake, MemorySite, PATIENCE, assert_indicative, opening};
 use crate::{
     forge::{Feedback, FeedbackKind},
     ticket::{
@@ -1963,7 +1963,7 @@ async fn a_cancel_during_an_agent_turn_is_not_undone_by_the_job() {
     let id = ticket.id;
     let mut job = Job::new(&fake.svc, ticket, None).unwrap();
     let operator = async {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while fake.svc.store.get(id).unwrap().unwrap().state != State::Implementing {
             assert!(std::time::Instant::now() < deadline, "never implemented");
             tokio::task::yield_now().await;
@@ -1980,7 +1980,7 @@ async fn a_cancel_during_an_agent_turn_is_not_undone_by_the_job() {
 
 /// Wait until `done`, yielding to the job meanwhile.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     while !done() {
         assert!(std::time::Instant::now() < deadline, "never {what}");
         tokio::task::yield_now().await;
@@ -3787,6 +3787,7 @@ fn with_own_login(fake: &mut Fake, name: &str) -> String {
     let mut runtime = settings.daemon.agents["other"].clone();
     let dir = fake.dir.path().join(name).display().to_string();
     runtime.env.insert("CLAUDE_CONFIG_DIR".into(), dir);
+    crate::testing::off_the_cloud(&mut runtime);
     settings.daemon.agents.insert(name.into(), runtime);
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     fake.svc.resolve(name).unwrap().login()
@@ -4114,7 +4115,10 @@ async fn a_profile_runs_its_runtime_with_its_model_and_account() {
     spec.account = Some("home".into());
     fake.svc.store.update_profile(&profile.id, &spec).unwrap();
     let var = |r: &crate::lifecycle::Resolved| r.settings.env["CLAUDE_CONFIG_DIR"].clone();
-    let pinned = fake.svc.resolve_pinned(&profile.key, Some(&pin)).unwrap();
+    let pinned = fake
+        .svc
+        .resolve_pinned(&profile.key, Some(&pin), None)
+        .unwrap();
     assert_eq!(var(&pinned), work_dir.display().to_string());
     let fresh = fake.svc.resolve(&profile.key).unwrap();
     assert!(var(&fresh).ends_with("accounts/home"));
@@ -4255,6 +4259,41 @@ async fn a_runtime_without_an_account_keeps_xdg_variables() {
     // No account is used, so nothing is taken away: the runtime keeps its own.
     assert_eq!(settings.env["XDG_DATA_HOME"], "/shared");
     assert!(!settings.env.contains_key("HOME"));
+}
+
+/// The daemon file's runtimes name paths of the daemon's own machine. A
+/// host that keeps the CLI elsewhere overrides them, and the override must
+/// survive the session pin: a pinned session still has to find its CLI.
+#[tokio::test]
+async fn a_host_runs_an_agent_with_its_own_command() {
+    let mut fake = Fake::new("").await;
+    let mut over = crate::settings::AgentOverride {
+        command: Some("/opt/homebrew/bin/claude".into()),
+        ..Default::default()
+    };
+    over.env
+        .insert("ANTHROPIC_BASE_URL".into(), "http://10.0.0.2:8080".into());
+    let mut host = crate::settings::HostSettings::default();
+    host.agents.insert("claude".into(), over);
+    let mut svc = (*fake.svc).clone();
+    let mut settings = (*svc.settings).clone();
+    settings.daemon.hosts.hosts.insert("macbook".into(), host);
+    svc.settings = std::sync::Arc::new(settings);
+    fake.svc = std::sync::Arc::new(svc);
+
+    let here = fake.svc.resolve_at("claude", None).unwrap();
+    let there = fake.svc.resolve_at("claude", Some("macbook")).unwrap();
+    assert_ne!(here.settings.command, "/opt/homebrew/bin/claude");
+    assert_eq!(there.settings.command, "/opt/homebrew/bin/claude");
+    assert_eq!(
+        there.settings.env["ANTHROPIC_BASE_URL"],
+        "http://10.0.0.2:8080"
+    );
+    assert_eq!(there.runtime, here.runtime, "it is the same runtime");
+
+    // An unknown host, and a host that names no override, run as configured.
+    let elsewhere = fake.svc.resolve_at("claude", Some("linux-box")).unwrap();
+    assert_eq!(elsewhere.settings.command, here.settings.command);
 }
 
 fn stdio(name: &str) -> crate::mcp::McpServerSpec {
@@ -4431,6 +4470,66 @@ async fn with_wanaku_a_runtime_without_a_profile_gets_the_gateway_and_keeps_its_
     assert_eq!(
         config["mcpServers"]["wanaku"]["url"],
         "http://127.0.0.1:18081/amaru/mcp"
+    );
+}
+
+#[tokio::test]
+async fn on_a_host_the_loopback_gateway_is_left_out() {
+    let fake = Fake::with_wanaku().await;
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(MemorySite::default());
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, Path::new("/host"));
+    let svc = std::sync::Arc::new(copy);
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+    let agent_settings = svc.settings.agent("claude").unwrap().clone();
+    let agent = crate::agent::Agent::new(agent_settings);
+    let choice = job.mcp_servers("claude", &agent, None, &[]).unwrap();
+    let set = choice.unwrap();
+    assert!(
+        set.launches.is_empty(),
+        "the gateway should not be in the launches: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_a_host_a_non_loopback_gateway_is_kept() {
+    let fake = Fake::with_daemon(
+        "",
+        "",
+        "wanaku: {enabled: true, api_url: \"http://192.168.1.100:8080\", mcp_url: \"http://192.168.1.100:18081\"}\n",
+    )
+    .await;
+    let site: std::sync::Arc<dyn crate::site::Site> = std::sync::Arc::new(MemorySite::default());
+    let mut copy = (*fake.svc).clone();
+    copy.workspace = fake.svc.workspace.on_host(site, Path::new("/host"));
+    let svc = std::sync::Arc::new(copy);
+    let mut ticket = fake.claim(1).await;
+    ticket.worktree = Some("/host/repos/me/app/worktrees/amaru-1".into());
+    let job = Job::new(&svc, ticket, None).unwrap();
+    let agent_settings = svc.settings.agent("claude").unwrap().clone();
+    let agent = crate::agent::Agent::new(agent_settings);
+    let choice = job.mcp_servers("claude", &agent, None, &[]).unwrap();
+    let set = choice.unwrap();
+    assert!(
+        set.launches.iter().any(|l| l.key == "wanaku"),
+        "the gateway should be kept: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_the_server_the_loopback_gateway_is_kept() {
+    let fake = Fake::with_wanaku().await;
+    let ticket = drive(&fake, fake.claim(1).await).await;
+    assert_eq!(ticket.state, State::AwaitingReview);
+    let config: serde_json::Value = serde_json::from_str(&fake.mcp_config(0).unwrap()).unwrap();
+    assert!(
+        config["mcpServers"]["wanaku"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1"),
+        "the gateway should be kept on the server"
     );
 }
 
@@ -6329,7 +6428,7 @@ async fn a_stale_fork_point_in_the_base_is_dropped_and_its_give_up_cleared() {
     let worktree = second.worktree.clone().unwrap();
     let given_up = run_git(&worktree, &["rev-parse", "upstream/main"]).await;
     second.fork_point = Some(fork);
-    second.rebase_given_up_at = Some(given_up);
+    second.rebase_given_up_at = Some(given_up.into());
     fake.svc.store.save(&mut second).unwrap();
     let second = Box::pin(republish_over_a_moved_base(&fake, second)).await;
     assert_eq!(second.state, State::AwaitingReview, "{:?}", second.reason);

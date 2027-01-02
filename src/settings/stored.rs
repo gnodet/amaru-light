@@ -36,6 +36,10 @@ pub struct Policy {
     pub poll_interval: Option<Span>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<usize>,
+    /// Start no step that takes a worker, on any machine; see
+    /// [`DaemonSettings::paused`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_login: Option<String>,
     /// The time zone people read times in, by its IANA name. Unset: the
@@ -54,9 +58,10 @@ pub struct Policy {
 
 impl Policy {
     /// The policy keys, as the daemon file writes them.
-    pub const KEYS: [(&'static str, &'static str); 8] = [
+    pub const KEYS: [(&'static str, &'static str); 9] = [
         ("poll_interval", "poll_interval"),
         ("max_parallel", "max_parallel"),
+        ("paused", "paused"),
         ("bot_login", "bot_login"),
         ("timezone", "timezone"),
         ("guard_enabled", "guard.enabled"),
@@ -80,6 +85,7 @@ impl Policy {
         let set = [
             self.poll_interval.is_some(),
             self.max_parallel.is_some(),
+            self.paused.is_some(),
             self.bot_login.is_some(),
             self.timezone.is_some(),
             self.guard_enabled.is_some(),
@@ -125,9 +131,9 @@ impl Policy {
     /// Check the values.
     pub fn validate(&self) -> Result<()> {
         if let Some(n) = self.max_parallel
-            && !(1..=MAX_PARALLEL).contains(&n)
+            && n > MAX_PARALLEL
         {
-            bail!("max_parallel must be between 1 and {MAX_PARALLEL}");
+            bail!("max_parallel must be between 0 and {MAX_PARALLEL}");
         }
         if let Some(login) = &self.bot_login
             && (login.trim().is_empty() || login.contains(char::is_whitespace))
@@ -142,6 +148,7 @@ impl Policy {
         let default = DaemonSettings::default();
         daemon.poll_interval = self.poll_interval.unwrap_or(default.poll_interval);
         daemon.max_parallel = self.max_parallel.unwrap_or(default.max_parallel);
+        daemon.paused = self.paused.unwrap_or(default.paused);
         daemon.bot_login.clone_from(&self.bot_login);
         daemon.timezone = self.timezone;
         let (guard, default) = (&mut daemon.guard, GuardSettings::default());
@@ -168,13 +175,7 @@ impl Settings {
         let mut all = self.clone();
         all.daemon.agents.clear();
         all.projects.clear();
-        match stored.policy.validate() {
-            Ok(()) => stored.policy.apply(&mut all.daemon),
-            Err(e) => {
-                Policy::default().apply(&mut all.daemon);
-                all.sources.problems.push(format!("policy: {e:#}"));
-            }
-        }
+        self.compose_policy(&mut all, &stored.policy);
         for (name, runtime) in &stored.runtimes {
             match Self::validate_agent(name, runtime) {
                 Ok(()) => {
@@ -193,6 +194,29 @@ impl Settings {
             }
         }
         all
+    }
+
+    /// Put the stored `policy` in `all`, or the default when it does not
+    /// check out.
+    fn compose_policy(&self, all: &mut Self, policy: &Policy) {
+        match policy.validate() {
+            Ok(()) => policy.apply(&mut all.daemon),
+            Err(e) => {
+                Policy::default().apply(&mut all.daemon);
+                all.sources.problems.push(format!("policy: {e:#}"));
+            }
+        }
+        // `Policy::validate` checks one key at a time and cannot see the
+        // hosts, so the pair is checked here: a daemon that works on no
+        // ticket and has no host would never run anything.
+        if all.daemon.max_parallel == 0 && !all.daemon.hosts.enabled {
+            all.sources.problems.push(
+                "stored policy: max_parallel is 0 and hosts are off: nothing would run a \
+                 ticket; using the default"
+                    .to_owned(),
+            );
+            all.daemon.max_parallel = self.daemon.max_parallel;
+        }
     }
 }
 

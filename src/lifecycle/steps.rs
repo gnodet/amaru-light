@@ -699,7 +699,7 @@ impl Job<'_> {
             "reason".into(),
             self.ticket.summary.clone().unwrap_or_default(),
         ));
-        vars.push(("plan".into(), self.plan_section()));
+        vars.push(("plan".into(), self.plan_section().await?));
         let prompt = self.svc.prompts.render(name, &as_refs(&vars));
         // Appended, not a placeholder, so that an installation's own template
         // still carries the escalation's note (#31).
@@ -963,7 +963,7 @@ impl Job<'_> {
                 continue;
             }
             let cancel = self.cancel.clone();
-            if let Some(failure) = checks::run_one(check, worktree, cancel).await? {
+            if let Some(failure) = checks::run_one(self.site(), check, worktree, cancel).await? {
                 return Ok(Some(failure));
             }
             progress.pass(check);
@@ -1044,7 +1044,8 @@ impl Job<'_> {
                 return Ok(Some(failure));
             }
             self.log(&format!("running `{}` again", failure.name));
-            let again = checks::run(&checks[at..], &worktree, self.cancel.clone()).await?;
+            let again =
+                checks::run(self.site(), &checks[at..], &worktree, self.cancel.clone()).await?;
             let Some(next) = again.as_ref().filter(|f| f.timed_out()) else {
                 return Ok(again);
             };
@@ -1593,9 +1594,10 @@ impl Job<'_> {
             .workspace
             .summary(&self.worktree()?, &self.base_ref()?)
             .await?;
-        let text = self
-            .svc
-            .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log))?;
+        let plan = self.read_plan().await?;
+        let text =
+            self.svc
+                .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log, &plan))?;
         let Some(body) = description::replace(&pr.body, &text) else {
             self.log("the pull request's description has no block of Amaru's; leaving it as it is");
             return Ok(false);
@@ -1754,9 +1756,10 @@ impl Job<'_> {
             .workspace
             .summary(&worktree, &self.base_ref()?)
             .await?;
-        let body = self
-            .svc
-            .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log))?;
+        let plan = self.read_plan().await?;
+        let body =
+            self.svc
+                .redact_outgoing(&self.ticket, "pull request", &self.pr_body(&log, &plan))?;
         Ok(NewPullRequest {
             branch: branch.to_owned(),
             base: base.unwrap_or_else(|| self.project.base_branch.clone()),
@@ -1822,7 +1825,7 @@ impl Job<'_> {
         )
     }
 
-    fn pr_body(&self, log: &str) -> String {
+    fn pr_body(&self, log: &str, plan: &str) -> String {
         let t = &self.ticket;
         let link = self.pr_link();
         let supersedes = t
@@ -1838,7 +1841,7 @@ impl Job<'_> {
         let decisions = decisions(&t.assumptions);
         format!(
             "{link}{supersedes}{stacked}\n\n## Summary\n{summary}{decisions}{}\n\n## Commits\n{log}\n## Verification\n{}\n\n_Opened by Amaru Light._",
-            self.effort_section(),
+            self.effort_section(plan),
             self.verification(),
         )
     }
@@ -1880,13 +1883,13 @@ impl Job<'_> {
     /// The effort the ticket ran at and whether it was planned, for the pull
     /// request. Shown only when a project opted into the effort or plan phase,
     /// so a project that did not keeps today's pull request body.
-    fn effort_section(&self) -> String {
+    fn effort_section(&self, plan: &str) -> String {
         let opted_in = self.project.plan != crate::settings::Adaptive::Off
             || self.project.effort != crate::settings::EffortSettings::default();
         if !opted_in {
             return String::new();
         }
-        let planned = !self.read_plan().trim().is_empty();
+        let planned = !plan.trim().is_empty();
         let Some(effort) = self.ticket.effort.as_deref() else {
             return String::new();
         };

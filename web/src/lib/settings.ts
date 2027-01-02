@@ -26,6 +26,18 @@ export function importedText(count: number, file: string | null): string {
     : `${count} entities were imported from ${name}. Remove them from the file.`
 }
 
+/** What the daemon's machine takes on: up to `maxParallel` tickets at once;
+ *  at 0 none that is new, while it finishes those already there; nothing
+ *  while paused. */
+export function capacityText(maxParallel: number, finishing: number, paused: boolean): string {
+  if (paused) return 'paused: no step starts'
+  if (maxParallel === 0) {
+    if (!finishing) return 'no new ticket'
+    return `no new ticket · finishing ${finishing} ${finishing === 1 ? 'ticket' : 'tickets'}`
+  }
+  return `up to ${maxParallel} ${maxParallel === 1 ? 'ticket' : 'tickets'} at once`
+}
+
 /** A command line as the operator would type it. */
 export function commandLine(parts: readonly string[]): string {
   return parts

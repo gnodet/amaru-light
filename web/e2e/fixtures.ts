@@ -29,6 +29,7 @@ import type {
   Ticket,
   TicketCostView,
   TicketCounts,
+  HostView,
   TicketEvent,
   TicketEvents,
   TicketPage,
@@ -103,6 +104,7 @@ const project: Project = {
   reviewers: ['octocat'],
   waiting_for_sign_in: [],
   usage_limits: [limit],
+  agent_places: { claude: [{ name: 'local', ready: true }] },
   jira_token_set: false,
   settings: {
     repo: REPO,
@@ -249,6 +251,8 @@ export const info: Info = {
     state_dir: '/home/amaru/amaru',
     poll_interval: '60s',
     max_parallel: 2,
+    paused: false,
+    finishing: 0,
     gh: 'gh',
     github_host: 'github.com',
     bot_login: 'amaru-bot',
@@ -396,6 +400,7 @@ const tickets: Ticket[] = [
       escalations: ['lite'],
       review: { level: 'balanced', reasons: ['The change is more than a one-liner.'] },
     },
+    host: 'build-mac',
   }),
   ticket(2, 'AWAITING_REVIEW', 'Retry failed webhook deliveries', 40, {
     waiting_on: 'others',
@@ -410,6 +415,8 @@ const tickets: Ticket[] = [
     reason: 'The checks fail on a test that also fails on main.',
     blocked_from: 'CHECKING',
     blocked_at: at(90),
+    // A host that said hello and then went away.
+    host: 'spare-linux',
   }),
   ticket(4, 'QUEUED', 'Document the export command', 120, {
     agent: 'profile:software-architect',
@@ -419,6 +426,8 @@ const tickets: Ticket[] = [
     pr_number: 198,
     pr_url: `https://github.com/${REPO}/pull/198`,
     complete: true,
+    // A host the daemon has not seen since it started.
+    host: 'old-linux',
   }),
   // Its workflow waits for an approval on this page: no Unblock, no Publish,
   // and guidance waits for the answer.
@@ -617,6 +626,11 @@ const waitingOn = (side: string | null): TicketPage | null => {
   return side ? { tickets: found, total: found.length, page: 1, per_page: 50 } : null
 }
 
+const hosts: HostView[] = [
+  { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
+  { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: 3 },
+]
+
 const counts: TicketCounts = {
   by_state: {
     PREPARING: 1,
@@ -673,7 +687,15 @@ const eventList: TicketEvent[] = [
   },
 ]
 
-const events: TicketEvents = { events: eventList, has_more: false }
+/** A ticket's events: the shared list, with `HOST_ASSIGNED` for its own host when it has one. */
+function eventsOf(t: Ticket): TicketEvents {
+  const assigned: TicketEvent[] = t.host
+    ? [{ id: 8, at: at(30), kind: 'HOST_ASSIGNED', payload: { host: t.host } }]
+    : []
+  // After the wait for a slot, before the ticket starts preparing.
+  const events = [...eventList.slice(0, 3), ...assigned, ...eventList.slice(3)]
+  return { events, has_more: false }
+}
 
 const discussionEventList: TicketEvent[] = [
   {
@@ -1217,6 +1239,7 @@ const worktrees: Worktrees = {
       state: 'IMPLEMENTING',
       usage: 'active',
       build: { cleanable: false, cleaned_at: null },
+      host: null,
     },
     {
       repo: REPO,
@@ -1226,6 +1249,7 @@ const worktrees: Worktrees = {
       state: 'AWAITING_REVIEW',
       usage: 'active',
       build: { cleanable: true, cleaned_at: null },
+      host: null,
     },
     {
       repo: REPO,
@@ -1235,9 +1259,72 @@ const worktrees: Worktrees = {
       state: 'AWAITING_REVIEW',
       usage: 'active',
       build: { cleanable: false, cleaned_at: '2026-12-01T09:00:00Z' },
+      host: null,
     },
   ],
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },
+  hosts: [],
+}
+
+/** The Disk page with remote hosts: one online, one offline. */
+const HOSTED_FAILS = '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-98-flaky-test'
+const hostedWorktrees: Worktrees = {
+  worktrees: [
+    ...worktrees.worktrees,
+    {
+      repo: REPO,
+      path: '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-104-dark-mode',
+      ticket: 6,
+      reference: `${REPO}#104`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      build: null,
+      host: 'studio-mac',
+    },
+    {
+      repo: REPO,
+      path: '/Users/dev/amaru/repos/acme/widgets/worktrees/amaru-97-old-fix',
+      ticket: null,
+      reference: null,
+      state: null,
+      usage: 'leftover',
+      build: null,
+      host: 'studio-mac',
+    },
+    {
+      repo: REPO,
+      path: HOSTED_FAILS,
+      ticket: null,
+      reference: null,
+      state: null,
+      usage: 'leftover',
+      build: null,
+      host: 'studio-mac',
+    },
+  ],
+  disk: worktrees.disk,
+  hosts: [
+    {
+      name: 'studio-mac',
+      available: true,
+      disk: { size_bytes: 1_000_000_000_000, free_bytes: 120_000_000_000 },
+      error: null,
+    },
+    { name: 'travel-laptop', available: false, disk: null, error: 'offline' },
+  ],
+}
+
+/** What the Disk page with hosts gets, besides `ANSWERS`. */
+export const HOSTED_DISK: Record<string, Answer> = {
+  '/api/worktrees': hostedWorktrees,
+  '/api/worktrees/size': (url: URL) =>
+    url.searchParams.get('path') === HOSTED_FAILS
+      ? new Refused(503, 'host offline: studio-mac: no answer in time')
+      : {
+          path: url.searchParams.get('path'),
+          host: url.searchParams.get('host'),
+          bytes: 184_000_000,
+        },
 }
 
 /** An error answer: the status and the message the daemon sends. */
@@ -2220,6 +2307,7 @@ export const ANSWERS: Record<string, Answer> = {
     return { ...page, tickets: found, total: found.length }
   },
   '/api/tickets/counts': counts,
+  '/api/hosts': hosts,
   '/api/projects/events': activity,
   [`/api/runs/${run.id}`]: runDetail,
   [`/api/runs/${promotionRun.id}`]: promotionDetail,
@@ -2230,7 +2318,11 @@ export const ANSWERS: Record<string, Answer> = {
     interventions: [],
   },
   '/api/worktrees': worktrees,
-  '/api/worktrees/size': (url: URL) => ({ path: url.searchParams.get('path'), bytes: 184_000_000 }),
+  '/api/worktrees/size': (url: URL) => ({
+    path: url.searchParams.get('path'),
+    host: null,
+    bytes: 184_000_000,
+  }),
   '/api/resolve': (url: URL) => {
     const ref = url.searchParams.get('ref') ?? ''
     if (ref === `${JIRA_REPO}#7`)
@@ -2267,6 +2359,7 @@ export const ANSWERS: Record<string, Answer> = {
     effective: {
       poll_interval: '1m',
       max_parallel: 2,
+      paused: false,
       bot_login: 'amaru-bot',
       timezone: null,
       guard_enabled: false,
@@ -2275,6 +2368,10 @@ export const ANSWERS: Record<string, Answer> = {
       guard_timeout: '30s',
     },
     stored: { max_parallel: 2, bot_login: 'amaru-bot' },
+    // Hosts are on, and three tickets have their worktree on this machine:
+    // the hint for 0 tickets at once says so.
+    hosts_enabled: true,
+    finishing: 3,
   },
   '/api/secrets': {
     secrets: [{ name: 'CONTEXT7_API_KEY', set_at: '2026-11-20T09:00:00Z', from_env: false }],
@@ -2310,7 +2407,7 @@ export const ANSWERS: Record<string, Answer> = {
         `/api/tickets/${t.id}/events`,
         (url: URL) => {
           const noAfter = !url.searchParams.has('after')
-          return noAfter ? events : { events: [], has_more: false }
+          return noAfter ? eventsOf(t) : { events: [], has_more: false }
         },
       ],
       [`/api/costs/tickets/${t.id}`, costs],

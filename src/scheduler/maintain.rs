@@ -9,8 +9,8 @@ use crate::{
     lifecycle::{
         BLOCKED_LABEL, ReviewEnd, Services, drop_integration, drop_unused_integration, end_review,
         end_with_pull, ended_pull, finish, go_on, is_bot_notice, keep_last_notes, label_blocked,
-        poll_build, poll_review, poll_review_with, refresh_decision, resume_run,
-        stack_conflict_holds, try_label, unblock, unblocked_event, waiting_for, waits_on_page,
+        poll_build, poll_review_with, refresh_decision, resume_run, stack_conflict_holds,
+        try_label, unblock, unblocked_event, waiting_for, waits_on_page,
     },
     settings::Retention,
     ticket::{Kind, State, Ticket},
@@ -89,8 +89,8 @@ impl Scheduler {
             State::AwaitingReview => {
                 // The issue just read gives the dependencies a ticket on an
                 // integration branch follows, at no extra forge call.
-                let deps = Some(issue.blocked_by.as_slice());
-                Box::pin(poll_review_with(&self.svc(), ticket.clone(), deps)).await?;
+                self.reviewed(ticket, Some(issue.blocked_by.as_slice()))
+                    .await?;
                 Ok(())
             }
             _ => Box::pin(self.at_work(ticket)).await,
@@ -132,6 +132,15 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Poll the review of `ticket` with the services of where it runs, with
+    /// a host given a short time to answer; `deps` are its issue's
+    /// dependencies as just read, when there is an issue.
+    async fn reviewed(&self, ticket: &Ticket, deps: Option<&[u64]>) -> Result<Ticket> {
+        let svc = self.svc_for(ticket);
+        let poll = Box::pin(poll_review_with(&svc, ticket.clone(), deps));
+        self.quick(ticket, poll).await
+    }
+
     /// The pull request an adopted ticket works on, as it is now. Its own
     /// function, so that the reference to it stays out of
     /// `maintain_adopted`'s stack frame.
@@ -159,7 +168,7 @@ impl Scheduler {
             State::Blocked => Box::pin(self.stays_blocked(ticket)).await,
             State::AwaitingReview if self.has_guidance(&ticket)? => self.take_guidance(ticket),
             State::AwaitingReview => {
-                Box::pin(poll_review(&self.svc(), ticket)).await?;
+                self.reviewed(&ticket, None).await?;
                 Ok(())
             }
             _ => Box::pin(self.hear(&ticket)).await,
@@ -378,12 +387,7 @@ impl Scheduler {
         };
         if let Some(pr) = merged_upstream(&ticket, pr.as_ref()) {
             keep_last_notes(&self.svc(), &ticket, pr).await;
-            finish(&self.svc(), &mut ticket, &pr.head_sha).await?;
-            log(&format!(
-                "{}: pull request merged; done",
-                ticket.reference()
-            ));
-            return Ok(());
+            return self.merged_closed(ticket, &pr.head_sha).await;
         }
         let svc = self.svc();
         cancel_closed(&svc, &mut ticket)?;
@@ -398,6 +402,20 @@ impl Scheduler {
         if changed {
             svc.store.save(&mut ticket)?;
         }
+        Ok(())
+    }
+
+    /// The issue closed because its pull request merged, at `head`: the
+    /// ticket is done.
+    async fn merged_closed(&self, mut ticket: Ticket, head: &str) -> Result<()> {
+        let svc = self.svc_for(&ticket);
+        let stale = ticket.clone();
+        let finishing = Box::pin(finish(&svc, &mut ticket, head));
+        self.quick(&stale, finishing).await?;
+        log(&format!(
+            "{}: pull request merged; done",
+            ticket.reference()
+        ));
         Ok(())
     }
 
@@ -469,32 +487,42 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Remove the worktree of a ticket blocked for longer than the retention.
-    async fn clean_up(&self, mut ticket: Ticket) -> Result<()> {
+    /// Whether the ticket has been blocked for longer than the retention.
+    fn blocked_too_long(&self, ticket: &Ticket) -> Result<bool> {
         let svc = self.svc();
         let project = svc
             .settings
             .project(&ticket.repo)
             .context("unknown project")?;
         let Retention::For(keep) = project.workspace.keep_blocked else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(since) = ticket.blocked_at.as_deref() else {
-            return Ok(());
+            return Ok(false);
         };
         let since: DateTime<Utc> = since.parse()?;
-        let expired = Utc::now()
-            .signed_duration_since(since)
-            .to_std()
-            .unwrap_or_default()
-            >= keep;
-        if let (true, Some(worktree)) = (expired, ticket.worktree.take()) {
+        let blocked = Utc::now().signed_duration_since(since);
+        Ok(blocked.to_std().unwrap_or_default() >= keep)
+    }
+
+    /// Remove the worktree of a ticket blocked for longer than the retention.
+    async fn clean_up(&self, mut ticket: Ticket) -> Result<()> {
+        // A host that is away keeps its worktree until it is back.
+        let svc = match self.svc().for_ticket(&ticket, crate::lifecycle::QUICK_WAIT) {
+            Ok(svc) => svc,
+            Err(e) if e.is::<crate::site::HostGone>() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !self.blocked_too_long(&ticket)? {
+            return Ok(());
+        }
+        if let Some(worktree) = ticket.worktree.take() {
             // Saved first: a save refused as a conflict, as when a job just
             // started on the ticket, leaves the worktree to the job.
             self.svc().store.save(&mut ticket)?;
-            self.svc().workspace.remove(&ticket.repo, &worktree).await?;
+            svc.workspace.remove(&ticket.repo, &worktree).await?;
             // The Disk page may still show the worktree from before the removal.
-            svc.store.changes().publish(Notice::Worktrees);
+            self.svc().store.changes().publish(Notice::Worktrees);
             log(&format!(
                 "{}: removed the blocked worktree",
                 ticket.reference()

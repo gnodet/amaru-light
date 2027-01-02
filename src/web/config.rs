@@ -247,6 +247,7 @@ fn policy_view(web: &Web) -> Result<Value, ApiError> {
         "effective": {
             "poll_interval": span_text(d.poll_interval.0),
             "max_parallel": d.max_parallel,
+            "paused": d.paused,
             "bot_login": d.bot_login,
             "timezone": d.timezone,
             "guard_enabled": d.guard.enabled,
@@ -255,6 +256,12 @@ fn policy_view(web: &Web) -> Result<Value, ApiError> {
             "guard_timeout": span_text(d.guard.timeout.0),
         },
         "stored": web.svc.store.policy()?,
+        // The page offers 0 tickets at once only when a host could take
+        // them: a daemon with neither would never run anything.
+        "hosts_enabled": d.hosts.enabled,
+        // The unfinished tickets whose worktree is on the daemon's machine,
+        // which it still finishes at 0 tickets at once.
+        "finishing": super::host::Finishing::read(&web.svc)?.here,
     }))
 }
 
@@ -268,6 +275,9 @@ async fn save_policy(
 ) -> ApiResult<Value> {
     configure::save_policy(&web.svc, changes).map_err(|e| ApiError::rejected(&e))?;
     let web = applied(web)?;
+    // A resume, or a higher number, starts the waiting tickets now, not at
+    // the next poll.
+    web.svc.wake.notify_one();
     Ok(Json(policy_view(&web)?))
 }
 

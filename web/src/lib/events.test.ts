@@ -36,6 +36,12 @@ it('says what ended the rest after an error', () => {
   expect(describe(event('REST_ENDED', { by: 'review' })).text).toBe('New review: trying again now')
 })
 
+it('names the host a ticket was assigned to', () => {
+  const v = describe(event('HOST_ASSIGNED', { host: 'build-mac' }))
+  expect(v).toMatchObject({ tone: 'state', text: 'Runs on host build-mac' })
+  expect(v.hidden).toBeUndefined()
+})
+
 it('shows tool name and folds input', () => {
   const v = describe(event('AGENT_TOOL', { tool: 'Bash', input: 'cargo test\n--workspace' }))
   expect(v).toMatchObject({ tone: 'tool', text: 'Bash', fold: true, code: true })
@@ -509,6 +515,20 @@ it('says who holds the worker slots and where the ticket stands', () => {
   )
   expect(v.text).toBe('Waiting for a worker slot: 3rd of 9')
   expect(v.detail).toBe('Held by me/app#1 (PUBLISHING), me/app#2 (IMPLEMENTING)')
+})
+
+it('says that a worker slot wait comes from the pause', () => {
+  const v = describe(
+    event('WAITING_FOR_SLOT', {
+      state: 'CHECKING',
+      holders: [],
+      position: 1,
+      waiting: 1,
+      paused: true,
+    }),
+  )
+  expect(v.text).toBe('Waiting for a worker slot: 1st of 1')
+  expect(v.detail).toBe('The daemon is paused: no step starts until it is resumed')
 })
 
 it('reads worker slot waits recorded before the queue', () => {

@@ -233,6 +233,9 @@ export interface Ticket {
   pr_url: string | null
   branch_url: string | null
   agent: string | null
+  /** The remote host the ticket runs on, by name; absent on the daemon's own
+   *  machine. A finished ticket keeps it. */
+  host?: string | null
   /** Blocked for a workflow approval or required form, answered only on the page. */
   answer_on_page: boolean
   /** The usage limit its next turn waits for; it goes on by itself. */
@@ -298,6 +301,16 @@ export type ReviewBy = 'me' | 'others'
  * your next message, or its pull request waits for your review (in the
  * fork, or `review.by: me`) or for others'. */
 export type WaitingOn = 'you' | 'others'
+
+/** `GET /api/hosts` (`HostView` in src/host/hub.rs): a host that said hello
+ *  since the daemon started. Empty when hosts are disabled. */
+export interface HostView {
+  name: string
+  platform: string
+  online: boolean
+  /** The ticket that holds the host. */
+  ticket: number | null
+}
 
 export interface TicketEvent {
   id: number
@@ -550,6 +563,11 @@ export interface DaemonSettings {
   state_dir: string
   poll_interval: string
   max_parallel: number
+  /** No step that takes a worker starts on any machine. */
+  paused: boolean
+  /** Unfinished tickets whose worktree is on the daemon's machine: at
+   *  `max_parallel: 0` it still finishes them, one at a time. */
+  finishing: number
   gh: string
   /** The GitHub instance: github.com, or a GitHub Enterprise host. */
   github_host: string
@@ -583,11 +601,23 @@ export interface Project {
   waiting_for_sign_in: string[]
   /** Limits of the accounts its agents use. */
   usage_limits: UsageLimit[]
+  /** Where each of the project's agents stands, by agent name: the daemon's
+   *  machine (`local`) first, then every online host. */
+  agent_places: Record<string, AgentPlace[]>
   /** Whether the Jira token's environment variable is set; never the token. */
   jira_token_set: boolean
   settings: ProjectSettings
   /** The last access check since the daemon started, or `null`. */
   access: AccessReport | null
+}
+
+/** One place an agent may be signed in (src/web/api.rs): the daemon's own
+ *  machine, named `local`, or a connected host, named after the host. */
+export interface AgentPlace {
+  name: string
+  ready: boolean
+  /** What the last check said; absent when it has not run yet. */
+  detail?: string
 }
 
 /** `POST /api/projects/{owner}/{name}/access` (src/access.rs): whether the
@@ -943,8 +973,10 @@ export interface Worktree {
   reference: string | null
   state: TicketState | null
   usage: WorktreeUsage
-  /** Its build output, when its project sets `workspace.clean` and the worktree stays. */
+  /** Its build output, when its project sets `workspace.clean` and the worktree stays on the daemon's machine. */
   build: WorktreeBuild | null
+  /** The remote host it is on; `null` for the daemon's machine. */
+  host: string | null
 }
 
 export interface WorktreeBuild {
@@ -954,20 +986,40 @@ export interface WorktreeBuild {
   cleaned_at: string | null
 }
 
+export interface DiskSpace {
+  size_bytes: number
+  free_bytes: number
+}
+
+/** A remote host on the Disk page. */
+export interface HostDisk {
+  name: string
+  /** Whether its worktrees and disk could be read. */
+  available: boolean
+  disk: DiskSpace | null
+  /** Why it is unavailable. */
+  error: string | null
+}
+
 export interface Worktrees {
   worktrees: Worktree[]
-  disk: { size_bytes: number; free_bytes: number } | null
+  /** The daemon's machine. */
+  disk: DiskSpace | null
+  /** Each remote host the daemon knows; empty with hosts off. */
+  hosts: HostDisk[]
 }
 
 export interface WorktreeSize {
   path: string
+  host: string | null
   bytes: number
 }
 
 export interface Removed {
   repo: string
   path: string
-  bytes: number
+  /** `null` when it could not be measured. */
+  bytes: number | null
   error: string | null
 }
 
@@ -992,7 +1044,10 @@ export interface BuildFreed {
 export interface Cleaned {
   deleted: Removed[]
   failed: Removed[]
+  /** The bytes of the worktrees deleted whose size is known. */
   freed_bytes: number
+  /** How many worktrees deleted have no known size. */
+  unknown_sizes: number
 }
 
 /** One page of `GET /api/tickets?page=…`. */
@@ -1075,6 +1130,7 @@ export interface RepoLookup {
 export interface Policy {
   poll_interval?: string
   max_parallel?: number
+  paused?: boolean
   bot_login?: string
   timezone?: string
   guard_enabled?: boolean
@@ -1091,6 +1147,7 @@ export interface PolicyView {
   effective: {
     poll_interval: string
     max_parallel: number
+    paused: boolean
     bot_login: string | null
     timezone: string | null
     guard_enabled: boolean
@@ -1099,6 +1156,10 @@ export interface PolicyView {
     guard_timeout: string
   }
   stored: Policy
+  /** Hosts are on, so the daemon may take no new ticket of its own. */
+  hosts_enabled: boolean
+  /** Unfinished tickets whose worktree is on the daemon's machine. */
+  finishing: number
 }
 
 export interface SecretInfo {

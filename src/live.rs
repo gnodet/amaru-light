@@ -107,8 +107,8 @@ impl Live {
 
     /// Take new daemon file settings, read again after a change, and
     /// rebuild; what the file still declares moves into the database. The
-    /// state directory, the web address and the GitHub host stay as they were
-    /// until the next start.
+    /// state directory, the web address, the GitHub host and whether hosts
+    /// are enabled stay as they were until the next start.
     pub fn reload_file(&self, mut file: Settings) -> Result<Arc<Services>> {
         crate::configure::adopt(&self.current().store, &mut file)?;
         {
@@ -122,6 +122,14 @@ impl Live {
                 || old.github_host != file.daemon.github_host
             {
                 log("settings: state_dir, web.listen and github_host change at the next start");
+            }
+            // The hub is made once, at the start: hosts cannot be turned on
+            // or off by a reload.
+            if old.hosts.enabled != file.daemon.hosts.enabled {
+                log("settings: hosts.enabled changes at the next start");
+                // A stored `max_parallel: 0` then has no host to run its
+                // tickets: `Settings::compose` falls back to the default.
+                file.daemon.hosts.enabled = old.hosts.enabled;
             }
             file.daemon.state_dir.clone_from(&old.state_dir);
             file.daemon.web.listen.clone_from(&old.web.listen);
@@ -251,6 +259,26 @@ mod tests {
     use super::*;
     use crate::testing::Fake;
     use std::time::Duration;
+
+    /// The hub is made at the start, so a reload that turns hosts on keeps
+    /// them off: a stored `max_parallel: 0` would then leave nothing to run
+    /// a ticket, and the default holds instead.
+    #[tokio::test]
+    async fn a_reload_keeps_hosts_as_they_were_at_the_start() {
+        let fake = Fake::new("").await;
+        let live = Live::new(Services::clone(&fake.svc));
+        let none = crate::settings::Policy {
+            max_parallel: Some(0),
+            ..Default::default()
+        };
+        fake.svc.store.save_policy(&none).unwrap();
+        let mut file = live.file_settings().unwrap();
+        file.daemon.hosts.enabled = true;
+        let after = live.reload_file(file).unwrap();
+        assert!(!after.settings.daemon.hosts.enabled);
+        assert!(after.hub.is_none());
+        assert!(after.settings.daemon.max_parallel > 0);
+    }
 
     #[tokio::test]
     async fn a_reload_takes_stored_settings_and_keeps_the_state_dir() {
