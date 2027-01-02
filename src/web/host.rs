@@ -4,6 +4,11 @@
 //! (`AMARU_HOST_TOKEN`), never the page's token, and the page's token does
 //! not open it. Each request is a `POST` with a JSON body. An unknown
 //! session gets `410`: the host must say hello again.
+//!
+//! Every refusal is a JSON body `{"error": "..."}` (`web::error`), also a
+//! body the routes cannot read (`413`, `400`, `415`, `422`). Hosts rely on it:
+//! it is how they tell the daemon's refusal, which ends `amaru host`, from a
+//! reverse proxy's, which is a lost connection.
 
 use super::{Web, authorized, error};
 use crate::host::{
@@ -12,13 +17,13 @@ use crate::host::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, time::Duration};
 
 /// The environment variable that holds the token hosts present.
@@ -132,7 +137,22 @@ impl Finishing {
     }
 }
 
-async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
+/// A JSON request body, refused with the daemon's JSON error: axum's own
+/// answer is plain text, which a host would take for a proxy's.
+struct Body<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Self(body)),
+            Err(rejection) => Err(error(rejection.status(), &rejection.body_text())),
+        }
+    }
+}
+
+async fn hello(State(web): State<Web>, Body(h): Body<Hello>) -> Response {
     let Some(hub) = &web.svc.hub else {
         return disabled();
     };
@@ -156,7 +176,7 @@ async fn hello(State(web): State<Web>, Json(h): Json<Hello>) -> Response {
     }
 }
 
-async fn poll(State(web): State<Web>, Json(p): Json<Poll>) -> Response {
+async fn poll(State(web): State<Web>, Body(p): Body<Poll>) -> Response {
     let Some(hub) = &web.svc.hub else {
         return disabled();
     };
@@ -166,7 +186,7 @@ async fn poll(State(web): State<Web>, Json(p): Json<Poll>) -> Response {
     }
 }
 
-async fn lines(State(web): State<Web>, Json(l): Json<Lines>) -> Response {
+async fn lines(State(web): State<Web>, Body(l): Body<Lines>) -> Response {
     let Some(hub) = &web.svc.hub else {
         return disabled();
     };
@@ -176,7 +196,7 @@ async fn lines(State(web): State<Web>, Json(l): Json<Lines>) -> Response {
     }
 }
 
-async fn done(State(web): State<Web>, Json(d): Json<Done>) -> Response {
+async fn done(State(web): State<Web>, Body(d): Body<Done>) -> Response {
     let Some(hub) = &web.svc.hub else {
         return disabled();
     };
@@ -401,6 +421,49 @@ mod tests {
         hello["protocol"] = json!(PROTOCOL + 1);
         let (status, _) = send(&app, post("/host/v1/hello", Some(HOST), &hello)).await;
         assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+    }
+
+    /// What the daemon answers, with the content type, as a host reads it.
+    async fn answer(app: &Router, request: Request<Body>) -> (u16, String, String) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let kind = response.headers().get(header::CONTENT_TYPE);
+        let kind = kind
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, kind, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn every_refusal_is_a_json_error() {
+        let (app, _) = app().await;
+        let wrong = post("/host/v1/hello", Some("wrong"), &hello_body("m"));
+        let mut old = hello_body("m");
+        old["protocol"] = json!(PROTOCOL + 1);
+        let protocol = post("/host/v1/hello", Some(HOST), &old);
+        let big = Request::post("/host/v1/done")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {HOST}"))
+            .body(Body::from(vec![b' '; super::BODY_LIMIT + 1]))
+            .unwrap();
+        let cases = [(wrong, 401), (protocol, 426), (big, 413)];
+        for (request, expected) in cases {
+            let (status, kind, text) = answer(&app, request).await;
+            assert_eq!(status, expected, "{text}");
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert!(body["error"].is_string(), "{status}: {text}");
+            assert!(
+                crate::host::client::stops_the_host(status, &kind, &text),
+                "a host takes the daemon's {status} for its refusal: {text}"
+            );
+        }
+        // A body the route cannot read is refused the same way.
+        let bad = post("/host/v1/poll", Some(HOST), &json!({"nope": 1}));
+        let (status, _, text) = answer(&app, bad).await;
+        assert_eq!(status, 422);
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert!(body["error"].is_string(), "{text}");
     }
 
     #[tokio::test]
