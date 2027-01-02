@@ -922,6 +922,14 @@ async fn a_finished_sign_in_clears_the_rejections_of_its_login() {
     // fails while it is signed out.
     let agent = settings.daemon.agents.get_mut("claude").unwrap();
     agent.login = Some(vec!["auth".into(), "status".into()]);
+    // Not a cloud runtime, whatever the machine running the tests sets: a
+    // runtime's own value wins over the daemon's environment.
+    agent
+        .env
+        .insert("CLAUDE_CODE_USE_VERTEX".into(), "0".into());
+    agent
+        .env
+        .insert("CLAUDE_CODE_USE_BEDROCK".into(), "0".into());
     Arc::get_mut(&mut fake.svc).unwrap().settings = Arc::new(settings);
     let app = router(Arc::clone(&fake.svc), None);
     let resolved = fake.svc.resolve("claude").unwrap();
@@ -1097,6 +1105,7 @@ async fn frees_the_build_output_of_reviewed_worktrees() {
     std::fs::write(worktree.join("target/big"), vec![0u8; 8192]).unwrap();
     let (_, body) = call(&app, get("/api/worktrees")).await;
     assert_eq!(body["worktrees"][0]["build"]["cleanable"], true);
+    assert_eq!(body["worktrees"][0]["build"]["freed"], false);
     assert_eq!(body["worktrees"][0]["build"]["cleaned_at"], Value::Null);
 
     let dry = r#"{"build":true,"dry_run":true}"#;
@@ -1114,6 +1123,37 @@ async fn frees_the_build_output_of_reviewed_worktrees() {
     assert!(worktree.exists() && !worktree.join("target").exists());
     let (_, body) = call(&app, get("/api/worktrees")).await;
     assert_eq!(body["worktrees"][0]["build"]["cleanable"], false);
+    assert!(body["worktrees"][0]["build"]["cleaned_at"].is_string());
+}
+
+/// A freed worktree shows as freed only while nothing happened on its ticket.
+#[tokio::test]
+async fn shows_the_build_output_freed_only_until_the_ticket_moves() {
+    let extra = "workspace:\n  clean: {run: \"rm -rf target\"}\n";
+    let fake = Fake::with_project("", extra).await;
+    let app = router(Arc::clone(&fake.svc), None);
+    let ticket = fake.drive(fake.claim(1).await).await;
+    let (status, body) = call(&app, post("/api/worktrees/clean", r#"{"build":true}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["freed"], true);
+
+    // Waiting for a slot builds nothing: still freed.
+    let waiting = json!({ "state": "CHECKING", "position": 1 });
+    let kind = crate::scheduler::WAITING_FOR_SLOT;
+    fake.svc.store.event(ticket.id, kind, &waiting).unwrap();
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["freed"], true);
+
+    // Something happens on the ticket: it may have built again.
+    let guidance = json!({ "text": "rebuild" });
+    fake.svc
+        .store
+        .event(ticket.id, "GUIDANCE", &guidance)
+        .unwrap();
+    let (_, body) = call(&app, get("/api/worktrees")).await;
+    assert_eq!(body["worktrees"][0]["build"]["freed"], false);
+    assert_eq!(body["worktrees"][0]["build"]["cleanable"], true);
     assert!(body["worktrees"][0]["build"]["cleaned_at"].is_string());
 }
 

@@ -146,8 +146,9 @@ enum Command {
         /// for a review, and of blocked ones still kept, with each project's
         /// `workspace.clean` command; the checkout, the branch and
         /// uncommitted work stay. It cannot see the jobs of a running daemon:
-        /// it relies on the tickets' states alone, so prefer the Disk page
-        /// while one runs.
+        /// it relies on the tickets' states alone, and leaves alone the
+        /// tickets waiting for a worker slot. Prefer the Disk page while one
+        /// runs: it frees those too.
         #[arg(long, conflicts_with = "blocked")]
         build: bool,
         /// List what would be deleted or freed, and change nothing.
@@ -662,7 +663,9 @@ async fn clean(svc: &Services, blocked: bool, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Free the build output of the worktrees kept for review or blocked.
+/// Free the build output of the worktrees kept for review or blocked. This
+/// process has no queue of its own, so tickets waiting for a slot in a
+/// running daemon are left alone.
 async fn free_build(svc: &Services, dry_run: bool) -> Result<()> {
     let options = cleanup::Free {
         dry_run,

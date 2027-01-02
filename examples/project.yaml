@@ -104,9 +104,10 @@ backport:
 
 workspace:
   keep_blocked: 7d         # e.g. 0, 7d or forever
-  # How to free the build output of the worktrees kept for review, and of
-  # blocked ones still kept. Absent: never freed. The checkout, the branch
-  # and uncommitted work stay; a review round that resumes builds again.
+  # How to free the build output of the worktrees kept for review, of
+  # blocked ones still kept, and of tickets waiting for a worker slot.
+  # Absent: never freed. The checkout, the branch and uncommitted work stay;
+  # the ticket's next step builds again.
   # Never run in the checkout of a pull request Amaru reviews, which nobody
   # vouched for. A failed command waits for the ticket to move, or 6 hours.
   # clean:

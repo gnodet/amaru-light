@@ -1043,7 +1043,7 @@ const worktrees: Worktrees = {
       reference: `${REPO}#101`,
       state: 'IMPLEMENTING',
       usage: 'active',
-      build: { cleanable: false, cleaned_at: null },
+      build: { cleanable: false, freed: false, cleaned_at: null },
     },
     {
       repo: REPO,
@@ -1052,7 +1052,7 @@ const worktrees: Worktrees = {
       reference: `${REPO}#98`,
       state: 'AWAITING_REVIEW',
       usage: 'active',
-      build: { cleanable: true, cleaned_at: null },
+      build: { cleanable: true, freed: false, cleaned_at: null },
     },
     {
       repo: REPO,
@@ -1061,7 +1061,27 @@ const worktrees: Worktrees = {
       reference: `${REPO}#95`,
       state: 'AWAITING_REVIEW',
       usage: 'active',
-      build: { cleanable: false, cleaned_at: '2026-12-01T09:00:00Z' },
+      build: { cleanable: false, freed: true, cleaned_at: '2026-12-01T09:00:00Z' },
+    },
+    // Freed, then built again: no "Build freed" line.
+    {
+      repo: REPO,
+      path: '/home/amaru/amaru/worktrees/acme-widgets-93',
+      ticket: 6,
+      reference: `${REPO}#93`,
+      state: 'AWAITING_REVIEW',
+      usage: 'active',
+      build: { cleanable: true, freed: false, cleaned_at: '2026-11-28T16:00:00Z' },
+    },
+    // Its job waits for a worker slot: its build output can be freed.
+    {
+      repo: REPO,
+      path: '/home/amaru/amaru/worktrees/acme-widgets-91',
+      ticket: 7,
+      reference: `${REPO}#91`,
+      state: 'CHECKING',
+      usage: 'active',
+      build: { cleanable: true, freed: false, cleaned_at: null },
     },
   ],
   disk: { size_bytes: 500_000_000_000, free_bytes: 320_000_000_000 },

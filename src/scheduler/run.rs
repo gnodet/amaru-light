@@ -21,6 +21,15 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// The ticket event of a job that waits for a worker slot. It is no activity
+/// on the ticket: the build output of a ticket that only waits can be freed
+/// (see [`crate::cleanup::free_build`]).
+pub(crate) const WAITING_FOR_SLOT: &str = "WAITING_FOR_SLOT";
+
+/// How often a job that got its slot checks whether the clean of its build
+/// output is over.
+const CLEAN_POLL: Duration = Duration::from_millis(200);
+
 /// What a dispatched job needs about its worker slot.
 struct Seat {
     /// Whether the ticket takes a slot.
@@ -115,6 +124,11 @@ impl Scheduler {
             Some(take) => self.leave_queue(&ticket, take, cancel.clone()).await,
             None => None,
         };
+        // The build output of a ticket that waited may be being freed: build
+        // nothing under the clean, and keep the slot meanwhile.
+        if slot.is_some() {
+            self.until_cleaned(id, cancel.clone()).await;
+        }
         let yielded = Arc::new(AtomicBool::new(false));
         let outranked = worker.then(|| self.outranked(seat.bonus, &yielded));
         // The ticket may have waited for the slot for a long time; work on
@@ -301,7 +315,7 @@ impl Scheduler {
         log_err(
             self.svc().store.event(
                 ticket.id,
-                "WAITING_FOR_SLOT",
+                WAITING_FOR_SLOT,
                 &json!({
                     "state": ticket.state,
                     "holders": holders,
@@ -505,10 +519,30 @@ impl Scheduler {
         !project.is_some_and(|p| !self.can_run(p, ticket)) && !self.waits_for_limit(ticket)
     }
 
-    /// Whether the ticket's build output is being freed: it starts at the
-    /// next poll after, so that it does not build under the clean.
+    /// Whether the ticket's build output is being freed: `dispatch` starts
+    /// it at the next poll after, and a job that got its slot meanwhile waits
+    /// in [`Self::until_cleaned`], so that it does not build under the clean.
     fn cleaning(&self, id: i64) -> bool {
         lock(&self.svc().cleaning).contains(&id)
+    }
+
+    /// Wait, holding the slot, while the ticket's build output is being
+    /// freed; a cancel ends the wait early. The clean claims the ticket before
+    /// it reads the queue, and the queue grants the slot before this reads the
+    /// claim, each under a lock: one side always sees the other.
+    async fn until_cleaned(&self, id: i64, mut stop: watch::Receiver<bool>) {
+        while self.cleaning(id) && !*stop.borrow() {
+            tokio::select! {
+                () = tokio::time::sleep(CLEAN_POLL) => {}
+                changed = stop.changed() => if changed.is_err() {
+                    // Nobody can cancel the job any more: wait the clean out.
+                    while self.cleaning(id) {
+                        tokio::time::sleep(CLEAN_POLL).await;
+                    }
+                    return;
+                },
+            }
+        }
     }
 }
 

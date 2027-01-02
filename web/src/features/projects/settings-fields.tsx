@@ -1201,7 +1201,7 @@ export function WorkspaceFields({ value: p, onChange, disabled }: FieldsProps) {
         <Field
           id="settings-clean"
           label="Free build output with"
-          hint="Optional: run in worktrees kept for review or blocked, never in pull requests Amaru reviews. The checkout and uncommitted work stay."
+          hint="Optional: run in worktrees kept for review, blocked or waiting for a slot, never in pull requests Amaru reviews. The checkout and uncommitted work stay."
         >
           <Input
             id="settings-clean"
