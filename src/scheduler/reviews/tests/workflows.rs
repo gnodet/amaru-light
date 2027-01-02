@@ -69,7 +69,7 @@ fn map_two_steps(fake: &Fake) {
 
 /// Map `gated` to a review that a person approves before it is posted, and
 /// that waits for new commits when they do not.
-fn map_gated(fake: &Fake) {
+pub(super) fn map_gated(fake: &Fake) {
     let nodes = [
         step("review", "review", ""),
         approval(),
@@ -89,13 +89,13 @@ fn map_gated(fake: &Fake) {
     map(fake, "gated", &nodes, &edges);
 }
 
-async fn push_labelled(fake: &Fake, number: u64, labels: &[&str]) {
+pub(super) async fn push_labelled(fake: &Fake, number: u64, labels: &[&str]) {
     fake.push_pull(number, "parser.txt", "new").await;
     let labels: Vec<String> = labels.iter().map(|&l| l.to_owned()).collect();
     fake.update_pull(number, |p| p.labels.clone_from(&labels));
 }
 
-fn run_of(fake: &Fake, ticket: &Ticket) -> Run {
+pub(super) fn run_of(fake: &Fake, ticket: &Ticket) -> Run {
     let query = RunQuery {
         ticket: Some(ticket.id),
         limit: 1,
@@ -673,4 +673,43 @@ async fn a_declined_review_stays_declined() {
     fake.ask_review(300, "amaru-bot");
     settle(&scheduler).await;
     assert_ne!(latest(&fake).id, first.id, "a new request asks again");
+}
+
+/// The author answers the review while a round runs, after its reviewer read
+/// the pull request: the answer starts the next round, and a person who
+/// declines that one is not asked about it again.
+#[tokio::test]
+async fn an_answer_written_during_a_round_starts_the_next() {
+    let (fake, scheduler) = reviewing_as_the_bot(", max_rounds: 3").await;
+    map_gated(&fake);
+    push_labelled(&fake, 300, &["gated"]).await;
+    settle(&scheduler).await;
+    assert_eq!(latest(&fake).state, State::Blocked, "the reviewer read it");
+    let mut root = super::review_feedback("line-1");
+    root.author = "amaru-bot".into();
+    root.thread_root = Some(1);
+    let answer = Feedback {
+        id: "line-2".into(),
+        author: "contributor".into(),
+        ..root.clone()
+    };
+    fake.forge.state().feedback.extend([root, answer]);
+    answer_approval(&fake, false).await;
+    settle(&scheduler).await;
+    settle(&scheduler).await;
+    assert_eq!(latest(&fake).state, State::Blocked, "the answer asks");
+    let store = &fake.svc.store;
+    let rounds = store.events_of_kind(latest(&fake).id, "ROUND_REQUESTED");
+    let last = rounds.unwrap().pop().unwrap().payload;
+    assert_eq!(last["because"], "replies");
+    answer_approval(&fake, false).await;
+    for _ in 0..3 {
+        settle(&scheduler).await;
+    }
+    assert_eq!(latest(&fake).state, State::AwaitingReview, "asked once");
+    assert_eq!(reviews(&fake), []);
+}
+
+async fn answer_approval(fake: &Fake, approved: bool) {
+    answer(fake, &json!({ "approved": approved })).await;
 }

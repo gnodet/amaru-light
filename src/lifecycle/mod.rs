@@ -28,6 +28,7 @@ mod read_only;
 mod rerun;
 mod resolve;
 mod review;
+mod reviewer;
 mod risk;
 mod scope;
 mod screen;
@@ -79,7 +80,7 @@ pub use limit::{LimitStop, UsageLimited};
 pub use mcp::McpChoice;
 pub use notice::is_bot_notice;
 pub use plan::PLAN_FILE;
-pub use pr_review::asked_again;
+pub use pr_review::{PostedRound, asked_again, last_findings, posted_rounds};
 pub use promote::parent_not_done;
 pub use resolve::{Resolved, default_account, login_of};
 use review::release;
@@ -87,6 +88,7 @@ pub use review::{
     end_with_pull, ended_pull, finish, new_reviews, poll_review, poll_review_with,
     waits_for_reviewers,
 };
+pub use reviewer::Reviewer;
 pub use stack::{
     delete_owed_integrations, drop_integration, drop_unused_integration, parent_ticket,
     stack_conflict_holds,
@@ -113,6 +115,9 @@ pub struct Services {
     /// holds their issues.
     pub pulls: Arc<dyn TicketSource>,
     pub forge: Arc<dyn Forge>,
+    /// The second account that posts the reviews of pull requests, when the
+    /// daemon has one (`review_token_env`). Set at the start.
+    pub reviewer: Option<Arc<Reviewer>>,
     pub workspace: Workspace,
     pub prompts: Prompts,
     /// The built-in prompt guard loaded in memory, when the guard is on and
@@ -405,7 +410,7 @@ impl Services {
             String::new(),
             origin,
         ));
-        ticket.data = crate::ticket::TicketData::Review;
+        ticket.data = crate::ticket::TicketData::Review(Box::default());
         self.reviewers(project, &ticket)
     }
 

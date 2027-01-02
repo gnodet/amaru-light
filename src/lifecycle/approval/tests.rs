@@ -35,6 +35,7 @@ fn item(id: &str, author: &str, review: Option<ReviewState>) -> Feedback {
         ci_run: None,
         review,
         url: None,
+        written_at: None,
     }
 }
 

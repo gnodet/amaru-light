@@ -93,9 +93,11 @@ export const noPrReview: PrReviewSettings = {
   requested_from: [],
   agents: [],
   max_rounds: 1,
+  quiet_period: '10m',
   verdict: false,
   access: 'read_only',
   footers: { approve: '', request_changes: '', comment: '' },
+  own: false,
 }
 
 /** What a project without `backport` settings has: it takes none. */
@@ -364,4 +366,11 @@ export function changedSections(
       (s === 'accounts' && accounts.length > 0) ||
       JSON.stringify(PICK[s](saved)) !== JSON.stringify(PICK[s](next)),
   )
+}
+
+/** `pr_review.max_open` from what the field holds: a whole number of 1 or more,
+ *  or `undefined`, no limit, for anything else. */
+export function maxOpen(text: string): number | undefined {
+  const n = Math.floor(Number(text))
+  return text.trim() !== '' && Number.isFinite(n) && n >= 1 ? n : undefined
 }

@@ -220,6 +220,7 @@ fn line_comment(id: &str) -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 

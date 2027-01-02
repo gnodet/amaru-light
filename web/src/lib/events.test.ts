@@ -420,6 +420,18 @@ it('says until when a review round waits for reviewers', () => {
   )
 })
 
+it('says when a review round waits for the author instead', () => {
+  const at = '2026-01-01T20:40:00Z'
+  const payload = { feedback: ['commits'], until: '2026-01-01T20:50:00Z', author: true }
+  const v = events.describe({ ...event('ROUND_WAITS', payload), at }, 'America/Sao_Paulo')
+  expect(v.text).toBe(
+    'The review round waits for the author to finish answering and pushing, until 17:50 (America/Sao_Paulo)',
+  )
+  expect(describe(event('ROUND_REQUESTED', { because: 'replies' })).text).toBe(
+    'The author answered the review',
+  )
+})
+
 it('names the reviewers a re-request went to', () => {
   const v = describe(event('REVIEW_REREQUESTED', { reviewers: ['me', 'you'] }))
   expect(v).toMatchObject({ tone: 'quiet', kind: 'review rerequested' })
@@ -713,4 +725,14 @@ it('names the host build output was freed on, and never shows an unknown size as
   expect(freed.text).toBe('Freed the build output of the worktree on mac (size unknown)')
   const failed = describe(event('BUILD_CLEAN_FAILED', { path: '/w/a', host: 'mac', error: 'x' }))
   expect(failed.text).toContain('on mac')
+})
+
+it('says a review ended because a ticket adopted its pull request', () => {
+  expect(describe(event('CANCELLED', { by: 'adoption' })).text).toBe(
+    'The review ended: a ticket adopted the pull request',
+  )
+  expect(describe(event('CANCELLED', {})).text).toBe('Cancelled by the operator')
+  expect(describe(event('ADOPTED_FROM_REVIEW', { review: 7, findings: 2 })).text).toBe(
+    'Adopted from the review in ticket 7, with 2 findings',
+  )
 })

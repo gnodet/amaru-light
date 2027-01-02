@@ -2405,6 +2405,7 @@ mod marketplaces;
 mod mcp;
 mod notifications;
 mod plugins;
+mod reviews;
 mod wanaku;
 
 #[tokio::test]

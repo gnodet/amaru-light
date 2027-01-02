@@ -77,6 +77,7 @@ mod tests {
             ci_run: None,
             review: None,
             url: None,
+            written_at: None,
         }
     }
 

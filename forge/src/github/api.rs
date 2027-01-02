@@ -6,7 +6,7 @@
 //! its flags and its output, stays in this file.
 
 use amaru_support::process::{self, Exit, OutOfTime, Unreachable, says_no_connection};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, time::Duration};
@@ -179,6 +179,9 @@ pub struct GhCli {
     program: String,
     /// Variables for `gh`, over those of this process.
     env: BTreeMap<String, String>,
+    /// The variable, or stored secret, whose token `gh` signs in with instead
+    /// of the bot's: read at each call, so that a new one counts at once.
+    token_from: Option<String>,
     timeout: Duration,
 }
 
@@ -196,8 +199,31 @@ impl GhCli {
         Self {
             program,
             env: BTreeMap::new(),
+            token_from: None,
             timeout: Duration::from_secs(120),
         }
+    }
+
+    /// Sign in with the token in the variable or stored secret `name`, on every
+    /// GitHub instance, instead of the bot's.
+    #[must_use]
+    pub fn signed_in_from(mut self, name: String) -> Self {
+        self.token_from = Some(name);
+        self
+    }
+
+    /// The variables `gh` gets: those given, and the token to sign in with.
+    fn env(&self) -> Result<BTreeMap<String, String>> {
+        let mut env = self.env.clone();
+        if let Some(name) = &self.token_from {
+            let token = process::env_var(name)
+                .with_context(|| format!("{name}, the reviewing account's token, is not set"))?;
+            // `gh` reads the second on GitHub Enterprise Server, the first elsewhere.
+            for var in ["GH_TOKEN", "GH_ENTERPRISE_TOKEN"] {
+                env.insert(var.to_owned(), token.clone());
+            }
+        }
+        Ok(env)
     }
 
     /// Give `gh` these variables too, such as the token to sign in with.
@@ -370,7 +396,7 @@ impl GitHubApi for GhCli {
             program: self.program.clone(),
             args: args(request, stdin.is_some()),
             stdin,
-            env: self.env.clone(),
+            env: self.env()?,
             cwd: std::env::temp_dir(),
             timeout: self.timeout,
             ..process::Spec::default()

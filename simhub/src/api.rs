@@ -1779,6 +1779,7 @@ fn thread_comment_json(pr: &Pr, c: &Comment) -> Value {
         "originalLine": c.line,
         "originalStartLine": Value::Null,
         "originalCommit": { "oid": c.commit },
+        "createdAt": c.created_at,
         "url": model::page_of(c),
         "pullRequestReview": { "state": review.unwrap_or("COMMENTED") },
         "state": c.state.as_deref().unwrap_or("SUBMITTED"),

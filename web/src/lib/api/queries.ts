@@ -69,14 +69,20 @@ const OUTPUT_POLL_MS = 1_500
  *  walks the disk. */
 export const ON_DEMAND = { onDemand: true }
 
+/** The goal the tickets counted have, or the one they do not have. */
+export interface GoalFilter {
+  goal?: string
+  not_goal?: string
+}
+
 export const keys = {
   info: ['info'] as const,
   tickets: ['tickets'] as const,
   ticketPages: ['tickets', 'page'] as const,
   ticketPage: (params: string) => ['tickets', 'page', params] as const,
   ticketCountsAll: ['tickets', 'counts'] as const,
-  ticketCounts: (repo: string | undefined, kind?: string) =>
-    ['tickets', 'counts', repo ?? '', ...(kind ? [kind] : [])] as const,
+  ticketCounts: (repo: string | undefined, kind?: string, goals: GoalFilter = {}) =>
+    ['tickets', 'counts', repo ?? '', kind ?? '', goals.goal ?? '', goals.not_goal ?? ''] as const,
   projects: ['projects'] as const,
   projectEvents: (repo: string) => ['projects', repo, 'events'] as const,
   ticket: (id: number) => ['tickets', id] as const,
@@ -150,15 +156,19 @@ export const ticketPageQuery = (params: string) =>
 
 /**
  * Every ticket by state, and the unfinished ones by agent; of one project or of
- * all. With a `kind`, only the tickets of that kind count as waiting.
+ * all. With a `kind`, only the tickets of that kind count as waiting; with a
+ * `goal`, only the tickets of that goal count, and with `not_goal` those of that
+ * goal do not.
  */
-export const ticketCountsQuery = (repo?: string, kind?: string) =>
+export const ticketCountsQuery = (repo?: string, kind?: string, goals: GoalFilter = {}) =>
   queryOptions({
-    queryKey: keys.ticketCounts(repo, kind),
+    queryKey: keys.ticketCounts(repo, kind, goals),
     queryFn: () => {
       const params = new URLSearchParams()
       if (repo) params.set('repo', repo)
       if (kind) params.set('kind', kind)
+      if (goals.goal) params.set('goal', goals.goal)
+      if (goals.not_goal) params.set('not_goal', goals.not_goal)
       const query = params.toString()
       return api.get<TicketCounts>(`/api/tickets/counts${query ? `?${query}` : ''}`)
     },

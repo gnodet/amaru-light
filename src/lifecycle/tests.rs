@@ -1854,6 +1854,7 @@ fn feedback(id: &str, author: &str) -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 
@@ -2673,6 +2674,7 @@ fn rebase_review() -> Feedback {
         ci_run: None,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 

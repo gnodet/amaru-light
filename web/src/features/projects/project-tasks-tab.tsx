@@ -14,7 +14,7 @@ export function ProjectTasksTab({
   onFilters: (next: TicketFilters) => void
 }) {
   const { project, info } = useProject()
-  const counts = useQuery(ticketCountsQuery(project.repo))
+  const counts = useQuery(ticketCountsQuery(project.repo, undefined, { not_goal: 'review' }))
   return (
     <>
       <GroupCounters

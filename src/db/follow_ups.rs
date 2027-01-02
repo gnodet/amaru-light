@@ -87,13 +87,37 @@ impl Store {
     /// possible follow-ups of the ticket, except those it has already. The ids of
     /// the new ones.
     pub fn add_follow_ups(&self, ticket: i64, pr: u64, notes: &[Feedback]) -> Result<Vec<String>> {
+        self.add_with_status(ticket, pr, notes, FollowUpStatus::Open)
+    }
+
+    /// Keep `notes` of the pull request `pr` as feedback the ticket has to
+    /// address, as if a person had asked to fix each: the findings of a review
+    /// that the ticket took over. The ids of the new ones.
+    pub fn hand_over(&self, ticket: i64, pr: u64, notes: &[Feedback]) -> Result<Vec<String>> {
+        self.add_with_status(ticket, pr, notes, FollowUpStatus::Fix)
+    }
+
+    fn add_with_status(
+        &self,
+        ticket: i64,
+        pr: u64,
+        notes: &[Feedback],
+        status: FollowUpStatus,
+    ) -> Result<Vec<String>> {
         self.write(|c| {
             let mut new = Vec::new();
             for note in notes {
                 let added = c.execute(
                     "INSERT INTO follow_ups (ticket_id, feedback_id, at, feedback, status, pr_number)
-                     VALUES (?1, ?2, ?3, ?4, 'open', ?5) ON CONFLICT DO NOTHING",
-                    params![ticket, note.id, now(), serde_json::to_string(note)?, pr],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    params![
+                        ticket,
+                        note.id,
+                        now(),
+                        serde_json::to_string(note)?,
+                        status.as_str(),
+                        pr
+                    ],
                 )?;
                 if added > 0 {
                     new.push(note.id.clone());
@@ -179,6 +203,7 @@ mod tests {
             ci_run: None,
             review: Some(crate::forge::ReviewState::Approved),
             url: None,
+            written_at: None,
         }
     }
 

@@ -25,6 +25,7 @@ fn failed(id: &str, run: Option<u64>) -> Feedback {
         ci_run: run,
         review: None,
         url: None,
+        written_at: None,
     }
 }
 

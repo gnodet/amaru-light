@@ -10,6 +10,10 @@ use crate::{
 };
 use std::sync::Arc;
 
+mod account;
+mod adopt;
+mod answers;
+mod limit;
 mod lines;
 mod workflows;
 
@@ -18,13 +22,23 @@ const APPROVE: &str =
     r#"{"contract":2,"outcome":"completed","summary":"Good","outputs":{"verdict":"approve"}}"#;
 
 /// A project that reviews pull requests, `extra` being the rest of its
-/// `pr_review`, after its first poll.
+/// `pr_review`, after its first poll. A round starts at the first push or
+/// answer, unless `extra` sets a `quiet_period`.
 async fn reviewing(extra: &str) -> (Fake, Arc<Scheduler>) {
-    let project = format!("pr_review: {{enabled: true{extra}}}\n");
+    let project = format!("pr_review: {{enabled: true{}{extra}}}\n", at_once(extra));
     let fake = Fake::with_project("", &project).await;
     let scheduler = scheduler(&fake, Intake::Autonomous);
     settle(&scheduler).await;
     (fake, scheduler)
+}
+
+/// `quiet_period: 0` unless `extra` sets one.
+fn at_once(extra: &str) -> &'static str {
+    if extra.contains("quiet_period") {
+        ""
+    } else {
+        ", quiet_period: 0"
+    }
 }
 
 fn reviews(fake: &Fake) -> Vec<NewReview> {
@@ -225,7 +239,10 @@ async fn a_reviewed_pull_request_asks_nobody_for_a_review() {
 /// A project whose bot is `amaru-bot`, which also submits the reviews, so that
 /// each one answers the request for it.
 async fn reviewing_as_the_bot(extra: &str) -> (Fake, Arc<Scheduler>) {
-    let project = format!("pr_review: {{enabled: true, verdict: true{extra}}}\n");
+    let project = format!(
+        "pr_review: {{enabled: true, verdict: true{}{extra}}}\n",
+        at_once(extra)
+    );
     let fake = Fake::with_daemon("", &project, "bot_login: amaru-bot\n").await;
     fake.forge.state().login = Some("amaru-bot".into());
     let scheduler = scheduler(&fake, Intake::Autonomous);
@@ -271,6 +288,10 @@ async fn a_requested_review_starts_a_round_without_a_push() {
     let posted = reviews(&fake);
     assert_eq!(posted.len(), 2);
     assert!(posted[1].body.contains("round 2"), "{}", posted[1].body);
+    // A person asked: the whole change, not only answers nobody wrote.
+    let prompt = fake.prompts().pop().unwrap();
+    assert!(!prompt.contains("no commit is new since"), "{prompt}");
+    assert!(prompt.contains("Then review what is new"), "{prompt}");
 }
 
 /// The same when only a request brings a pull request in, on a commit that was
@@ -632,19 +653,6 @@ async fn guidance_reaches_a_reviewer_once_after_a_crash() {
     assert_eq!(prompt.matches("Look at the licence").count(), 1, "{prompt}");
 }
 
-#[tokio::test]
-async fn a_pull_request_under_review_is_not_adopted() {
-    let (fake, scheduler) = reviewing(", max_rounds: unlimited").await;
-    fake.push_pull(300, "parser.txt", "new").await;
-    settle(&scheduler).await;
-    let adopt = ClaimOpts {
-        adopt_mode: Some(crate::ticket::AdoptMode::Babysit),
-        ..ClaimOpts::default()
-    };
-    let error = claim(&fake.svc, "me/app#300", adopt).await.unwrap_err();
-    assert!(error.to_string().contains("cancel it"), "{error}");
-}
-
 /// A review that waits to be posted, after a try whose answer never came.
 /// Its marker and the commit it is about.
 async fn tried_to_post(extra: &str) -> (Fake, Arc<Scheduler>, String, String) {
@@ -919,7 +927,7 @@ async fn a_signed_out_reviewer_stops_reviews_and_no_other_work() {
 /// A project that reviews pull requests over two rounds and frees build
 /// output with a script of the checkout, at once.
 async fn reviewing_and_cleaning() -> (Fake, Arc<Scheduler>) {
-    let project = "pr_review: {enabled: true, max_rounds: 2}\n\
+    let project = "pr_review: {enabled: true, max_rounds: 2, quiet_period: 0}\n\
                    workspace:\n  clean: {run: \"sh clean.sh\", after: 0s}\n";
     let fake = Fake::with_project("", project).await;
     let scheduler = scheduler(&fake, Intake::Autonomous);

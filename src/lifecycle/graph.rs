@@ -333,7 +333,7 @@ impl Job<'_> {
         self.start_run_at(workflow, &|_| None).map(|(run, _)| run)
     }
 
-    fn start_run_at(&self, workflow: &str, at: Entry<'_>) -> Result<(Run, bool)> {
+    pub(super) fn start_run_at(&self, workflow: &str, at: Entry<'_>) -> Result<(Run, bool)> {
         start_newest(self.svc, &self.ticket, workflow, at)
     }
 

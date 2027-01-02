@@ -26,6 +26,8 @@ import type {
   ProjectEvents,
   Role,
   ResolvedRef,
+  PostedRound,
+  PostedVerdict,
   Ticket,
   TicketCostView,
   TicketCounts,
@@ -154,6 +156,8 @@ const project: Project = {
       requested_from: [],
       agents: ['profile:software-architect', 'claude'],
       max_rounds: 2,
+      quiet_period: '10m',
+      max_open: 3,
       verdict: true,
       access: 'read_only',
       footers: {
@@ -161,6 +165,7 @@ const project: Project = {
         request_changes: "I have requested changes on this PR @{{author}}. It's your turn now.",
         comment: '',
       },
+      own: false,
     },
     backport: { enabled: true, label_prefix: 'backport/' },
   },
@@ -556,6 +561,29 @@ const tickets: Ticket[] = [
     waits_for_reviewers: at(-4),
     waiting_on: 'others',
   }),
+  // A review of a contributor's pull request, in its third round.
+  review(14, 'AWAITING_REVIEW', 'Stream the export instead of buffering it', 3, {
+    rounds: [
+      round(1, 'a1b2c3d4e5', 'request_changes', 4),
+      round(2, 'b2c3d4e5f6', 'request_changes', 1),
+      round(3, 'c3d4e5f6a7', 'comment', 0),
+    ],
+  }),
+  // A review a person adopted: it ended, and ticket 16 took the pull request over.
+  review(15, 'CANCELLED', 'Accept gzip uploads', 50, {
+    rounds: [round(1, 'd4e5f6a7b8', 'request_changes', 2)],
+    adopted_in: 16,
+  }),
+  ticket(16, 'IMPLEMENTING', 'Accept gzip uploads', 45, {
+    origin: 'adopted',
+    kind: 'pull_request',
+    number: 231,
+    reference: `${REPO}#231`,
+    issue_url: `https://github.com/${REPO}/pull/231`,
+    pr_number: 232,
+    pr_url: `https://github.com/${REPO}/pull/232`,
+    data: { goal: 'implement', from_review: 15 },
+  }),
 ]
 
 // Fork-first tickets, opened from their own pages only: one in review on the
@@ -630,6 +658,37 @@ const hosts: HostView[] = [
   { name: 'build-mac', platform: 'macos-aarch64', online: true, ticket: 1 },
   { name: 'spare-linux', platform: 'linux-x86_64', online: false, ticket: 3 },
 ]
+
+/** A posted review round; `lines` line comments. */
+function round(n: number, head: string, verdict: PostedVerdict, lines: number): PostedRound {
+  const url = `https://github.com/${REPO}/pull/2${n}#pullrequestreview-${n}`
+  return { round: n, head, verdict, url, lines, at: at(60 * (4 - n)) }
+}
+
+/** A review of pull request `200 + id` by `octo-contrib`, with the rounds it posted. */
+function review(
+  id: number,
+  state: TicketState,
+  title: string,
+  minutesAgo: number,
+  { rounds, adopted_in = null }: { rounds: PostedRound[]; adopted_in?: number | null },
+): Ticket {
+  const number = 200 + id
+  return ticket(id, state, title, minutesAgo, {
+    goal: 'review',
+    kind: 'pull_request',
+    origin: id % 2 ? 'manual' : 'autonomous',
+    number,
+    reference: `${REPO}#${number}`,
+    issue_url: `https://github.com/${REPO}/pull/${number}`,
+    pr_number: number,
+    pr_url: `https://github.com/${REPO}/pull/${number}`,
+    labels: ['needs-review'],
+    data: { goal: 'review', author: 'octo-contrib', adopted_in },
+    pr_review: { author: 'octo-contrib', rounds },
+    review_rounds: rounds.length,
+  })
+}
 
 const counts: TicketCounts = {
   by_state: {
@@ -1300,7 +1359,7 @@ const hostedWorktrees: Worktrees = {
       reference: `${REPO}#104`,
       state: 'AWAITING_REVIEW',
       usage: 'active',
-      build: { cleanable: true, cleaned_at: null },
+      build: { cleanable: true, freed: false, cleaned_at: null },
       host: 'studio-mac',
     },
     {
@@ -2325,7 +2384,14 @@ export const ANSWERS: Record<string, Answer> = {
     const waiting = waitingOn(url.searchParams.get('waiting_on'))
     if (waiting) return waiting
     const states = url.searchParams.get('state')?.split(',')
-    const found = states ? tickets.filter((t) => states.includes(t.state)) : tickets
+    const goal = url.searchParams.get('goal')
+    const notGoal = url.searchParams.get('not_goal')
+    const found = tickets.filter(
+      (t) =>
+        (!states || states.includes(t.state)) &&
+        (!goal || t.goal === goal) &&
+        (!notGoal || t.goal !== notGoal),
+    )
     return { ...page, tickets: found, total: found.length }
   },
   '/api/tickets/counts': counts,

@@ -284,6 +284,7 @@ async fn save_policy(
 /// Secrets the projects and runtimes commonly need, offered on the page.
 fn suggested(web: &Web) -> Vec<String> {
     let mut names = vec!["GH_TOKEN".to_owned()];
+    names.extend(web.svc.settings.daemon.review_token_env.clone());
     for project in &web.svc.settings.projects {
         if let Some(account) = project.provider().account() {
             names.push(account.token_env.to_owned());
